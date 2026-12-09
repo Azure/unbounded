@@ -1,10 +1,15 @@
 # Copyright (c) Microsoft Corporation.
 # SPDX-License-Identifier: Apache-2.0
+import gc
 import json
 import logging
+import mmap
 import os
+import socket
 import struct
 import sys
+import threading
+import time
 import types
 
 import pytest
@@ -12,6 +17,8 @@ from conftest import FakeTensor, make_safetensors
 from fakeserver import Obj
 
 import racer
+import racer.cuda
+import racer.tensors
 import racer_vllm as rv
 
 ALL = {"w1": b"\1" * 300, "w2": b"\2" * 50, "w3": b"\3" * 900, "w4": b"\0" * 8}
@@ -1134,6 +1141,773 @@ def test_tp_size_outside_vllm(monkeypatch):
     assert rv._tp_size() == 1
 
 
+# Chunk sharing between local ranks
+
+
+class FakeAlloc:
+    """An exportable staging allocation backed by a memfd."""
+
+    def __init__(self, size, device=0):
+        self.size = size
+        self.device = device
+        self.fd = os.memfd_create("racer-fake-gpu")
+        os.ftruncate(self.fd, size)
+        self.mm = mmap.mmap(self.fd, size)
+        self.closed = False
+
+    def export_fd(self):
+        return os.dup(self.fd)
+
+    def copy_from_host(self, offset, data):
+        self.mm[offset : offset + len(data)] = bytes(data)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.mm.close()
+        finally:
+            os.close(self.fd)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def install_exportable(monkeypatch):
+    """Use memfd-backed exportable staging for racer GpuAllocation and as_tensor."""
+    allocs = []
+
+    def make(size, device=0):
+        alloc = FakeAlloc(size, device)
+        allocs.append(alloc)
+        return alloc
+
+    def as_tensor(alloc, device=None):
+        return FakeTensor(alloc.mm, 0, alloc.size, device="cuda:0")
+
+    monkeypatch.setattr(racer.cuda, "GpuAllocation", make)
+    monkeypatch.setattr(racer.tensors, "as_tensor", as_tensor)
+    return allocs
+
+
+def share_opts(**extra):
+    values = {
+        "staging_bytes": 400,
+        "concurrency": 2,
+        "clone": True,
+        "use_vmm": True,
+        "tensor_device": "cuda",
+        "sharded_state": False,
+        "share_chunks": True,
+        "share_wait_seconds": 2.0,
+    }
+    values.update(extra)
+    return rv.settings(values)
+
+
+def share_stats():
+    stats = {"files": 2, "reads": dict.fromkeys((racer.HOST, racer.STREAM), 0)}
+    stats["bytes"] = dict(stats["reads"])
+    stats.update(skipped_tensors=0, skipped_bytes=0, skipped_files=0)
+    rv._init_share_stats(stats)
+    return stats
+
+
+def run_shared(torch, server, uri, opts, world, chunks_for_rank=None, timeout=30):
+    """Run one load per local rank as threads and return (got, stats) in rank order."""
+    torch.distributed.initialize(world)
+    results = [None] * world
+    errors = []
+
+    def worker(rank):
+        torch.distributed.set_rank(rank)
+        c = racer.Client(socket_path=server.path, staging_bytes=4096, pin_staging=True)
+        stats = share_stats()
+        share = None
+        try:
+            chunks = chunks_for_rank(rank, c) if chunks_for_rank else chunks_for(c, uri)
+            share = rv.setup_share(opts, chunks, stats, c)
+            weights = rv.iter_weights(c, uri, chunks, 400, 2, True, True, stats, "cuda", share=share)
+            got = {}
+            try:
+                for name, t in weights:
+                    got[name] = t.bytes()
+            finally:
+                weights.close()
+                if share is not None:
+                    share.finish()
+            results[rank] = (got, stats)
+        except BaseException as exc:  # noqa: BLE001 - report the first rank failure
+            errors.append((rank, exc))
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=worker, args=(rank,)) for rank in range(world)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout)
+    assert not any(thread.is_alive() for thread in threads), "a local rank did not finish"
+    assert errors == []
+    return results
+
+
+def nonempty_chunks(c, uri):
+    return [chunk for chunk in chunks_for(c, uri) if chunk.end > chunk.start]
+
+
+@pytest.mark.parametrize("world", [2, 3])
+def test_share_chunks_between_local_ranks(server, uri, torch, monkeypatch, world):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    results = run_shared(torch, server, uri, share_opts(), world)
+    c = client(server)
+    chunks = nonempty_chunks(c, uri)
+    c.close()
+    assert len(chunks) >= 2
+    for rank, (got, stats) in enumerate(results):
+        assert got == ALL
+        assert stats["share_role"] == ("producer" if rank == 0 else "consumer")
+    assert results[0][1]["share_served"] == len(chunks)
+    for _, stats in results[1:]:
+        assert stats["share_copied"] == len(chunks)
+        assert stats["share_bytes"] == sum(chunk.end - chunk.start for chunk in chunks)
+        assert stats["share_retired"] == 0
+    # Only the producer reads chunk data from Racer.
+    assert len(data_reads(server)) == len(chunks)
+
+
+@pytest.mark.parametrize(
+    "outcome,reason",
+    [("unsupported", "unsupported"), ("busy", "busy"), ("rejected", "rejected"), ("unknown", "unknown")],
+)
+def test_share_consumer_falls_back(server, uri, torch, monkeypatch, outcome, reason):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    server.gpu_copy_outcome = outcome
+    results = run_shared(torch, server, uri, share_opts(), 2)
+    assert results[0][0] == ALL and results[1][0] == ALL
+    consumer = results[1][1]
+    assert consumer["share_fallbacks"].get(reason, 0) >= 1
+    if reason == "unsupported":
+        assert consumer["share_copied"] == 0
+    if reason == "unknown":
+        c = client(server)
+        assert consumer["share_retired"] == len(nonempty_chunks(c, uri))
+        c.close()
+
+
+def test_share_continues_after_a_single_busy_copy(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    real_copy = server._gpu_copy
+    calls = [0]
+    lock = threading.Lock()
+
+    def first_busy(conn, method, headers, fds):
+        # Serialize the wrapper so the first copy sees "busy" and later ones do
+        # not, even with concurrent consumers.
+        with lock:
+            busy = calls[0] == 0
+            calls[0] += 1
+            server.gpu_copy_outcome = "busy" if busy else None
+            return real_copy(conn, method, headers, fds)
+
+    monkeypatch.setattr(server, "_gpu_copy", first_busy)
+    results = run_shared(torch, server, uri, share_opts(), 2)
+    assert results[0][0] == ALL and results[1][0] == ALL
+    consumer = results[1][1]
+    assert consumer["share_fallbacks"].get("busy", 0) >= 1
+    assert consumer["share_copied"] >= 1
+    assert consumer["share_retired"] == 0
+    assert [record["result"] for record in server.gpu_copies].count("done") >= 1
+
+
+def test_share_old_dataplane_is_unsupported(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    server.old = True
+    results = run_shared(torch, server, uri, share_opts(), 2)
+    assert results[0][0] == ALL and results[1][0] == ALL
+    assert results[1][1]["share_fallbacks"].get("unsupported", 0) >= 1
+
+
+def test_share_consumer_falls_back_after_producer_eof(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    real_offer = rv._ShareProducer.offer
+    aborted = []
+
+    def offer(self, chunk, buf):
+        token = real_offer(self, chunk, buf)
+        if token is not None and not aborted:
+            aborted.append(token)
+            self._abort("test abort")
+        return token
+
+    monkeypatch.setattr(rv._ShareProducer, "offer", offer)
+    results = run_shared(torch, server, uri, share_opts(), 2)
+    assert results[0][0] == ALL and results[1][0] == ALL
+    assert results[1][1]["share_fallbacks"].get("eof", 0) >= 1
+
+
+def test_loader_shares_chunks_between_local_ranks(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    torch.distributed.initialize(2)
+    inst = make_loader(
+        monkeypatch,
+        server,
+        uri=str(uri),
+        use_vmm=True,
+        share_chunks=True,
+        share_wait_seconds=2,
+    )
+    mc = types.SimpleNamespace(model="/unused", quantization=None)
+    results = [None, None]
+    errors = []
+
+    def worker(rank):
+        torch.distributed.set_rank(rank)
+        try:
+            model = Model()
+            inst.load_weights(model, mc)
+            results[rank] = model.got
+        except BaseException as exc:  # noqa: BLE001 - report the first rank failure
+            errors.append((rank, exc))
+
+    threads = [threading.Thread(target=worker, args=(rank,)) for rank in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert results[0] == ALL and results[1] == ALL
+    c = client(server)
+    chunks = nonempty_chunks(c, uri)
+    c.close()
+    # The producer may split a dedicated chunk into several client staging
+    # reads, but only one rank reads the bytes.
+    assert sum(end - first for _, first, end in data_reads(server)) == sum(c.end - c.start for c in chunks)
+
+
+def test_share_prefers_vllm_world_cpu_group(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    modules = {
+        name: types.ModuleType(name)
+        for name in ("vllm", "vllm.distributed", "vllm.distributed.parallel_state")
+    }
+    cpu_group = types.SimpleNamespace(name="world-cpu")
+    modules["vllm.distributed.parallel_state"].get_world_group = lambda: types.SimpleNamespace(cpu_group=cpu_group)
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    run_shared(torch, server, uri, share_opts(), 2)
+    assert torch.distributed.gathers > 0
+    assert torch.distributed.groups == 0
+
+
+def test_share_fingerprint_mismatch_reads_independently(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+
+    def chunks_for_rank(rank, c):
+        return chunks_for(c, uri, staging=200 if rank == 1 else 400)
+
+    results = run_shared(torch, server, uri, share_opts(), 3, chunks_for_rank=chunks_for_rank)
+    assert all(got == ALL for got, _ in results)
+    assert results[0][1]["share_role"] == "producer"
+    assert results[1][1]["share_role"] is None and results[1][1]["share_copied"] == 0
+    assert results[2][1]["share_role"] == "consumer" and results[2][1]["share_copied"] > 0
+
+
+def test_share_offer_with_a_different_identity_falls_back(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    real_offer = rv._ShareProducer.offer
+
+    def offer(self, chunk, buf):
+        wrong = types.SimpleNamespace(file=chunk.file + ".other", etag=chunk.etag, start=chunk.start, end=chunk.end)
+        return real_offer(self, wrong, buf)
+
+    monkeypatch.setattr(rv._ShareProducer, "offer", offer)
+    results = run_shared(torch, server, uri, share_opts(share_wait_seconds=1.0), 2)
+    assert results[0][0] == ALL and results[1][0] == ALL
+    assert results[1][1]["share_fallbacks"].get("protocol", 0) >= 1
+
+
+def test_share_producer_ack_timeout_retires_buffer(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    monkeypatch.setattr(rv._ShareConsumer, "_ack", lambda *args, **kwargs: None)
+    real_finish = rv._ShareConsumer.finish
+
+    def slow_finish(self):
+        # Keep the connection open past the producer's acknowledgment deadline.
+        time.sleep(1.0)
+        real_finish(self)
+
+    monkeypatch.setattr(rv._ShareConsumer, "finish", slow_finish)
+    results = run_shared(torch, server, uri, share_opts(share_wait_seconds=0.3), 2)
+    assert results[0][0] == ALL and results[1][0] == ALL
+    producer = results[0][1]
+    assert producer["share_retired"] >= 1
+    assert producer["share_fallbacks"].get("timeout", 0) >= 1
+
+
+def test_share_consumer_timeout_acks_late_offer(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    real_offer = rv._ShareProducer.offer
+    stalled = []
+
+    def offer(self, chunk, buf):
+        if not stalled:
+            stalled.append(True)
+            # Offer the first chunk after the consumers' wait has expired.
+            time.sleep(0.5)
+        return real_offer(self, chunk, buf)
+
+    real_finish = rv._ShareConsumer.finish
+
+    def slow_finish(self):
+        # Keep the listener open until the producer offers a late chunk.
+        time.sleep(0.8)
+        real_finish(self)
+
+    monkeypatch.setattr(rv._ShareProducer, "offer", offer)
+    monkeypatch.setattr(rv._ShareConsumer, "finish", slow_finish)
+    results = run_shared(torch, server, uri, share_opts(share_wait_seconds=0.2), 2)
+    assert results[0][0] == ALL and results[1][0] == ALL
+    producer, consumer = results[0][1], results[1][1]
+    assert consumer["share_fallbacks"].get("timeout", 0) >= 1
+    # The consumer acknowledges the late offer untouched, so the producer does
+    # not stall until its own acknowledgment deadline.
+    assert producer["share_fallbacks"].get("timeout", 0) == 0
+    assert producer["share_retired"] == 0
+
+
+def test_share_producer_failure_still_reaches_every_collective(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+
+    class BrokenProducer:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("no sharing socket")
+
+    monkeypatch.setattr(rv, "_ShareProducer", BrokenProducer)
+    results = run_shared(torch, server, uri, share_opts(), 3)
+    assert all(got == ALL for got, _ in results)
+    assert all(stats["share_role"] is None for _, stats in results)
+    # Every rank reaches the plan, path, and connect collectives, then
+    # destroys the Gloo group it created.
+    for rank in range(3):
+        assert torch.distributed.orders[rank].count("gather") == 3
+    assert torch.distributed.groups == 3 and torch.distributed.destroys == 3
+
+
+class RecordingProducer:
+    """A share producer that records when it offers, releases and is asked to yield."""
+
+    role = "producer"
+
+    def __init__(self, active=True, release_result=True):
+        self.events = []
+        self.active = active
+        self.release_result = release_result
+
+    def has_active(self):
+        return self.active
+
+    def offer(self, chunk, buf):
+        self.events.append(("offer", chunk))
+        return ("token", chunk)
+
+    def release(self, token):
+        self.events.append(("release", token[1]))
+        return self.release_result
+
+    def retire(self, buf):
+        self.events.append(("retire", buf))
+
+
+@pytest.mark.parametrize("clone,aliases", [(False, True), (True, False)])
+def test_share_waits_for_acks_before_yielding_aliasing_tensors(server, uri, torch, clone, aliases):
+    setup_model(server, uri)
+    producer = RecordingProducer()
+    c = client(server)
+    got = {}
+    try:
+        weights = rv.iter_weights(c, uri, chunks_for(c, uri), 400, 2, clone, False, None, "cuda", share=producer)
+        try:
+            for name, tensor in weights:
+                producer.events.append(("yield", name))
+                got[name] = tensor.bytes()
+        finally:
+            weights.close()
+    finally:
+        c.close()
+    assert got == ALL
+    first_yield = next(i for i, event in enumerate(producer.events) if event[0] == "yield")
+    first_release = next(i for i, event in enumerate(producer.events) if event[0] == "release")
+    assert (first_release < first_yield) is aliases
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_share_synchronizes_only_with_active_consumers(server, uri, torch, active):
+    setup_model(server, uri)
+    producer = RecordingProducer(active=active)
+    c = client(server)
+    try:
+        got = dict(rv.iter_weights(c, uri, chunks_for(c, uri), 400, 2, True, False, None, "cuda", share=producer))
+    finally:
+        c.close()
+    assert {name: tensor.bytes() for name, tensor in got.items()} == ALL
+    offers = [event for event in producer.events if event[0] == "offer"]
+    assert len(torch.syncs) == (len(offers) if active else 0)
+
+
+def test_share_failed_release_clones_aliasing_tensors(server, uri, torch):
+    setup_model(server, uri)
+    producer = RecordingProducer(release_result=False)
+    c = client(server)
+    try:
+        got = dict(rv.iter_weights(c, uri, chunks_for(c, uri), 400, 2, False, False, None, "cuda", share=producer))
+    finally:
+        c.close()
+    assert {name: tensor.bytes() for name, tensor in got.items()} == ALL
+    # The stalled consumer may still read the source, so no yielded tensor may
+    # alias the retired staging buffer.
+    assert all(not isinstance(tensor.buf, mmap.mmap) for tensor in got.values())
+    assert any(event[0] == "retire" for event in producer.events)
+
+
+def test_share_malformed_ack_retires_buffer(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+
+    def malformed_ack(self, seq, status, stop=False):
+        with self._send_lock:
+            try:
+                rv._send_frame(self._sock, {"type": "not-an-ack"})
+            except OSError:
+                self._set_independent()
+
+    monkeypatch.setattr(rv._ShareConsumer, "_ack", malformed_ack)
+    results = run_shared(torch, server, uri, share_opts(share_wait_seconds=0.3), 2)
+    assert results[0][0] == ALL and results[1][0] == ALL
+    producer = results[0][1]
+    assert producer["share_retired"] >= 1
+    assert producer["share_fallbacks"].get("protocol", 0) >= 1
+    assert producer["share_fallbacks"].get("timeout", 0) == 0
+
+
+def test_share_setup_failure_after_the_last_gather_finishes_the_session(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+
+    def wait(self, expected, timeout):
+        raise RuntimeError("the session tail failed")
+
+    monkeypatch.setattr(rv._ShareProducer, "wait_for_consumers", wait)
+    finished = []
+    real_finish = rv._ShareProducer.finish
+
+    def finish(self):
+        finished.append(self)
+        return real_finish(self)
+
+    monkeypatch.setattr(rv._ShareProducer, "finish", finish)
+    results = run_shared(torch, server, uri, share_opts(), 2)
+    assert all(got == ALL for got, _ in results)
+    assert results[0][1]["share_role"] is None
+    assert len(finished) == 1
+    # Every rank still reached the three collectives.
+    for rank in range(2):
+        assert torch.distributed.orders[rank].count("gather") == 3
+
+
+def test_share_producer_waits_only_for_connected_consumers(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+
+    def cannot_connect(self, *args, **kwargs):
+        raise OSError("no route to the sharing socket")
+
+    monkeypatch.setattr(rv._ShareConsumer, "__init__", cannot_connect)
+    real_wait = rv._ShareProducer.wait_for_consumers
+    expected_counts = []
+
+    def wait(self, expected, timeout):
+        expected_counts.append(expected)
+        return real_wait(self, expected, timeout)
+
+    monkeypatch.setattr(rv._ShareProducer, "wait_for_consumers", wait)
+    finished = []
+    real_finish = rv._ShareProducer.finish
+
+    def finish(self):
+        finished.append(self)
+        return real_finish(self)
+
+    monkeypatch.setattr(rv._ShareProducer, "finish", finish)
+    results = run_shared(torch, server, uri, share_opts(share_wait_seconds=5.0), 2)
+    assert results[0][0] == ALL and results[1][0] == ALL
+    assert expected_counts == [0]
+    # With no connected consumer there is no sharing session to keep.
+    assert len(finished) == 1
+    assert results[0][1]["share_role"] is None
+    assert results[1][1]["share_role"] is None
+    assert results[1][1]["share_fallbacks"].get("connect", 0) >= 1
+
+
+def test_share_producer_local_close_retires_unacknowledged_buffer():
+    local, remote = socket.socketpair()
+    conn = rv._ProducerConn(local)
+    try:
+        conn.close()
+        assert conn.wait_ack(1, time.monotonic() + 1) == "retired"
+    finally:
+        remote.close()
+
+
+def test_share_producer_consumer_close_counts_as_released():
+    local, remote = socket.socketpair()
+    conn = rv._ProducerConn(local)
+    try:
+        remote.close()
+        assert conn.wait_ack(1, time.monotonic() + 1) == "released"
+    finally:
+        conn.close()
+
+
+def test_share_producer_unknown_ack_retires_buffer():
+    local, remote = socket.socketpair()
+    conn = rv._ProducerConn(local)
+    try:
+        rv._send_frame(remote, {"type": "ack", "seq": 1, "status": "unknown"})
+        assert conn.wait_ack(1, time.monotonic() + 1) == "unknown"
+    finally:
+        conn.close()
+        remote.close()
+
+
+def fake_share_consumer(stats):
+    """A consumer with just enough state to call consume() directly."""
+    consumer = rv._ShareConsumer.__new__(rv._ShareConsumer)
+    consumer.producer_rank = 0
+    consumer.wait_seconds = 1.0
+    consumer.stats = stats
+    consumer.client = None
+    consumer._offers = {}
+    consumer._cond = threading.Condition()
+    consumer._independent = False
+    consumer._closed = False
+    consumer._serial = 0
+    consumer._warned = set()
+    consumer._stats_lock = threading.Lock()
+    consumer._send_lock = threading.Lock()
+    consumer.acks = []
+    consumer._ack = lambda seq, status, stop=False: consumer.acks.append((seq, status, stop))
+    return consumer
+
+
+def consume_copy_case(error):
+    """A consumer whose gpu_copy raises error, with one offer ready."""
+    chunk = types.SimpleNamespace(file="a.safetensors", etag='"v1"', start=0, end=10)
+    consumer = fake_share_consumer(share_stats())
+    source_fd = os.memfd_create("racer-share-source")
+    os.ftruncate(source_fd, 10)
+    destination_fd = os.memfd_create("racer-share-destination")
+    os.ftruncate(destination_fd, 10)
+    consumer._offers[rv._chunk_identity(chunk)] = (7, source_fd, 10, 0)
+
+    class Destination:
+        size = 10
+
+        def export_fd(self):
+            return os.dup(destination_fd)
+
+    class FailingClient:
+        def gpu_copy(self, *args, **kwargs):
+            raise error
+
+    consumer.client = FailingClient()
+
+    def run():
+        try:
+            return consumer.consume(
+                chunk, {"target": Destination()}, lambda chunk, buf: "read", lambda buf: None, lambda: None, consumer.stats
+            )
+        finally:
+            os.close(destination_fd)
+
+    return consumer, consumer.stats, run
+
+
+def test_share_consume_transport_error_falls_back():
+    consumer, stats, run = consume_copy_case(OSError("connection refused"))
+    delivered = run()
+    assert delivered.result == "read"
+    assert stats["share_fallbacks"].get("transport") == 1
+    assert consumer.acks == [(7, "untouched", False)]
+    assert not consumer._independent
+
+
+def test_share_consume_untouched_error_falls_back():
+    consumer, stats, run = consume_copy_case(racer.GpuCopyUntouched(0, "the copy did not run"))
+    delivered = run()
+    assert delivered.result == "read"
+    assert stats["share_fallbacks"].get("untouched") == 1
+    assert consumer.acks == [(7, "untouched", False)]
+    assert not consumer._independent
+
+
+def test_share_consume_unexpected_copy_error_acks_unknown():
+    consumer, _, run = consume_copy_case(RuntimeError("the head may have been sent"))
+    with pytest.raises(RuntimeError, match="head"):
+        run()
+    assert consumer.acks == [(7, "unknown", True)]
+
+
+def test_share_consume_wait_failure_closes_fd_and_acks():
+    chunk = types.SimpleNamespace(file="a.safetensors", etag='"v1"', start=0, end=10)
+    consumer = fake_share_consumer(share_stats())
+    source_fd = os.memfd_create("racer-share-source")
+    os.ftruncate(source_fd, 10)
+    consumer._offers[rv._chunk_identity(chunk)] = (7, source_fd, 10, 0)
+
+    def wait(buf):
+        raise RuntimeError("the staging fence failed")
+
+    with pytest.raises(RuntimeError, match="fence"):
+        consumer.consume(chunk, {"target": object()}, None, wait, None, None)
+    assert consumer.acks == [(7, "untouched", True)]
+    with pytest.raises(OSError):
+        os.fstat(source_fd)
+
+
+def test_share_consume_with_stats_none_uses_own_stats():
+    chunk = types.SimpleNamespace(file="a.safetensors", etag='"v1"', start=0, end=10)
+    stats = share_stats()
+    consumer = fake_share_consumer(stats)
+    source_fd = os.memfd_create("racer-share-source")
+    os.ftruncate(source_fd, 10)
+    destination_fd = os.memfd_create("racer-share-destination")
+    os.ftruncate(destination_fd, 10)
+    consumer._offers[rv._chunk_identity(chunk)] = (3, source_fd, 10, 0)
+
+    class Destination:
+        size = 10
+
+        def export_fd(self):
+            return os.dup(destination_fd)
+
+    class CopyingClient:
+        def gpu_copy(self, *args, **kwargs):
+            return None
+
+    consumer.client = CopyingClient()
+    try:
+        delivered = consumer.consume(chunk, {"target": Destination()}, None, lambda buf: None, None, None)
+        assert delivered.result is None
+        assert stats["share_copied"] == 1 and stats["share_bytes"] == 10
+        assert consumer.acks == [(3, "done", False)]
+        with pytest.raises(OSError):
+            os.fstat(source_fd)
+    finally:
+        os.close(destination_fd)
+
+
+def test_share_removes_socket_directory(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    install_exportable(monkeypatch)
+    made = []
+    real_mkdtemp = rv.tempfile.mkdtemp
+
+    def record(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        made.append(path)
+        return path
+
+    monkeypatch.setattr(rv.tempfile, "mkdtemp", record)
+    run_shared(torch, server, uri, share_opts(), 2)
+    assert made and all(not os.path.exists(path) for path in made)
+
+
+def test_share_leaves_no_descriptors(server, uri, torch, monkeypatch):
+    setup_model(server, uri)
+    allocs = install_exportable(monkeypatch)
+    baseline = len(os.listdir("/proc/self/fd"))
+    run_shared(torch, server, uri, share_opts(), 3)
+    for alloc in allocs:
+        alloc.close()
+    gc.collect()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and len(os.listdir("/proc/self/fd")) > baseline + 2:
+        time.sleep(0.01)
+    assert len(os.listdir("/proc/self/fd")) <= baseline + 2
+
+
+@pytest.mark.parametrize("case", ["sharded", "cpu", "no_vmm", "false", "uninitialized", "world1"])
+def test_share_ineligible_never_touches_collectives_or_sockets(server, uri, torch, monkeypatch, case):
+    setup_model(server, uri)
+    made = []
+
+    def no_directory(*args, **kwargs):
+        made.append(args)
+        raise AssertionError("sharing created a socket directory")
+
+    monkeypatch.setattr(rv.tempfile, "mkdtemp", no_directory)
+    extra = {}
+    if case == "sharded":
+        extra["sharded_state"] = True
+    elif case == "cpu":
+        extra["tensor_device"] = "cpu"
+    elif case == "no_vmm":
+        extra["use_vmm"] = False
+    elif case == "false":
+        extra["share_chunks"] = False
+    if case in ("false", "world1"):
+        torch.distributed.initialize(1 if case == "world1" else 2)
+    torch.distributed.set_rank(0)
+    opts = share_opts(**extra)
+    c = client(server)
+    stats = share_stats()
+    assert rv.setup_share(opts, chunks_for(c, uri), stats, c) is None
+    assert torch.distributed.gathers == 0 and torch.distributed.groups == 0
+    assert made == []
+    c.close()
+
+
+def test_share_true_warns_when_ineligible(server, uri, torch, monkeypatch, caplog):
+    setup_model(server, uri)
+    opts = share_opts(tensor_device="cpu")
+    c = client(server)
+    with caplog.at_level(logging.WARNING, logger="vllm.racer_vllm.loader"):
+        assert rv.setup_share(opts, chunks_for(c, uri), share_stats(), c) is None
+    assert any("share_chunks=true" in record.getMessage() for record in caplog.records)
+    c.close()
+
+
+def test_summary_reports_sharing():
+    stats = {"files": 2, "reads": dict.fromkeys((racer.HOST, racer.STREAM), 0)}
+    stats["bytes"] = dict(stats["reads"])
+    stats.update(share_role="consumer", share_copied=2, share_bytes=1 << 30, share_retired=1)
+    stats["share_fallbacks"] = {"busy": 1}
+    text = rv.summary(stats, 1.0, "racer://c/b/p")
+    assert "shared 2 chunks (1.00 GiB) from a local rank, avoiding those Racer reads" in text
+    assert "share fallbacks: busy=1" in text
+    assert "retired 1 staging buffers" in text
+    stats.update(share_role="producer", share_served=3, share_served_bytes=1 << 29)
+    assert "served 3 chunks (0.50 GiB) to local ranks" in rv.summary(stats, 1.0, "x")
+
+
 def test_settings():
     s = rv.settings({})
     assert (s["staging_bytes"], s["concurrency"], s["clone"], s["use_vmm"], s["sharded_state"]) == (
@@ -1159,6 +1933,16 @@ def test_settings():
     with pytest.raises(ValueError, match="prefetch_ttl_seconds"):
         rv.settings({"prefetch_ttl_seconds": -1})
     assert s["tensor_device"] == "cuda" and s["tensor_include"] == [] and s["tensor_exclude"] == []
+    assert s["share_chunks"] == rv.SHARE_AUTO and s["share_wait_seconds"] == 60.0
+    assert rv.settings({"share_chunks": True})["share_chunks"] == rv.SHARE_TRUE
+    assert rv.settings({"share_chunks": " FALSE "})["share_chunks"] == rv.SHARE_FALSE
+    assert rv.settings({"share_chunks": "auto"})["share_chunks"] == rv.SHARE_AUTO
+    for bad in ("yes", "on", 1, None):
+        with pytest.raises(ValueError, match="share_chunks"):
+            rv.settings({"share_chunks": bad})
+    for bad in (0, "0", -1, "abc", True, float("nan")):
+        with pytest.raises(ValueError, match="share_wait_seconds"):
+            rv.settings({"share_wait_seconds": bad})
     assert rv.settings({"tensor_device": "cpu"})["tensor_device"] == "cpu"
     for bad in ("gpu", "CUDA", "cuda:0", None):
         with pytest.raises(ValueError, match="tensor_device"):

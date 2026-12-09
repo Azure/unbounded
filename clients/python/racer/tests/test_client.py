@@ -393,6 +393,330 @@ def test_fallback_warns_once_per_transition(server, caplog):
         g.close()
 
 
+def gpu_memfd(size, data=b""):
+    fd = os.memfd_create("racer-test-gpu-copy")
+    os.ftruncate(fd, size)
+    if data:
+        os.pwrite(fd, data, 0)
+    return fd
+
+
+def test_gpu_copy_copies_exact_window_and_keeps_fds(server):
+    src_data = bytes(range(256)) * 40
+    source = gpu_memfd(16384, src_data)
+    destination = gpu_memfd(32768, bytes([0xAA]) * 32768)
+    try:
+        client(server).gpu_copy(
+            source,
+            16384,
+            destination,
+            32768,
+            5000,
+            source_offset=100,
+            destination_offset=4096,
+        )
+        got = os.pread(destination, 32768, 0)
+        assert got[:4096] == bytes([0xAA]) * 4096
+        assert got[4096:9096] == src_data[100:5100]
+        assert got[9096:] == bytes([0xAA]) * (32768 - 9096)
+        # The caller's descriptors are still open and owned by the caller.
+        os.fstat(source)
+        os.fstat(destination)
+        seen = server.seen[-1]
+        assert seen.method == "POST" and seen.target == "/v1/gpu-copies"
+        assert seen.fds == 2
+        assert seen.headers["content-length"] == "0"
+        assert seen.headers["racer-source-allocation-size"] == "16384"
+        assert seen.headers["racer-source-offset"] == "100"
+        assert seen.headers["racer-destination-allocation-size"] == "32768"
+        assert seen.headers["racer-destination-offset"] == "4096"
+        assert seen.headers["racer-copy-length"] == "5000"
+        (record,) = server.gpu_copies
+        assert record["result"] == "done" and record["status"] == 200
+        assert record["fd_ids"] == [
+            (os.fstat(source).st_dev, os.fstat(source).st_ino),
+            (os.fstat(destination).st_dev, os.fstat(destination).st_ino),
+        ]
+    finally:
+        os.close(source)
+        os.close(destination)
+
+
+@pytest.mark.parametrize(
+    "outcome, exc_type, status",
+    [
+        ("unsupported", racer.GpuCopyUnsupported, 501),
+        ("busy", racer.GpuCopyBusy, 503),
+        ("rejected", racer.GpuCopyRejected, 400),
+    ],
+)
+def test_gpu_copy_untouched_errors(server, outcome, exc_type, status):
+    source = gpu_memfd(4096, bytes(range(256)) * 16)
+    destination = gpu_memfd(8192, bytes([0xBB]) * 8192)
+    server.gpu_copy_outcome = outcome
+    try:
+        with pytest.raises(exc_type) as info:
+            client(server).gpu_copy(source, 4096, destination, 8192, 1000, source_offset=10, destination_offset=100)
+        assert isinstance(info.value, racer.GpuCopyUntouched)
+        assert not isinstance(info.value, racer.GpuCopyUnknown)
+        assert info.value.status == status
+        assert os.pread(destination, 8192, 0) == bytes([0xBB]) * 8192
+        os.fstat(source)
+        os.fstat(destination)
+    finally:
+        os.close(source)
+        os.close(destination)
+
+
+def test_gpu_copy_old_dataplane_without_header_is_unsupported(server):
+    source = gpu_memfd(4096, bytes(range(256)) * 16)
+    destination = gpu_memfd(8192, bytes([0xCC]) * 8192)
+    server.old = True
+    try:
+        with pytest.raises(racer.GpuCopyUnsupported) as info:
+            client(server).gpu_copy(source, 4096, destination, 8192, 1000)
+        assert isinstance(info.value, racer.GpuCopyUntouched)
+        assert info.value.status == 0
+        assert os.pread(destination, 8192, 0) == bytes([0xCC]) * 8192
+        assert server.gpu_copies[-1]["status"] == 400
+        assert server.gpu_copies[-1]["result"] is None
+        os.fstat(source)
+        os.fstat(destination)
+    finally:
+        os.close(source)
+        os.close(destination)
+
+
+def test_gpu_copy_unknown_reports_a_partial_write(server):
+    source_data = bytes(range(256)) * 16
+    source = gpu_memfd(4096, source_data)
+    destination = gpu_memfd(8192, bytes([0xDD]) * 8192)
+    server.gpu_copy_outcome = "unknown"
+    try:
+        with pytest.raises(racer.GpuCopyUnknown) as info:
+            client(server).gpu_copy(source, 4096, destination, 8192, 1000, source_offset=100, destination_offset=200)
+        assert not isinstance(info.value, racer.GpuCopyUntouched)
+        assert isinstance(info.value, racer.GpuCopyError)
+        assert info.value.status == 500
+        got = os.pread(destination, 8192, 0)
+        # The fake server wrote the first half of the window before failing.
+        assert got[200:700] == source_data[100:600]
+        assert got[700:1200] == bytes([0xDD]) * 500
+        os.fstat(source)
+        os.fstat(destination)
+    finally:
+        os.close(source)
+        os.close(destination)
+
+
+def test_gpu_copy_disconnect_is_unknown(server):
+    source = gpu_memfd(4096, bytes(range(256)) * 16)
+    destination = gpu_memfd(8192, bytes([0xEE]) * 8192)
+    server.gpu_copy_outcome = "disconnect"
+    try:
+        with pytest.raises(racer.GpuCopyUnknown) as info:
+            client(server).gpu_copy(source, 4096, destination, 8192, 1000)
+        assert not isinstance(info.value, racer.GpuCopyUntouched)
+        assert info.value.status == 0
+        assert os.pread(destination, 8192, 0) == bytes([0xEE]) * 8192
+        os.fstat(source)
+        os.fstat(destination)
+    finally:
+        os.close(source)
+        os.close(destination)
+
+
+def test_gpu_copy_exception_hierarchy():
+    assert issubclass(racer.GpuCopyError, racer.RacerError)
+    assert issubclass(racer.GpuCopyUntouched, racer.GpuCopyError)
+    for cls in (racer.GpuCopyUnsupported, racer.GpuCopyBusy, racer.GpuCopyRejected):
+        assert issubclass(cls, racer.GpuCopyUntouched)
+        assert not issubclass(cls, racer.GpuCopyUnknown)
+    assert issubclass(racer.GpuCopyUnknown, racer.GpuCopyError)
+    assert not issubclass(racer.GpuCopyUnknown, racer.GpuCopyUntouched)
+
+
+@pytest.mark.parametrize(
+    "status, headers",
+    [
+        (200, {"racer-gpu-copy": "untouched", "content-length": "0"}),
+        (500, {"racer-gpu-copy": "untouched", "content-length": "0"}),
+        (400, {"racer-gpu-copy": "done", "content-length": "0"}),
+        (200, {"racer-gpu-copy": "done", "content-length": "3"}),
+        (200, {"racer-gpu-copy": "done"}),
+        (200, {"racer-gpu-copy": "wat", "content-length": "0"}),
+        (400, {"racer-gpu-copy": "unknown", "content-length": "0"}),
+    ],
+)
+def test_gpu_copy_inconsistent_responses_are_unknown(status, headers):
+    with pytest.raises(racer.GpuCopyUnknown):
+        racer.client.Client._gpu_copy_result(wire.ResponseHead(status, headers))
+
+
+def test_gpu_copy_result_mapping():
+    done = wire.ResponseHead(200, {"racer-gpu-copy": "done", "content-length": "0"})
+    assert racer.client.Client._gpu_copy_result(done) is None
+    with pytest.raises(racer.GpuCopyUnsupported):
+        racer.client.Client._gpu_copy_result(wire.ResponseHead(400, {"content-length": "0"}))
+    with pytest.raises(racer.GpuCopyUnsupported) as info:
+        racer.client.Client._gpu_copy_result(
+            wire.ResponseHead(501, {"racer-gpu-copy": "untouched", "content-length": "0"})
+        )
+    assert info.value.status == 501
+    with pytest.raises(racer.GpuCopyBusy) as info:
+        racer.client.Client._gpu_copy_result(
+            wire.ResponseHead(503, {"racer-gpu-copy": "untouched", "content-length": "0"})
+        )
+    assert info.value.status == 503
+    for status in (400, 404, 405, 431):
+        with pytest.raises(racer.GpuCopyRejected) as info:
+            racer.client.Client._gpu_copy_result(
+                wire.ResponseHead(status, {"racer-gpu-copy": "untouched", "content-length": "0"})
+            )
+        assert info.value.status == status
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"source_fd": -1},
+        {"source_fd": "3"},
+        {"source_fd": True},
+        {"source_fd": 1 << 40},
+        {"source_size": -1},
+        {"source_size": "4096"},
+        {"destination_fd": None},
+        {"destination_size": -1},
+        {"length": 0},
+        {"length": -1},
+        {"length": 1.5},
+        {"source_offset": -1},
+        {"destination_offset": -1},
+        {"source_offset": 100, "length": 901},
+        {"destination_offset": 100, "length": 901},
+        {"source_size": (1 << 63) - 1, "length": 1 << 63},
+        {"source_size": 1 << 63},
+        {"source_size": 1 << 64},
+    ],
+)
+def test_gpu_copy_validation_raises_before_connecting(server, changes):
+    source = gpu_memfd(4096)
+    destination = gpu_memfd(4096)
+    args = {
+        "source_fd": source,
+        "source_size": 1000,
+        "destination_fd": destination,
+        "destination_size": 1000,
+        "length": 900,
+        "source_offset": 100,
+        "destination_offset": 100,
+    }
+    args.update(changes)
+    before = len(server.seen)
+    try:
+        with pytest.raises(ValueError):
+            client(server).gpu_copy(**args)
+        assert len(server.seen) == before
+        os.fstat(source)
+        os.fstat(destination)
+    finally:
+        os.close(source)
+        os.close(destination)
+
+
+def test_gpu_copy_connect_failure_is_a_normal_error(tmp_path):
+    source = gpu_memfd(4096)
+    destination = gpu_memfd(4096)
+    try:
+        c = racer.Client(socket_path=str(tmp_path / "missing"))
+        with pytest.raises(OSError):
+            c.gpu_copy(source, 4096, destination, 4096, 100)
+        os.fstat(source)
+        os.fstat(destination)
+    finally:
+        os.close(source)
+        os.close(destination)
+
+
+def test_gpu_copy_send_failure_is_untouched(server, monkeypatch):
+    def send_head(self, head, fds=None):
+        raise OSError("send failed")
+
+    monkeypatch.setattr(racer.client._Conn, "send_head", send_head)
+    source = gpu_memfd(4096, bytes([0x11]) * 4096)
+    destination = gpu_memfd(4096, bytes([0x22]) * 4096)
+    try:
+        with pytest.raises(racer.GpuCopyUntouched) as info:
+            client(server).gpu_copy(source, 4096, destination, 4096, 100)
+        assert not isinstance(info.value, racer.GpuCopyUnknown)
+        assert info.value.status == 0
+        assert os.pread(destination, 4096, 0) == bytes([0x22]) * 4096
+        assert server.gpu_copies == []
+    finally:
+        os.close(source)
+        os.close(destination)
+
+
+class TrackedGpu(FakeGpu):
+    def __init__(self, size):
+        super().__init__(size)
+        self.exported = []
+
+    def export_fd(self):
+        fd = super().export_fd()
+        self.exported.append(fd)
+        return fd
+
+
+@pytest.mark.parametrize("outcome", [None, "unsupported", "unknown"])
+def test_gpu_copy_allocations_closes_exported_fds(server, outcome):
+    payload = bytes(range(256)) * 8
+    source = TrackedGpu(4096)
+    destination = TrackedGpu(4096)
+    source.copy_from_host(0, payload)
+    destination.copy_from_host(0, bytes([0xF0]) * 4096)
+    server.gpu_copy_outcome = outcome
+    try:
+        c = client(server)
+        if outcome is None:
+            c.gpu_copy_allocations(source, destination, 1000, source_offset=10, destination_offset=20)
+            assert destination.read(20, 1000) == payload[10:1010]
+        else:
+            exc = racer.GpuCopyUnsupported if outcome == "unsupported" else racer.GpuCopyUnknown
+            with pytest.raises(exc):
+                c.gpu_copy_allocations(source, destination, 1000)
+        assert source.exports == 1 and destination.exports == 1
+        for allocation in (source, destination):
+            for fd in allocation.exported:
+                with pytest.raises(OSError):
+                    os.fstat(fd)
+            os.fstat(allocation.fd)
+    finally:
+        source.close()
+        destination.close()
+
+
+def test_gpu_copy_allocations_closes_source_when_destination_export_fails(server):
+    class BadDestination:
+        size = 4096
+
+        def export_fd(self):
+            raise RuntimeError("no export")
+
+    source = TrackedGpu(4096)
+    try:
+        with pytest.raises(RuntimeError, match="no export"):
+            client(server).gpu_copy_allocations(source, BadDestination(), 100)
+        assert source.exports == 1
+        for fd in source.exported:
+            with pytest.raises(OSError):
+                os.fstat(fd)
+        os.fstat(source.fd)
+        assert server.gpu_copies == []
+    finally:
+        source.close()
+
+
 def test_host_to_stream_fallback_warns_with_reason(server, caplog):
     req = add(server)
     server.old = True

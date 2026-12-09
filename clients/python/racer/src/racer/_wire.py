@@ -16,10 +16,12 @@ from .errors import ProtocolError, RacerError, status_error
 MAX_HEAD_BYTES = 32 * 1024
 MAX_FIELD_BYTES = 8192
 OBJECT_PREFIX = "/v1/objects/"
+GPU_COPY_PATH = "/v1/gpu-copies"
 PAGE_SIZE = 16 * 1024 * 1024
 FRAME_SIZE = 21
 PAGE_FRAME = 1
 COMPLETE_FRAME = 2
+# Every wire integer, including the gpu-copy fields, is at most i64::MAX.
 MAX_WIRE_INTEGER = (1 << 63) - 1
 
 _FRAME = struct.Struct(">BQQI")
@@ -151,6 +153,7 @@ _SINGLETONS = {
     "racer-range-start",
     "racer-range-end",
     "racer-delivery",
+    "racer-gpu-copy",
 }
 
 

@@ -117,6 +117,90 @@ def test_export_fd_maps_the_same_memory(gpu):
             os.close(fd)
 
 
+def wait_for_fd_count(want, timeout=10.0):
+    """Wait for this process's fd count to fall back to want, then return it."""
+    deadline = time.monotonic() + timeout
+    while len(os.listdir("/proc/self/fd")) > want and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return len(os.listdir("/proc/self/fd"))
+
+
+def gpu_devices():
+    """Source and destination devices for a gpu-copy, using a second GPU when present."""
+    if realcuda.device_count() < 2:
+        return 0, 0
+    if not realcuda.can_access_peer(0, 1):
+        pytest.skip("the destination GPU cannot access the source GPU")
+    return 0, 1
+
+
+def use_cuda_copy(server, source, destination, source_device, destination_device):
+    server.gpu_copy_fn = lambda sf, so, df, do, n: realcuda.copy_fds(
+        sf, source.size, source_device, df, destination.size, destination_device, so, do, n
+    )
+
+
+def test_gpu_copy_allocations_copies_between_allocations(gpu, server):
+    src_device, dst_device = gpu_devices()
+    data = random.Random(11).randbytes(3 * PAGE + 7)
+    with cuda.GpuAllocation(4 * PAGE, src_device) as src, cuda.GpuAllocation(4 * PAGE, dst_device) as dst:
+        src.copy_from_host(0, bytes([FILL]) * src.size)
+        src.copy_from_host(PAGE // 2, data)
+        use_cuda_copy(server, src, dst, src_device, dst_device)
+        source_offset = PAGE // 2
+        destination_offset = PAGE - 5
+        length = 2 * PAGE + 11
+        baseline = len(os.listdir("/proc/self/fd"))
+        with client(server) as c:
+            for _ in range(8):
+                dst.copy_from_host(0, bytes([FILL]) * dst.size)
+                c.gpu_copy_allocations(
+                    src,
+                    dst,
+                    length,
+                    source_offset=source_offset,
+                    destination_offset=destination_offset,
+                )
+                lo = destination_offset - 32
+                got = contents(dst, lo, length + 64)
+                assert got == bytes([FILL]) * 32 + data[:length] + bytes([FILL]) * 32
+        # Exporting and closing each copy leaves no descriptors behind.
+        assert wait_for_fd_count(baseline) <= baseline
+
+
+def test_gpu_copy_leaves_caller_fds_open(gpu, server):
+    src_device, dst_device = gpu_devices()
+    data = random.Random(12).randbytes(PAGE + 100)
+    with cuda.GpuAllocation(2 * PAGE, src_device) as src, cuda.GpuAllocation(2 * PAGE, dst_device) as dst:
+        src.copy_from_host(0, data)
+        dst.copy_from_host(0, bytes([FILL]) * dst.size)
+        use_cuda_copy(server, src, dst, src_device, dst_device)
+        source_fd, destination_fd = src.export_fd(), dst.export_fd()
+        try:
+            with client(server) as c:
+                c.gpu_copy(
+                    source_fd,
+                    src.size,
+                    destination_fd,
+                    dst.size,
+                    PAGE,
+                    source_offset=100,
+                    destination_offset=PAGE - 50,
+                )
+                # The caller still owns both exported descriptors.
+                os.fstat(source_fd)
+                os.fstat(destination_fd)
+                lo = PAGE - 50 - 16
+                got = contents(dst, lo, PAGE + 32)
+                assert got == bytes([FILL]) * 16 + data[100 : 100 + PAGE] + bytes([FILL]) * 16
+                # The same descriptors can serve another copy.
+                c.gpu_copy(source_fd, src.size, destination_fd, dst.size, 100, source_offset=0, destination_offset=0)
+                assert contents(dst, 0, 100) == data[:100]
+        finally:
+            os.close(source_fd)
+            os.close(destination_fd)
+
+
 def wait_for_free(baseline, slack, timeout=10.0):
     """Free device memory, once it is back within slack of baseline or the timeout passes."""
     deadline = time.monotonic() + timeout

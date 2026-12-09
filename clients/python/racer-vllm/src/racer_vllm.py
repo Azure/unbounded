@@ -8,6 +8,7 @@ racer-vllm-fetch command. See README.md for the options.
 
 from __future__ import annotations
 
+import array
 import collections
 import hashlib
 import json
@@ -15,9 +16,13 @@ import logging
 import math
 import os
 import re
+import shutil
+import socket
 import string
 import struct
 import sys
+import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -36,6 +41,13 @@ DEFAULT_STAGING_BYTES = 256 * 1024 * 1024
 DEFAULT_CONCURRENCY = 4
 DEFAULT_PREFETCH = True
 DEFAULT_PREFETCH_TTL_SECONDS = 3600
+DEFAULT_SHARE_WAIT_SECONDS = 60.0
+SHARE_AUTO = "auto"
+SHARE_TRUE = "true"
+SHARE_FALSE = "false"
+SHARE_MODES = (SHARE_AUTO, SHARE_TRUE, SHARE_FALSE)
+MAX_SHARE_FRAME_BYTES = 4 * 1024 * 1024
+SHARE_FRAME_LENGTH = struct.Struct("!I")
 PREFETCH_ID_PREFIX = "racer-vllm-"
 MAX_PREFETCH_COUNTER = (1 << 53) - 1
 MAX_HEADER_BYTES = 100 * 1024 * 1024
@@ -468,6 +480,32 @@ def tensor_filter(include: list, exclude: list, model, draft: bool):
     return lambda name: all(rule(name) for rule in rules)
 
 
+@dataclass
+class _Delivered:
+    """One chunk's data and the staging buffer that now holds it.
+
+    retired marks buf as no longer usable, so the caller must not put it back
+    in the free list.
+    """
+
+    result: object
+    buf: dict
+    retired: bool = False
+
+
+def _aliases_staging(chunk, clone: bool) -> bool:
+    """Whether this chunk yields a tensor that shares the staging buffer.
+
+    Such a tensor lets a weight loader write into the staging buffer, so the
+    producer must not hand it out until every consumer has copied the chunk.
+    """
+    if not chunk.dedicated and clone:
+        return False
+    return any(
+        t.end > t.start and (t.start - chunk.start) % DTYPES[t.dtype][0] == 0 for t in chunk.tensors
+    )
+
+
 def iter_weights(
     client,
     uri: ModelURI,
@@ -478,6 +516,7 @@ def iter_weights(
     use_vmm=True,
     stats=None,
     tensor_device="cuda",
+    share=None,
 ):
     """Yield (name, tensor) for every tensor in chunks.
 
@@ -488,6 +527,12 @@ def iter_weights(
     stats, a dict, gets counts and bytes of reads per delivery mode.
     With tensor_device "cpu", staging buffers and tensors are in host memory,
     reads use host-read, and no CUDA event is needed.
+
+    With share a producer session, this rank reads each chunk once and offers
+    it to the session's local ranks. With a consumer session, it receives the
+    chunk through the dataplane's GPU copy route instead of reading it. The
+    session owns its own cleanup; pass it to share.finish() after the
+    iteration, or finish it in the caller's finally block.
     """
     import torch
     import racer.cuda as rcuda
@@ -495,6 +540,9 @@ def iter_weights(
 
     if concurrency < 1:
         raise ValueError("concurrency must be at least 1")
+    role = getattr(share, "role", None)
+    producer = share if role == "producer" else None
+    consumer = share if role == "consumer" else None
     cpu = tensor_device == "cpu"
     device = None if cpu else torch.cuda.current_device()
     where = "cpu" if cpu else f"cuda:{device}"
@@ -550,25 +598,59 @@ def iter_weights(
         dtype = getattr(torch, DTYPES[t.dtype][1])
         return raw.view(dtype).view(t.shape)
 
+    def fresh_buffer(chunk):
+        return new_buffer(chunk.end - chunk.start if chunk.dedicated else staging_bytes)
+
+    def deliver(chunk, buf):
+        if consumer is not None:
+            return consumer.consume(chunk, buf, read, wait, lambda: fresh_buffer(chunk), stats)
+        return _Delivered(read(chunk, buf), buf)
+
     free = [new_buffer(staging_bytes) for _ in range(concurrency)]
     todo = collections.deque(chunks)
     inflight = collections.deque()
     joined = {}
     active = None
+    outstanding = None
     pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="racer-read")
     try:
         while todo or inflight:
             while todo and len(inflight) < concurrency:
                 chunk = todo.popleft()
                 buf = new_buffer(chunk.end - chunk.start) if chunk.dedicated else free.pop()
-                inflight.append((pool.submit(read, chunk, buf), chunk, buf))
+                inflight.append((pool.submit(deliver, chunk, buf), chunk, buf))
             fut, chunk, buf = inflight.popleft()
-            result = fut.result()
+            delivered = fut.result()
+            if delivered.retired:
+                # The consumer replaced a poisoned destination buffer.
+                buf = delivered.buf
+            result = delivered.result
             if result is not None and stats is not None:
                 stats["reads"][result.delivery] += 1
                 stats["bytes"][result.delivery] += result.length
+            # A synchronous cuMemcpyHtoD from pageable memory may return before
+            # its DMA completes, so fence the staging writes before offering.
+            # Skip it when no consumer can receive the offer.
+            if producer is not None and producer.has_active() and not cpu:
+                with torch.cuda.device(device):
+                    torch.cuda.synchronize(device)
+            # Offer the finished chunk before yielding its tensors, so local
+            # ranks copy it while this rank hands it to vLLM.
+            token = producer.offer(chunk, buf) if producer is not None else None
+            outstanding = token
             active = buf
             flat = buf["flat"]
+            reuse = None
+            clone_tensors = False
+            if producer is not None and _aliases_staging(chunk, clone):
+                # Yielded tensors alias staging, so a weight loader could write
+                # into bytes a consumer is copying. Wait for every ack first.
+                reuse = producer.release(token)
+                outstanding = None
+                token = None
+                # A stalled consumer may still read the source, so the yielded
+                # tensors must not alias it when the buffer is retired.
+                clone_tensors = not reuse
             for t in chunk.tensors:
                 size = t.end - t.start
                 if size == 0:
@@ -577,7 +659,7 @@ def iter_weights(
                 rel = t.start - chunk.start
                 raw = flat[rel : rel + size]
                 # Realign odd offsets; copy out of staging unless clone is off.
-                if rel % DTYPES[t.dtype][0] or (clone and not chunk.dedicated):
+                if rel % DTYPES[t.dtype][0] or clone_tensors or (clone and not chunk.dedicated):
                     raw = raw.clone()
                 yield t.name, tensor(t, raw)
             for t, offset, length in chunk.parts:
@@ -589,19 +671,926 @@ def iter_weights(
                     yield t.name, tensor(t, joined.pop(t.name))
             active = None
             done(buf)
+            # A producer may reuse a staging buffer only after every local
+            # rank it offered the chunk to has released it.
+            if reuse is None:
+                reuse = producer.release(token) if producer is not None else True
+            outstanding = None
             if chunk.dedicated:
                 wait(buf)  # then drop it; tensors handed out keep their own reference
-            else:
+                if not reuse:
+                    producer.retire(buf)
+            elif reuse:
                 free.append(buf)
+            else:
+                producer.retire(buf)
+                free.append(new_buffer(staging_bytes))
     finally:
         for fut, _, _ in inflight:
             fut.cancel()
         pool.shutdown(wait=True)
+        if outstanding is not None:
+            producer.release(outstanding)
         if active is not None:
             done(active)
         # Reads have stopped; wait for queued GPU work before buffers are dropped.
         for buf in free + [b for _, _, b in inflight] + ([active] if active else []):
             wait(buf)
+
+
+# Local chunk sharing -----------------------------------------------------
+#
+# A regular checkpoint makes every local rank read the same bytes. When
+# share_chunks allows it, the lowest local rank reads each chunk once into
+# exportable staging memory and sends the other local ranks a descriptor for
+# that allocation over a Unix socket. Those ranks copy the chunk into their
+# own exportable staging memory through the dataplane's GPU copy route.
+#
+# The rendezvous calls one CPU collective group and three all_gather_object
+# calls, in the same order on every rank. After that no rank calls a
+# collective while loading. Weight loading is assumed to run no cross-rank
+# collective between chunks; every wait for a peer is bounded by
+# share_wait_seconds, so a stalled peer cannot hang the load indefinitely.
+
+
+def _init_share_stats(stats) -> None:
+    stats.setdefault("share_role", None)
+    stats.setdefault("share_copied", 0)
+    stats.setdefault("share_bytes", 0)
+    stats.setdefault("share_served", 0)
+    stats.setdefault("share_served_bytes", 0)
+    stats.setdefault("share_fallbacks", {})
+    stats.setdefault("share_retired", 0)
+
+
+def _chunk_identity(chunk) -> tuple:
+    return (chunk.file, chunk.etag, chunk.start, chunk.end - chunk.start)
+
+
+def chunk_fingerprint(chunks) -> str:
+    """A stable digest of a chunk sequence, to find ranks that plan the same reads."""
+    digest = hashlib.sha256()
+    for chunk in chunks:
+        digest.update(json.dumps(list(_chunk_identity(chunk))).encode())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _torch_distributed():
+    """torch.distributed when it is available and initialized, else None."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    dist = getattr(torch, "distributed", None)
+    if dist is None:
+        return None
+    try:
+        if not dist.is_available() or not dist.is_initialized():
+            return None
+    except (AttributeError, RuntimeError):
+        return None
+    return dist
+
+
+def _share_ineligible(opts, dist):
+    """Why sharing cannot be attempted, or None when it can."""
+    if opts["sharded_state"]:
+        return "sharded_state checkpoints are already split per rank"
+    if opts["tensor_device"] != "cuda":
+        return "tensor_device is not cuda"
+    if not opts["use_vmm"]:
+        return "use_vmm is false, so staging memory cannot be exported"
+    if dist is None:
+        return "torch.distributed is not available and initialized"
+    try:
+        world = dist.get_world_size()
+    except (AttributeError, RuntimeError):
+        return "torch.distributed has no world size"
+    if world <= 1:
+        return f"torch.distributed world size is {world}"
+    return None
+
+
+def _share_cpu_group(dist):
+    """A CPU process group and whether this call created it."""
+    try:
+        from vllm.distributed.parallel_state import get_world_group
+
+        group = getattr(get_world_group(), "cpu_group", None)
+        if group is not None:
+            return group, False
+    except Exception:  # noqa: BLE001 - no world group means fall back to a new one
+        pass
+    available = getattr(dist, "is_gloo_available", None)
+    if callable(available) and not available():
+        return None, False
+    try:
+        return dist.new_group(backend="gloo"), True
+    except Exception:  # noqa: BLE001 - a backend without Gloo cannot share
+        return None, False
+
+
+def _recv_exact(sock, size: int) -> bytes:
+    out = bytearray()
+    while len(out) < size:
+        data = sock.recv(size - len(out))
+        if not data:
+            raise EOFError("share connection closed")
+        out += data
+    return bytes(out)
+
+
+def _recv_frame(sock):
+    (size,) = SHARE_FRAME_LENGTH.unpack(_recv_exact(sock, SHARE_FRAME_LENGTH.size))
+    if size > MAX_SHARE_FRAME_BYTES:
+        raise ValueError("share frame too large")
+    return json.loads(_recv_exact(sock, size))
+
+
+def _send_frame(sock, message: dict, fd: int | None = None) -> None:
+    body = json.dumps(message, sort_keys=True).encode()
+    if len(body) > MAX_SHARE_FRAME_BYTES:
+        raise ValueError("share frame too large")
+    frame = SHARE_FRAME_LENGTH.pack(len(body)) + body
+    if fd is None:
+        sock.sendall(frame)
+        return
+    sent = socket.send_fds(sock, [frame], [fd])
+    if sent < len(frame):
+        sock.sendall(frame[sent:])
+
+
+class _OfferReader:
+    """Reads framed messages from the producer, keeping received descriptors in order."""
+
+    def __init__(self, sock) -> None:
+        self.sock = sock
+        self.buf = bytearray()
+        self.fds = collections.deque()
+
+    def _fill(self) -> None:
+        flags = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
+        data, ancillary, _, _ = self.sock.recvmsg(1 << 16, socket.CMSG_SPACE(16 * 4), flags)
+        for level, kind, payload in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                values = array.array("i")
+                values.frombytes(payload[: len(payload) - len(payload) % 4])
+                self.fds.extend(values)
+        if not data:
+            raise EOFError("share connection closed")
+        self.buf += data
+
+    def read(self) -> dict:
+        while len(self.buf) < SHARE_FRAME_LENGTH.size:
+            self._fill()
+        (size,) = SHARE_FRAME_LENGTH.unpack_from(self.buf)
+        if size > MAX_SHARE_FRAME_BYTES:
+            raise ValueError("share frame too large")
+        while len(self.buf) < SHARE_FRAME_LENGTH.size + size:
+            self._fill()
+        body = bytes(self.buf[SHARE_FRAME_LENGTH.size : SHARE_FRAME_LENGTH.size + size])
+        del self.buf[: SHARE_FRAME_LENGTH.size + size]
+        return json.loads(body)
+
+    def take_fd(self) -> int:
+        if not self.fds:
+            raise ValueError("share offer arrived without a descriptor")
+        return self.fds.popleft()
+
+    def close(self) -> None:
+        while self.fds:
+            try:
+                os.close(self.fds.popleft())
+            except OSError:
+                pass
+
+
+class _ProducerConn:
+    """One consumer connection on the producer, with its acknowledgments."""
+
+    def __init__(self, sock) -> None:
+        self.sock = sock
+        self._cond = threading.Condition()
+        self._acks = {}
+        self.closed = False
+        self.closed_locally = False
+        self.stop = False
+        self.malformed = False
+        self._thread = threading.Thread(target=self._read_acks, daemon=True)
+        self._thread.start()
+
+    def _read_acks(self) -> None:
+        try:
+            while True:
+                message = _recv_frame(self.sock)
+                if not isinstance(message, dict) or message.get("type") != "ack":
+                    raise ValueError("bad share acknowledgment")
+                seq = message.get("seq")
+                with self._cond:
+                    self._acks[seq] = message
+                    if message.get("stop"):
+                        self.stop = True
+                    self._cond.notify_all()
+        except (OSError, EOFError):
+            pass
+        except ValueError:
+            # A malformed acknowledgment is not proof that the copy finished,
+            # so count it as a protocol fallback and retire the buffer.
+            with self._cond:
+                self.malformed = True
+        finally:
+            with self._cond:
+                self.closed = True
+                self._cond.notify_all()
+
+    def send(self, message: dict, fd: int) -> None:
+        _send_frame(self.sock, message, fd)
+
+    def wait_ack(self, seq, deadline: float) -> str:
+        """Wait for one acknowledgment and report how the wait ended.
+
+        "released" means the consumer acknowledged and the source may be
+        reused. "timeout" and "protocol" mean no usable acknowledgment arrived.
+        "retired" means this producer closed the connection before the
+        acknowledgment; a consumer may still hold the source descriptor, so the
+        buffer must be retired. "unknown" means the consumer reported that the
+        copy may have run, so the buffer must also be retired. A connection the
+        consumer closed still counts as released.
+        """
+        with self._cond:
+            while seq not in self._acks and not self.closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "timeout"
+                self._cond.wait(remaining)
+            message = self._acks.pop(seq, None)
+            if self.malformed:
+                return "protocol"
+            if message is None:
+                return "retired" if self.closed_locally else "released"
+            if message.get("status") == "unknown":
+                return "unknown"
+            return "released"
+
+    def close(self) -> None:
+        with self._cond:
+            self.closed_locally = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        with self._cond:
+            self.closed = True
+            self._cond.notify_all()
+
+
+class _ShareProducer:
+    """Reads each chunk once and offers its allocation to local ranks."""
+
+    role = "producer"
+
+    def __init__(self, wait_seconds: float, stats: dict) -> None:
+        self.wait_seconds = float(wait_seconds)
+        self.stats = stats
+        self.dir = tempfile.mkdtemp(prefix="racer-vllm-share-")
+        self._listener = None
+        try:
+            os.chmod(self.dir, 0o700)
+            self.path = os.path.join(self.dir, "chunks.sock")
+            self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._listener.bind(self.path)
+            self._listener.listen(16)
+            self._listener.settimeout(0.2)
+        except BaseException:
+            if self._listener is not None:
+                try:
+                    self._listener.close()
+                except OSError:
+                    pass
+            shutil.rmtree(self.dir, ignore_errors=True)
+            raise
+        self._cond = threading.Condition()
+        self._conns = []
+        self._stop = False
+        self._seq = 0
+        self._retired = []
+        self._finished = False
+        self._accept = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept.start()
+
+    def _accept_loop(self) -> None:
+        while True:
+            with self._cond:
+                if self._stop:
+                    return
+            try:
+                sock, _ = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            conn = _ProducerConn(sock)
+            with self._cond:
+                if self._stop:
+                    conn.close()
+                    return
+                self._conns.append(conn)
+                self._cond.notify_all()
+
+    def wait_for_consumers(self, expected: int, timeout: float) -> None:
+        """Wait a bounded time for the ranks that should share this plan."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while len(self._conns) < expected and not self._stop:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+            got = len(self._conns)
+        if got < expected:
+            log.warning(
+                "racer: chunk sharing: %d of %d local ranks connected; offering chunks to the ranks that did",
+                got,
+                expected,
+            )
+
+    def _active_conns(self):
+        with self._cond:
+            self._conns = [c for c in self._conns if not c.closed and not c.stop]
+            return list(self._conns)
+
+    def has_active(self) -> bool:
+        """Whether any consumer can still receive an offer."""
+        return bool(self._active_conns())
+
+    def offer(self, chunk, buf):
+        """Send one chunk to every active consumer. Returns a release token or None."""
+        length = chunk.end - chunk.start
+        if length <= 0:
+            return None
+        conns = self._active_conns()
+        if not conns:
+            return None
+        target = buf["target"]
+        export = getattr(target, "export_fd", None)
+        size = getattr(target, "size", None)
+        if not callable(export) or not isinstance(size, int):
+            self._abort("staging memory cannot be exported")
+            return None
+        try:
+            fd = export()
+        except (NotImplementedError, OSError, racer.RacerError) as exc:
+            self._abort(f"staging memory cannot be exported ({exc})")
+            return None
+        try:
+            with self._cond:
+                self._seq += 1
+                seq = self._seq
+            message = {
+                "type": "offer",
+                "seq": seq,
+                "file": chunk.file,
+                "etag": chunk.etag,
+                "start": chunk.start,
+                "length": length,
+                "source_size": size,
+                "source_offset": 0,
+            }
+            sent = []
+            for conn in conns:
+                try:
+                    conn.send(message, fd)
+                except (OSError, ValueError):
+                    conn.close()
+                    continue
+                sent.append(conn)
+        finally:
+            os.close(fd)
+        if not sent:
+            return None
+        self.stats["share_served"] += 1
+        self.stats["share_served_bytes"] += length
+        return (seq, sent)
+
+    def release(self, token) -> bool:
+        """Wait for acknowledgments.
+
+        False means a buffer must be retired: a peer stalled, sent a malformed
+        acknowledgment or reported an unknown copy outcome, or this producer
+        closed the connection before an acknowledgment.
+        """
+        if token is None:
+            return True
+        seq, conns = token
+        deadline = time.monotonic() + self.wait_seconds
+        timed_out = protocol = unknown = retired = False
+        for conn in conns:
+            outcome = conn.wait_ack(seq, deadline)
+            if outcome == "released":
+                continue
+            if outcome == "timeout":
+                timed_out = True
+            elif outcome == "protocol":
+                protocol = True
+            elif outcome == "unknown":
+                unknown = True
+            else:
+                retired = True
+            if outcome != "unknown":
+                # An unknown outcome retires this chunk's source, but the
+                # consumer keeps sharing its later chunks on the same socket.
+                conn.close()
+        fallbacks = self.stats["share_fallbacks"]
+        if timed_out:
+            fallbacks["timeout"] = fallbacks.get("timeout", 0) + 1
+            log.warning(
+                "racer: chunk sharing: a local rank did not acknowledge a chunk within %.1fs; "
+                "no longer offering chunks to it and retiring the staging buffer",
+                self.wait_seconds,
+            )
+        if protocol:
+            fallbacks["protocol"] = fallbacks.get("protocol", 0) + 1
+            log.warning(
+                "racer: chunk sharing: a local rank sent a malformed acknowledgment; "
+                "no longer offering chunks to it and retiring the staging buffer"
+            )
+        if unknown:
+            log.warning(
+                "racer: chunk sharing: a local rank reported an unknown copy outcome; retiring the staging buffer"
+            )
+        return not (timed_out or protocol or unknown or retired)
+
+    def retire(self, buf) -> None:
+        with self._cond:
+            self._retired.append(buf)
+        self.stats["share_retired"] += 1
+
+    def _abort(self, reason: str) -> None:
+        log.warning("racer: chunk sharing stopped: %s; reading independently on this rank", reason)
+        with self._cond:
+            conns = list(self._conns)
+        for conn in conns:
+            conn.close()
+
+    def finish(self) -> None:
+        """Close the socket and free retired buffers.
+
+        The dataplane's imports and exported descriptors keep physical memory
+        alive for any copy still running, so freeing a retired buffer here
+        without waiting for consumers is safe. A retired buffer is never reused.
+        """
+        if self._finished:
+            return
+        self._finished = True
+        with self._cond:
+            self._stop = True
+            conns = list(self._conns)
+            self._conns = []
+        try:
+            self._listener.close()
+        except OSError:
+            pass
+        self._accept.join(1.0)
+        for conn in conns:
+            conn.close()
+        with self._cond:
+            self._retired.clear()
+        shutil.rmtree(self.dir, ignore_errors=True)
+        if os.path.exists(self.dir):
+            log.warning("racer: chunk sharing: could not remove %s", self.dir)
+
+
+class _ShareConsumer:
+    """Copies chunks offered by the local producer instead of reading them."""
+
+    role = "consumer"
+
+    def __init__(self, path: str, producer_rank: int, chunks: list, wait_seconds: float, stats: dict, client) -> None:
+        self.producer_rank = producer_rank
+        self.wait_seconds = float(wait_seconds)
+        self.stats = stats
+        self.client = client
+        self._expected = {_chunk_identity(c) for c in chunks if c.end > c.start}
+        self._offers = {}
+        self._cond = threading.Condition()
+        self._independent = False
+        self._closed = False
+        self._serial = 0
+        self._warned = set()
+        self._stats_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self._sock.connect(path)
+        except OSError:
+            self._sock.close()
+            raise
+        self._reader = _OfferReader(self._sock)
+        self._thread = threading.Thread(target=self._listen, daemon=True)
+        self._thread.start()
+
+    def _listen(self) -> None:
+        error = None
+        try:
+            while True:
+                message = self._reader.read()
+                if not isinstance(message, dict) or message.get("type") != "offer":
+                    raise ValueError("bad share offer")
+                fd = self._reader.take_fd()
+                seq = message.get("seq")
+                try:
+                    key = (
+                        str(message["file"]),
+                        str(message["etag"]),
+                        int(message["start"]),
+                        int(message["length"]),
+                    )
+                    offer = (int(message["seq"]), fd, int(message["source_size"]), int(message.get("source_offset", 0)))
+                except (KeyError, TypeError, ValueError):
+                    os.close(fd)
+                    self._ack(seq, "untouched", stop=True)
+                    raise ValueError("bad share offer fields") from None
+                with self._cond:
+                    abandon = self._closed or self._independent
+                    bad = key not in self._expected or key in self._offers
+                    if not abandon and not bad:
+                        self._offers[key] = offer
+                        self._serial += 1
+                        self._cond.notify_all()
+                if abandon:
+                    # No copy was submitted for this offer, so acknowledging it
+                    # untouched lets the producer reuse its staging buffer.
+                    os.close(fd)
+                    self._ack(offer[0], "untouched", stop=True)
+                    return
+                if bad:
+                    os.close(fd)
+                    self._ack(offer[0], "untouched", stop=True)
+                    raise ValueError("share offer does not match this rank's chunk plan")
+        except (OSError, EOFError) as exc:
+            error = exc
+        except ValueError as exc:
+            error = exc
+            log.warning("racer: chunk sharing: %s; reading independently", exc)
+        finally:
+            with self._cond:
+                normal_close = self._closed
+                if not normal_close:
+                    self._independent = True
+                self._cond.notify_all()
+            if error is not None and not normal_close:
+                reason = "protocol" if isinstance(error, ValueError) else "eof"
+                self._bump_fallback(reason)
+                log.debug("racer: chunk sharing: consumer stopped (%s)", error)
+
+    def _set_independent(self) -> None:
+        with self._cond:
+            if not self._independent:
+                self._independent = True
+                self._cond.notify_all()
+
+    def _bump_fallback(self, reason: str) -> None:
+        with self._stats_lock:
+            fallbacks = self.stats["share_fallbacks"]
+            fallbacks[reason] = fallbacks.get(reason, 0) + 1
+
+    def _fallback(self, reason: str, detail: str) -> None:
+        self._bump_fallback(reason)
+        with self._stats_lock:
+            first = reason not in self._warned
+            self._warned.add(reason)
+        if first:
+            log.warning("racer: chunk sharing: %s; reading the affected chunks independently", detail)
+
+    def _abandon(self, offers, stop: bool = True) -> None:
+        """Close abandoned offers and acknowledge them untouched, so the producer can reuse the buffer."""
+        for offer in offers:
+            try:
+                os.close(offer[1])
+            except OSError:
+                pass
+            self._ack(offer[0], "untouched", stop=stop)
+
+    def _take(self, chunk):
+        key = _chunk_identity(chunk)
+        reason = None
+        abandoned = []
+        offer = None
+        with self._cond:
+            deadline = time.monotonic() + self.wait_seconds
+            while key not in self._offers:
+                if self._independent or self._closed:
+                    reason = "stopped"
+                    break
+                serial = self._serial
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._independent = True
+                    self._cond.notify_all()
+                    reason = "timeout"
+                    break
+                self._cond.wait(remaining)
+                if self._serial != serial:
+                    # An offer arrived, so restart the wait for this chunk.
+                    deadline = time.monotonic() + self.wait_seconds
+            if reason is None:
+                offer = self._offers.pop(key)
+                if self._independent or self._closed:
+                    abandoned = [offer] + list(self._offers.values())
+                    self._offers.clear()
+                    offer = None
+                    reason = "stopped"
+            if reason is not None and not abandoned:
+                abandoned = list(self._offers.values())
+                self._offers.clear()
+        if reason == "timeout":
+            self._fallback(
+                "timeout",
+                "no chunk offer from local rank %d within %.1fs" % (self.producer_rank, self.wait_seconds),
+            )
+        self._abandon(abandoned, stop=True)
+        return offer
+
+    def _ack(self, seq: int, status: str, stop: bool = False) -> None:
+        with self._send_lock:
+            try:
+                _send_frame(self._sock, {"type": "ack", "seq": seq, "status": status, "stop": bool(stop)})
+            except OSError:
+                self._set_independent()
+
+    def consume(self, chunk, buf, read, wait, new_buffer, stats):
+        """Copy the offered chunk into buf, or read it independently on any fallback."""
+        if chunk.end == chunk.start:
+            return _Delivered(read(chunk, buf), buf)
+        offer = self._take(chunk)
+        if offer is None:
+            return _Delivered(read(chunk, buf), buf)
+        seq, source_fd, source_size, source_offset = offer
+        dest = buf["target"]
+        dest_fd = None
+        acked = False
+        copy_started = False
+        try:
+            wait(buf)
+            try:
+                dest_fd = dest.export_fd()
+            except (AttributeError, NotImplementedError, OSError, racer.RacerError) as exc:
+                self._ack(seq, "untouched", stop=True)
+                acked = True
+                self._set_independent()
+                self._fallback("unsupported", f"staging memory cannot be exported ({exc})")
+                return _Delivered(read(chunk, buf), buf)
+            try:
+                copy_started = True
+                self.client.gpu_copy(
+                    source_fd,
+                    source_size,
+                    dest_fd,
+                    dest.size,
+                    chunk.end - chunk.start,
+                    source_offset=source_offset,
+                    destination_offset=0,
+                )
+            except racer.GpuCopyUnsupported as exc:
+                self._ack(seq, "untouched", stop=True)
+                acked = True
+                self._set_independent()
+                self._fallback("unsupported", f"the dataplane has no GPU copy route ({exc})")
+                return _Delivered(read(chunk, buf), buf)
+            except racer.GpuCopyBusy as exc:
+                self._ack(seq, "untouched")
+                acked = True
+                self._fallback("busy", f"the dataplane is busy ({exc})")
+                return _Delivered(read(chunk, buf), buf)
+            except racer.GpuCopyRejected as exc:
+                self._ack(seq, "untouched")
+                acked = True
+                self._fallback("rejected", f"the dataplane rejected a chunk copy ({exc})")
+                return _Delivered(read(chunk, buf), buf)
+            except racer.GpuCopyUntouched as exc:
+                self._ack(seq, "untouched")
+                acked = True
+                self._fallback("untouched", f"the chunk copy did not run ({exc})")
+                return _Delivered(read(chunk, buf), buf)
+            except racer.GpuCopyUnknown as exc:
+                self._ack(seq, "unknown")
+                acked = True
+                with self._stats_lock:
+                    self.stats["share_retired"] += 1
+                self._fallback("unknown", f"the chunk copy outcome is unknown ({exc})")
+                fresh = new_buffer()
+                return _Delivered(read(chunk, fresh), fresh, retired=True)
+            except (OSError, ValueError) as exc:
+                self._ack(seq, "untouched")
+                acked = True
+                self._fallback("transport", f"the chunk copy could not be sent ({exc})")
+                return _Delivered(read(chunk, buf), buf)
+            self._ack(seq, "done")
+            acked = True
+            with self._stats_lock:
+                self.stats["share_copied"] += 1
+                self.stats["share_bytes"] += chunk.end - chunk.start
+            return _Delivered(None, buf)
+        finally:
+            if not acked:
+                # Before the copy call the destination is untouched. Once the
+                # request may have been sent, the outcome is unknown, so the
+                # producer must not reuse the source either.
+                self._ack(seq, "unknown" if copy_started else "untouched", stop=True)
+            try:
+                os.close(source_fd)
+            except OSError:
+                pass
+            if dest_fd is not None:
+                try:
+                    os.close(dest_fd)
+                except OSError:
+                    pass
+
+    def finish(self) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._independent = True
+            offers = list(self._offers.values())
+            self._offers.clear()
+            self._cond.notify_all()
+        self._abandon(offers, stop=True)
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(1.0)
+        self._reader.close()
+
+
+def setup_share(opts: dict, chunks: list, stats: dict, client):
+    """Rendezvous with local ranks and return a producer or consumer session, or None.
+
+    Every rank whose settings allow sharing calls the same three collectives in
+    the same order, whether or not it ends up as a participant. A failure
+    after the rendezvous makes every rank read independently.
+    """
+    _init_share_stats(stats)
+    mode = opts["share_chunks"]
+    if mode == SHARE_FALSE:
+        return None
+    dist = _torch_distributed()
+    reason = _share_ineligible(opts, dist)
+    if reason is not None:
+        if mode == SHARE_TRUE:
+            log.warning(
+                "racer: share_chunks=true, but chunk sharing is not available: %s; reading independently", reason
+            )
+        else:
+            log.debug("racer: chunk sharing is not available: %s; reading independently", reason)
+        return None
+    group, created = _share_cpu_group(dist)
+    if group is None:
+        if mode == SHARE_TRUE:
+            log.warning("racer: share_chunks=true, but no CPU process group is available; reading independently")
+        return None
+    try:
+        return _share_rendezvous(opts, chunks, stats, client, dist, group)
+    except Exception as exc:
+        log.warning("racer: chunk sharing setup failed (%s: %s); reading independently", type(exc).__name__, exc)
+        return None
+    finally:
+        if created:
+            try:
+                dist.destroy_process_group(group)
+            except Exception as exc:  # noqa: BLE001 - cleanup must not hide the result
+                log.warning("racer: destroying the chunk-sharing process group failed (%s: %s)", type(exc).__name__, exc)
+
+
+def _bump_setup_fallback(stats, reason: str) -> None:
+    fallbacks = stats["share_fallbacks"]
+    fallbacks[reason] = fallbacks.get(reason, 0) + 1
+
+
+def _share_rendezvous(opts, chunks, stats, client, dist, group):
+    wait_seconds = opts["share_wait_seconds"]
+    hostname = socket.gethostname()
+    boot_id = _boot_id()
+    rank = dist.get_rank()
+    world = dist.get_world_size(group=group)
+    facts = {
+        "hostname": hostname,
+        "boot_id": boot_id,
+        "rank": rank,
+        "fingerprint": chunk_fingerprint(chunks),
+    }
+    gathered = [None] * world
+    dist.all_gather_object(gathered, facts, group=group)
+    if any(not isinstance(g, dict) for g in gathered):
+        log.warning("racer: chunk sharing: a rank sent an invalid rendezvous record; reading independently")
+        return None
+    node = [g for g in gathered if g["hostname"] == hostname and g["boot_id"] == boot_id]
+    if not node:
+        return None
+    node.sort(key=lambda g: g["rank"])
+    producer_record = node[0]
+    producer_rank = producer_record["rank"]
+    producer_fingerprint = producer_record["fingerprint"]
+    consumers = sorted(
+        g["rank"] for g in node if g["rank"] != producer_rank and g["fingerprint"] == producer_fingerprint
+    )
+    is_producer = rank == producer_rank
+
+    producer = None
+    payload = {"path": None}
+    if is_producer and consumers:
+        try:
+            producer = _ShareProducer(wait_seconds, stats)
+            payload = {"path": producer.path}
+        except Exception as exc:  # noqa: BLE001 - every rank must reach the next collective
+            log.warning("racer: chunk sharing: cannot create the sharing socket (%s); reading independently", exc)
+            payload = {"error": str(exc)}
+    paths = [None] * world
+    try:
+        dist.all_gather_object(paths, payload, group=group)
+    except BaseException:
+        if producer is not None:
+            producer.finish()
+        raise
+
+    path_by_rank = {record["rank"]: record_payload for record, record_payload in zip(gathered, paths)}
+    entry = path_by_rank.get(producer_rank)
+
+    consumer = None
+    connected = False
+    if not is_producer and rank in consumers:
+        if not isinstance(entry, dict) or not entry.get("path"):
+            log.warning("racer: chunk sharing: the local producer has no sharing socket; reading independently")
+            _bump_setup_fallback(stats, "connect")
+        else:
+            try:
+                consumer = _ShareConsumer(entry["path"], producer_rank, chunks, wait_seconds, stats, client)
+            except Exception as exc:  # noqa: BLE001 - every rank must reach the next collective
+                log.warning("racer: chunk sharing: cannot connect to the local producer (%s); reading independently", exc)
+                _bump_setup_fallback(stats, "connect")
+            else:
+                connected = True
+    # Gather connect results so the producer waits only for ranks that
+    # connected. Every rank reaches this collective, even after a failure.
+    results = [None] * world
+    try:
+        dist.all_gather_object(results, {"connected": bool(connected)}, group=group)
+    except BaseException:
+        if consumer is not None:
+            consumer.finish()
+        if producer is not None:
+            producer.finish()
+        raise
+
+    connected_by_rank = {record["rank"]: result for record, result in zip(gathered, results)}
+    try:
+        if is_producer:
+            if producer is None:
+                return None
+            expected = [
+                rank
+                for rank in consumers
+                if isinstance(connected_by_rank.get(rank), dict) and connected_by_rank[rank].get("connected")
+            ]
+            producer.wait_for_consumers(len(expected), wait_seconds)
+            if not producer.has_active():
+                # No local rank connected, so there is nothing to offer and no
+                # reason to keep a sharing session or synchronize for it.
+                producer.finish()
+                return None
+            stats["share_role"] = "producer"
+            return producer
+        if consumer is not None:
+            stats["share_role"] = "consumer"
+            return consumer
+        if facts["fingerprint"] != producer_fingerprint:
+            log.info("racer: this rank's chunk plan differs from the local producer; reading independently")
+        return None
+    except BaseException:
+        if consumer is not None:
+            consumer.finish()
+        if producer is not None:
+            producer.finish()
+        raise
 
 
 def prefetch_id(uri: ModelURI, pinned: list) -> str:
@@ -672,7 +1661,8 @@ def prefetch_weights(client, uri: ModelURI, pinned: list, ttl_seconds: int):
 
 def summary(stats: dict, seconds: float, uri) -> str:
     """The one-line load summary."""
-    total = sum(stats["bytes"].values()) / (1 << 30)
+    # Shared bytes were not read from Racer but are still part of the loaded model.
+    total = (sum(stats["bytes"].values()) + stats.get("share_bytes", 0)) / (1 << 30)
     rate = total / seconds if seconds > 0 else 0.0
     modes = " ".join(
         f"{m}={stats['reads'][m]} ({stats['bytes'][m] / (1 << 30):.2f} GiB)"
@@ -687,6 +1677,22 @@ def summary(stats: dict, seconds: float, uri) -> str:
             f"; skipped {stats['skipped_tensors']} tensors ({stats['skipped_bytes'] / (1 << 30):.2f} GiB) "
             f"and {stats['skipped_files']} whole files by tensor selection"
         )
+    role = stats.get("share_role")
+    if role == "consumer" and stats.get("share_copied"):
+        text += (
+            f"; shared {stats['share_copied']} chunks ({stats['share_bytes'] / (1 << 30):.2f} GiB) from a local "
+            "rank, avoiding those Racer reads"
+        )
+    elif role == "producer" and stats.get("share_served"):
+        text += (
+            f"; served {stats['share_served']} chunks ({stats['share_served_bytes'] / (1 << 30):.2f} GiB) to "
+            "local ranks"
+        )
+    fallbacks = stats.get("share_fallbacks") or {}
+    if fallbacks:
+        text += "; share fallbacks: " + ", ".join(f"{reason}={count}" for reason, count in sorted(fallbacks.items()))
+    if stats.get("share_retired"):
+        text += f"; retired {stats['share_retired']} staging buffers"
     return text
 
 
@@ -694,12 +1700,24 @@ def _size(n: int) -> str:
     return f"{n / (1 << 40):.2f} TiB" if n >= 1 << 40 else f"{n / (1 << 30):.2f} GiB"
 
 
-def warn_tp(tp_size: int, nbytes: int) -> None:
-    """Warn once per process that every rank of a regular checkpoint reads all of it."""
+def warn_tp(tp_size: int, nbytes: int, sharing: bool = False) -> None:
+    """Warn once per process about the cost a regular checkpoint has across ranks."""
     global _tp_warned
     if tp_size <= 1 or _tp_warned:
         return
     _tp_warned = True
+    if sharing:
+        log.warning(
+            "racer: regular checkpoint with tensor_parallel_size=%d: local ranks share chunks through GPU copies, "
+            "so the node reads about %s instead of %s. The copies still cost dataplane and PCIe work. Save a "
+            "sharded_state checkpoint (vLLM %s) and load it with sharded_state=true, so each rank reads only its "
+            "own shard",
+            tp_size,
+            _size(nbytes),
+            _size(nbytes * tp_size),
+            SHARDED_STATE_SCRIPT,
+        )
+        return
     log.warning(
         "racer: regular checkpoint with tensor_parallel_size=%d: every rank reads all %s, so the node reads %s. "
         "Repeat reads are cache hits but still cost client, dataplane and PCIe work. Save a sharded_state "
@@ -857,6 +1875,30 @@ def _int_option(extra: dict, key: str, default: int) -> int:
         raise ValueError(f"{key} must be an integer, not {value!r}") from None
 
 
+def _seconds_option(extra: dict, key: str, default: float) -> float:
+    """A positive number of seconds, also accepting numeric strings."""
+    value = extra.get(key, default)
+    if isinstance(value, bool):
+        raise ValueError(f"{key} must be a number of seconds, not {value!r}")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a number of seconds, not {value!r}") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{key} must be a finite number of seconds greater than 0, not {value!r}")
+    return seconds
+
+
+def _share_option(extra: dict) -> str:
+    """share_chunks as "auto", "true" or "false"."""
+    value = extra.get("share_chunks", SHARE_AUTO)
+    if isinstance(value, bool):
+        return SHARE_TRUE if value else SHARE_FALSE
+    if isinstance(value, str) and value.strip().lower() in SHARE_MODES:
+        return value.strip().lower()
+    raise ValueError(f"share_chunks must be 'auto', 'true' or 'false', not {value!r}")
+
+
 def _patterns(extra: dict, key: str) -> list:
     """A list of regular expressions; a single string is one expression."""
     value = extra.get(key) or []
@@ -894,6 +1936,8 @@ def settings(extra: dict) -> dict:
         "tensor_device": device,
         "tensor_include": _patterns(extra, "tensor_include"),
         "tensor_exclude": _patterns(extra, "tensor_exclude"),
+        "share_chunks": _share_option(extra),
+        "share_wait_seconds": _seconds_option(extra, "share_wait_seconds", DEFAULT_SHARE_WAIT_SECONDS),
     }
 
 
@@ -1009,30 +2053,39 @@ def register() -> None:
                         used = {c.file for c in chunks}
                         _prefetch(client, uri, [p for p in pinned if p[0] in used], o["prefetch_ttl_seconds"])
                 stats["files"] -= stats["skipped_files"]
-                if not o["sharded_state"]:
-                    warn_tp(_tp_size(), sum(c.end - c.start for c in chunks))
-                # load_state copies each tensor before it asks for the next one, so it needs no clone.
-                clone = o["clone"] and not o["sharded_state"]
-                weights = iter_weights(
-                    client,
-                    uri,
-                    chunks,
-                    o["staging_bytes"],
-                    o["concurrency"],
-                    clone,
-                    o["use_vmm"],
-                    stats,
-                    o["tensor_device"],
-                )
+                share = setup_share(o, chunks, stats, client)
                 try:
-                    if o["sharded_state"]:
-                        load_state(_filter_subtensors(model.state_dict()), weights)
-                        loaded = None
-                    else:
-                        loaded = model.load_weights(weights)
+                    if not o["sharded_state"]:
+                        warn_tp(_tp_size(), sum(c.end - c.start for c in chunks), sharing=share is not None)
+                    # load_state copies each tensor before it asks for the next one, so it needs no clone.
+                    clone = o["clone"] and not o["sharded_state"]
+                    weights = iter_weights(
+                        client,
+                        uri,
+                        chunks,
+                        o["staging_bytes"],
+                        o["concurrency"],
+                        clone,
+                        o["use_vmm"],
+                        stats,
+                        o["tensor_device"],
+                        share,
+                    )
+                    try:
+                        if o["sharded_state"]:
+                            load_state(_filter_subtensors(model.state_dict()), weights)
+                            loaded = None
+                        else:
+                            loaded = model.load_weights(weights)
+                    finally:
+                        # Fence and stop reads before the client closes.
+                        weights.close()
                 finally:
-                    # Fence and stop reads before the client closes.
-                    weights.close()
+                    if share is not None:
+                        try:
+                            share.finish()
+                        except Exception as exc:  # noqa: BLE001 - cleanup must not hide the load result
+                            log.warning("racer: closing chunk sharing failed (%s: %s)", type(exc).__name__, exc)
             log.info("%s", summary(stats, time.monotonic() - started, uri))
             if loaded is not None and getattr(model_config, "quantization", None) is None:
                 missing = {n for n, _ in model.named_parameters()} - set(loaded)

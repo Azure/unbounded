@@ -20,7 +20,19 @@ from typing import Callable, Optional
 
 from . import _wire as wire
 from . import prefetch as _prefetch
-from .errors import PrefetchError, ProtocolError, RacerError, StatusError, TruncatedError, UnsatisfiableRange
+from .errors import (
+    GpuCopyBusy,
+    GpuCopyRejected,
+    GpuCopyUnknown,
+    GpuCopyUnsupported,
+    GpuCopyUntouched,
+    PrefetchError,
+    ProtocolError,
+    RacerError,
+    StatusError,
+    TruncatedError,
+    UnsatisfiableRange,
+)
 from .prefetch import PrefetchSpec, PrefetchStatus
 from .keys import Request
 
@@ -44,6 +56,23 @@ log = logging.getLogger(__name__)
 class _ModeEntry:
     state: str
     since: float  # clock() when the state was recorded
+
+
+def _copy_integer(name: str, value: object) -> int:
+    """Validate one gpu-copy value before a connection is opened."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an int")
+    if value < 0 or value > wire.MAX_WIRE_INTEGER:
+        raise ValueError(f"{name} must be between 0 and {wire.MAX_WIRE_INTEGER}")
+    return value
+
+
+def _copy_fd(name: str, value: object) -> int:
+    """Validate a descriptor as a non-negative C int."""
+    fd = _copy_integer(name, value)
+    if fd > 0x7FFFFFFF:
+        raise ValueError(f"{name} is not a file descriptor")
+    return fd
 
 
 def _dest_device(dest) -> int | None:
@@ -108,12 +137,14 @@ class _Conn:
     def close(self) -> None:
         self.sock.close()
 
-    def send_head(self, head: bytes, fd: int | None = None) -> None:
-        if fd is None:
+    def send_head(self, head: bytes, fds: int | list[int] | tuple[int, ...] | None = None) -> None:
+        if fds is None:
             self.sock.sendall(head)
             return
-        # The descriptor rides on the sendmsg that carries the first head byte.
-        anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]).tobytes())]
+        if isinstance(fds, int):
+            fds = [fds]
+        # The descriptors ride on the sendmsg that carries the first head byte.
+        anc = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds).tobytes())]
         sent = self.sock.sendmsg([head], anc)
         if sent < len(head):
             self.sock.sendall(head[sent:])
@@ -809,3 +840,152 @@ class Client:
             return self._stream(request, offset, length, if_match, staging.view, write, on_page, window, ok)
         finally:
             self._give_staging(staging)
+
+    # GPU copies ------------------------------------------------------------
+
+    def gpu_copy(
+        self,
+        source_fd: int,
+        source_size: int,
+        destination_fd: int,
+        destination_size: int,
+        length: int,
+        *,
+        source_offset: int = 0,
+        destination_offset: int = 0,
+    ) -> None:
+        """Copy ``length`` bytes between two exported GPU allocations.
+
+        Both descriptors must be POSIX fds for client-exported CUDA VMM
+        allocations (see ``GpuAllocation.export_fd``). The dataplane imports
+        them, copies from the source window to the destination window, and
+        fences the copy before answering 200. The caller keeps ownership of
+        both descriptors; this method never closes them.
+
+        The windows must fit: ``source_offset + length <= source_size`` and
+        ``destination_offset + length <= destination_size``. Invalid values
+        raise ValueError before any connection is opened. When the source and
+        destination windows are in the same allocation they must not overlap;
+        an overlapping copy has an undefined result even though the dataplane
+        reports done.
+
+        On success the destination window is complete. On GpuCopyUntouched the
+        dataplane did not modify the destination, so falling back to
+        ``read_into_gpu`` or retrying is safe. On GpuCopyUnknown the copy may
+        have run: the destination window contents are unknown and the buffer
+        must be retired, not reused or trusted.
+
+        A connection failure before the request is sent (a missing socket or a
+        refused connection) raises the usual OSError and leaves the
+        destination untouched. A failure while sending the request raises
+        GpuCopyUntouched, because the dataplane acts only on a complete head.
+        A failure after the head is sent raises GpuCopyUnknown.
+        """
+        source_fd = _copy_fd("source_fd", source_fd)
+        source_size = _copy_integer("source_size", source_size)
+        source_offset = _copy_integer("source_offset", source_offset)
+        destination_fd = _copy_fd("destination_fd", destination_fd)
+        destination_size = _copy_integer("destination_size", destination_size)
+        destination_offset = _copy_integer("destination_offset", destination_offset)
+        length = _copy_integer("length", length)
+        if length == 0:
+            raise ValueError("length must be positive")
+        if source_offset + length > source_size:
+            raise ValueError("source window does not fit the source allocation")
+        if destination_offset + length > destination_size:
+            raise ValueError("destination window does not fit the destination allocation")
+
+        head = (
+            f"POST {wire.GPU_COPY_PATH} HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\n"
+            f"Racer-Source-Allocation-Size: {source_size}\r\n"
+            f"Racer-Source-Offset: {source_offset}\r\n"
+            f"Racer-Destination-Allocation-Size: {destination_size}\r\n"
+            f"Racer-Destination-Offset: {destination_offset}\r\n"
+            f"Racer-Copy-Length: {length}\r\n"
+            "\r\n"
+        )
+        raw = self._head_bytes(head)
+        conn = self._connect()
+        try:
+            try:
+                conn.send_head(raw, [source_fd, destination_fd])
+            except (OSError, RacerError) as exc:
+                # The dataplane acts only on a complete head, so a partial or
+                # failed send submits nothing and leaves the destination as is.
+                raise GpuCopyUntouched(
+                    0, "racer: gpu-copy request was not sent; the destination is untouched"
+                ) from exc
+            try:
+                h = wire.parse_response_head(conn.read_head())
+            except (OSError, RacerError) as exc:
+                # The head was sent, so the copy may have run and the
+                # destination may be partly written.
+                raise GpuCopyUnknown(
+                    0, "racer: gpu-copy outcome is unknown; the connection failed after sending the request"
+                ) from exc
+            self._gpu_copy_result(h)
+        finally:
+            conn.close()
+
+    def gpu_copy_allocations(
+        self,
+        source,
+        destination,
+        length: int,
+        *,
+        source_offset: int = 0,
+        destination_offset: int = 0,
+    ) -> None:
+        """Copy between objects that expose ``export_fd()`` and ``size``.
+
+        Exported descriptors are new fds, and this method closes them in all
+        paths. See ``gpu_copy`` for the window rules and errors. Windows in the
+        same allocation must not overlap; an overlapping copy has an undefined
+        result even though the dataplane reports done.
+        """
+        source_fd = source.export_fd()
+        try:
+            destination_fd = destination.export_fd()
+            try:
+                self.gpu_copy(
+                    source_fd,
+                    source.size,
+                    destination_fd,
+                    destination.size,
+                    length,
+                    source_offset=source_offset,
+                    destination_offset=destination_offset,
+                )
+            finally:
+                os.close(destination_fd)
+        finally:
+            os.close(source_fd)
+
+    @staticmethod
+    def _gpu_copy_result(h: wire.ResponseHead) -> None:
+        """Map a gpu-copy response head to success or the matching error."""
+        value = h.get("racer-gpu-copy")
+        if value is None:
+            # A dataplane without the route answers 400 without this header.
+            raise GpuCopyUnsupported(0, "racer: dataplane does not implement gpu-copy")
+        if value == "unknown":
+            raise GpuCopyUnknown(h.status, "racer: gpu-copy outcome is unknown; retire the destination window")
+        if value == "done":
+            if h.status != 200:
+                raise GpuCopyUnknown(h.status, "racer: gpu-copy reported done with an unexpected status")
+            try:
+                body = wire.decimal(h.get("content-length"))
+            except RacerError as exc:
+                raise GpuCopyUnknown(h.status, "racer: gpu-copy reported done without an empty body") from exc
+            if body != 0:
+                raise GpuCopyUnknown(h.status, "racer: gpu-copy reported done with a non-empty body")
+            return
+        if value == "untouched":
+            if h.status == 501:
+                raise GpuCopyUnsupported(h.status, "racer: gpu-copy is not available")
+            if h.status == 503:
+                raise GpuCopyBusy(h.status, "racer: gpu-copy is busy")
+            if 400 <= h.status < 500:
+                raise GpuCopyRejected(h.status, "racer: gpu-copy request was rejected")
+            raise GpuCopyUnknown(h.status, "racer: gpu-copy reported untouched with an unexpected status")
+        raise GpuCopyUnknown(h.status, f"racer: gpu-copy returned an unknown state {value!r}")

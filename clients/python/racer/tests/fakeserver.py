@@ -36,14 +36,34 @@ class Seen:
     body: bytes = b""
 
 
+def _wire_integer(value: str | None) -> int:
+    """Parse a canonical i64 header value like the dataplane's header parser."""
+    if value is None or not value.isascii() or not value.isdigit() or (len(value) > 1 and value[0] == "0"):
+        raise ValueError("invalid wire integer")
+    n = int(value)
+    if n > wire.MAX_WIRE_INTEGER:
+        raise ValueError("invalid wire integer")
+    return n
+
+
 class FakeRacer:
-    """Serves HEAD, stream Get, host-read, and prefetch on a Unix socket.
+    """Serves HEAD, stream Get, host-read, gpu-copy, and prefetch on a Unix socket.
 
     Prefetch tickets live in self.prefetches (see fakeprefetch.FakePrefetches).
 
-    old=True mimics a dataplane that does not implement host-read: the path
-    gets 501. Any other read mode is rejected with 400, as the dataplane does
-    for an unknown object key suffix.
+    old=True mimics a dataplane that predates host-read and gpu-copy: host-read
+    gets 501 and gpu-copy gets 400 without the Racer-Gpu-Copy header, as the
+    object-wire parser rejects paths outside /v1/objects/.
+
+    gpu_copy_outcome forces a copy result: "unsupported" (501), "busy" (503),
+    "rejected" (400), "unknown" (500 after writing part of the copy), or
+    "disconnect" (close without a response). None copies for real.
+
+    gpu_copy_fn replaces the default pread/pwrite copy with a callback of
+    (source_fd, source_offset, destination_fd, destination_offset, length), so
+    a real-GPU test can import the exported allocations and copy on device.
+
+    Every gpu-copy request is recorded in self.gpu_copies in arrival order.
     """
 
     def __init__(self, path: str) -> None:
@@ -52,6 +72,9 @@ class FakeRacer:
         self.old = False
         self.host_status: int | None = None
         self.truncate = False
+        self.gpu_copy_outcome: str | None = None
+        self.gpu_copy_fn = None
+        self.gpu_copies: list[dict] = []
         self.seen: list[Seen] = []
         self.prefetches = FakePrefetches()
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -159,6 +182,9 @@ class FakeRacer:
             seen.body = body
             status, h, payload = self.prefetches.handle(method, target, headers, body)
             self._send(conn, status, h, payload)
+            return
+        if headers.get("host") == "racer" and path == wire.GPU_COPY_PATH:
+            self._gpu_copy(conn, method, headers, fds)
             return
         if headers.get("host") != "racer" or not target.startswith(wire.OBJECT_PREFIX):
             self._error(conn, 400)
@@ -272,6 +298,99 @@ class FakeRacer:
                 return
             conn.sendall(wire.encode_frame(wire.COMPLETE_FRAME, pages, end - first, 0))
             return
+
+    # GPU copies -----------------------------------------------------------
+
+    def _gpu_copy(self, conn, method, headers, fds) -> None:
+        record = {
+            "method": method,
+            "headers": dict(headers),
+            "fds": len(fds),
+            "fd_ids": [],
+            "status": None,
+            "result": None,
+        }
+        for fd in fds:
+            try:
+                st = os.fstat(fd)
+                record["fd_ids"].append((st.st_dev, st.st_ino))
+            except OSError:
+                record["fd_ids"].append(None)
+        self.gpu_copies.append(record)
+        if self.old:
+            # The object-wire parser rejects the path before reading headers,
+            # so an old dataplane answers 400 without Racer-Gpu-Copy.
+            record["status"] = 400
+            self._error(conn, 400)
+            return
+        if self.gpu_copy_outcome == "disconnect":
+            return
+        try:
+            if method != "POST":
+                raise ValueError("method")
+            if headers.get("content-length") != "0":
+                raise ValueError("content-length")
+            source_size = _wire_integer(headers.get("racer-source-allocation-size"))
+            source_offset = _wire_integer(headers.get("racer-source-offset"))
+            destination_size = _wire_integer(headers.get("racer-destination-allocation-size"))
+            destination_offset = _wire_integer(headers.get("racer-destination-offset"))
+            length = _wire_integer(headers.get("racer-copy-length"))
+            if (
+                length == 0
+                or source_offset + length > source_size
+                or destination_offset + length > destination_size
+            ):
+                raise ValueError("window")
+            if len(fds) != 2:
+                raise ValueError("fds")
+            for fd in fds:
+                os.fstat(fd)
+        except (OSError, ValueError):
+            self._send_gpu_copy(conn, record, 400, "untouched")
+            return
+        record["length"] = length
+        record["source_offset"] = source_offset
+        record["destination_offset"] = destination_offset
+        outcome = self.gpu_copy_outcome
+        if outcome == "unsupported":
+            self._send_gpu_copy(conn, record, 501, "untouched")
+            return
+        if outcome == "busy":
+            self._send_gpu_copy(conn, record, 503, "untouched")
+            return
+        if outcome == "rejected":
+            self._send_gpu_copy(conn, record, 400, "untouched")
+            return
+        if outcome == "unknown":
+            try:
+                # A partial write makes the outcome observable as unknown.
+                self._copy_gpu_bytes(fds[0], source_offset, fds[1], destination_offset, max(1, length // 2))
+            except (OSError, ValueError):
+                pass
+            self._send_gpu_copy(conn, record, 500, "unknown")
+            return
+        try:
+            self._copy_gpu_bytes(fds[0], source_offset, fds[1], destination_offset, length)
+        except (OSError, ValueError):
+            self._send_gpu_copy(conn, record, 400, "untouched")
+            return
+        self._send_gpu_copy(conn, record, 200, "done")
+
+    def _copy_gpu_bytes(self, source_fd, source_offset, destination_fd, destination_offset, length) -> None:
+        if self.gpu_copy_fn is not None:
+            self.gpu_copy_fn(source_fd, source_offset, destination_fd, destination_offset, length)
+            return
+        data = os.pread(source_fd, length, source_offset)
+        if len(data) != length:
+            raise ValueError("short read")
+        written = os.pwrite(destination_fd, data, destination_offset)
+        if written != length:
+            raise ValueError("short write")
+
+    def _send_gpu_copy(self, conn, record, status, value) -> None:
+        record["status"] = status
+        record["result"] = value
+        self._send(conn, status, [("Content-Length", "0"), ("Racer-Gpu-Copy", value)])
 
     @staticmethod
     def _page_frames(first, end):

@@ -66,6 +66,44 @@ class Unavailable(StatusError):
     pass
 
 
+class GpuCopyError(RacerError):
+    """Base class for GPU copy failures.
+
+    status is the HTTP status when the dataplane sent one, or 0 when the
+    failure happened before a status was received.
+    """
+
+    status = 0
+
+    def __init__(self, status: int = 0, message: str | None = None) -> None:
+        super().__init__(message or f"racer: gpu-copy failed (status {status})")
+        self.status = status
+
+
+class GpuCopyUntouched(GpuCopyError):
+    """The destination window was not modified, so falling back or retrying is safe."""
+
+
+class GpuCopyUnsupported(GpuCopyUntouched):
+    """The dataplane does not implement gpu-copy, or the GPU helper cannot serve it."""
+
+
+class GpuCopyBusy(GpuCopyUntouched):
+    """The dataplane is overloaded. Retry later or fall back."""
+
+
+class GpuCopyRejected(GpuCopyUntouched):
+    """The dataplane rejected the copy request. The destination is untouched."""
+
+
+class GpuCopyUnknown(GpuCopyError):
+    """The copy may have run. Destination window contents are unknown.
+
+    Retire the destination buffer instead of reading it, and do not copy into
+    it again until the caller reinitializes it.
+    """
+
+
 class PrefetchError(StatusError):
     """A prefetch request was rejected.
 

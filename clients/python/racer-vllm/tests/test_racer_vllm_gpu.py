@@ -12,11 +12,13 @@ import copy
 import ctypes
 import gc
 import json
+import threading
 import types
 import weakref
 
 import pytest
-from conftest import make_safetensors
+import realcuda
+from conftest import FakeDistributed, make_safetensors
 from test_racer_vllm import Model, make_loader, model_config, put, spec_config
 
 import racer
@@ -347,6 +349,94 @@ def test_tensor_selection(
     files = {f for f, specs in FILES.items() if any(select(t) for t, _, _ in specs)}
     assert (stats["files"], stats["skipped_files"]) == (len(files), len(FILES) - len(files))
     assert sum(stats["bytes"].values()) == stats["bytes"][mode] == nbytes(want[n] for n in names)
+
+
+def run_shared_gpu(torch, server, uri, opts, world):
+    """Run one load per local rank as threads, with real GPU staging."""
+    results = [None] * world
+    errors = []
+
+    def worker(rank):
+        torch.distributed.set_rank(rank)
+        c = racer.Client(socket_path=server.path, staging_bytes=CLIENT_STAGING, pin_staging=True)
+        stats = {"reads": dict(MODES), "bytes": dict(MODES)}
+        rv._init_share_stats(stats)
+        share = None
+        try:
+            chunks = plan(c, uri)
+            share = rv.setup_share(opts, chunks, stats, c)
+            weights = rv.iter_weights(c, uri, chunks, STAGING, 2, True, True, stats, "cuda", share=share)
+            got = {}
+            try:
+                for name, t in weights:
+                    got[name] = t.clone()
+            finally:
+                weights.close()
+                if share is not None:
+                    share.finish()
+            results[rank] = (got, stats)
+        except BaseException as exc:  # noqa: BLE001 - report the first rank failure
+            errors.append((rank, exc))
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=worker, args=(rank,)) for rank in range(world)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert not any(thread.is_alive() for thread in threads), "a local rank did not finish"
+    assert errors == []
+    return results
+
+
+@pytest.mark.parametrize("world", [2, 3])
+def test_share_chunks_with_real_gpu_allocations(cuda_torch, server, uri, monkeypatch, plan_pages, world):
+    torch = cuda_torch
+    want = put_checkpoint(torch, server, uri)
+    # Every staging allocation rounds up to one granularity, so the dataplane
+    # copy callback can import both descriptors at that size.
+    assert max(c.end - c.start for c in plan_with(torch, server, uri)) < rcuda.granularity()
+
+    def copy(sf, so, df, do, n):
+        size = rcuda.granularity()
+        realcuda.copy_fds(sf, size, 0, df, size, 0, so, do, n)
+
+    server.gpu_copy_fn = copy
+    fake = FakeDistributed()
+    fake.initialize(world)
+    monkeypatch.setattr(torch, "distributed", fake)
+    opts = rv.settings(
+        {
+            "staging_bytes": STAGING,
+            "concurrency": 2,
+            "use_vmm": True,
+            "tensor_device": "cuda",
+            "share_chunks": True,
+            "share_wait_seconds": 5.0,
+        }
+    )
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    results = run_shared_gpu(torch, server, uri, opts, world)
+    for rank, (got, stats) in enumerate(results):
+        check(got, want, "cuda")
+        assert stats["share_role"] == ("producer" if rank == 0 else "consumer")
+    chunks = [c for c in plan_with(torch, server, uri) if c.end > c.start]
+    assert results[0][1]["share_served"] == len(chunks)
+    for _, stats in results[1:]:
+        assert stats["share_copied"] == len(chunks)
+    assert server.gpu_copies
+    del results
+    gc.collect()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() == base
+
+
+def plan_with(torch, server, uri):
+    with racer.Client(socket_path=server.path) as c:
+        pinned = [(f, c.stat(uri.request(f))) for f in FILES]
+        return rv.read_chunks(c, uri, pinned, STAGING)
 
 
 @pytest.mark.parametrize("tensor_device,use_vmm,mode", [PATHS[0], PATHS[2], PATHS[4]])

@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from racer import Client, Request, cuda
+from racer import Client, GpuCopyUnsupported, Request, cuda
 
 SOCKET = os.environ.get("RACER_GPU_E2E_SOCKET")
 KEY = os.environ.get("RACER_GPU_E2E_KEY")
@@ -67,3 +67,33 @@ def test_read_into_gpu_partial_range(live):
         out = bytearray(length)
         g.copy_to_host(0, out)
         assert out == expected[start : start + length]
+
+
+@pytest.mark.gpu
+def test_gpu_copy_allocations(live):
+    client, request = live
+    payload = client.read(request)
+    assert payload, "the object is empty"
+    size = len(payload) + 4096
+    fill = bytes([0xA5])
+    with cuda.GpuAllocation(size) as source, cuda.GpuAllocation(size) as destination:
+        source.copy_from_host(0, payload)
+        baseline = len(os.listdir("/proc/self/fd"))
+        for _ in range(3):
+            destination.copy_from_host(0, fill * destination.size)
+            try:
+                client.gpu_copy_allocations(
+                    source,
+                    destination,
+                    len(payload),
+                    source_offset=0,
+                    destination_offset=2048,
+                )
+            except GpuCopyUnsupported:
+                pytest.skip("the dataplane does not implement gpu-copy")
+            lo = 2048 - 16
+            got = bytearray(len(payload) + 32)
+            destination.copy_to_host(lo, got)
+            assert bytes(got) == fill * 16 + payload + fill * 16
+        # The convenience method closes its exported descriptors on every call.
+        assert len(os.listdir("/proc/self/fd")) <= baseline

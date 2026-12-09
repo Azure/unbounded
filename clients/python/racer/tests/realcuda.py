@@ -113,6 +113,47 @@ def imported(fd, size, device=0):
             _check("cuMemRelease", lib.cuMemRelease(handle.value))
 
 
+def _device(ordinal: int) -> int:
+    dev = ctypes.c_int()
+    _check("cuDeviceGet", cuda._load().cuDeviceGet(ctypes.byref(dev), ordinal))
+    return dev.value
+
+
+def can_access_peer(source: int, destination: int) -> bool:
+    """Whether device destination can access device source's memory."""
+    f = _fn(
+        "cuDeviceCanAccessPeer",
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_int,
+        ctypes.c_int,
+    )
+    can = ctypes.c_int()
+    with cuda.bound_context(destination):
+        _check("cuDeviceCanAccessPeer", f(ctypes.byref(can), _device(destination), _device(source)))
+    return bool(can.value)
+
+
+def copy_fds(
+    source_fd,
+    source_size,
+    source_device,
+    destination_fd,
+    destination_size,
+    destination_device,
+    source_offset,
+    destination_offset,
+    length,
+) -> None:
+    """Copy between two exported allocation fds, as a dataplane does."""
+    d2d = _fn("cuMemcpyDtoD_v2", cuda.CUdeviceptr, cuda.CUdeviceptr, ctypes.c_size_t)
+    # Import the source where the copy runs so its mapping grants access to
+    # the destination device.
+    with imported(source_fd, source_size, destination_device) as src:
+        with imported(destination_fd, destination_size, destination_device) as dst:
+            with cuda.bound_context(destination_device):
+                _check("cuMemcpyDtoD_v2", d2d(dst + destination_offset, src + source_offset, length))
+
+
 def write(fd, size, offset, data, device=0) -> None:
     """Write data at offset into the exported allocation fd of size bytes."""
     src = ctypes.create_string_buffer(bytes(data), len(data))

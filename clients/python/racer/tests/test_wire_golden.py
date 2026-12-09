@@ -108,6 +108,72 @@ def test_direct_head_from_rust_is_accepted():
     assert seq.complete
 
 
+def _capture_gpu_copy(tmp_path, call):
+    """Run a gpu-copy against a listener and return its head bytes and fd data."""
+    import threading
+
+    path = str(tmp_path / "gpu-copy")
+    lst = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    lst.bind(path)
+    lst.listen(1)
+    got = {}
+
+    def serve():
+        conn, _ = lst.accept()
+        buf = b""
+        fds = []
+        while b"\r\n\r\n" not in buf:
+            data, anc, _, _ = conn.recvmsg(65536, socket.CMSG_SPACE(4 * 8))
+            for level, typ, cdata in anc:
+                if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                    a = array.array("i")
+                    a.frombytes(cdata[: len(cdata) - len(cdata) % 4])
+                    fds.extend(a)
+            if not data:
+                break
+            buf += data
+        got["head"] = buf
+        got["fd_data"] = [os.pread(fd, 8, 0) for fd in fds]
+        for fd in fds:
+            os.close(fd)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nRacer-Gpu-Copy: done\r\nConnection: close\r\n\r\n")
+        conn.close()
+
+    t = threading.Thread(target=serve)
+    t.start()
+    call(racer.Client(socket_path=path))
+    t.join(5)
+    lst.close()
+    return got
+
+
+def test_gpu_copy_request_bytes(tmp_path):
+    source = os.memfd_create("golden-source")
+    os.ftruncate(source, 64)
+    os.pwrite(source, b"SOURCE!!", 0)
+    destination = os.memfd_create("golden-destination")
+    os.ftruncate(destination, 128)
+    os.pwrite(destination, b"DESTINAT", 0)
+    try:
+        got = _capture_gpu_copy(
+            tmp_path,
+            lambda c: c.gpu_copy(source, 64, destination, 128, 16, source_offset=4, destination_offset=8),
+        )
+        assert got["head"] == (
+            "POST /v1/gpu-copies HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\n"
+            "Racer-Source-Allocation-Size: 64\r\nRacer-Source-Offset: 4\r\n"
+            "Racer-Destination-Allocation-Size: 128\r\nRacer-Destination-Offset: 8\r\n"
+            "Racer-Copy-Length: 16\r\n\r\n"
+        ).encode()
+        # Both descriptors ride on the head in source, destination order.
+        assert got["fd_data"] == [b"SOURCE!!", b"DESTINAT"]
+        os.fstat(source)
+        os.fstat(destination)
+    finally:
+        os.close(source)
+        os.close(destination)
+
+
 def test_get_request_bytes():
     req = racer.Request(bytes.fromhex(KEY))
     got = _capture("stream", lambda c: c.read(req, offset=1, length=3, if_match='"v1"'))

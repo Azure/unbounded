@@ -88,6 +88,8 @@ Extra config keys, all optional:
 | `prefetch` | true | Ask the dataplane to fill the weight pages in the background before the loader reads them. |
 | `prefetch_ttl_seconds` | 3600 | Ticket lifetime. `0` uses the dataplane's default. Each load renews the ticket. |
 | `tensor_device` | `cuda` | Where staging buffers and the tensors handed to vLLM live: `cuda` (GPU) or `cpu` (host memory). See [Host memory tensors](#host-memory-tensors). |
+| `share_chunks` | `auto` | Share each chunk between local ranks on a regular checkpoint: the lowest local rank reads it and the others copy it GPU-to-GPU. See [Chunk sharing between local ranks](#chunk-sharing-between-local-ranks). |
+| `share_wait_seconds` | 60 | The producer waits this long for consumers to connect and for each acknowledgment. A consumer waits this long for the next offer, and that wait restarts whenever any offer arrives. Must be greater than 0. |
 | `tensor_include` | none | Regular expressions (a list, or one string). With any set, read only the tensors whose name matches one (`re.search`). Regular checkpoints only. |
 | `tensor_exclude` | none | Regular expressions. Skip the tensors whose name matches one. Regular checkpoints only. |
 
@@ -122,7 +124,8 @@ hold selected tensors; a ticket covers whole files.
    read. Read each range with `host-read` into pinned staging memory and copy
    it into GPU memory; a dataplane without `host-read` falls back to the normal
    stream. With `tensor_device` set to `cpu`, read the range into host memory
-   with `host-read`.
+   with `host-read`. With chunk sharing enabled, only one local rank reads each
+   range; the other local ranks copy it from that rank's staging memory.
 5. Give each tensor (right dtype and shape) to `model.load_weights`. While
    vLLM uses one buffer, the next range is read into another.
 
@@ -139,6 +142,15 @@ The counts cover tensor data reads. Safetensors header reads use the stream
 and are not counted. When the tensor selection skips tensors, the line ends
 with, for example, `; skipped 12 tensors (1.50 GiB) and 1 whole files by
 tensor selection`, and the file count leaves out the skipped files.
+
+With [chunk sharing](#chunk-sharing-between-local-ranks), a consumer rank adds
+`; shared 12 chunks (1.50 GiB) from a local rank, avoiding those Racer reads`,
+and a producer adds `; served 12 chunks (1.50 GiB) to local ranks`. Consumer
+fallbacks appear as `; share fallbacks: <reason>=<count>`, where the reasons
+are `unsupported`, `busy`, `rejected`, `untouched`, `unknown`, `timeout`,
+`eof`, `protocol`, `transport`, and `connect`. `; retired <count> staging
+buffers` counts buffers that were never reused because a copy outcome was
+unknown or a peer stalled.
 
 If exportable GPU memory (`cuMemCreate`) is not available, the loader logs a
 warning with the CUDA error and stages in torch memory for the rest of the
@@ -184,6 +196,56 @@ valid only until vLLM asks for the next tensors after the buffer's last one.
 Only use this when the model copies each weight at once. `sharded_state`
 loads always work this way, since they copy each tensor into the model before
 reading the next.
+
+## Chunk sharing between local ranks
+
+A regular checkpoint makes every rank read the same bytes. With
+`share_chunks` enabled, the ranks of one pod share each chunk instead: the
+lowest local rank reads it from Racer into exportable staging memory, and the
+other local ranks copy it from that allocation into their own staging memory
+through the dataplane's GPU copy route. Each chunk then crosses the client
+socket only once per pod. The copies still cost dataplane and PCIe work, so a
+`sharded_state` checkpoint is still better when the model supports it.
+
+Sharing applies only when all of these hold:
+
+- `sharded_state` is false.
+- `tensor_device` is `cuda` and `use_vmm` is true, so staging memory can be
+  exported.
+- `torch.distributed` is available and initialized with a world size above 1.
+- `share_chunks` is not false.
+
+All ranks must use the same loader settings, since they decide eligibility
+before the rendezvous. The ranks rendezvous over a CPU process group, using
+vLLM's world CPU group when it exists and a new Gloo group otherwise. The
+rendezvous makes three gather calls: the first carries each rank's plan, the
+second the producer's socket path, and the last whether each consumer
+connected, so the producer waits only for the consumers that did. Ranks group
+by host name and boot ID, so sharing is per pod (the Unix socket must be
+reachable). The producer is the lowest global rank in the group. A rank whose
+planned chunk sequence differs from the producer's reads independently. When no
+consumer connects, the producer finishes the session and reads the checkpoint
+itself, so it does not synchronize the GPU before each chunk. `share_chunks` set
+to `true` logs a warning when sharing does not apply; `auto`, the default, stays
+quiet.
+
+Every wait for a peer is bounded by `share_wait_seconds`. When a consumer
+cannot copy one chunk (a busy dataplane, a rejected request, an unknown copy
+outcome, a request that could not be sent, or a plain untouched result) it
+reads that chunk independently and keeps sharing. A busy, rejected, or
+untouched result leaves the destination unchanged. An unknown outcome may have
+written part of the destination, so the consumer retires that buffer, reads
+into a fresh one, and keeps sharing.
+
+The consumer stops sharing and reads the rest of the checkpoint independently
+on an unsupported route or unexportable staging memory, an offer timeout, the
+producer closing the connection, a protocol error, or a failed connection to
+the producer's socket (counted as the `connect` fallback). A producer that does not
+get an acknowledgment in time, gets a malformed one, or closes the connection
+itself before an acknowledgment stops offering chunks to that rank and retires
+the staging buffer instead of reusing it. Weight loading is assumed to run no
+cross-rank collective between chunks, so a rank waiting for a peer should not
+block a vLLM collective.
 
 ## Host memory tensors
 

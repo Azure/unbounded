@@ -48,6 +48,45 @@ dataplane again.
 Set `RACER_LIBCUDA` to load a different library. torch is needed only for
 `racer.tensors`. A tensor from `as_tensor` keeps the allocation alive.
 
+## Copying between GPU allocations
+
+`Client.gpu_copy` asks the dataplane to copy between two exported GPU
+allocations without staging through host memory:
+
+```python
+source = cuda.GpuAllocation(1 << 20)
+destination = cuda.GpuAllocation(1 << 20)
+client.gpu_copy_allocations(source, destination, 4096, source_offset=0, destination_offset=8192)
+```
+
+`gpu_copy_allocations` calls `export_fd()` on each object and closes the
+exported descriptors when it returns, including on failure. To manage the
+descriptors yourself, call `gpu_copy(source_fd, source_size, destination_fd,
+destination_size, length, source_offset=0, destination_offset=0)`. Both
+descriptors must be POSIX fds for client-exported CUDA VMM allocations. The
+caller owns them, and `gpu_copy` never closes them. The windows must fit the
+allocations, and bad arguments raise `ValueError` before the client connects.
+When both windows are in the same allocation, they must not overlap: an
+overlapping copy has an undefined result even though the dataplane reports
+done.
+
+The dataplane answers success, a rejection, or an unknown outcome:
+
+- `GpuCopyUntouched` means the destination window was not modified, so falling
+  back or retrying is safe. `GpuCopyUnsupported` (501, or an older dataplane
+  without the route), `GpuCopyBusy` (503), and `GpuCopyRejected` (any other 4xx,
+  such as 400, 405, or 431) are subclasses, so one clause catches every safe
+  case. After `GpuCopyUnsupported`, fall back to `read_into_gpu`.
+- `GpuCopyUnknown` means the copy may have run. The destination window contents
+  are unknown: retire the destination buffer instead of reading or reusing it.
+  This covers a 500 response, a dropped or timed-out connection after the
+  request was sent, and inconsistent responses.
+
+A connection failure before the request is sent, such as a missing socket or a
+refused connection, raises the usual `OSError` and leaves the destination
+untouched. A failure while sending the request raises `GpuCopyUntouched`,
+because the dataplane acts only on a complete head.
+
 ## Prefetching
 
 ```python
