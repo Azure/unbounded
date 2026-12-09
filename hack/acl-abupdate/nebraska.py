@@ -110,9 +110,10 @@ def channel_payload(app_id: str, name: str, package_id: str) -> dict[str, Any]:
 
 
 def group_payload(name: str, channel_id: str, track: str, update_timeout_minutes: int) -> dict[str, Any]:
-    """A group whose limits never hold an update back, with safe mode off, which would turn the
-    group's updates off when an update fails (designs/centerpivot.md, section 5.3). Its update
-    timeout must be at least the Site's updateTimeout."""
+    """A group whose limits never hold an update back, with safe mode off, which would let a new
+    version update one node at a time until one has tried it, and turn the group's updates off once
+    updates time out (designs/centerpivot.md, section 5.3). Its update timeout must be at least the
+    Site's updateTimeout."""
     return {
         "name": name, "description": "centerpivot e2e", "channel_id": channel_id, "track": track,
         "policy_updates_enabled": True, "policy_safe_mode": False, "policy_office_hours": False,

@@ -145,11 +145,11 @@ func (s Settings) FinalizeDeadline() time.Duration {
 	return names.AgentFinalizeTimeout + s.StatusDeadline
 }
 
-// Validate checks the settings a Site's CRD checks too: an https Nebraska URL
-// with a host, a maxUnavailable that parses, and deadlines that let every
-// update end its grant in time: staging, the drain, finalizing, and the
-// restart, each to its deadline, and grantMargin, must fit in the update
-// timeout.
+// Validate checks a Site's settings: an https Nebraska URL with a host, and
+// deadlines that let every update end its grant in time, which the Site's CRD
+// checks too, and a maxUnavailable that parses, which it doesn't. Staging,
+// the drain, finalizing, and the restart, each to its deadline, and
+// grantMargin, must fit in the update timeout.
 func (s Settings) Validate() error {
 	if server, err := url.Parse(s.Server); err != nil || server.Scheme != "https" || server.Host == "" {
 		return fmt.Errorf("nebraskaURL %q isn't an https URL with a host", s.Server)

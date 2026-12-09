@@ -212,8 +212,7 @@ def budget_problem(settings: dict[str, Any]) -> str:
 
 def allowed_sources(server: str, app_ids: list[str]) -> str:
     """The node admission policy's allowedSources: the JSON fragments that name the Nebraska URL and
-    each app ID in an update request, as a CEL list of pairs. The operator component sets the same
-    (cmd/centerpivot/operatorcomponent, allowedSource and sourcesExpression)."""
+    each app ID in an update request, as a CEL list of pairs. The operator component sets the same."""
     pairs = [[f'"server":{json.dumps(server)}', f'"appId":{json.dumps(app_id)}'] for app_id in app_ids]
     return "[" + ", ".join(f"[{json.dumps(a)}, {json.dumps(b)}]" for a, b in pairs) + "]"
 
