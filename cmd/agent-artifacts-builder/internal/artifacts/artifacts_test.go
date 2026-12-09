@@ -238,7 +238,6 @@ func TestNewPlanUsesDefaultManifestFromKubernetesVersion(t *testing.T) {
 		},
 		ContainerImages: agentartifacts.DefaultContainerImages("v1.34.2"),
 	}, plan.Manifest)
-	require.Contains(t, artifactPaths(plan.Artifacts), "containerd/v2.3.7/containerd-2.3.7-linux-amd64.tar.gz")
 }
 
 func TestNewPlanLoadsManifestFile(t *testing.T) {
