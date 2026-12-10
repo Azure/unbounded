@@ -119,7 +119,7 @@ The `kubernetes.version` is resolved automatically from the cluster's API
 server version. The `bootstrapTokenRef` references the bootstrap token created
 by `site init` for the site; the controller reads it from `kube-system`.
 
-See the [CRD Reference]({{< relref "reference/machina-crd" >}}) for the full list of fields.
+See the [CRD Reference](https://unbounded-cloud.io/reference/machina-crd/) for the full list of fields.
 
 ## Bastion Hosts
 
@@ -220,15 +220,15 @@ HTTPS connectivity to the API server.
 
 ## See Also
 
-- **[Getting Started]({{< relref "guides/getting-started" >}})** -- Quickstart
+- **[Getting Started](https://unbounded-cloud.io/guides/getting-started/)** -- Quickstart
   covering the same flow with less detail.
-- **[Project Overview]({{< relref "concepts/overview" >}})** -- How machina fits
+- **[Project Overview](https://unbounded-cloud.io/concepts/overview/)** -- How machina fits
   into the broader system.
-- **[Networking Concepts]({{< relref "concepts/networking" >}})** -- How
+- **[Networking Concepts](https://unbounded-cloud.io/concepts/networking/)** -- How
   WireGuard tunnels and cross-site routing work.
-- **[CLI Reference]({{< relref "reference/cli" >}})** -- Full flag reference
+- **[CLI Reference](https://unbounded-cloud.io/reference/cli/)** -- Full flag reference
   for `site init` and `machine register`.
-- **[CRD Reference]({{< relref "reference/machina-crd" >}})** -- Complete
+- **[CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)** -- Complete
   Machine and Image API specification.
-- **[Architecture]({{< relref "reference/architecture" >}})** -- Internal
+- **[Architecture](https://unbounded-cloud.io/reference/architecture/)** -- Internal
   design of the SSH provisioning pipeline.

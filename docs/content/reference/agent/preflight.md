@@ -8,7 +8,7 @@ description: "Validate a host and agent configuration before unbounded-agent boo
 configuration are ready for bootstrap before the agent mutates host state or
 joins the cluster. It loads the same config used by `unbounded-agent start`,
 resolves the expected download inputs for the configured
-[isolation mode]({{< relref "reference/agent/isolation" >}}), and runs
+[isolation mode](https://unbounded-cloud.io/reference/agent/isolation/), and runs
 non-mutating checks against the host, cluster API server, artifact sources, and
 GPU driver state. Some checks run only for certain modes; the tables below say
 which.
@@ -228,7 +228,7 @@ certificate data, URLs, image references, or file contents.
 
 ## Related Pages
 
-- [Agent Configuration]({{< relref "reference/agent/configuration" >}})
-- [Isolation Modes]({{< relref "reference/agent/isolation" >}})
-- [systemd-nspawn Isolation]({{< relref "reference/agent/nspawn" >}})
-- [Agent Guide]({{< relref "guides/agent" >}})
+- [Agent Configuration](https://unbounded-cloud.io/reference/agent/configuration/)
+- [Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/)
+- [systemd-nspawn Isolation](https://unbounded-cloud.io/reference/agent/nspawn/)
+- [Agent Guide](https://unbounded-cloud.io/guides/agent/)

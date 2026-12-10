@@ -14,7 +14,7 @@ Use metalman when you have physical servers that need to be:
 - **Securely bootstrapped** using TPM 2.0 hardware attestation.
 
 If your machines already have Linux installed and are reachable via SSH, use the
-[SSH provisioning path]({{< relref "guides/ssh" >}}) instead.
+[SSH provisioning path](https://unbounded-cloud.io/guides/ssh/) instead.
 
 ## How PXE Boot Works
 
@@ -188,9 +188,9 @@ as `BootImageWritten` and `CloudInitDone`.
 
 ## Next Steps
 
-- **[PXE Guide]({{< relref "guides/pxe" >}})** -- Step-by-step walkthrough
+- **[PXE Guide](https://unbounded-cloud.io/guides/pxe/)** -- Step-by-step walkthrough
   for deploying metalman and booting your first bare-metal node.
-- **[CRD Reference]({{< relref "reference/machina-crd" >}})** -- Full API
+- **[CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)** -- Full API
   specification for the Machine resource.
-- **[Architecture Reference]({{< relref "reference/architecture" >}})** --
+- **[Architecture Reference](https://unbounded-cloud.io/reference/architecture/)** --
   How metalman fits into the broader system.

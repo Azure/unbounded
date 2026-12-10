@@ -7,7 +7,7 @@ description: "Read blobs from an Azure Blob container through the Racer cache."
 {{< callout type="warning" >}}
 Racer is pre-release. Its APIs, flags, and on-disk formats may change without a
 migration path. Cached data is disposable; Racer is not durable storage. See the
-[Racer reference]({{< relref "reference/racer" >}}) for upgrade notes.
+[Racer reference](https://unbounded-cloud.io/reference/racer/) for upgrade notes.
 {{< /callout >}}
 
 This guide sets up a Racer cache in front of an Azure Blob container. Your pods
@@ -19,17 +19,17 @@ Racer dataplane reads Azure itself, so there is no separate origin process.
 Racer splits each blob into 16 MiB pages. Each page is read from Azure only
 by its few owner nodes, even when every node reads it. Apps keep using the Azure Blob or S3 SDK they already use and change only
 settings: the endpoint, plus
-[path-style addressing and checksum settings]({{< relref "reference/racer-object#s3-api" >}})
+[path-style addressing and checksum settings](https://unbounded-cloud.io/reference/racer-object/#s3-api)
 for S3.
 
 ## Before You Start
 
 - A cluster with the Unbounded operator. Install the `kubectl unbounded` plugin
-  (see the [CLI reference]({{< relref "reference/cli" >}})), then run
+  (see the [CLI reference](https://unbounded-cloud.io/reference/cli/)), then run
   `kubectl unbounded install --timeout=5m`.
 - Kubernetes 1.30 or later.
 - Linux nodes that meet the Racer
-  [node requirements]({{< relref "reference/racer" >}}#node-requirements).
+  [node requirements](https://unbounded-cloud.io/reference/racer/#node-requirements).
 - An Azure storage account with a container of block blobs. The example below
   reads a public container, so you can skip this to try it out.
 - Permission to create ClusterCaches.
@@ -136,13 +136,13 @@ az identity federated-credential create \
 
 If you upgrade from a version that ran a `racer-origin-<cache>` DaemonSet per
 cache, add this credential before you upgrade. See
-[Upgrading from per-cache origin DaemonSets]({{< relref "reference/racer" >}}#upgrading-from-per-cache-origin-daemonsets).
+[Upgrading from per-cache origin DaemonSets](https://unbounded-cloud.io/reference/racer/#upgrading-from-per-cache-origin-daemonsets).
 
 Any cache that names this identity can read what the identity can read.
 Limit who can create ClusterCaches accordingly.
 
 For all fields, see
-[Azure origin]({{< relref "reference/racer" >}}#azure-origin).
+[Azure origin](https://unbounded-cloud.io/reference/racer/#azure-origin).
 
 ## 2. Deploy an Application
 
@@ -217,7 +217,7 @@ defer response.Body.Close()
 ```
 
 Only reads of single blobs work. Listing and writes do not. See
-[Client APIs]({{< relref "reference/racer-object" >}}#client-apis) for details.
+[Client APIs](https://unbounded-cloud.io/reference/racer-object/#client-apis) for details.
 
 ## If Something Fails
 
@@ -251,7 +251,7 @@ If you recreate the ClusterCache, it starts empty.
 
 ## Next Steps
 
-- [racer-object reference]({{< relref "reference/racer-object" >}}): all
+- [racer-object reference](https://unbounded-cloud.io/reference/racer-object/): all
   options, including S3 support.
-- [Racer reference]({{< relref "reference/racer" >}}): ClusterCache fields, cache
+- [Racer reference](https://unbounded-cloud.io/reference/racer/): ClusterCache fields, cache
   sizing, and metrics.

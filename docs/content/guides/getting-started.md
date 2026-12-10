@@ -10,7 +10,7 @@ remote node to it. You'll have a working multi-site cluster in a few minutes.
 ![Quickstart architecture: AKS cluster with gateway nodes connected to a remote site over WireGuard](../../img/quickstart-architecture.svg)
 
 > Already have a Kubernetes cluster? See the
-> [Bring Your Own Cluster]({{< relref "guides/existing-cluster" >}}) guide.
+> [Bring Your Own Cluster](https://unbounded-cloud.io/guides/existing-cluster/) guide.
 
 ## What You'll Do
 
@@ -147,7 +147,7 @@ kubectl unbounded machine manual-bootstrap my-node --site remote \
 The generated bootstrap script runs `unbounded-agent preflight` automatically
 before starting the agent. Preflight checks the loaded config, host
 prerequisites, API server reachability, artifact sources, nspawn paths, and GPU
-driver readiness. See [Agent Preflight]({{< relref "reference/agent/preflight" >}}).
+driver readiness. See [Agent Preflight](https://unbounded-cloud.io/reference/agent/preflight/).
 {{< /callout >}}
 
 ---
@@ -198,8 +198,8 @@ WireGuard tunnels.
 ## What the Script Creates
 
 The quickstart script automates AKS infrastructure setup and then delegates to
-[`kubectl unbounded install`]({{< relref "reference/cli" >}}) and
-[`kubectl unbounded site init`]({{< relref "reference/cli" >}}) for the
+[`kubectl unbounded install`](https://unbounded-cloud.io/reference/cli/) and
+[`kubectl unbounded site init`](https://unbounded-cloud.io/reference/cli/) for the
 Kubernetes-level configuration. Here's what each piece does.
 
 ### AKS Cluster (BYO CNI)
@@ -209,7 +209,7 @@ unbounded-net serves as the CNI and handles both local pod networking and
 cross-site routing through WireGuard. If your cluster already has a CNI
 (e.g. Azure CNI, Cilium, Calico), that works too -- pass
 `--manage-cni-plugin=false` to `site init` and see the
-[Existing Cluster]({{< relref "guides/existing-cluster" >}}) guide for details.
+[Existing Cluster](https://unbounded-cloud.io/guides/existing-cluster/) guide for details.
 
 ### Gateway Node Pool
 
@@ -232,7 +232,7 @@ interfaces and programs routes. Cross-site traffic is encrypted; intra-site
 traffic uses GENEVE.
 
 {{< callout type="tip" >}}
-If your remote site already has private L3 connectivity to the cluster (e.g. Azure ExpressRoute, VPN Gateway, or AWS Direct Connect), you can skip the WireGuard overlay entirely and route directly over the existing link. See [Externally Peered Sites]({{< relref "concepts/networking#externally-peered-sites" >}}) for the `SitePeering` configuration.
+If your remote site already has private L3 connectivity to the cluster (e.g. Azure ExpressRoute, VPN Gateway, or AWS Direct Connect), you can skip the WireGuard overlay entirely and route directly over the existing link. See [Externally Peered Sites](https://unbounded-cloud.io/concepts/networking/#externally-peered-sites) for the `SitePeering` configuration.
 {{< /callout >}}
 
 ### Site Resources
@@ -244,19 +244,19 @@ If your remote site already has private L3 connectivity to the cluster (e.g. Azu
 
 ### Machina Controller and Bootstrap Token
 
-[Machina]({{< relref "reference/machina-crd" >}}) handles SSH-based node
+[Machina](https://unbounded-cloud.io/reference/machina-crd/) handles SSH-based node
 provisioning. A bootstrap token in `kube-system` lets new nodes authenticate
 during the join process. The `manual-bootstrap` command embeds this token into
 the install script.
 
 If you already have provisioned hosts with SSH access (e.g. GPU nodes from a
 third-party provider), machina can provision them automatically -- see the
-[SSH Guide]({{< relref "guides/ssh" >}}) for details. Other provisioning
+[SSH Guide](https://unbounded-cloud.io/guides/ssh/) for details. Other provisioning
 methods are also supported:
 
-- **[Cloud API]({{< relref "guides/cloud-api" >}})** -- provision cloud VMs
+- **[Cloud API](https://unbounded-cloud.io/guides/cloud-api/)** -- provision cloud VMs
   via Karpenter
-- **[PXE Boot]({{< relref "guides/pxe" >}})** -- boot bare-metal servers with
+- **[PXE Boot](https://unbounded-cloud.io/guides/pxe/)** -- boot bare-metal servers with
   metalman
 
 ---
@@ -277,13 +277,13 @@ az group delete --name my-unbounded --yes --no-wait
 
 ## Next Steps
 
-- **[Project Overview]({{< relref "concepts/overview" >}})** -- how the
+- **[Project Overview](https://unbounded-cloud.io/concepts/overview/)** -- how the
   components fit together
-- **[Bring Your Own Cluster]({{< relref "guides/existing-cluster" >}})** --
+- **[Bring Your Own Cluster](https://unbounded-cloud.io/guides/existing-cluster/)** --
   add Unbounded to an existing cluster
-- **[SSH Guide]({{< relref "guides/ssh" >}})** -- bastion hosts,
+- **[SSH Guide](https://unbounded-cloud.io/guides/ssh/)** -- bastion hosts,
   troubleshooting, and the full provisioning lifecycle
-- **[Networking Concepts]({{< relref "concepts/networking" >}})** -- cross-site
+- **[Networking Concepts](https://unbounded-cloud.io/concepts/networking/)** -- cross-site
   pod networking deep dive
-- **[CLI Reference]({{< relref "reference/cli" >}})** -- all
+- **[CLI Reference](https://unbounded-cloud.io/reference/cli/)** -- all
   `kubectl unbounded` commands and flags

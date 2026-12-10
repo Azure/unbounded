@@ -323,7 +323,7 @@ high-frequency operations, use a shorter TTL to reduce resource count.
 
 ## See Also
 
-- [Machine Operations Overview]({{< relref "guides/operations" >}})
-- [Host Operations]({{< relref "guides/operations/host-operations" >}})
-- [Node Operations]({{< relref "guides/operations/node-operations" >}})
-- [Agent Operations]({{< relref "guides/operations/agent-operations" >}})
+- [Machine Operations Overview](https://unbounded-cloud.io/guides/operations/)
+- [Host Operations](https://unbounded-cloud.io/guides/operations/host-operations/)
+- [Node Operations](https://unbounded-cloud.io/guides/operations/node-operations/)
+- [Agent Operations](https://unbounded-cloud.io/guides/operations/agent-operations/)
