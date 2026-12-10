@@ -648,6 +648,19 @@ class ResetTest(unittest.TestCase):
 
 
 class TimelineHelpersTest(unittest.TestCase):
+    def test_caught_staging(self) -> None:
+        def sample(phase: str, request: str = "", version: str = "3.0.1") -> dict:
+            return {"nodes": {"a": {"phase": phase, "request": request, "version": version, "targetVersion": "3.0.2"}}}
+
+        self.assertFalse(e2e.caught_staging("a", sample("Idle"), "3.0.2"), "not yet")
+        self.assertFalse(e2e.caught_staging("a", sample("Checking"), "3.0.2"))
+        self.assertFalse(e2e.caught_staging("a", sample("Staging"), "3.0.2"), "before its request")
+        self.assertTrue(e2e.caught_staging("a", sample("Staging", '{"nodeUpdateId":"stage"}'), "3.0.2"))
+        # Missed: waiting for a Staging that won't come would take the whole timeout.
+        for missed in (sample("Draining"), sample("Restarting"), sample("Idle", version="3.0.2")):
+            with self.subTest(missed["nodes"]["a"]["phase"]), self.assertRaisesRegex(StepError, "went past Staging"):
+                e2e.caught_staging("a", missed, "3.0.2")
+
     def test_settled_hold(self) -> None:
         held = {"phase": "Held", "grant": False, "confirm": False, "endGrant": False, "workloads": 0}
         self.assertTrue(e2e.settled_hold(held))

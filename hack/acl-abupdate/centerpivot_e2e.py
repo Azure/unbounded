@@ -543,6 +543,15 @@ def settled_hold(view: dict[str, Any]) -> bool:
             and view["workloads"] == 0)
 
 
+def caught_staging(name: str, sample: dict[str, Any], target: str) -> bool:
+    """Whether the node is staging an update whose request it has. One past Staging can't be
+    caught there any more, so waiting longer is pointless."""
+    view = sample["nodes"][name]
+    if view["phase"] in UPDATING_PHASES - {"Checking", "Staging"} or updated(view, target):
+        raise StepError(f"{name} went past Staging, to {view['phase']}, before the harness could act on it")
+    return view["phase"] == "Staging" and bool(update_id(view["request"]))
+
+
 def happened_since(event: dict[str, Any], since: datetime.datetime) -> bool:
     """Whether an Event, as kubectl lists it, happened at or after since, including a repeat of
     an earlier one."""
@@ -1922,15 +1931,18 @@ def rebuild(ctx: Context) -> None:
     ctx.enable(**REBUILD_SETTINGS)
     with Monitor(ctx.e2e) as ctx.monitor:
         ctx.wait(f"{ctx.b.name} to be rebuilt", lambda s: s["nodes"][ctx.b.name]["ready"], REBUILD_SECONDS)
-        ctx.e2e.after_rebuild(ctx.b, machines[ctx.b.name])
         gone = [s for s in ctx.monitor.all() if not s["nodes"][ctx.b.name]["exists"]]
         ctx.expect(bool(gone) and not any(s["nodes"][ctx.a.name]["phase"] in UPDATING_PHASES for s in gone),
                    f"{ctx.a.name} got no slot while {ctx.b.name}'s Machine had no Node",
                    f"{len(gone)} samples without the Node; {ctx.a.name}'s phases {phases_seen(gone, ctx.a.name)}")
-        staging = ctx.wait(f"{ctx.a.name} to stage",
-                           lambda s: s["nodes"][ctx.a.name]["phase"] == "Staging" and update_id(s["nodes"][ctx.a.name]["request"]))
-        stage = update_id(staging["nodes"][ctx.a.name]["request"])
-        uid = ctx.e2e.rebuild(ctx.a, number)
+        # The canary gets the slot once the other Node is Ready, and stages for seconds, so it's
+        # watched for while the other node's new machine gets centerpivot's image.
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            loading = pool.submit(ctx.e2e.after_rebuild, ctx.b, machines[ctx.b.name])
+            staging = ctx.wait(f"{ctx.a.name} to stage", lambda s: caught_staging(ctx.a.name, s, ctx.target))
+            stage = update_id(staging["nodes"][ctx.a.name]["request"])
+            uid = ctx.e2e.rebuild(ctx.a, number)
+            loading.result()
         ctx.wait(f"{ctx.a.name}'s update to end with its rebuild",
                  lambda s: "rebuilt" in s["nodes"][ctx.a.name]["reason"], REBUILD_SECONDS)
         ctx.e2e.after_rebuild(ctx.a, machines[ctx.a.name])
