@@ -131,7 +131,7 @@ func KubeProxyImage(kubernetesVersion string) string {
 }
 
 const (
-	ContainerdVersion = "2.1.8"
+	ContainerdVersion = "2.3.7"
 	RunCVersion       = "1.5.0"
 	CNIPluginVersion  = "1.5.1"
 
