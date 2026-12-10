@@ -144,9 +144,21 @@ Kubernetes join configuration.
 |-------|------|----------|---------|-------------|
 | `kubernetes` | KubernetesSpec | No | - | Kubernetes join settings. |
 | `kubernetes.version` | string | No | Cluster version | Desired Kubernetes version (e.g. `"v1.34.0"`). A `v` prefix is added automatically if missing. |
-| `kubernetes.nodeRef` | *LocalObjectReference | No | - | Reference to the corresponding Node object. Set by the controller. |
+| `kubernetes.nodeRef` | *LocalObjectReference | No | - | Reference to the corresponding Node object. A nonempty `name` determines the Node name during SSH provisioning. When this reference is absent, the controller records it after finding the Node. |
 | `kubernetes.nodeLabels` | map[string]string | No | - | Labels to apply to the Node (not yet propagated by the machina controller). |
 | `kubernetes.bootstrapTokenRef.name` | string | Yes | - | Name of the bootstrap token Secret in `kube-system`. |
+
+During SSH provisioning, kubelet registers with the nonempty
+`spec.kubernetes.nodeRef.name`, if supplied; otherwise it uses the Machine name.
+For example, a Machine named `remote-worker-1` registers a Node named
+`remote-worker-1` even if the host's OS hostname is `worker-1`. The OS hostname
+is not changed.
+
+Machina matches Nodes by the explicit Node reference, or by the Machine name
+when the reference is absent, not by an `unbounded-cloud.io/machine` label.
+Existing differently named Nodes are not automatically renamed or rebound.
+To associate an existing Node, explicitly set `spec.kubernetes.nodeRef.name`
+to that Node's name. This does not migrate running Nodes or kubelet credentials.
 
 ### spec.host
 
@@ -429,7 +441,7 @@ The machina controller drives the following phases:
 |-------|---------|------------------|
 | `Pending` | SSH is unreachable. | 30 s |
 | `Provisioning` | Install script is running over SSH. | - |
-| `Joining` | Provisioned; waiting for a Node with the matching label. | 30 s |
+| `Joining` | Provisioned; waiting for the Node named by `spec.kubernetes.nodeRef.name`, or by the Machine name when the reference is absent. | 30 s |
 | `Ready` | Node exists, or no `kubernetes` spec is present. | 5 min |
 | `Failed` | Provisioning encountered an error. | 60 s |
 | `Rebooting` | Reserved for metalman or provider controllers. | - |
@@ -440,7 +452,6 @@ The machina controller drives the following phases:
 
 | Label | Applied to | Description |
 |-------|-----------|-------------|
-| `unbounded-cloud.io/machine` | Node | Maps the Node back to its Machine CR. Set during provisioning. |
 | `unbounded-cloud.io/site` | Machine | Scopes a metalman instance to a subset of Machines. |
 | `unbounded-cloud.io/default-bootstrap-token` | Secret | Marks a Secret as the default bootstrap token for auto-discovery. |
 
