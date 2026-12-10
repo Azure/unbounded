@@ -3435,7 +3435,7 @@ def offline_artifact_manifest(kube_version: str, container_images: list[str] | N
     manifest: dict[str, Any] = {
         "versions": {
             "kubernetes": kube_version,
-            "containerd": "2.1.8",
+            "containerd": "2.3.7",
             "runc": "1.5.0",
             "cni": "1.5.1",
             "crictl": _crictl_version_for_kubernetes(kube_version),

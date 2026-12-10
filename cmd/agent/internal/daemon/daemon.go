@@ -96,6 +96,11 @@ type runOptions struct {
 	// Migration is where isolation mode changes live on the host. Nil is the
 	// real host.
 	Migration *migrationEnv
+
+	// Backends is the backend of every isolation mode this agent can operate.
+	// The registry-auth reconciler uses it to reach the active node stack
+	// (Exec/Status/Logs) for verification and bounded restart.
+	Backends ModeBackends
 }
 
 func (o *runOptions) validate() error {
@@ -148,6 +153,7 @@ func Run(ctx context.Context, log *slog.Logger, opts RunOptions) error {
 	return run(ctx, log, runOptions{
 		NodeOperator: newDispatchOperator(newHostOperator(opts.Backends), opts.Modes),
 		NodeFacts:    opts.NodeFacts,
+		Backends:     opts.Backends,
 	})
 }
 
@@ -248,7 +254,7 @@ func run(ctx context.Context, log *slog.Logger, opts runOptions) error {
 		ctx, log, controllerCfg,
 		active.Config.MachineName, active.Config.NodeName,
 		runOpts.NodeOperator, runOpts.installation, handoff,
-		machineRefSelectable, runOpts.NodeFacts,
+		machineRefSelectable, runOpts.NodeFacts, runOpts.Backends,
 	)
 }
 

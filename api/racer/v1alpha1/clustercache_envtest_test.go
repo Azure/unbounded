@@ -82,6 +82,10 @@ func TestEnvtestClusterCacheOriginValidation(t *testing.T) {
 		"default":           {"origin": azureCredential(map[string]any{"default": map[string]any{}})},
 		"default client":    {"origin": azureCredential(map[string]any{"default": map[string]any{"clientID": testClientID}})},
 		"workload identity": {"origin": azureCredential(map[string]any{"workloadIdentity": map[string]any{"clientID": testClientID, "tenantID": testClientID}})},
+		// v0.27.0 stored workload identity without tenantID. The schema must
+		// keep such objects readable and updatable; the operator and authority
+		// reject serving them until tenantID is set.
+		"workload identity without tenant": {"origin": azureCredential(map[string]any{"workloadIdentity": map[string]any{"clientID": testClientID}})},
 		"tuning": {"origin": withOrigin(func(o map[string]any) {
 			o["metadataTTL"] = "0s"
 			o["metadataImmutable"] = true
@@ -150,12 +154,12 @@ func TestEnvtestClusterCacheOriginValidation(t *testing.T) {
 			o["azure"] = map[string]any{"containerURL": "https://" + strings.Repeat("a", 310) + "/models"}
 		})}, "containerURL"},
 		"empty credential": {map[string]any{"origin": azureCredential(map[string]any{})}, "exactly one of default or workloadIdentity is required"},
-		"two credentials":  {map[string]any{"origin": azureCredential(map[string]any{"default": map[string]any{}, "workloadIdentity": map[string]any{"clientID": testClientID}})}, "exactly one of default or workloadIdentity is required"},
+		"two credentials":  {map[string]any{"origin": azureCredential(map[string]any{"default": map[string]any{}, "workloadIdentity": map[string]any{"clientID": testClientID, "tenantID": testClientID}})}, "exactly one of default or workloadIdentity is required"},
 		"http default": {map[string]any{"origin": withOrigin(func(o map[string]any) {
 			o["azure"] = map[string]any{"containerURL": "http://account/models", "credential": map[string]any{"default": map[string]any{}}}
 		})}, "containerURL must use https"},
 		"http workload": {map[string]any{"origin": withOrigin(func(o map[string]any) {
-			o["azure"] = map[string]any{"containerURL": "http://account/models", "credential": map[string]any{"workloadIdentity": map[string]any{"clientID": testClientID}}}
+			o["azure"] = map[string]any{"containerURL": "http://account/models", "credential": map[string]any{"workloadIdentity": map[string]any{"clientID": testClientID, "tenantID": testClientID}}}
 		})}, "containerURL must use https"},
 		"bad default client":      {map[string]any{"origin": azureCredential(map[string]any{"default": map[string]any{"clientID": "not-a-uuid"}})}, "clientID"},
 		"named secretRef":         {map[string]any{"origin": azureCredential(map[string]any{"default": map[string]any{"secretRef": map[string]any{"name": "azure"}}})}, "secretRef is no longer supported; use clientID or workloadIdentity"},
@@ -164,6 +168,30 @@ func TestEnvtestClusterCacheOriginValidation(t *testing.T) {
 		"workload no client":      {map[string]any{"origin": azureCredential(map[string]any{"workloadIdentity": map[string]any{}})}, "clientID"},
 		"workload bad tenant":     {map[string]any{"origin": azureCredential(map[string]any{"workloadIdentity": map[string]any{"clientID": testClientID, "tenantID": "tenant"}})}, "tenantID"},
 	}
+
+	t.Run("allows metadata updates without tenant", func(t *testing.T) {
+		n++
+		name := fmt.Sprintf("cache-%d", n)
+		obj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": GroupVersion.String(),
+			"kind":       "ClusterCache",
+			"metadata":   map[string]any{"name": name},
+			"spec": map[string]any{"origin": azureCredential(map[string]any{
+				"workloadIdentity": map[string]any{"clientID": testClientID},
+			})},
+		}}
+		require.NoError(t, c.Create(t.Context(), obj))
+
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: name}, obj))
+		obj.SetLabels(map[string]string{"example.com/updated": "true"})
+		obj.SetFinalizers([]string{"example.com/hold"})
+		require.NoError(t, c.Update(t.Context(), obj))
+
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: name}, obj))
+		obj.SetFinalizers(nil)
+		require.NoError(t, c.Update(t.Context(), obj))
+	})
+
 	for name, tc := range invalid {
 		t.Run("rejects "+name, func(t *testing.T) {
 			err := create(tc.spec)

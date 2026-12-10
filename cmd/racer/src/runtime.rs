@@ -1,6 +1,10 @@
 //! Explicit execution ownership. No library may introduce an unbudgeted thread pool.
+//! Checkpoint encoding and Azure token refresh each run on one long-lived
+//! thread counted in the thread plan. One exception remains: RDMA memory
+//! registration spawns a short-lived helper thread per registration, so
+//! activating many devices costs the slowest registration instead of their
+//! sum.
 
-use crate::admission::AdmissionPolicy;
 use crate::admission::ConnectionReservation;
 use crate::admission::ResourceClass;
 use crate::admission::reserve_connection;
@@ -9,11 +13,13 @@ use crate::error::Operation;
 use crate::error::Result;
 use crate::model::RequestId;
 use racer_io::deadline::Deadline;
+use racer_io::fs::Buffer;
+use racer_io::fs::prelude::*;
 use racer_io::scoped::ReactorWake;
+#[cfg(test)]
 use racer_io::scoped::SUBMISSION_BYTES;
+#[cfg(test)]
 use racer_io::scoped::SubmissionCapacity;
-use racer_io::scoped::fs::Buffer;
-use racer_io::scoped::fs::prelude::*;
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,31 +27,19 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-// Seeded hashing only in simulated worlds; production retains std hashing.
-#[cfg(not(any(test, feature = "dst")))]
-pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V>;
-#[cfg(not(any(test, feature = "dst")))]
-pub(crate) type HashSet<K> = std::collections::HashSet<K>;
-#[cfg(any(test, feature = "dst"))]
-pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, HashState>;
-#[cfg(any(test, feature = "dst"))]
-pub(crate) type HashSet<K> = std::collections::HashSet<K, HashState>;
-/// Test hasher with a fixed seed so simulated runs iterate maps identically.
-#[cfg(any(test, feature = "dst"))]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct HashState;
-#[cfg(any(test, feature = "dst"))]
-impl std::hash::BuildHasher for HashState {
-    type Hasher = std::collections::hash_map::DefaultHasher;
-    fn build_hasher(&self) -> Self::Hasher {
-        Self::Hasher::new()
-    }
-}
+/// Fixed-seed hashing for insertion-ordered maps, so production and simulated
+/// runs iterate them in the same order.
+pub(crate) type FixedHash =
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 
 /// Racer candidate policy shares the cancellation lifetime, but is not runtime policy.
 #[derive(Clone)]
 pub struct Cancellation {
     inner: racer_io::CancelToken,
+    /// A child of `inner` that in-flight I/O observes. A candidate budget
+    /// that expires as data arrives cancels it, so the scope's operations stop
+    /// without canceling the scope itself.
+    expired: racer_io::CancelToken,
     state: Arc<CancellationState>,
 }
 struct CancellationState {
@@ -60,8 +54,10 @@ struct CancellationState {
 type CandidateBody = flow_control::progress::ProgressBudget;
 impl Cancellation {
     pub fn new() -> Result<Self> {
+        let inner = racer_io::CancelToken::new();
         Ok(Self {
-            inner: racer_io::CancelToken::new(),
+            expired: inner.child(),
+            inner,
             state: Arc::new(CancellationState {
                 candidate_total: OnceLock::new(),
                 candidate_idle: OnceLock::new(),
@@ -220,6 +216,10 @@ impl RequestScope {
         if let Some(body) = self.cancellation.state.candidate_body.get() {
             let mut body = body.lock().map_err(|_| Error::Unavailable)?;
             if !body.advance(now, received, total) {
+                drop(body);
+                self.cancellation
+                    .expired
+                    .cancel_with(racer_io::Error::DeadlineExceeded);
                 return Err(Error::DeadlineExceeded);
             }
         }
@@ -333,7 +333,7 @@ impl racer_io::Scope for RequestScope {
     }
 
     fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
-        Some(&self.cancellation.inner)
+        Some(&self.cancellation.expired)
     }
 
     fn recheck_within(&self) -> Option<std::time::Duration> {
@@ -341,15 +341,24 @@ impl racer_io::Scope for RequestScope {
             .map(|deadline| deadline.saturating_duration_since(self.clock.now()))
     }
 
-    fn polled_checks(&self) -> bool {
+    fn expires_at(&self) -> Option<Instant> {
         let state = &self.cancellation.state;
-        state.candidate_total.get().is_some()
-            || state.candidate_body.get().is_some()
-            || state.candidate_idle.get().is_some()
+        let idle = state
+            .candidate_idle
+            .get()
+            .and_then(|idle| idle.lock().ok().map(|idle| idle.1));
+        let body = state
+            .candidate_body
+            .get()
+            .and_then(|body| body.lock().ok().and_then(|body| body.expires_at()));
+        [state.candidate_total.get().copied(), idle, body]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn op_ctx(&self) -> racer_io::OpCtx {
-        racer_io::OpCtx::with_cancel(&self.cancellation.inner).deadline(
+        racer_io::OpCtx::with_cancel(&self.cancellation.expired).deadline(
             self.deadline_at()
                 .map_or(racer_io::Deadline::NEVER, racer_io::Deadline::at),
         )
@@ -396,11 +405,11 @@ impl crate::control::rest::Scope for RequestScope {
 /// use racer::{memory::PlaintextBuffer, admission::AdmissionPolicy};
 /// use racer_io::ring::IoBuffer;
 /// use flow_control::Charge;
-/// use page_alloc::AlignedBuffer;
+/// use page_alloc::buf::Buf;
 /// fn independent<T: 'static>() {}
 /// fn completion_safe<B: IoBuffer>() { independent::<B>(); }
 /// completion_safe::<PlaintextBuffer>();
-/// completion_safe::<AlignedBuffer<Charge<AdmissionPolicy>>>();
+/// completion_safe::<Buf<Charge<AdmissionPolicy>>>();
 /// ```
 /// Immutable ciphertext cannot be used for receive:
 /// ```compile_fail
@@ -413,7 +422,7 @@ impl crate::control::rest::Scope for RequestScope {
 /// ```
 pub struct Reactor {
     core: racer_io::scoped::Reactor<RequestScope>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
 }
 impl Deref for Reactor {
     type Target = racer_io::scoped::Reactor<RequestScope>;
@@ -423,11 +432,11 @@ impl Deref for Reactor {
 }
 impl Reactor {
     /// The worker's admission quotas.
-    pub(crate) fn admission(&self) -> &Rc<flow_control::Quotas<AdmissionPolicy>> {
+    pub(crate) fn admission(&self) -> &Rc<crate::admission::Quotas> {
         &self.admission
     }
     /// Build a worker reactor on `env`'s backend and context.
-    pub fn new(admission: Rc<flow_control::Quotas<AdmissionPolicy>>, env: &racer_io::Env) -> Self {
+    pub fn new(admission: Rc<crate::admission::Quotas>, env: &racer_io::Env) -> Self {
         let diagnostics = admission.clone();
         Self {
             core: racer_io::scoped::Reactor::new(
@@ -471,10 +480,11 @@ impl Reactor {
     pub fn reserve_connection(&self, role: ResourceClass) -> Result<ConnectionReservation> {
         reserve_connection(&self.admission, role)
     }
+    #[cfg(test)]
     pub(crate) fn reserve_submissions(
         &self,
-        slots: flow_control::Charge<AdmissionPolicy>,
-        memory: flow_control::Charge<AdmissionPolicy>,
+        slots: crate::admission::Charge,
+        memory: crate::admission::Charge,
     ) -> Result<Rc<SubmissionCapacity>> {
         let capacity = slots.amount();
         slots.validate(ResourceClass::ControlProgress, capacity)?;
@@ -502,7 +512,6 @@ impl Reactor {
 
 #[cfg(test)]
 mod tests {
-    use super::HashMap;
     use crate::error::Error;
     use crate::model::RequestId;
     use crate::runtime::RequestScope;
@@ -767,11 +776,16 @@ mod tests {
                     clock.advance(Duration::from_secs(1));
                     scope.candidate_body_progress(received, usize::MAX).unwrap();
                 }
+                let token = racer_io::Scope::cancel_token(&scope).unwrap().clone();
+                assert!(!token.is_canceled());
                 clock.advance(Duration::from_secs(1));
                 assert_eq!(
                     scope.candidate_body_progress(12, usize::MAX),
                     Err(Error::DeadlineExceeded)
                 );
+                // Rate expiry cancels the scope's in-flight I/O, not the scope.
+                assert_eq!(token.reason(), Some(racer_io::Error::DeadlineExceeded));
+                assert!(!scope.cancellation.is_canceled());
                 assert_eq!(
                     scope.candidate_body_progress(usize::MAX, usize::MAX),
                     Err(Error::DeadlineExceeded)
@@ -815,6 +829,49 @@ mod tests {
                 clock.advance(Duration::from_secs(1));
                 assert_eq!(stalled.check(), Err(Error::DeadlineExceeded));
                 assert_eq!(stalled.candidate_progress(), Err(Error::DeadlineExceeded));
+            }
+            /// The earliest candidate budget is the scope's expiry, and idle
+            /// progress moves it later.
+            #[test]
+            fn expires_at_reports_the_earliest_candidate_budget() {
+                let clock = racer_io::SimClock::new(41);
+                let ctx = clock.ctx(0);
+                let start = ctx.clock.now();
+                let scope = RequestScope::on(
+                    &ctx.clock,
+                    RequestId([41; 16]),
+                    start + Duration::from_secs(30),
+                )
+                .unwrap();
+                assert_eq!(racer_io::Scope::expires_at(&scope), None);
+                scope.set_candidate_idle(Duration::from_secs(2)).unwrap();
+                scope
+                    .set_candidate_total(start + Duration::from_secs(10))
+                    .unwrap();
+                scope
+                    .set_candidate_body_budget(
+                        Duration::from_secs(1),
+                        start + Duration::from_secs(5),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    racer_io::Scope::expires_at(&scope),
+                    Some(start + Duration::from_secs(2))
+                );
+                clock.advance(Duration::from_secs(1));
+                scope.candidate_body_progress(1, 100).unwrap();
+                assert_eq!(
+                    racer_io::Scope::expires_at(&scope),
+                    Some(start + Duration::from_secs(3))
+                );
+                clock.advance(Duration::from_secs(1));
+                scope.candidate_body_progress(60, 100).unwrap();
+                clock.advance(Duration::from_secs(1));
+                scope.candidate_progress().unwrap();
+                assert_eq!(
+                    racer_io::Scope::expires_at(&scope),
+                    Some(start + Duration::from_secs(5))
+                );
             }
             struct Count(AtomicUsize);
             impl Wake for Count {
@@ -916,7 +973,9 @@ mod tests {
             #[test]
             fn direct_filesystem_buffers_preserve_nonempty_boundary() {
                 let env = racer_io::Env::host();
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(4))));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(limits(4)),
+                ));
                 let reactor = Reactor::new(admission.clone(), &env);
                 assert!(matches!(
                     reactor.file_buffer(0),
@@ -927,7 +986,7 @@ mod tests {
                     Err(Error::InvalidConfiguration)
                 ));
                 assert_eq!(admission.used(ResourceClass::RequestContext), 0);
-                let mut buffer: racer_io::scoped::fs::Buffer = reactor.file_bytes(b"abc").unwrap();
+                let mut buffer: racer_io::fs::Buffer = reactor.file_bytes(b"abc").unwrap();
                 assert_eq!(buffer.prefix(3).unwrap(), b"abc");
                 assert!(buffer.prefix(4).is_err());
                 assert!(buffer.advance(4).is_err());
@@ -958,7 +1017,9 @@ mod tests {
                     let buffer = finish();
                     assert_eq!(buffer.bytes().unwrap(), &[0, 7, 0]);
                 }
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(4))));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(limits(4)),
+                ));
                 check(OwnedBuffer::new(&crate::http::HttpContext(admission.clone()), 3).unwrap());
                 let pool = BufferPool::new(admission.clone());
                 check(WireBuffer::unkeyed(&pool, &admission, 3).unwrap());
@@ -1022,9 +1083,9 @@ mod tests {
                     Err(error) => panic!("unexpected io_uring setup failure: {error}"),
                 }
                 let reactor = Reactor::new(
-                    Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(
-                        capacity,
-                    )))),
+                    Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits(capacity)),
+                    )),
                     env,
                 );
                 reactor.init().unwrap();
@@ -1048,7 +1109,9 @@ mod tests {
                 let sim = simulation::SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
                 let reactor = Reactor::new(
-                    Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(4)))),
+                    Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits(4)),
+                    )),
                     &env,
                 );
                 sim.write_file(std::path::Path::new("/one"), b"one")
@@ -1089,7 +1152,9 @@ mod tests {
                 let sim = simulation::SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
                 let reactor = Reactor::new(
-                    Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(1)))),
+                    Rc::new(flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits(1)),
+                    )),
                     &env,
                 );
                 let request = scope();
@@ -1112,9 +1177,12 @@ mod tests {
             }
             #[test]
             fn gate_events_use_late_observer_and_actual_readiness_rejection() {
+                let captured = crate::telemetry::capture();
                 let sim = simulation::SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits(1))));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(limits(1)),
+                ));
                 let reactor = Reactor::new(admission.clone(), &env);
                 let failures = crate::telemetry::Failures::default();
                 admission
@@ -1131,14 +1199,11 @@ mod tests {
                     Poll::Ready(Err(Error::Overloaded))
                 ));
                 assert_eq!(reactor.in_flight(), 1);
-                let mut output = String::new();
-                failures.write_gate_events(&mut output).unwrap();
-                assert!(
-                    output.contains("reason=OrdinaryFull kind=Readiness events=1"),
-                    "{output}"
-                );
-                assert!(output.contains("worker=7"));
-                assert!(output.contains("used: Some(1), limit: Some(1)"));
+                let output = captured.text();
+                assert!(output.contains("reason: OrdinaryFull"), "{output}");
+                assert!(output.contains("kind: Readiness"), "{output}");
+                assert!(output.contains("worker=7"), "{output}");
+                assert!(output.contains("used: Some(1), limit: Some(1)"), "{output}");
                 drop((first, second));
                 drive(&reactor, reactor.drain()).unwrap();
                 assert_eq!(reactor.in_flight(), 0);
@@ -1193,11 +1258,8 @@ mod tests {
             mod reserved_submission_tests {
                 use super::*;
                 fn reserve(
-                    admission: &flow_control::Quotas<AdmissionPolicy>,
-                ) -> (
-                    flow_control::Charge<AdmissionPolicy>,
-                    flow_control::Charge<AdmissionPolicy>,
-                ) {
+                    admission: &crate::admission::Quotas,
+                ) -> (crate::admission::Charge, crate::admission::Charge) {
                     (
                         admission
                             .reserve(None, ResourceClass::ControlProgress, 1)
@@ -1209,6 +1271,7 @@ mod tests {
                 }
                 #[test]
                 fn provenance_capacity_and_completion_ownership() {
+                    let captured = crate::telemetry::capture();
                     let env = racer_io::Env::host();
                     let reactor =
                         kernel_reactor(&env, 2).expect("real io_uring reserved submissions");
@@ -1218,7 +1281,9 @@ mod tests {
                         .policy()
                         .set_observer(failures.observer(crate::model::WorkerId(8)));
                     let request = scope();
-                    let foreign = flow_control::Quotas::new(AdmissionPolicy::new(limits(2)));
+                    let foreign = flow_control::Quotas::new(
+                        crate::admission::AdmissionPolicy::new(limits(2)),
+                    );
                     let (slots, memory) = reserve(&foreign);
                     assert!(matches!(
                         reactor.reserve_submissions(slots, memory),
@@ -1259,16 +1324,11 @@ mod tests {
                         Poll::Ready(Err(Error::Overloaded))
                     ));
                     assert!(matches!(poll(&mut send), Poll::Ready(Ok(_))));
-                    let mut events = String::new();
-                    failures.write_gate_events(&mut events).unwrap();
-                    assert!(
-                        events.contains("reason=OrdinaryFull kind=Readiness events=1"),
-                        "{events}"
-                    );
-                    assert!(
-                        events.contains("reason=ReservedFull kind=OtherIo events=1"),
-                        "{events}"
-                    );
+                    let events = captured.text();
+                    assert!(events.contains("reason: OrdinaryFull"), "{events}");
+                    assert!(events.contains("kind: Readiness"), "{events}");
+                    assert!(events.contains("reason: ReservedFull"), "{events}");
+                    assert!(events.contains("kind: OtherIo"), "{events}");
                     drop(send);
                     // Successful admission below asserts the previous reply released its slot.
                     let mut receive =
@@ -1328,7 +1388,7 @@ mod tests {
             use crate::admission::ResourceClass;
             use crate::error::Error;
             use crate::runtime::RequestScope;
-            use racer_io::scoped::fs::prelude::*;
+            use racer_io::fs::prelude::*;
             use racer_io::sim::DiskState;
             use racer_io::sim::Fault;
             use racer_io::sim::SimOs;
@@ -1347,21 +1407,21 @@ mod tests {
             }
             #[test]
             fn direct_io_faults_check_address_offset_and_length_independently() {
-                use page_alloc::AlignedBuffer;
                 use page_alloc::Alignment;
+                use page_alloc::buf::Buf;
                 use racer_io::ring::IoBuffer;
                 struct View {
-                    buffer: AlignedBuffer<flow_control::Charge<AdmissionPolicy>>,
+                    buffer: Buf<crate::admission::Charge>,
                     start: usize,
                     length: usize,
                 }
                 // SAFETY: fixed range retains independently allocated aligned storage.
                 unsafe impl IoBuffer for View {
                     fn bytes(&self) -> racer_io::Result<&[u8]> {
-                        Ok(&self.buffer.as_slice()[self.start..self.start + self.length])
+                        Ok(&self.buffer[self.start..self.start + self.length])
                     }
                     fn bytes_mut(&mut self) -> racer_io::Result<&mut [u8]> {
-                        Ok(&mut self.buffer.as_mut_slice()[self.start..self.start + self.length])
+                        Ok(&mut self.buffer[self.start..self.start + self.length])
                     }
                 }
                 let (sim, _env, r, scope) = setup();
@@ -1382,8 +1442,8 @@ mod tests {
                         .admission
                         .reserve(None, ResourceClass::Ciphertext, 8192)
                         .unwrap();
-                    let mut buffer = alignment.allocate(8192, quota).unwrap();
-                    buffer.bytes_mut().unwrap().fill(7);
+                    let mut buffer = Buf::unpooled(8192, alignment.memory(), quota, false).unwrap();
+                    buffer.fill(7);
                     let result = drive(
                         &r,
                         r.write_at(
@@ -1441,7 +1501,8 @@ mod tests {
                 }
             }
             #[test]
-            fn candidate_total_cancels_pending_receive_without_bytes_and_retains_both_fences() {
+            fn candidate_total_cancels_pending_receive_without_bytes_and_retains_the_original_fence()
+             {
                 for cancel_first in [false, true] {
                     let clock = racer_io::SimClock::new(99);
                     let sim_env = clock.ctx(0);
@@ -1478,15 +1539,19 @@ mod tests {
                     clock.advance(Duration::from_secs(2));
                     request.candidate_progress().unwrap();
                     assert_eq!(r.poll_budgeted(1), Ok(0));
+                    // The expired budget cancels in the same turn that
+                    // observes it.
                     clock.advance(Duration::from_secs(1));
-                    assert_eq!(r.poll_budgeted(1), Ok(0));
                     assert!(!request.cancellation.is_canceled());
                     assert_eq!(request.deadline.0, start + Duration::from_secs(60));
-                    assert_eq!(r.poll_budgeted(1), Ok(1));
-                    assert!(poll(&mut recv).is_pending());
-                    assert_eq!(drops.get(), 0);
-                    assert!(weak.upgrade().is_some());
-                    assert_eq!(r.in_flight(), 1);
+                    if cancel_first {
+                        // The cancel CQE is ignored; the owners wait for the original.
+                        assert_eq!(r.poll_budgeted(1), Ok(1));
+                        assert!(poll(&mut recv).is_pending());
+                        assert_eq!(drops.get(), 0);
+                        assert!(weak.upgrade().is_some());
+                        assert_eq!(r.in_flight(), 1);
+                    }
                     assert_eq!(r.poll_budgeted(1), Ok(1));
                     assert!(matches!(
                         poll(&mut recv),
@@ -1502,7 +1567,8 @@ mod tests {
                 }
             }
             #[test]
-            fn immutable_ciphertext_send_shares_backing_and_retains_it_through_cancel_fences() {
+            fn immutable_ciphertext_send_shares_backing_and_retains_it_through_the_original_fence()
+            {
                 use crate::model::CacheKey;
                 use crate::model::ObjectId;
                 use crate::model::ObjectVersion;
@@ -1551,14 +1617,17 @@ mod tests {
                     sim.inject("send", Fault::Delay(20)).unwrap();
                     let mut send = r.send(fd, page, (), &scope);
                     assert!(poll(&mut send).is_pending());
-                    // Abandonment requests the cancel at once; both fences follow.
+                    // Abandonment requests the cancel at once; only the
+                    // original CQE releases the page.
                     drop(send);
-                    assert_eq!(r.poll_budgeted(1), Ok(1));
-                    assert!(weak.upgrade().is_some());
-                    assert_eq!(
-                        r.admission.used(ResourceClass::Ciphertext),
-                        page_alloc::buf::GRANULE
-                    );
+                    if cancel_first {
+                        assert_eq!(r.poll_budgeted(1), Ok(1));
+                        assert!(weak.upgrade().is_some());
+                        assert_eq!(
+                            r.admission.used(ResourceClass::Ciphertext),
+                            page_alloc::buf::GRANULE
+                        );
+                    }
                     assert_eq!(r.poll_budgeted(1), Ok(1));
                     assert!(weak.upgrade().is_none());
                     assert_eq!(r.admission.used(ResourceClass::Ciphertext), 0);
@@ -1570,21 +1639,21 @@ mod tests {
                 let sim = SimOs::new();
                 let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
                 let r = Rc::new(reactor(&env));
-                let slabs = Slab::<flow_control::Charge<AdmissionPolicy>>::new(
+                let slabs = Slab::new(
                     "/slabs/worker-0-slab-0.dat".into(),
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,
                     crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
-                );
-                slabs.simulate_in(sim.clone());
+                )
+                .in_os(Some(sim.clone()));
                 assert!(slabs.open_now().is_ok());
-                let other = Slab::<flow_control::Charge<AdmissionPolicy>>::new(
+                let other = Slab::new(
                     "/slabs/worker-0-slab-0.dat".into(),
                     64 * 1024 * 1024,
                     32 * 1024 * 1024,
                     crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
-                );
-                other.simulate_in(sim.clone());
+                )
+                .in_os(Some(sim.clone()));
                 assert_eq!(
                     other.open_now().map_err(Error::from),
                     Err(Error::Unavailable)
@@ -1636,7 +1705,7 @@ mod tests {
                 assert_eq!(&*bytes, b"first");
                 let private = drive(
                     &r,
-                    Box::pin(racer_io::scoped::fs::secure::directory(
+                    Box::pin(racer_io::fs::secure::directory(
                         &r,
                         Path::new("/private"),
                         true,
@@ -1649,7 +1718,7 @@ mod tests {
                 drive(
                     &r,
                     Box::pin(async {
-                        racer_io::scoped::fs::secure::atomic_write(
+                        racer_io::fs::secure::atomic_write(
                             &r, &private, "identity", b"secret", &scope,
                         )
                         .await
@@ -1686,12 +1755,12 @@ mod tests {
         fn sample(seed: u64) -> (Vec<u64>, [u8; 32]) {
             let clock = racer_io::SimClock::new(seed);
             let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(9));
-            let mut map = HashMap::default();
+            let mut map = indexmap::IndexMap::<u64, u64, crate::runtime::FixedHash>::default();
             for id in 0..100 {
                 map.insert(id, id);
             }
             for id in (0..100).step_by(3) {
-                map.remove(&id);
+                map.shift_remove(&id);
             }
             let mut bytes = [0; 32];
             env.ctx.rng.fill(&mut bytes).unwrap();
@@ -1743,8 +1812,7 @@ mod tests {
             wire
         );
         assert_eq!(
-            crate::peer::protocol::decode_deadline(&env.ctx.clock, wire)
-                .unwrap()
+            racer_io::deadline::Deadline(peer_wire::decode_deadline(&env.ctx.clock, wire).unwrap())
                 .0,
             scope.deadline.0
         );

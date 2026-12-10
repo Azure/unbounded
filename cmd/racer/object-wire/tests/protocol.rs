@@ -1,0 +1,284 @@
+//! Direct protocol tests independent of application quotas, crypto, or lifecycle.
+
+use racer_object_wire::CacheId;
+use racer_object_wire::http::{Header, MessageHead, StartLine};
+use racer_object_wire::object::client::{self, ReadKind, RequestParser};
+use racer_object_wire::object::origin;
+use racer_object_wire::object::*;
+
+#[test]
+fn head_ignores_cache_control_including_former_max_age_retention() {
+    let parser = RequestParser::new(usize::MAX);
+    for fields in [
+        vec![],
+        vec!["max-age=42"],
+        vec!["max-age"],
+        vec!["max-age=1", "max-age=2"],
+        vec!["no-cache, extension=ignored"],
+    ] {
+        for method in ["HEAD", "GET"] {
+            let mut head = request();
+            if let StartLine::Request { method: m, .. } = &mut head.start {
+                *m = method.into();
+            }
+            for field in &fields {
+                head.headers.push(Header::new("Cache-Control", field));
+            }
+            let parsed = parser.parse(&head).unwrap();
+            assert_eq!(parsed.kind.is_head(), method == "HEAD", "{fields:?}");
+        }
+    }
+}
+
+#[test]
+fn head_success_never_reports_retention() {
+    let head = client::success_head(&metadata(123), None).unwrap();
+    assert!(head.unique("Racer-Retain-Until").unwrap().is_none());
+    assert_eq!(
+        head.unique("Content-Length").unwrap(),
+        Some(b"123".as_slice())
+    );
+}
+
+/// An object descriptor shared by response and fixture scenarios.
+fn metadata(length: u64) -> ObjectMetadata {
+    ObjectMetadata {
+        content_type: Some(ContentType::parse(b"text/plain").unwrap()),
+        version: ObjectVersion {
+            object: ObjectId {
+                cache: CacheId("cache".into()),
+                key: CacheKey([0xab; 32]),
+            },
+            etag: StrongEtag::parse(b"\"v1\"").unwrap(),
+        },
+        length,
+        expires_at: ExpiresAt::from_unix_millis(1234).unwrap(),
+    }
+}
+
+/// Construct a GET head with literal context bytes.
+fn request() -> MessageHead {
+    MessageHead {
+        start: StartLine::Request {
+            method: "GET".into(),
+            target: format!("/v1/objects/{}", CacheKey([0xab; 32]).to_hex()),
+        },
+        headers: vec![
+            Header::new("Host", "racer"),
+            Header::new("Connection", "close"),
+            Header::new("Authorization", b"Bearer \xff"),
+            Header::new("Racer-Metadata", b"a,\\b\x80"),
+        ],
+    }
+}
+
+/// Context stays borrowed and byte-exact across the client-to-origin boundary.
+#[test]
+fn borrowed_context_and_get_defaults_round_trip() {
+    let head = request();
+    let parsed = RequestParser::new(usize::MAX).parse(&head).unwrap();
+    assert_eq!(parsed.key, CacheKey([0xab; 32]));
+    assert_eq!(
+        parsed.kind,
+        ReadKind::Get {
+            pin: None,
+            range: None,
+            read_ahead: client::DEFAULT_READ_AHEAD,
+        }
+    );
+    assert_eq!(
+        parsed.authorization.unwrap().as_ptr(),
+        head.headers[2].value.as_ptr()
+    );
+    assert_eq!(
+        parsed.metadata.unwrap().as_ptr(),
+        head.headers[3].value.as_ptr()
+    );
+    let outbound =
+        origin::request(&parsed.key, "GET", parsed.metadata, parsed.authorization).unwrap();
+    assert_eq!(
+        outbound.unique("Authorization").unwrap(),
+        parsed.authorization
+    );
+    assert_eq!(outbound.unique("Racer-Metadata").unwrap(), parsed.metadata);
+    assert!(
+        matches!(outbound.start, StartLine::Request { method, target } if method == "GET" && target == format!("/v1/objects/{}", parsed.key.to_hex()))
+    );
+}
+
+/// The removed `Racer-Ordered` header from older SDKs is accepted and ignored with any
+/// value, including duplicates.
+#[test]
+fn racer_ordered_header_is_ignored_any_value() {
+    let parser = RequestParser::new(usize::MAX);
+    let expected = parser.parse(&request()).unwrap().kind;
+    for values in [&["1"][..], &["0"], &["2"], &["yes"], &["1", "0"]] {
+        let mut head = request();
+        for value in values {
+            head.headers.push(Header::new("Racer-Ordered", *value));
+        }
+        assert_eq!(parser.parse(&head).unwrap().kind, expected, "{values:?}");
+    }
+}
+
+/// `Racer-Read-Ahead` sets the window, and a body-less `Content-Length` is accepted.
+#[test]
+fn read_ahead_bounds_and_methods() {
+    let parser = RequestParser::new(usize::MAX);
+    for (value, pages) in [("1", 1), ("7", 7), ("64", client::MAX_READ_AHEAD)] {
+        let mut head = request();
+        head.headers.push(Header::new("Racer-Read-Ahead", value));
+        head.headers.push(Header::new("Content-Length", "0"));
+        assert!(matches!(
+            parser.parse(&head).unwrap().kind,
+            ReadKind::Get { read_ahead, .. } if read_ahead == pages
+        ));
+    }
+    let mut head = request();
+    head.headers.push(Header::new("Racer-Read-Ahead", "1"));
+    head.headers.push(Header::new("Racer-Read-Ahead", "1"));
+    assert!(matches!(parser.parse(&head), Err(Error::InvalidRequest)));
+    for method in ["POST", "PUT", "DELETE"] {
+        let mut head = request();
+        let StartLine::Request { method: m, .. } = &mut head.start else {
+            unreachable!()
+        };
+        *m = method.into();
+        head.headers.push(Header::new("Content-Length", "0"));
+        assert!(
+            matches!(parser.parse(&head), Err(Error::MethodNotAllowed)),
+            "{method}"
+        );
+    }
+}
+
+/// Duplicate fields, oversized context, malformed read-ahead, and HEAD ranges fail closed.
+#[test]
+fn request_failures_preserve_protocol_taxonomy() {
+    let parser = RequestParser::new(usize::MAX);
+    assert_eq!(parser.header_limit(), client::MAX_HEAD_BYTES);
+    for (name, value, error) in [
+        ("host", "racer", Error::InvalidRequest),
+        ("Racer-Read-Ahead", "01", Error::InvalidRequest),
+        ("Racer-Read-Ahead", "0", Error::InvalidRequest),
+        ("Racer-Read-Ahead", "65", Error::InvalidRequest),
+        ("Content-Length", "1", Error::InvalidRequest),
+        ("Range", "bytes=1-0", Error::InvalidRange),
+    ] {
+        let mut head = request();
+        head.headers.push(Header::new(name, value));
+        assert!(matches!(parser.parse(&head), Err(actual) if actual == error));
+    }
+    let mut head = request();
+    head.headers[2].value = vec![b'a'; MAX_FIELD_BYTES + 1];
+    assert!(matches!(parser.parse(&head), Err(Error::HeaderTooLarge)));
+    head.headers[2].value = b" padded".to_vec();
+    assert!(matches!(parser.parse(&head), Err(Error::InvalidRequest)));
+    head.headers[2].value = b"Bearer a".to_vec();
+    let StartLine::Request { method, .. } = &mut head.start else {
+        unreachable!()
+    };
+    *method = "HEAD".into();
+    head.headers.push(Header::new("Range", "bytes=0-0"));
+    assert!(matches!(parser.parse(&head), Err(Error::InvalidRequest)));
+    assert!(matches!(
+        RequestParser::new(1).parse(&request()),
+        Err(Error::HeaderTooLarge)
+    ));
+}
+
+/// Response heads carry exact body lengths and reject inconsistent metadata.
+#[test]
+fn response_heads_and_frame_vectors_are_exact() {
+    let metadata = metadata(PAGE_BYTES + 3);
+    let head = client::success_head(&metadata, None).unwrap();
+    assert_eq!(
+        origin::validate_metadata(&head, &metadata.version.object),
+        Ok(metadata.clone())
+    );
+    let range = ByteRange::From(PAGE_BYTES - 1)
+        .resolve(metadata.length)
+        .unwrap();
+    let get = client::get_head(&metadata, Some(range), true).unwrap();
+    assert!(matches!(get.start, StartLine::Response { status: 206 }));
+    assert_eq!(get.unique("Content-Length").unwrap(), Some(b"4".as_slice()));
+    assert_eq!(
+        get.unique("Content-Range").unwrap(),
+        Some(b"bytes 16777215-16777218/16777219".as_slice())
+    );
+    assert_eq!(get.unique("Racer-Range-Start").unwrap(), None);
+    assert!(client::success_head(&metadata, Some(range)).is_err());
+    assert!(client::get_head(&metadata, None, false).is_err());
+    assert_eq!(
+        client::get_head(&self::metadata(0), None, false)
+            .unwrap()
+            .unique("Content-Length")
+            .unwrap(),
+        Some(b"0".as_slice())
+    );
+    assert_eq!(
+        client::frame(1, 2, 3, 4),
+        [
+            1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4
+        ]
+    );
+    assert_eq!(
+        client::error_head(405, None)
+            .unwrap()
+            .unique("Allow")
+            .unwrap(),
+        Some(b"GET, HEAD, POST".as_slice())
+    );
+    assert_eq!(
+        client::error_head(416, Some(0))
+            .unwrap()
+            .unique("Content-Range")
+            .unwrap(),
+        Some(b"bytes */0".as_slice())
+    );
+    assert!(matches!(
+        client::error_head(416, None),
+        Err(Error::Internal)
+    ));
+    assert!(matches!(
+        client::error_head(416, Some(u64::MAX)),
+        Err(Error::Internal)
+    ));
+}
+
+/// Framing is validated before any status can serve as missing-object evidence.
+#[test]
+fn origin_error_framing_and_pinned_misses_keep_their_meanings() {
+    for (status, expected) in [
+        (400, Error::InvalidRequest),
+        (401, Error::OriginRejected),
+        (403, Error::OriginForbidden),
+        (404, Error::NotFound),
+        (412, Error::VersionUnavailable),
+        (431, Error::HeaderTooLarge),
+        (500, Error::Internal),
+        (503, Error::Unavailable),
+    ] {
+        let mut head = MessageHead {
+            start: StartLine::Response { status },
+            headers: vec![Header::new("Content-Length", "0")],
+        };
+        assert_eq!(origin::validate_response(&head, false), Err(expected));
+        if status == 404 {
+            assert_eq!(
+                origin::validate_response(&head, true),
+                Err(Error::BadGateway)
+            );
+        }
+        head.headers[0].value = b" 0".to_vec();
+        assert_eq!(
+            origin::validate_response(&head, false),
+            Err(Error::BadGateway)
+        );
+    }
+    let head = client::error_head(416, Some(42)).unwrap();
+    assert_eq!(
+        origin::validate_response(&head, false),
+        Err(Error::UnsatisfiableRangeWithLength(42))
+    );
+}

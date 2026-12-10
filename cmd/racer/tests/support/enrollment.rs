@@ -50,13 +50,8 @@ pub fn reactor_in(env: &racer_io::Env) -> Rc<Reactor> {
             outbound_connections: n,
             range_window_pages: n,
             header_bytes: n,
-            placement_cache_bytes: n,
-            path_cache_bytes: n,
-            active_path_searches: n,
-            cached_paths: n,
             retained_snapshots: n,
             metadata_entries: n,
-            relay_transfers: n,
         }))),
         env,
     ));
@@ -144,7 +139,6 @@ pub fn issue_at(
     csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
     let cert = csr.signed_by(ca, key).unwrap();
     racer_wire::control::EnrollmentResponse {
-        block_devices: None,
         schema_version: racer_wire::control::SCHEMA_VERSION,
         cluster: request.cluster.clone(),
         node: racer_wire::control::NodeId(node.into()),

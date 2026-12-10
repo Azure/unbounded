@@ -1,10 +1,6 @@
-//! The seed sets `make racer-dst` runs and the Model variant coverage check over them.
-use std::collections::BTreeSet;
-
+//! The seed sets `make racer-dst` runs.
 use crate::{
     choices::{SeedEntry, Source, parse_seeds},
-    model,
-    scenario::Fidelity,
     scenarios,
 };
 
@@ -44,41 +40,6 @@ pub fn counted(count: u64) -> Result<Vec<SeedEntry>, String> {
         .collect();
     all.extend(regressions()?);
     Ok(all)
-}
-
-/// Result of [`coverage`].
-#[derive(Debug, Default)]
-pub struct Coverage {
-    /// Variants exercised by the Model entries.
-    pub seen: BTreeSet<String>,
-    /// Required variants no entry exercised.
-    pub missing: Vec<&'static str>,
-    /// Exempt variants that some entry exercised (stale exemptions).
-    pub stale: Vec<&'static str>,
-}
-
-/// Run the Model entries of `entries` once and check that together they
-/// exercise every core effect and serve outcome variant ([`model::coverage`]).
-pub fn coverage(entries: &[SeedEntry]) -> Coverage {
-    let mut seen = BTreeSet::new();
-    for entry in entries {
-        let Some(scenario) = scenarios::find(&entry.scenario) else {
-            continue;
-        };
-        if scenario.fidelity != Fidelity::Model {
-            continue;
-        }
-        let (_, report) = model::run(&scenario, entry.source.choices());
-        if let Some(coverage) = report["coverage"].as_object() {
-            seen.extend(coverage.keys().cloned());
-        }
-    }
-    let (missing, stale) = model::coverage::check(&seen);
-    Coverage {
-        seen,
-        missing,
-        stale,
-    }
 }
 
 #[cfg(test)]

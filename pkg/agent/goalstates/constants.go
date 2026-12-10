@@ -131,7 +131,7 @@ func KubeProxyImage(kubernetesVersion string) string {
 }
 
 const (
-	ContainerdVersion = "2.1.8"
+	ContainerdVersion = "2.3.7"
 	RunCVersion       = "1.5.0"
 	CNIPluginVersion  = "1.5.1"
 
@@ -202,6 +202,35 @@ const (
 	ContainerdCertsDir         = "/etc/containerd/certs.d"
 	ContainerdDefaultHostsDir  = ContainerdCertsDir + "/_default"
 	ContainerdDefaultHostsPath = ContainerdDefaultHostsDir + "/hosts.toml"
+
+	// RegistryAuthProviderDir is where the managed ACR credential provider and
+	// its configuration live in the node stack. The agent owns the directory;
+	// it is co-located with the kubelet's image-credential-provider-bin-dir so
+	// the provider is self-contained.
+	RegistryAuthProviderDir = "/opt/unbounded/registry-auth"
+
+	// RegistryAuthProviderBinDir is the directory the kubelet's
+	// --image-credential-provider-bin-dir points at; it contains the provider
+	// binary.
+	RegistryAuthProviderBinDir = RegistryAuthProviderDir + "/bin"
+
+	// RegistryAuthProviderName is the provider binary name the kubelet looks up
+	// inside RegistryAuthProviderBinDir.
+	RegistryAuthProviderName = "acr-credential-provider"
+
+	// RegistryAuthCredentialConfigPath is the credential-provider config the
+	// kubelet's --image-credential-provider-config points at.
+	RegistryAuthCredentialConfigPath = RegistryAuthProviderDir + "/credential-provider.json"
+
+	// RegistryAuthProxyCAPath is the fixed AKS path the stock credential
+	// provider reads the identity-binding token proxy CA from. Other node
+	// tooling may own a file there, so the agent records the certificate it
+	// placed at RegistryAuthOwnedProxyCAPath.
+	RegistryAuthProxyCAPath = "/etc/kubernetes/certs/ca.crt"
+
+	// RegistryAuthOwnedProxyCAPath records the CA the agent wrote to
+	// RegistryAuthProxyCAPath, so it replaces or removes only its own file.
+	RegistryAuthOwnedProxyCAPath = RegistryAuthProviderDir + "/proxy-ca.crt"
 
 	SystemdUnitKubelet             = "kubelet.service"
 	KubeletConfigurationPath       = "/var/lib/kubelet/config.yaml"

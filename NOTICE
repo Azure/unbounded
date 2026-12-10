@@ -39,6 +39,15 @@ notices:
         link: https://docs.rs/crate/aes/0.9.3/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/aes/0.9.3/source/LICENSE-MIT
+  - dependency: arrayvec
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/arrayvec/0.7.9/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/arrayvec/0.7.9/source/LICENSE-MIT
   - dependency: aws-lc-rs
     ecosystem: cargo
     copyright:
@@ -80,33 +89,47 @@ notices:
         link: https://docs.rs/crate/base64/0.22.1/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/base64/0.22.1/source/LICENSE-MIT
-  - dependency: cc
+  - dependency: crc32c
     ecosystem: cargo
     copyright:
-      - Copyright (c) 2014 Alex Crichton
+      - Copyright (c) 2017-2025 Zack Owens
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/cc/1.5.1/source/LICENSE-APACHE
+        link: https://docs.rs/crate/crc32c/0.6.9/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/cc/1.5.1/source/LICENSE-MIT
-  - dependency: chacha20poly1305
+        link: https://docs.rs/crate/crc32c/0.6.9/source/LICENSE-MIT
+  - dependency: crossbeam-channel
     ecosystem: cargo
     copyright:
-      - Copyright (c) 2019-2026 The RustCrypto Project Developers
+      - Copyright (c) 2019 The Crossbeam Project Developers
+      - Copyright (c) 2009 The Go Authors. All rights reserved.
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/chacha20poly1305/0.11.0/source/LICENSE-APACHE
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/chacha20poly1305/0.11.0/source/LICENSE-MIT
-  - dependency: cipher
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-MIT
+      - name: Creative Commons Attribution 3.0
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-THIRD-PARTY
+      - name: BSD 3-Clause License
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-THIRD-PARTY
+  - dependency: crossbeam-queue
     ecosystem: cargo
     copyright:
-      - Copyright (c) 2016-2025 RustCrypto Developers
+      - Copyright (c) 2019 The Crossbeam Project Developers
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/cipher/0.5.2/source/LICENSE-APACHE
+        link: https://docs.rs/crate/crossbeam-queue/0.3.14/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/cipher/0.5.2/source/LICENSE-MIT
+        link: https://docs.rs/crate/crossbeam-queue/0.3.14/source/LICENSE-MIT
+  - dependency: cudarc
+    ecosystem: cargo
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/cudarc/0.19.10/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/cudarc/0.19.10/source/LICENSE-MIT
   - dependency: d3-scale
     ecosystem: npm
     copyright:
@@ -261,7 +284,7 @@ notices:
       - Copyright (c) Microsoft Corporation. All rights reserved.
     license:
       - name: MIT License
-        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/storage/azblob/v1.8.3/LICENSE.txt
+        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/storage/azblob/v1.8.4/LICENSE.txt
   - dependency: github.com/DATA-DOG/go-sqlmock
     ecosystem: go
     copyright:
@@ -851,6 +874,15 @@ notices:
         link: https://docs.rs/crate/httparse/1.10.1/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/httparse/1.10.1/source/LICENSE-MIT
+  - dependency: indexmap
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2016--2017
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-MIT
   - dependency: io-uring
     ecosystem: cargo
     copyright:
@@ -956,22 +988,15 @@ notices:
     license:
       - name: Apache License, Version 2.0
         link: https://github.com/oras-project/oras-go/blob/v2.7.0/LICENSE
-  - dependency: poly1305
+  - dependency: prometheus-client
     ecosystem: cargo
     copyright:
-      - Copyright (c) 2015-2026 The RustCrypto Project Developers
+      - Copyright (c) 2020 Max Inden
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/poly1305/0.9.1/source/LICENSE-APACHE
+        link: https://docs.rs/crate/prometheus-client/0.23.1/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/poly1305/0.9.1/source/LICENSE-MIT
-  - dependency: prost
-    ecosystem: cargo
-    copyright:
-      - See LICENSE file
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/prost/0.14.4/source/LICENSE
+        link: https://docs.rs/crate/prometheus-client/0.23.1/source/LICENSE-MIT
   - dependency: rcgen
     ecosystem: cargo
     copyright:
@@ -995,15 +1020,6 @@ notices:
     license:
       - name: MIT License
         link: https://github.com/facebook/react/blob/HEAD/LICENSE
-  - dependency: regex
-    ecosystem: cargo
-    copyright:
-      - Copyright (c) 2014 The Rust Project Developers
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/regex/1.13.1/source/LICENSE-APACHE
-      - name: MIT License
-        link: https://docs.rs/crate/regex/1.13.1/source/LICENSE-MIT
   - dependency: rustls
     ecosystem: cargo
     copyright:
@@ -1086,6 +1102,22 @@ notices:
     license:
       - name: MIT License
         link: https://docs.rs/crate/tokio/1.54.1/source/LICENSE
+  - dependency: toml
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) Individual contributors
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-MIT
+  - dependency: tracing
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2019 Tokio Contributors
+    license:
+      - name: MIT License
+        link: https://docs.rs/crate/tracing/0.1.44/source/LICENSE
   - dependency: x509-parser
     ecosystem: cargo
     copyright:
@@ -1104,3 +1136,12 @@ notices:
         link: https://docs.rs/crate/zeroize/1.9.0/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/zeroize/1.9.0/source/LICENSE-MIT
+  - dependency: zeroize
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2018-2026 The RustCrypto Project Developers
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/zeroize/1.9.2/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/zeroize/1.9.2/source/LICENSE-MIT

@@ -6,13 +6,14 @@ package racer
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
+
+	"k8s.io/klog/v2"
 
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/racer/workload"
 	manifests "github.com/Azure/unbounded/deploy/racer"
@@ -35,11 +36,8 @@ type dataplaneSetting struct {
 	// OperatorSet marks Pod wiring the operator sets as explicit env, so
 	// administrators must not set it.
 	OperatorSet bool `json:"operator_set"`
-	// Retired marks a key that is not an administrator setting: one an
-	// earlier release accepted, or a hidden test-only override. A release
-	// dataplane logs a warning and ignores it unless RACER_TEST_OVERRIDES=1
-	// is set, and the operator drops it from racer-settings. The entry
-	// carries only the name.
+	// Retired marks a name the dataplane no longer accepts as an
+	// administrator setting. Such entries are excluded from the settings map.
 	Retired bool `json:"retired"`
 }
 
@@ -48,7 +46,10 @@ type dataplaneSetting struct {
 // so a value it would refuse fails the operator plan instead of rolling Pods
 // into a crash loop. Rules that need the node, such as whether its CPUs can run
 // RACER_MAX_THREADS, are left to the dataplane.
-var dataplaneSettings = func() map[string]dataplaneSetting {
+//
+// retiredDataplaneSettings holds names the dataplane logs and ignores. They are
+// kept separate so a stale racer-settings cannot fail validation.
+var dataplaneSettings, retiredDataplaneSettings = func() (map[string]dataplaneSetting, map[string]bool) {
 	var list []dataplaneSetting
 
 	if err := json.Unmarshal(manifests.DataplaneSettingsJSON, &list); err != nil {
@@ -56,11 +57,19 @@ var dataplaneSettings = func() map[string]dataplaneSetting {
 	}
 
 	settings := make(map[string]dataplaneSetting, len(list))
+	retired := make(map[string]bool)
+
 	for _, setting := range list {
+		if setting.Retired {
+			retired[setting.Name] = true
+
+			continue
+		}
+
 		settings[setting.Name] = setting
 	}
 
-	return settings
+	return settings, retired
 }()
 
 // maxDataplaneValueBytes mirrors MAX_VALUE_BYTES in cmd/racer/src/config/spec.rs.
@@ -152,11 +161,25 @@ func validateDataplaneConfig(data map[string]string) error {
 	return fmt.Errorf("ConfigMap %s is invalid, so the dataplane DaemonSet keeps its current configuration: %s", dataplaneConfigName, strings.Join(problems, "; "))
 }
 
+// dataplaneThreadFloor returns the smallest RACER_MAX_THREADS cap the managed
+// dataplane runs with for the data's RDMA setting, and the threads it covers.
+// RACER_ENABLE_RDMA defaults to auto, which reserves an RDMA owner thread on
+// any node with RDMA hardware, so only an explicit false lowers the floor.
+func dataplaneThreadFloor(data map[string]string, override bool) (uint64, string) {
+	required, reason := uint64(minThreadsRDMA), fmt.Sprintf("including the I/O, crypto, job, Azure token, diagnostics, control plane, and RDMA owner threads (set RACER_ENABLE_RDMA=false to allow %d)", minThreads)
+	if rdma, ok := data["RACER_ENABLE_RDMA"]; rdma == "false" || override && !ok {
+		required, reason = minThreads, "including the I/O, crypto, job, Azure token, diagnostics, and control plane threads"
+	}
+
+	return required, reason
+}
+
 // dataplaneConfigProblems returns every RACER_* value in data the dataplane
 // or operator would reject, sorted by key. Other keys are ignored. Override
 // env is checked without racer-settings, so it accepts keys the dataplane
 // logs and ignores, and checks RACER_MAX_THREADS against RACER_ENABLE_RDMA
-// only when the override sets both.
+// only when the override sets both. A valid cap below the managed floor is
+// not rejected: the dataplane raises it at startup.
 func dataplaneConfigProblems(data map[string]string, override bool) []string {
 	var problems []string
 
@@ -172,8 +195,9 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 		setting, known := dataplaneSettings[key]
 
 		switch {
-		case isRetiredSetting(key):
-			add(key, "is retired and has no effect; remove it")
+		case retiredDataplaneSettings[key]:
+			// The dataplane logs and ignores retired names, so a stale
+			// racer-settings cannot block an upgrade.
 		case !known:
 			add(key, "is not a recognized setting; unknown RACER_* variables fail dataplane startup")
 		case setting.OperatorSet:
@@ -195,15 +219,12 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 	}
 
 	if value, ok := data["RACER_MAX_THREADS"]; ok {
-		// RACER_ENABLE_RDMA defaults to auto, which reserves an RDMA owner
-		// thread on any node with RDMA hardware, so only an explicit false
-		// lowers the floor.
-		required, reason := uint64(minThreadsRDMA), "including the control plane thread and the RDMA owner thread (set RACER_ENABLE_RDMA=false to allow 3)"
-		if rdma, ok := data["RACER_ENABLE_RDMA"]; rdma == "false" || override && !ok {
-			required, reason = minThreads, "including the control plane thread"
-		}
+		required, reason := dataplaneThreadFloor(data, override)
 
-		if threads, valid := dataplaneDecimal(value); !valid || threads < required {
+		// A below-floor cap is a warning, not an error: the dataplane raises
+		// it to the floor at startup, so an old racer-settings cannot stall
+		// the DaemonSet rollout. Non-integer values still fail.
+		if _, valid := dataplaneDecimal(value); !valid {
 			add("RACER_MAX_THREADS", fmt.Sprintf("must be an integer of at least %d, %s", required, reason))
 		}
 	}
@@ -211,6 +232,55 @@ func dataplaneConfigProblems(data map[string]string, override bool) []string {
 	sort.Strings(problems)
 
 	return problems
+}
+
+// retiredDataplaneConfigWarnings returns one warning per retired RACER_* key
+// in data, sorted by key. The dataplane logs and ignores these names.
+func retiredDataplaneConfigWarnings(data map[string]string) []string {
+	var warnings []string
+
+	for key := range data {
+		if strings.HasPrefix(key, "RACER_") && retiredDataplaneSettings[key] {
+			warnings = append(warnings, key+" is retired and ignored")
+		}
+	}
+
+	sort.Strings(warnings)
+
+	return warnings
+}
+
+// dataplaneConfigWarnings returns the retired names and below-floor settings
+// the dataplane ignores or raises at startup, sorted by key. They do not fail
+// reconciliation. Override env is checked with the same rules as
+// dataplaneConfigProblems.
+func dataplaneConfigWarnings(data map[string]string, override bool) []string {
+	warnings := retiredDataplaneConfigWarnings(data)
+
+	if value, ok := data["RACER_MAX_THREADS"]; ok {
+		required, reason := dataplaneThreadFloor(data, override)
+		setting := dataplaneSettings["RACER_MAX_THREADS"]
+
+		// Invalid values are reported as problems, not warnings.
+		if threads, valid := dataplaneDecimal(value); valid && checkDataplaneValue(setting, value) == "" && threads < required {
+			warnings = append(warnings, fmt.Sprintf("RACER_MAX_THREADS=%d is below the managed minimum %d, %s; the dataplane raises it at startup", threads, required, reason))
+		}
+	}
+
+	sort.Strings(warnings)
+
+	return warnings
+}
+
+// warnRetiredDataplaneSettings logs retired names found in source. They do not
+// block reconciliation, but an administrator should know they have no effect.
+func warnRetiredDataplaneSettings(source string, data map[string]string) {
+	warnings := retiredDataplaneConfigWarnings(data)
+	if len(warnings) == 0 {
+		return
+	}
+
+	klog.Warningf("%s: %s", source, strings.Join(warnings, "; "))
 }
 
 // dataplaneDecimal mirrors the dataplane's text and decimal rules: nonempty,
@@ -229,72 +299,4 @@ func dataplaneDecimal(value string) (uint64, bool) {
 	n, err := strconv.ParseUint(trimmed, 10, 64)
 
 	return n, err == nil
-}
-
-// earlierRetiredSettings lists retired keys that an administrator or an
-// earlier template may have left in racer-settings and that the generated
-// table may not name: keys earlier releases renamed or retired, the
-// RACER_WARM_* keys earlier templates seeded but no released dataplane read,
-// and the settings of features removed from the dataplane.
-var earlierRetiredSettings = []string{
-	"RACER_SLAB_BYTES",
-	"RACER_FREE_SEGMENT_RESERVE",
-	"RACER_ACTIVE_PATH_SEARCHES",
-	"RACER_CONNECTIONS_PER_NEIGHBOR",
-	"RACER_ORIGIN_CONNECTIONS_PER_CACHE",
-	"RACER_SEND_CRC_PAIR",
-	"RACER_TRUST_BUNDLE",
-	"RACER_SERVICE_ACCOUNT_TOKEN",
-	"RACER_API_CA",
-	"RACER_API_TOKEN",
-	"RACER_PEER_PORT",
-
-	"RACER_WARM_MAX_TTL_SECS",
-	"RACER_WARM_FILL_TIMEOUT_SECS",
-	"RACER_WARM_MAX_JOBS",
-	"RACER_WARM_WINDOW_PAGES",
-
-	"RACER_SHARES",
-	"RACER_PIPES",
-	"RACER_PIPES_PER_WORKER",
-	"RACER_OPAQUE_RELAY",
-	"RACER_PEER_RECEIVE_MAX",
-	"RACER_PEER_RECEIVE_QUEUE_MAX",
-	"RACER_PEER_RECEIVE_WAIT_MS",
-	"RACER_RDMA_BREAKER",
-	"RACER_RDMA_BREAKER_COOLDOWN_MS",
-	"RACER_RDMA_BREAKER_MAX_COOLDOWN_MS",
-	"RACER_RANGE_SPILL_PAGES",
-	"RACER_RETAINED_SEGMENT_PERCENT",
-}
-
-// isRetiredSetting reports whether key is a RACER_* key that an earlier
-// release accepted and the current dataplane ignores.
-func isRetiredSetting(key string) bool {
-	return dataplaneSettings[key].Retired || slices.Contains(earlierRetiredSettings, key)
-}
-
-// migrateRetiredSettings returns data without retired keys, and whether it
-// dropped any. The input is not modified. Retired settings are sized
-// automatically or fixed now, so no value carries over to another key.
-func migrateRetiredSettings(data map[string]string) (map[string]string, bool) {
-	var out map[string]string
-
-	for key := range data {
-		if !isRetiredSetting(key) {
-			continue
-		}
-
-		if out == nil {
-			out = maps.Clone(data)
-		}
-
-		delete(out, key)
-	}
-
-	if out == nil {
-		return data, false
-	}
-
-	return out, true
 }

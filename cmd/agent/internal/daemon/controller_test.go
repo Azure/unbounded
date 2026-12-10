@@ -29,6 +29,7 @@ import (
 	daemon "github.com/Azure/unbounded/pkg/agent/daemon"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
+	"github.com/Azure/unbounded/pkg/agent/registryauth"
 )
 
 const testAgentUpgradeSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -287,6 +288,41 @@ func TestReconcileNodeReboot_Failed(t *testing.T) {
 	assert.Equal(t, "restart failed", updated.Status.Message)
 	require.NotNil(t, updated.Status.StartedAt)
 	require.NotNil(t, updated.Status.CompletedAt)
+}
+
+// A NodeReboot renders the node stack from the goal state, without the managed
+// registry-auth provider, so it starts a registry-auth pass even when it fails
+// partway.
+func TestReconcileNodeReboot_StartsRegistryAuthPass(t *testing.T) {
+	for name, restartErr := range map[string]error{"complete": nil, "failed": errors.New("restart failed")} {
+		t.Run(name, func(t *testing.T) {
+			machine := &v1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "test-machine"}}
+			machineOp := &v1alpha3.MachineOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "op-1"},
+				Spec:       v1alpha3.MachineOperationSpec{MachineRef: "test-machine", OperationKind: v1alpha3.OperationNodeReboot},
+			}
+
+			op := &fakeNodeOperator{active: &ActiveMachine{Name: "kube1", Config: baseConfig()}, restartErr: restartErr}
+			c := fakeStatusClient(machine, machineOp)
+			changes := registryauth.NewChanges()
+			target := &machineOperationTarget{
+				installation: installstate.NewStore(filepath.Join(t.TempDir(), "state"), filepath.Join(t.TempDir(), "install.lock")),
+				Client:       c,
+				log:          discardLogger(),
+				machineName:  "test-machine",
+				nodeOperator: op,
+				stackChanges: changes,
+			}
+
+			reconciler, err := daemon.NewMachinaMachineOperationReconciler(c, "test-machine", "test-node", target.handlers())
+			require.NoError(t, err)
+
+			_, err = reconciler.ReconcileMachineOperation(context.Background(), "op-1")
+			require.NoError(t, err)
+			require.True(t, op.restartCalled)
+			require.Len(t, changes, 1)
+		})
+	}
 }
 
 func TestReconcileNodeReboot_FindActiveMachineFailed(t *testing.T) {
@@ -732,6 +768,7 @@ func TestReconcileRepave_UsesDesiredMachineConfigurationVersion(t *testing.T) {
 	active := &ActiveMachine{Name: "kube1", Config: baseConfig()}
 	op := &fakeNodeOperator{active: active}
 	c := fakeStatusClient(machine, mcv)
+	changes := registryauth.NewChanges()
 	reconciler := &repaveReconciler{
 		installation: installstate.NewStore(filepath.Join(t.TempDir(), "state"), filepath.Join(t.TempDir(), "install.lock")),
 		env:          testMigrationEnv(t),
@@ -739,12 +776,14 @@ func TestReconcileRepave_UsesDesiredMachineConfigurationVersion(t *testing.T) {
 		log:          discardLogger(),
 		machineName:  "test-machine",
 		nodeOperator: op,
+		stackChanges: changes,
 	}
 
 	_, err := reconciler.ReconcileRepave(context.Background(), "node-delete")
 	require.NoError(t, err)
 	require.Same(t, active, op.repaveActive)
 	require.NotNil(t, op.repaveConfig)
+	require.Len(t, changes, 1, "a repave must start a registry-auth pass")
 	assert.Equal(t, "1.34.1", op.repaveConfig.Cluster.Version)
 	assert.Equal(t, "ghcr.io/test/image:v2", op.repaveConfig.OCIImage)
 	assert.Equal(t, map[string]string{"env": "prod"}, op.repaveConfig.Kubelet.Labels)

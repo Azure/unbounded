@@ -8,11 +8,9 @@
 //! ref order within a ticket. A ticket dispatches only while its in-flight
 //! bytes are under its `max_pending_bytes`.
 
-use super::api::{
-    self, Bytes, Reason, RefError, RefOutcome, RefStatus, Spec, State, Status, Summary,
-};
+use super::api::{Bytes, Reason, RefError, RefOutcome, RefStatus, Spec, State, Status, Summary};
 use super::metrics::{Counter, Outcome};
-use super::{Config, Priority, REFS_PAGE};
+use super::{Config, Priority};
 use crate::model::{CacheKey, ObjectId, ObjectVersion, PageSize, StrongEtag, VersionMetadata};
 use racer_wire::control::{CacheId, NodeId};
 use racer_wire::object::prefetch::{ErrorCode, PrefetchError, RefsFilter};
@@ -103,22 +101,14 @@ impl UnitState {
     }
 }
 
-/// Credentials belong to tickets, not units: a fill uses the credential of the
-/// highest-priority interested ticket whose credential this unit has not seen
-/// rejected. Success counts for every interested ticket, so a ticket may see
-/// a unit filled with another ticket's credential. An origin refusal fails
-/// only the tickets holding the refused credential; the unit is retried with
-/// the next distinct credential among the remaining tickets, each distinct
-/// credential at most once.
+/// A fill uses the credential of the highest-priority interested ticket.
+/// Success counts for every interested ticket, so a ticket may see a unit
+/// filled with another ticket's credential.
 struct Unit {
     metadata: VersionMetadata,
     /// The first interested ref's origin metadata.
     ref_metadata: Option<String>,
     interest: BTreeSet<TicketKey>,
-    /// The credential of the in-flight fill.
-    credential: Option<Credential>,
-    /// Credentials the origin refused for this unit.
-    rejected: Vec<Credential>,
     state: UnitState,
     attempts: u32,
     not_before: Option<Instant>,
@@ -143,9 +133,6 @@ struct Ticket {
     priority: Priority,
     /// Replaced by every accepted PUT.
     authorization: Credential,
-    /// Units the origin refused this ticket's credential for; they fail only
-    /// this ticket's refs.
-    rejected: std::collections::HashSet<UnitKey>,
     generation: u64,
     sequence: u64,
     hash: [u8; 32],
@@ -507,7 +494,6 @@ impl Registry {
             id: id.to_owned(),
             priority: spec.priority,
             authorization,
-            rejected: std::collections::HashSet::new(),
             generation: spec.generation,
             sequence: spec.sequence,
             hash: spec.hash,
@@ -555,64 +541,21 @@ impl Registry {
         for (unit_key, metadata, ref_metadata) in desired {
             let already = kept.contains(&unit_key);
             match self.units.get_mut(&unit_key) {
-                // The origin already refused this credential for the unit.
-                Some(unit)
-                    if unit.state.open()
-                        && unit
-                            .rejected
-                            .iter()
-                            .any(|c| same_credential(c, &ticket.authorization)) =>
-                {
-                    // Dropping the last interest must release the unit the
-                    // same way a window shrink does, or a queued unit with no
-                    // interest is never dispatched and its page stays in
-                    // `pending_bytes` forever.
-                    self.drop_interest(&key, &unit_key);
-                    ticket.rejected.insert(unit_key);
-                }
-                // Every credential so far was refused, and this PUT brings a
-                // new one: queue the unit again for it.
-                Some(unit)
-                    if unit.state == UnitState::Failed(RefError::Forbidden)
-                        && !unit.rejected.is_empty()
-                        && !unit
-                            .rejected
-                            .iter()
-                            .any(|c| same_credential(c, &ticket.authorization)) =>
-                {
-                    unit.state = UnitState::Queued;
-                    unit.attempts = 0;
-                    unit.not_before = None;
-                    unit.owner = None;
-                    // Tickets still holding a refused credential stay failed
-                    // for this unit rather than waiting on the new fill.
-                    let stale: Vec<TicketKey> = unit
-                        .interest
-                        .iter()
-                        .filter(|other| {
-                            self.tickets.get(*other).is_none_or(|t| {
-                                t.released
-                                    || unit
-                                        .rejected
-                                        .iter()
-                                        .any(|c| same_credential(c, &t.authorization))
-                            })
-                        })
-                        .cloned()
-                        .collect();
-                    for other in &stale {
-                        unit.interest.remove(other);
-                    }
-                    unit.interest.insert(key.clone());
-                    for other in stale {
-                        if let Some(t) = self.tickets.get_mut(&other) {
-                            t.rejected.insert(unit_key.clone());
-                        }
-                    }
-                    self.pending_bytes += self.page.get();
-                    ticket.open += 1;
-                }
                 Some(unit) => {
+                    let rotated = previous.as_ref().is_some_and(|old| {
+                        !same_credential(&old.authorization, &ticket.authorization)
+                    });
+                    if rotated && unit.state == UnitState::Failed(RefError::Forbidden) {
+                        // A new credential may reopen a unit the origin refused.
+                        // This is an explicit client action, not automatic
+                        // fallback between tickets.
+                        unit.state = UnitState::Queued;
+                        unit.attempts = 0;
+                        unit.not_before = None;
+                        unit.owner = None;
+                        unit.dispatcher = None;
+                        self.pending_bytes += self.page.get();
+                    }
                     unit.interest.insert(key.clone());
                     if unit.state.open() {
                         ticket.open += 1;
@@ -633,8 +576,6 @@ impl Registry {
                             metadata,
                             ref_metadata,
                             interest: BTreeSet::from([key.clone()]),
-                            credential: None,
-                            rejected: Vec::new(),
                             state: UnitState::Queued,
                             attempts: 0,
                             not_before: None,
@@ -826,7 +767,6 @@ impl Registry {
             let unit = self.units.get_mut(unit_key).expect("chosen unit");
             unit.state = UnitState::InFlight;
             unit.dispatcher = Some(key.clone());
-            unit.credential = Some(credential.clone());
             pages.push(unit_key.page);
         }
         pages.sort_unstable();
@@ -851,62 +791,8 @@ impl Registry {
             .iter()
             .filter_map(|key| self.tickets.get(key))
             .filter(|ticket| !ticket.released)
-            .filter(|ticket| {
-                !unit
-                    .rejected
-                    .iter()
-                    .any(|c| same_credential(c, &ticket.authorization))
-            })
             .min_by_key(|ticket| ticket.priority)
             .map(|ticket| ticket.authorization.clone())
-    }
-
-    /// The origin refused the in-flight fill's credential: fail the unit for
-    /// the tickets holding it and keep it queued for the others. Returns false
-    /// when no other ticket is left, so the unit fails as usual.
-    fn reject_credential(&mut self, unit_key: &UnitKey) -> bool {
-        let Some(unit) = self.units.get_mut(unit_key) else {
-            return false;
-        };
-        let Some(used) = unit.credential.take() else {
-            return false;
-        };
-        let refused: Vec<TicketKey> = unit
-            .interest
-            .iter()
-            .filter(|key| {
-                self.tickets
-                    .get(*key)
-                    .is_none_or(|t| t.released || same_credential(&t.authorization, &used))
-            })
-            .cloned()
-            .collect();
-        // Remember the refused credential even when it was the last one, so
-        // a later PUT with another credential can reopen the failed unit.
-        unit.rejected.push(used);
-        if refused.len() == unit.interest.len() {
-            return false;
-        }
-        for key in &refused {
-            unit.interest.remove(key);
-        }
-        unit.state = UnitState::Queued;
-        unit.not_before = None;
-        let interested: Vec<TicketKey> = unit.interest.iter().cloned().collect();
-        for key in &refused {
-            if let Some(ticket) = self.tickets.get_mut(key) {
-                ticket.rejected.insert(unit_key.clone());
-                ticket.open = ticket.open.saturating_sub(1);
-            }
-            self.settle(key);
-        }
-        for key in interested {
-            if let Some(ticket) = self.tickets.get_mut(&key) {
-                ticket.cursor = 0;
-            }
-            self.schedule(&key);
-        }
-        true
     }
 
     /// Apply one owner answer.
@@ -931,9 +817,6 @@ impl Registry {
             .as_ref()
             .and_then(|k| self.tickets.get(k))
             .map_or(Priority::Normal, |t| t.priority);
-        if outcome == UnitOutcome::Failed(RefError::Forbidden) && self.reject_credential(unit_key) {
-            return;
-        }
         let max_attempts = self.config.max_attempts as u32;
         let next = match outcome {
             UnitOutcome::Admitted | UnitOutcome::Resident => UnitState::Admitted,
@@ -1259,9 +1142,6 @@ impl Registry {
                         version: version.clone(),
                         page,
                     };
-                    if ticket.rejected.contains(&unit_key) {
-                        return (RefOutcome::Failed, Some(RefError::Forbidden));
-                    }
                     let unit = self.units.get(&unit_key);
                     match unit.map(|u| u.state) {
                         Some(UnitState::Failed(error)) => {
@@ -1293,11 +1173,7 @@ impl Registry {
         let mut queued = 0;
         let mut in_flight = 0;
         if !ticket.released {
-            for key in ticket
-                .units
-                .iter()
-                .filter(|k| !ticket.rejected.contains(*k))
-            {
+            for key in &ticket.units {
                 match self.units.get(key).map(|u| u.state) {
                     Some(UnitState::Queued) => queued += self.page.get(),
                     Some(UnitState::InFlight) => in_flight += self.page.get(),
@@ -1318,54 +1194,36 @@ impl Registry {
         }
     }
 
-    /// Full status, optionally with a page of refs.
+    /// Full status, optionally with every matching ref.
     pub fn status(
         &self,
         cache: &CacheId,
         id: &str,
         refs: Option<RefsFilter>,
-        cursor: Option<&str>,
+        _cursor: Option<&str>,
     ) -> Result<Status, PrefetchError> {
         let key = (cache.clone(), id.to_owned());
         let ticket = self.tickets.get(&key).ok_or_else(|| not_found(id))?;
         let outcomes = self.ref_outcomes(ticket);
         let count = |o: RefOutcome| outcomes.iter().filter(|(x, _)| *x == o).count() as u64;
-        let (listed, next_cursor) = match refs {
-            None => (None, None),
-            Some(filter) => {
-                let offset = match cursor {
-                    Some(cursor) => api::decode_cursor(cursor, ticket.generation, ticket.sequence)?,
-                    None => 0,
-                };
-                let selected: Vec<RefStatus> = ticket
-                    .refs
-                    .iter()
-                    .zip(&outcomes)
-                    .enumerate()
-                    .filter(|(_, (_, (o, _)))| {
-                        filter == RefsFilter::All || *o == RefOutcome::Failed
-                    })
-                    .skip(offset)
-                    .take(REFS_PAGE + 1)
-                    .map(|(index, (entry, (outcome, error)))| RefStatus {
-                        index,
-                        key: entry.key.to_hex(),
-                        etag: entry.etag.as_ref().map(|e| e.as_str().to_owned()),
-                        offset: entry.offset,
-                        length: entry.length,
-                        outcome: *outcome,
-                        error: *error,
-                    })
-                    .collect();
-                let more = selected.len() > REFS_PAGE;
-                let mut selected = selected;
-                selected.truncate(REFS_PAGE);
-                let next = more.then(|| {
-                    api::encode_cursor(ticket.generation, ticket.sequence, offset + REFS_PAGE)
-                });
-                (Some(selected), Some(next))
-            }
-        };
+        let listed = refs.map(|filter| {
+            ticket
+                .refs
+                .iter()
+                .zip(&outcomes)
+                .enumerate()
+                .filter(|(_, (_, (o, _)))| filter == RefsFilter::All || *o == RefOutcome::Failed)
+                .map(|(index, (entry, (outcome, error)))| RefStatus {
+                    index,
+                    key: entry.key.to_hex(),
+                    etag: entry.etag.as_ref().map(|e| e.as_str().to_owned()),
+                    offset: entry.offset,
+                    length: entry.length,
+                    outcome: *outcome,
+                    error: *error,
+                })
+                .collect()
+        });
         Ok(Status {
             id: ticket.id.clone(),
             cache_uid: ticket.cache.0.clone(),
@@ -1384,9 +1242,7 @@ impl Registry {
             refs_failed: count(RefOutcome::Failed),
             refs_pending: count(RefOutcome::Pending),
             bytes: self.bytes(ticket),
-            coverage: None,
             refs: listed,
-            next_cursor,
         })
     }
 

@@ -57,40 +57,24 @@ mod acquisition {
         worker.origin.set_version(metadata.clone());
         worker.origin.set_body(vec![b'x'; metadata.length as usize]);
         let mut socket = fixture.connect();
-        socket.write_all(&request("POST", "If-Match: \"v1\"\r\nRange: bytes=0-\r\nRacer-Page-Credits: 1\r\nRacer-Byte-Credits: 16777216\r\n")).unwrap();
-        let mut raw = fixture.receive(&mut socket, false);
+        socket
+            .write_all(&request(
+                "GET",
+                "If-Match: \"v1\"\r\nRange: bytes=0-\r\nRacer-Read-Ahead: 1\r\n",
+            ))
+            .unwrap();
+        let raw = fixture.receive(&mut socket, true);
         let end = raw.windows(4).position(|part| part == b"\r\n\r\n").unwrap() + 4;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while raw.len() < end + PAGE_BYTES as usize + 21 {
-            fixture.pump(64);
-            let mut bytes = [0; 65536];
-            match socket.read(&mut bytes) {
-                Ok(0) => panic!("first page truncated"),
-                Ok(n) => raw.extend_from_slice(&bytes[..n]),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
-                Err(error) => panic!("{error}"),
-            }
-            assert!(Instant::now() < deadline);
-        }
-        let mut release = [0; 12];
-        release[8..].copy_from_slice(&(PAGE_BYTES as u32).to_be_bytes());
-        socket.write_all(&release).unwrap();
-        raw.extend(fixture.receive(&mut socket, true));
         let head = std::str::from_utf8(&raw[..end])
             .unwrap()
             .to_ascii_lowercase();
-        assert!(head.starts_with("http/1.1 200 "));
-        assert!(head.contains("content-length: 50331766\r\n"));
-        assert!(head.contains("racer-object-length: 50331661\r\n"));
-        assert!(head.contains("racer-range-start: 0\r\n"));
-        assert!(head.contains("racer-range-end: 50331661\r\n"));
-        assert!(!head.contains("content-range:"));
-        assert_eq!(raw.len() - end, PAGE_BYTES as usize + 21);
-        let mut frame = [0; 21];
-        frame[0] = 1;
-        frame[17..].copy_from_slice(&(PAGE_BYTES as u32).to_be_bytes());
-        assert_eq!(&raw[end..end + 21], &frame);
-        assert!(raw[end + 21..].iter().all(|byte| *byte == b'x'));
+        assert!(head.starts_with("http/1.1 206 "));
+        assert!(head.contains("content-length: 50331661\r\n"));
+        assert!(head.contains("content-range: bytes 0-50331660/50331661\r\n"));
+        assert!(!head.contains("racer-range-start:"));
+        // The failed second page closes the body short of Content-Length.
+        assert_eq!(raw.len() - end, PAGE_BYTES as usize);
+        assert!(raw[end..].iter().all(|byte| *byte == b'x'));
         assert_eq!(
             raw.windows(8).filter(|part| *part == b"HTTP/1.1").count(),
             1
@@ -115,7 +99,7 @@ mod acquisition {
                 .unwrap()
                 .origin
                 .set_version(body_metadata(length));
-            let method = if status == "416" { "POST" } else { "HEAD" };
+            let method = if status == "416" { "GET" } else { "HEAD" };
             let mut socket = fixture.connect();
             socket
                 .write_all(&request(method, &format!("{fields}Connection: close\r\n")))
@@ -546,7 +530,7 @@ mod recovery {
                 fs::read_dir(fixture.socket().parent().unwrap())
                     .unwrap()
                     .count(),
-                3
+                2
             );
             fixture.reconcile(&[]).unwrap();
             assert!(!fixture.socket().exists());
@@ -610,21 +594,33 @@ mod recovery {
             } else {
                 for mode in [0o755, 0o777] {
                     fs::set_permissions(&directory, fs::Permissions::from_mode(mode)).unwrap();
-                    assert_eq!(fixture.reconcile(&[definition()]), Err(Error::Io), "{kind}");
-                    assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o7777, 0o755);
+                    if kind == "foreign-stale" && mode == 0o755 {
+                        // A dead canonical socket is recoverable now; the lock
+                        // and directory checks still apply.
+                        assert_eq!(fixture.reconcile(&[definition()]), Ok(()), "{kind}");
+                    } else {
+                        assert_eq!(fixture.reconcile(&[definition()]), Err(Error::Io), "{kind}");
+                    }
+                    if kind == "foreign-stale" {
+                        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o7777, mode);
+                    } else {
+                        assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o7777, 0o755);
+                    }
                 }
             }
-            assert_eq!(
-                fs::symlink_metadata(fixture.socket()).ok().map(|m| m.ino()),
-                before
-            );
+            if kind != "foreign-stale" {
+                assert_eq!(
+                    fs::symlink_metadata(fixture.socket()).ok().map(|m| m.ino()),
+                    before
+                );
+            }
             assert_eq!(fs::read(&target).unwrap(), b"preserve");
             drop(foreign);
         }
     }
 
     #[test]
-    fn lock_replacement_and_live_witness_without_lock_are_refused() {
+    fn lock_replacement_and_live_socket_without_lock_are_refused() {
         let env = racer_io::Env::host();
         let fixture = Fixture::new(&env);
         fixture.reconcile(&[definition()]).unwrap();
@@ -647,34 +643,32 @@ mod recovery {
     }
 
     #[test]
-    fn recovery_preserves_stale_foreign_inode_and_recovers_unpublished_witness() {
+    fn recovery_preserves_foreign_canonical_and_recovers_temporary() {
         let env = racer_io::Env::host();
         let fixture = Fixture::new(&env);
         let directory = fixture.root.0.join("example/client");
         fs::create_dir_all(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
         let directory = File::open(directory).unwrap();
-        let witness =
-            file_path(&directory).join(".racer-owned-.racer-00000000000000000000000000000000");
-        let stale = UnixListener::bind(&witness).unwrap();
+        let staged = file_path(&directory).join(".racer-00000000000000000000000000000000");
+        let stale = UnixListener::bind(&staged).unwrap();
         // Parallel crash-owner tests spawn children. A concurrent fork can hold
         // this CLOEXEC descriptor until exec, so dropping our alias alone does
         // not guarantee a refused connection yet. Shut down the shared listener
-        // before dropping it to establish the stale-witness precondition.
+        // before dropping it to establish the stale-socket precondition.
         assert_eq!(
             unsafe { libc::shutdown(stale.as_raw_fd(), libc::SHUT_RDWR) },
             0
         );
         drop(stale);
         let socket = file_path(&directory).join("socket");
-        drop(UnixListener::bind(&socket).unwrap());
-        let inode = fs::metadata(&socket).unwrap().ino();
+        fs::write(&socket, b"foreign").unwrap();
         assert_eq!(fixture.reconcile(&[definition()]), Err(Error::Io));
-        assert_eq!(fs::metadata(&socket).unwrap().ino(), inode);
-        assert!(witness.exists());
+        assert_eq!(fs::read(&socket).unwrap(), b"foreign");
+        assert!(staged.exists());
         fs::remove_file(socket).unwrap();
         fixture.reconcile(&[definition()]).unwrap();
-        assert!(!witness.exists());
+        assert!(!staged.exists());
         let mut socket = fixture.connect();
         socket
             .write_all(&request("HEAD", "Connection: close\r\n"))
@@ -873,7 +867,8 @@ fn simulated_listener_preparation_rollback_and_real_http_exchange() {
     let mut changed = definition.clone();
     changed.id = CacheId("00000000-0000-4000-8000-000000000003".into());
     let prepared = futures::executor::block_on(listeners.prepare(&[changed], &scope())).unwrap();
-    assert_ne!(sim.metadata(&path).unwrap().0, inode);
+    // Preparation stages the temporary name; publication happens at commit.
+    assert_eq!(sim.metadata(&path).unwrap().0, inode);
     drop(prepared);
     assert_eq!(sim.metadata(&path).unwrap().0, inode);
     assert_eq!(sim.metadata(&path).unwrap().1 & 0o777, 0o666);
@@ -958,13 +953,8 @@ fn limits() -> Limits {
         outbound_connections: n,
         range_window_pages: n,
         header_bytes: NonZeroUsize::new(32768).unwrap(),
-        placement_cache_bytes: n,
-        path_cache_bytes: n,
-        active_path_searches: n,
-        cached_paths: n,
         retained_snapshots: n,
         metadata_entries: n,
-        relay_transfers: n,
     }
 }
 fn definition() -> CacheDefinition {
@@ -1159,7 +1149,7 @@ impl Fixture {
     /// per pass, so connections that become ready together submit their I/O
     /// one at a time and the reactor reaps it before the next connection runs.
     ///
-    /// The deadline only catches hangs. Simulated GPU decrypts run the
+    /// The deadline only catches hangs. Simulated GPU copies run the
     /// bit-serial host GCM emulation on the GPU executor thread, roughly
     /// 0.4-0.7s per page on one CPU, so a multi-page exchange on a shared CI
     /// runner can legitimately take several seconds.
@@ -1581,7 +1571,7 @@ fn actual_uds_nonempty_range_and_late_failure_truncates() {
         fixture.reconcile(&[definition()]).unwrap();
         let mut socket = fixture.connect();
         socket
-            .write_all(&request("POST", &format!("{fields}Connection: close\r\n")))
+            .write_all(&request("GET", &format!("{fields}Connection: close\r\n")))
             .unwrap();
         let output = fixture.receive(&mut socket, true);
         let end = output
@@ -1592,37 +1582,12 @@ fn actual_uds_nonempty_range_and_late_failure_truncates() {
         let head = std::str::from_utf8(&output[..end])
             .unwrap()
             .to_ascii_lowercase();
-        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.starts_with("http/1.1 206"), "{head}");
         assert!(head.contains("content-type: application/octet-stream\r\n"));
-        let overhead = if late_failure { 63 } else { 42 };
-        assert!(head.contains(&format!(
-            "content-length: {}\r\n",
-            expected_length + overhead
-        )));
-        let start: u64 = expected_range
-            .strip_prefix("bytes ")
-            .unwrap()
-            .split('-')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(head.contains(&format!("racer-range-start: {start}\r\n")));
-        assert_eq!(output[end], 1);
-        assert_eq!(
-            u64::from_be_bytes(output[end + 9..end + 17].try_into().unwrap()),
-            start
-        );
-        assert_eq!(
-            &output[end + 21..end + 21 + expected_body.len()],
-            expected_body
-        );
-        if late_failure {
-            assert_eq!(output.len(), end + 21 + expected_body.len());
-        } else {
-            assert_eq!(output.len(), end + 42 + expected_body.len());
-            assert_eq!(output[end + 21 + expected_body.len()], 2);
-        }
+        assert!(head.contains(&format!("content-length: {expected_length}\r\n")));
+        assert!(head.contains(&format!("content-range: {expected_range}\r\n")));
+        // A late failure closes the body short of Content-Length.
+        assert_eq!(&output[end..], expected_body);
         let mut diagnostics = String::new();
         failures.write(&mut diagnostics).unwrap();
         if late_failure {
@@ -1637,83 +1602,6 @@ fn actual_uds_nonempty_range_and_late_failure_truncates() {
         } else {
             assert!(diagnostics.starts_with("total=0 "), "{diagnostics}");
         }
-    }
-}
-
-#[test]
-fn subscription_retains_delivered_page_until_release_and_rejects_invalid_releases() {
-    use crate::admission::ResourceClass;
-    let env = racer_io::Env::host();
-    for release in [Some((0u64, 2u32)), Some((0, 1)), Some((1, 2)), None] {
-        let mut fixture = body_fixture_with_large_page(&env, 4, false, true);
-        let failures = crate::telemetry::Failures::default();
-        fixture.listeners.responses = Rc::new(
-            Responses::new(
-                fixture.listeners.io.clone(),
-                Rc::new(Delivery::new(
-                    fixture.reactor.clone(),
-                    Duration::from_secs(2),
-                )),
-            )
-            .with_observer(failures.observer(crate::model::WorkerId(0))),
-        );
-        let mut socket = fixture.connect();
-        socket
-            .write_all(&request(
-                "POST",
-                "Range: bytes=16777214-16777216\r\nRacer-Page-Credits: 1\r\n",
-            ))
-            .unwrap();
-        let mut output = fixture.receive(&mut socket, false);
-        let end = output.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while output.len() < end + 23 {
-            fixture.pump(16);
-            let mut bytes = [0; 4096];
-            match socket.read(&mut bytes) {
-                Ok(0) => panic!("subscription closed before release"),
-                Ok(n) => output.extend_from_slice(&bytes[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
-                Err(e) => panic!("{e}"),
-            }
-            assert!(Instant::now() < deadline);
-        }
-        assert_eq!(&output[end + 21..], b"xx");
-        for _ in 0..32 {
-            fixture.pump(16);
-        }
-        assert_eq!(fixture.listeners.active_connections(), 1);
-        assert_eq!(
-            fixture.listeners.admission.used(ResourceClass::Plaintext),
-            crate::model::PAGE_BYTES as usize
-        );
-        let Some(release) = release else {
-            drop(socket);
-            for _ in 0..64 {
-                fixture.pump(16);
-            }
-            assert_no_body_leases(&fixture);
-            continue;
-        };
-        let mut bytes = [0; 12];
-        bytes[..8].copy_from_slice(&release.0.to_be_bytes());
-        bytes[8..].copy_from_slice(&release.1.to_be_bytes());
-        // Exercise fragmented release reception and retention of its prefix.
-        socket.write_all(&bytes[..5]).unwrap();
-        for _ in 0..16 {
-            fixture.pump(16);
-        }
-        assert_eq!(fixture.listeners.active_connections(), 1);
-        socket.write_all(&bytes[5..]).unwrap();
-        assert!(fixture.receive(&mut socket, true).is_empty());
-        if release != (0, 2) {
-            let mut output = String::new();
-            failures.write(&mut output).unwrap();
-            assert!(output.contains("boundary: ReleaseProcessing"), "{output}");
-        }
-        // A valid release admits the unavailable next page; invalid releases
-        // close immediately. Neither path can emit Complete or leak the lease.
-        assert_no_body_leases(&fixture);
     }
 }
 
@@ -1747,7 +1635,7 @@ fn start_body(fixture: &Fixture) -> UnixStream {
     let mut socket = fixture.connect();
     socket
         .write_all(&request(
-            "POST",
+            "GET",
             "If-Match: \"v1\"\r\nRange: bytes=0-4\r\nConnection: close\r\n",
         ))
         .unwrap();
@@ -1791,7 +1679,7 @@ fn configured_timeout_is_not_renewed_by_response_or_stream_progress() {
     let mut socket = fixture.connect();
     socket
         .write_all(&request(
-            "POST",
+            "GET",
             "If-Match: \"v1\"\r\nRange: bytes=0-16777215\r\nConnection: close\r\n",
         ))
         .unwrap();
@@ -1809,7 +1697,7 @@ fn configured_timeout_is_not_renewed_by_response_or_stream_progress() {
         .origin
         .release(RequestKind::Head);
     let mut output = fixture.receive(&mut socket, false);
-    assert!(output.starts_with(b"HTTP/1.1 200 "));
+    assert!(output.starts_with(b"HTTP/1.1 206 "));
     let head_end = output
         .windows(4)
         .position(|part| part == b"\r\n\r\n")
@@ -1846,15 +1734,8 @@ fn configured_timeout_is_not_renewed_by_response_or_stream_progress() {
     // Delivery remains live under its independent write-stall bound.
     assert_eq!(fixture.listeners.active_connections(), 1);
     output.extend(fixture.receive(&mut socket, true));
-    assert_eq!(
-        output.len() - head_end,
-        crate::model::PAGE_BYTES as usize + 42
-    );
-    assert!(
-        output[head_end + 21..output.len() - 21]
-            .iter()
-            .all(|byte| *byte == b'x')
-    );
+    assert_eq!(output.len() - head_end, crate::model::PAGE_BYTES as usize);
+    assert!(output[head_end..].iter().all(|byte| *byte == b'x'));
     assert_no_body_leases(&fixture);
 }
 
@@ -1900,12 +1781,12 @@ fn delivery_watch_cancels_disconnected_body_and_releases_leases() {
     let mut socket = fixture.connect();
     socket
         .write_all(&request(
-            "POST",
+            "GET",
             "Range: bytes=0-16777215\r\nConnection: close\r\n",
         ))
         .unwrap();
     let output = fixture.receive(&mut socket, false);
-    assert!(output.starts_with(b"HTTP/1.1 200 "));
+    assert!(output.starts_with(b"HTTP/1.1 206 "));
     assert_eq!(fixture.listeners.active_connections(), 1);
     drop(socket);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1982,19 +1863,19 @@ fn actual_uds_waiters_progress_within_budget_and_overflow_before_206() {
     let mut diagnostics = String::new();
     failures.write(&mut diagnostics).unwrap();
     assert!(
-        output.starts_with(b"HTTP/1.1 200 "),
+        output.starts_with(b"HTTP/1.1 206 "),
         "{output:?} {diagnostics}"
     );
-    assert_eq!(&output[output.len() - 26..output.len() - 21], b"hello");
+    assert!(output.ends_with(b"\r\n\r\nhello"));
     for socket in [&mut first, &mut second, &mut third, &mut fourth] {
         let output = fixture.receive_budgeted(socket, true, 2);
         let mut diagnostics = String::new();
         failures.write(&mut diagnostics).unwrap();
         assert!(
-            output.starts_with(b"HTTP/1.1 200 "),
+            output.starts_with(b"HTTP/1.1 206 "),
             "{output:?} {diagnostics}"
         );
-        assert_eq!(&output[output.len() - 26..output.len() - 21], b"hello");
+        assert!(output.ends_with(b"\r\n\r\nhello"));
     }
     assert_no_body_leases(&fixture);
 }
@@ -2075,11 +1956,10 @@ fn actual_uds_empty_bootstrap_and_canceled_success() {
     for canceled in [false, true] {
         let output = if canceled {
             fixture.result_output(
-                ReadKind::Subscription {
+                ReadKind::Get {
                     pin: None,
                     range: None,
-                    page_credits: 2,
-                    byte_credits: 2 * PAGE_BYTES,
+                    read_ahead: 2,
                 },
                 Ok(ReadResponse {
                     metadata: metadata.clone(),
@@ -2090,29 +1970,16 @@ fn actual_uds_empty_bootstrap_and_canceled_success() {
         } else {
             let mut socket = fixture.connect();
             socket
-                .write_all(&request("POST", "Connection: close\r\n"))
+                .write_all(&request("GET", "Connection: close\r\n"))
                 .unwrap();
             fixture.receive(&mut socket, true)
         };
         let text = std::str::from_utf8(&output).unwrap().to_ascii_lowercase();
         let status = if canceled { 503 } else { 200 };
         assert!(text.starts_with(&format!("http/1.1 {status}")), "{text}");
-        assert!(text.contains(if canceled {
-            "content-length: 0\r\n"
-        } else {
-            "content-length: 21\r\n"
-        }));
+        assert!(text.contains("content-length: 0\r\n"));
         assert!(!text.contains("content-range:"));
-        if canceled {
-            assert!(text.ends_with("\r\n\r\n"));
-        } else {
-            assert_eq!(
-                &output[output.len() - 21..],
-                &[
-                    2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-                ]
-            );
-        }
+        assert!(text.ends_with("\r\n\r\n"));
         if !canceled {
             assert!(text.contains("etag: \"\"\r\n"));
             assert!(text.contains("racer-expires-at: 0\r\n"));
@@ -2166,9 +2033,9 @@ fn actual_uds_errors_and_idle_drain() {
     let fixture = Fixture::new(&env);
     fixture.reconcile(&[definition()]).unwrap();
     for (method, fields, status, extra) in [
-        ("GET", "", "405", "allow: head, post\r\n"),
+        ("POST", "", "405", "allow: get, head, post\r\n"),
         (
-            "POST",
+            "GET",
             "Range: bytes=2-1\r\n",
             "400",
             "content-length: 0\r\n",
@@ -2405,11 +2272,10 @@ fn response_payload_validation_preserves_range_pin_and_empty_contracts() {
         metadata,
         payload: ReadPayload::Stream(stream),
     };
-    let subscription = |range, pin| ReadKind::Subscription {
+    let subscription = |range, pin| ReadKind::Get {
         pin,
         range,
-        page_credits: 1,
-        byte_credits: PAGE_BYTES,
+        read_ahead: 1,
     };
     let pinned = subscription(Some(range), Some(response.metadata.version.etag.clone()));
     assert_eq!(responses.validate(&pinned, &response), Ok(()));
@@ -2602,11 +2468,7 @@ fn exchanged_listener_backlog_is_budgeted_routed_to_old_uid_and_released() {
         for entry in fs::read_dir(fixture.socket().parent().unwrap()).unwrap() {
             let metadata = entry.unwrap().metadata().unwrap();
             if metadata.ino() == old_inode {
-                assert_eq!(
-                    metadata.mode() & 0o777,
-                    0,
-                    "both old hard links are restricted"
-                );
+                assert_eq!(metadata.mode() & 0o777, 0, "the old socket is restricted");
             }
         }
         // A later publication must not clear an unfinished retirement backlog.
@@ -2660,7 +2522,7 @@ fn exchanged_listener_backlog_is_budgeted_routed_to_old_uid_and_released() {
             fs::read_dir(fixture.socket().parent().unwrap())
                 .unwrap()
                 .count(),
-            3
+            2
         );
     }
 }
@@ -2714,7 +2576,7 @@ fn retirement_accept_failure_and_retry_limit_release_the_listener() {
             fs::read_dir(fixture.socket().parent().unwrap())
                 .unwrap()
                 .count(),
-            3
+            2
         );
         assert_no_body_leases(&fixture);
     }
@@ -2802,7 +2664,6 @@ fn production_snapshot_replacement_rejects_old_backlog_uid_with_503() {
             site: String::new(),
         }],
         caches: vec![definition()],
-        page_size: racer_wire::object::PageSize::DEFAULT,
     }
     .with_default_pool();
     snapshots.apply(publication.clone()).unwrap();
@@ -3145,7 +3006,7 @@ fn retirement_revocation_registry_bounds_queued_generations_after_fd_release() {
 }
 
 #[test]
-fn retirement_shutdown_overtaken_commit_defers_previous_socket_cleanup() {
+fn retirement_shutdown_overtaken_commit_cleans_up_without_publishing() {
     let env = racer_io::Env::host();
     let fixture = Fixture::new(&env);
     fixture.reconcile(&[definition()]).unwrap();
@@ -3165,17 +3026,9 @@ fn retirement_shutdown_overtaken_commit_defers_previous_socket_cleanup() {
     fixture.pump(1); // Consume stop_admission's old-owner cleanup before commit.
     assert!(
         old.upgrade().is_some(),
-        "the publication journal still owns it"
+        "the prepared transition still owns the previous listener"
     );
     prepared.commit();
-    assert!(
-        old.upgrade().is_some(),
-        "commit must defer the journal's previous owner"
-    );
-    assert!(
-        old_path.exists(),
-        "infallible commit must not unlink the old socket"
-    );
     fixture.pump(1);
     assert!(old.upgrade().is_none());
     assert!(!old_path.exists());
@@ -3222,7 +3075,7 @@ fn prepared_transition_rolls_back_bind_chmod_and_drop() {
     let prepared =
         futures::executor::block_on(fixture.listeners.prepare(&[changed.clone()], &scope()))
             .unwrap();
-    assert_ne!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
+    assert_eq!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
     assert_eq!(
         fs::metadata(fixture.socket()).unwrap().mode() & 0o777,
         0o666
@@ -3237,7 +3090,7 @@ fn prepared_transition_rolls_back_bind_chmod_and_drop() {
         fs::read_dir(fixture.socket().parent().unwrap())
             .unwrap()
             .count(),
-        3
+        2
     );
     let mut socket = fixture.connect();
     socket.write_all(&request("HEAD", "")).unwrap();
@@ -3279,7 +3132,7 @@ fn abandoned_prepare_future_removes_temporary_socket() {
         fs::read_dir(fixture.socket().parent().unwrap())
             .unwrap()
             .count(),
-        5
+        3
     );
     drop(future);
     assert_eq!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
@@ -3287,13 +3140,13 @@ fn abandoned_prepare_future_removes_temporary_socket() {
         fs::read_dir(fixture.socket().parent().unwrap())
             .unwrap()
             .count(),
-        3
+        2
     );
     assert!(!fixture.listeners.preparing.get());
 }
 
 #[test]
-fn prepared_rename_failure_restores_already_exchanged_paths() {
+fn prepared_rename_failure_is_isolated_to_its_cache() {
     let env = racer_io::Env::host();
     let fixture = Fixture::new(&env);
     fixture.reconcile(&[definition()]).unwrap();
@@ -3305,37 +3158,36 @@ fn prepared_rename_failure_restores_already_exchanged_paths() {
     added.name = "added".into();
     added.client_socket = "/run/racer/added/client/socket".into();
     added.origin_socket = "/run/racer/added/origin/socket".into();
-    FAIL_RENAME_AFTER.with(|count| count.set(Some(1)));
-    assert!(
+    FAIL_RENAME_AFTER.with(|count| count.set(Some(0)));
+    let changed_id = changed.id.clone();
+    let added_id = added.id.clone();
+    let prepared =
         futures::executor::block_on(fixture.listeners.prepare(&[changed, added], &scope()))
-            .is_err()
-    );
-    assert_eq!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
+            .unwrap();
+    prepared.commit();
+    // The first cache published; the second failed on its own and left the
+    // first one alone.
+    assert_ne!(fs::metadata(fixture.socket()).unwrap().ino(), inode);
     assert_eq!(
         fs::metadata(fixture.socket()).unwrap().mode() & 0o777,
         0o666
     );
-    assert_eq!(
-        fs::read_dir(fixture.socket().parent().unwrap())
-            .unwrap()
-            .count(),
-        3
+    assert!(
+        fixture
+            .listeners
+            .listeners
+            .borrow()
+            .contains_key(&changed_id)
     );
+    assert!(!fixture.listeners.listeners.borrow().contains_key(&added_id));
     assert_eq!(
         fs::read_dir(fixture.root.0.join("added/client"))
             .unwrap()
             .count(),
         1
     );
-    let mut socket = fixture.connect();
-    socket
-        .write_all(&request("HEAD", "Connection: close\r\n"))
-        .unwrap();
-    assert!(
-        fixture
-            .receive(&mut socket, true)
-            .starts_with(b"HTTP/1.1 200")
-    );
+    // The surviving listener accepts on the canonical path.
+    drop(fixture.connect());
 }
 
 #[test]
@@ -3371,7 +3223,7 @@ fn prepared_uid_reuse_and_foreign_replacement_are_inode_safe() {
     assert_eq!(fs::read(fixture.socket()).unwrap(), b"foreign");
     assert_eq!(fs::read(origin.join("socket")).unwrap(), b"origin");
     assert!(
-        fs::read_dir(fixture.socket().parent().unwrap())
+        !fs::read_dir(fixture.socket().parent().unwrap())
             .unwrap()
             .any(|entry| entry.unwrap().metadata().unwrap().ino() == inode)
     );
@@ -3515,6 +3367,7 @@ mod response {
     use super::*;
     use crate::model::ExpiresAt;
     use crate::model::ObjectVersion;
+    use racer_wire::object::client::get_head;
     fn metadata(length: u64) -> ObjectMetadata {
         ObjectMetadata {
             content_type: None,
@@ -3544,11 +3397,14 @@ mod response {
             assert!(head.unique("Content-Range").unwrap().is_none());
         }
         let range = ByteRange::Suffix(7).resolve(100).unwrap();
-        let head = subscription_head(&metadata(100), Some(range)).unwrap();
-        assert!(matches!(head.start, StartLine::Response { status: 200 }));
-        assert_eq!(head.unique("Racer-Range-Start").unwrap().unwrap(), b"93");
-        assert_eq!(head.unique("Racer-Range-End").unwrap().unwrap(), b"100");
-        assert_eq!(head.unique("Content-Length").unwrap().unwrap(), b"49");
+        let head = get_head(&metadata(100), Some(range), true).unwrap();
+        assert!(matches!(head.start, StartLine::Response { status: 206 }));
+        assert_eq!(
+            head.unique("Content-Range").unwrap().unwrap(),
+            b"bytes 93-99/100"
+        );
+        assert_eq!(head.unique("Content-Length").unwrap().unwrap(), b"7");
+        assert!(head.unique("Racer-Range-Start").unwrap().is_none());
         assert_eq!(
             head.unique("Content-Type").unwrap().unwrap(),
             b"application/octet-stream"
@@ -3564,7 +3420,7 @@ mod response {
         for range in [None, Some(ByteRange::From(0).resolve(3).unwrap())] {
             let head = match range {
                 None => success_head(&metadata, None),
-                Some(_) => subscription_head(&metadata, range),
+                Some(_) => get_head(&metadata, range, false).map_err(Into::into),
             }
             .unwrap();
             assert_eq!(
@@ -3611,7 +3467,7 @@ mod response {
                 assert!(head.unique("Content-Range").unwrap().is_none());
             }
             if status == 405 {
-                assert_eq!(head.unique("Allow").unwrap().unwrap(), b"HEAD, POST");
+                assert_eq!(head.unique("Allow").unwrap().unwrap(), b"GET, HEAD, POST");
             }
         }
     }
@@ -3628,191 +3484,6 @@ mod response {
         assert!(success_head(&metadata(1), Some(ByteRange::From(0).resolve(2).unwrap())).is_err());
     }
     #[test]
-    fn ready_slice_precedes_auxiliary_overload() {
-        use crate::admission::AdmissionPolicy;
-        use crate::http::Delivery;
-        use crate::model::PageNumber;
-        use crate::model::PageSlice;
-        use crate::runtime::Reactor;
-        let env = racer_io::Env::host();
-        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-            crate::test_support::cluster::config(false).limits,
-        )));
-        let delivery = Delivery::new(
-            Rc::new(Reactor::new(admission, &env)),
-            Duration::from_secs(2),
-        );
-        let slice = PageSlice {
-            page: PageNumber(0),
-            offset: 0,
-            length: 1,
-        };
-        let reader = delivery
-            .attach(crate::read::tests::page(7).plaintext, slice)
-            .unwrap();
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let mut polled = false;
-        let result = poll_slice_or_readiness(
-            &mut cx,
-            |_| {
-                polled = true;
-                Poll::Ready(Ok(Some(reader)))
-            },
-            |_| Poll::Ready(Err(Error::Overloaded)),
-        );
-        assert!(
-            matches!(result, Poll::Ready(Ok(Some(reader))) if reader.slice() == slice && reader.bytes_sent() == 0 && reader.remaining() == 1)
-        );
-        assert!(
-            polled,
-            "an available slice must not be discarded by auxiliary admission"
-        );
-    }
-    #[test]
-    fn completed_stream_never_submits_auxiliary_readiness() {
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(matches!(
-            poll_slice_or_readiness(
-                &mut cx,
-                |_| Poll::Ready(Ok(None)),
-                |_| panic!("completed stream must not submit readiness")
-            ),
-            Poll::Ready(Ok(None))
-        ));
-    }
-    #[test]
-    fn pending_slice_preserves_readiness_errors_without_retry() {
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        for error in [
-            Error::Overloaded,
-            Error::Io,
-            Error::InvalidRequest,
-            Error::Canceled,
-            Error::DeadlineExceeded,
-        ] {
-            assert!(
-                matches!(poll_slice_or_readiness(&mut cx, |_| Poll::Pending, |_| Poll::Ready(Err(error))), Poll::Ready(Err(actual)) if actual == error)
-            );
-        }
-    }
-    #[test]
-    fn gate_actual_readiness_rejection_selects_client_boundary() {
-        let sim = racer_io::sim::SimOs::new();
-        let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-        let mut limits = crate::test_support::cluster::config(false).limits;
-        limits.queue_entries = std::num::NonZeroUsize::new(1).unwrap();
-        let admission = Rc::new(flow_control::Quotas::new(
-            crate::admission::AdmissionPolicy::new(limits),
-        ));
-        let reactor = crate::runtime::Reactor::new(admission, &env);
-        let scope = scope();
-        let (fd, _peer) = sim.socket_pair();
-        let fd = Rc::new(fd);
-        let mut held = reactor.readiness(fd.clone(), libc::POLLIN as u32, &scope);
-        let mut rejected = reactor.readiness(fd, libc::POLLIN as u32, &scope);
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(held.as_mut().poll(&mut cx).is_pending());
-        let boundary = std::cell::Cell::new(crate::telemetry::ClientBoundary::Stream);
-        assert!(matches!(
-            poll_slice_or_readiness(
-                &mut cx,
-                |_| Poll::Pending,
-                |cx| observe_boundary(
-                    rejected.as_mut().poll(cx),
-                    &boundary,
-                    crate::telemetry::ClientBoundary::ReleaseReadiness
-                )
-            ),
-            Poll::Ready(Err(Error::Overloaded))
-        ));
-        assert!(matches!(
-            boundary.get(),
-            crate::telemetry::ClientBoundary::ReleaseReadiness
-        ));
-        assert_eq!(reactor.in_flight(), 1);
-        drop((held, rejected));
-    }
-    #[test]
-    fn gate_payload_readiness_and_early_boundary_contracts() {
-        let sim = racer_io::sim::SimOs::new();
-        let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-        let mut limits = crate::test_support::cluster::config(false).limits;
-        limits.queue_entries = std::num::NonZeroUsize::new(1).unwrap();
-        let reactor = crate::runtime::Reactor::new(
-            Rc::new(flow_control::Quotas::new(
-                crate::admission::AdmissionPolicy::new(limits),
-            )),
-            &env,
-        );
-        let scope = scope();
-        let (fd, _peer) = sim.socket_pair();
-        let fd = Rc::new(fd);
-        let mut admitted = reactor.readiness(fd.clone(), libc::POLLIN as u32, &scope);
-        let mut auxiliary = reactor.readiness(fd, libc::POLLIN as u32, &scope);
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(admitted.as_mut().poll(&mut cx).is_pending());
-        let Poll::Ready(result) = auxiliary.as_mut().poll(&mut cx) else {
-            panic!("capacity must reject")
-        };
-        assert_eq!(result, Err(Error::Overloaded));
-        assert_eq!(payload_readiness(result), Ok(()));
-        assert!(admitted.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(payload_readiness(Err(Error::DeadlineExceeded)), Ok(()));
-        assert_eq!(payload_readiness(Err(Error::Io)), Err(Error::Io));
-        let boundary = std::cell::Cell::new(crate::telemetry::ClientBoundary::Stream);
-        scope.cancel().unwrap();
-        let error = scope.check().unwrap_err();
-        assert_eq!(
-            boundary_error(error, &boundary, crate::telemetry::ClientBoundary::Scope),
-            error
-        );
-        assert!(matches!(
-            boundary.get(),
-            crate::telemetry::ClientBoundary::Scope
-        ));
-        assert_eq!(
-            boundary_error(
-                Error::InvalidRequest,
-                &boundary,
-                crate::telemetry::ClientBoundary::ReleaseProcessing
-            ),
-            Error::InvalidRequest
-        );
-        assert!(matches!(
-            boundary.get(),
-            crate::telemetry::ClientBoundary::ReleaseProcessing
-        ));
-        drop((admitted, auxiliary));
-    }
-    #[test]
-    fn slice_failure_never_submits_auxiliary_readiness() {
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        for error in [Error::Canceled, Error::DeadlineExceeded, Error::Unavailable] {
-            assert!(
-                matches!(poll_slice_or_readiness(&mut cx, |_| Poll::Ready(Err(error)), |_| panic!("terminal acquisition must not submit readiness")), Poll::Ready(Err(actual)) if actual == error)
-            );
-        }
-    }
-    #[test]
-    fn pending_slice_readiness_wakes_once_and_pending_does_not_spin() {
-        let wakes = Arc::new(crate::test_support::WakeCounter::default());
-        let waker = std::task::Waker::from(wakes.clone());
-        let mut cx = Context::from_waker(&waker);
-        assert!(
-            poll_slice_or_readiness(&mut cx, |_| Poll::Pending, |_| Poll::Pending).is_pending()
-        );
-        assert_eq!(wakes.count(), 0);
-        assert!(
-            poll_slice_or_readiness(
-                &mut cx,
-                |_| Poll::Pending,
-                |_| Poll::Ready(Ok(libc::POLLIN as u32))
-            )
-            .is_pending()
-        );
-        assert_eq!(wakes.count(), 1);
-    }
-    #[test]
     fn frames_use_exact_network_order_fields() {
         assert_eq!(
             frame(1, 0x0102030405060708, 9, 10),
@@ -3823,7 +3494,7 @@ mod response {
         assert_eq!(frame(2, 3, 4, 0)[17..], [0; 4]);
     }
     #[test]
-    fn subscription_head_counts_partial_pages_and_empty_completion() {
+    fn get_head_spans_pages_and_empty_objects() {
         let metadata = metadata(PAGE_BYTES + 10);
         let range = ByteRange::Closed {
             first: PAGE_BYTES - 2,
@@ -3831,17 +3502,24 @@ mod response {
         }
         .resolve(metadata.length)
         .unwrap();
-        let head = subscription_head(&metadata, Some(range)).unwrap();
-        assert!(matches!(head.start, StartLine::Response { status: 200 }));
-        assert_eq!(head.unique("Content-Length").unwrap().unwrap(), b"69");
+        let head = get_head(&metadata, Some(range), true).unwrap();
+        assert!(matches!(head.start, StartLine::Response { status: 206 }));
+        assert_eq!(head.unique("Content-Length").unwrap().unwrap(), b"6");
         assert_eq!(
-            head.unique("Racer-Range-End").unwrap().unwrap(),
-            (PAGE_BYTES + 4).to_string().as_bytes()
+            head.unique("Content-Range").unwrap().unwrap(),
+            format!(
+                "bytes {}-{}/{}",
+                PAGE_BYTES - 2,
+                PAGE_BYTES + 3,
+                PAGE_BYTES + 10
+            )
+            .as_bytes()
         );
         assert_eq!(head.unique("Connection").unwrap().unwrap(), b"close");
-        let head = subscription_head(&self::metadata(0), None).unwrap();
-        assert_eq!(head.unique("Content-Length").unwrap().unwrap(), b"21");
-        assert!(subscription_head(&metadata, None).is_err());
+        let head = get_head(&self::metadata(0), None, false).unwrap();
+        assert!(matches!(head.start, StartLine::Response { status: 200 }));
+        assert_eq!(head.unique("Content-Length").unwrap().unwrap(), b"0");
+        assert!(get_head(&metadata, None, false).is_err());
     }
 }
 mod parser_tests {
@@ -3861,7 +3539,7 @@ mod parser_tests {
                 name: (*name).into(),
                 value: value.to_vec(),
             }))
-            .chain((method == "POST").then(|| Header {
+            .chain(matches!(method, "GET" | "POST").then(|| Header {
                 name: "Content-Length".into(),
                 value: b"0".to_vec(),
             }))
@@ -3883,42 +3561,39 @@ mod parser_tests {
                 },
             ),
             (
-                "POST",
+                "GET",
                 vec![("Range", b"bytes=0-16777215".as_slice())],
-                ReadKind::Subscription {
+                ReadKind::Get {
                     pin: None,
                     range: Some(ByteRange::Closed {
                         first: 0,
                         last: PAGE_BYTES - 1,
                     }),
-                    page_credits: 2,
-                    byte_credits: 2 * PAGE_BYTES,
+                    read_ahead: 2,
                 },
             ),
             (
-                "POST",
+                "GET",
                 vec![
                     ("Range", b"bytes=-0".as_slice()),
                     ("If-Match", b"\"a,b\\c\"".as_slice()),
                 ],
-                ReadKind::Subscription {
+                ReadKind::Get {
                     pin: Some(StrongEtag::parse(b"\"a,b\\c\"").unwrap()),
                     range: Some(ByteRange::Suffix(0)),
-                    page_credits: 2,
-                    byte_credits: 2 * PAGE_BYTES,
+                    read_ahead: 2,
                 },
             ),
             (
-                "POST",
+                "GET",
                 vec![
                     ("Range", b"bytes=16777216-".as_slice()),
                     ("If-Match", b"\"v\"".as_slice()),
                 ],
-                ReadKind::Subscription {
+                ReadKind::Get {
                     pin: Some(StrongEtag::parse(b"\"v\"").unwrap()),
                     range: Some(ByteRange::From(PAGE_BYTES)),
-                    page_credits: 2,
-                    byte_credits: 2 * PAGE_BYTES,
+                    read_ahead: 2,
                 },
             ),
         ] {
@@ -3972,7 +3647,7 @@ mod parser_tests {
             assert!(parse(head("HEAD", &[(name, value)])).is_err());
         }
         assert!(matches!(
-            parse(head("GET", &[])),
+            parse(head("POST", &[])),
             Err(Error::MethodNotAllowed)
         ));
         let mut request = head("HEAD", &[]);
@@ -3999,92 +3674,81 @@ mod parser_tests {
             b"bytes=+1-2",
             b"bytes=0--1",
         ] {
-            assert!(parse(head("POST", &[("Range", range), ("If-Match", b"\"v\"")])).is_err());
+            assert!(parse(head("GET", &[("Range", range), ("If-Match", b"\"v\"")])).is_err());
         }
         for range in [b"bytes=0-1".as_slice(), b"bytes=0-", b"bytes=-1"] {
-            assert!(parse(head("POST", &[("Range", range)])).is_ok());
+            assert!(parse(head("GET", &[("Range", range)])).is_ok());
         }
-        assert!(parse(head("GET", &[])).is_err());
+        assert!(parse(head("POST", &[])).is_err());
     }
     #[test]
-    fn subscription_credit_limits_defaults_and_required_zero_body() {
+    fn read_ahead_limits_defaults_and_empty_body() {
         assert_eq!(
-            parse(head("POST", &[])).unwrap().kind,
-            ReadKind::Subscription {
+            parse(head("GET", &[])).unwrap().kind,
+            ReadKind::Get {
                 pin: None,
                 range: None,
-                page_credits: 2,
-                byte_credits: 2 * PAGE_BYTES,
+                read_ahead: racer_wire::object::client::DEFAULT_READ_AHEAD,
             }
         );
-        for name in ["Racer-Page-Credits", "Racer-Byte-Credits"] {
-            for value in [
-                b"".as_slice(),
-                b"0",
-                b"00",
-                b"01",
-                b"+1",
-                b"-1",
-                b" 1",
-                b"1 ",
-                b"1.0",
-                b"18446744073709551616",
-            ] {
-                assert!(
-                    parse(head("POST", &[(name, value)])).is_err(),
-                    "{name} {value:?}"
-                );
-            }
-            assert!(parse(head("POST", &[(name, b"2"), (name, b"2")])).is_err());
-        }
-        for pages in [1, 64] {
-            for bytes in [
-                racer_wire::object::PageSize::TEST_MIN.get(),
-                racer_wire::object::PageSize::MIN.get(),
-                PAGE_BYTES,
-                64 * PAGE_BYTES,
-            ] {
-                for ordered in ["0", "1", "2", "01"] {
-                    let parsed = parse(head(
-                        "POST",
-                        &[
-                            ("Racer-Page-Credits", pages.to_string().as_bytes()),
-                            ("Racer-Byte-Credits", bytes.to_string().as_bytes()),
-                            ("Racer-Ordered", ordered.as_bytes()),
-                        ],
-                    ))
-                    .unwrap();
-                    assert!(
-                        matches!(parsed.kind, ReadKind::Subscription { page_credits, byte_credits, .. } if page_credits == pages && byte_credits == bytes)
-                    );
-                }
-            }
-        }
-        for (name, value) in [
-            ("Racer-Page-Credits", "65".into()),
-            // Below the smallest publishable page; a cluster's own page size
-            // is enforced when the stream installs credits.
-            (
-                "Racer-Byte-Credits",
-                (racer_wire::object::PageSize::TEST_MIN.get() - 1).to_string(),
-            ),
-            ("Racer-Byte-Credits", (64 * PAGE_BYTES + 1).to_string()),
+        for value in [
+            b"".as_slice(),
+            b"0",
+            b"00",
+            b"01",
+            b"+1",
+            b"-1",
+            b" 1",
+            b"1 ",
+            b"1.0",
+            b"65",
+            b"18446744073709551616",
         ] {
-            assert!(parse(head("POST", &[(name, value.as_bytes())])).is_err());
+            assert!(
+                parse(head("GET", &[("Racer-Read-Ahead", value)])).is_err(),
+                "{value:?}"
+            );
         }
-        // The removed Racer-Ordered header is ignored, so duplicates are not rejected.
         assert!(
             parse(head(
-                "POST",
-                &[("Racer-Ordered", b"0"), ("racer-ordered", b"1")]
+                "GET",
+                &[("Racer-Read-Ahead", b"2"), ("Racer-Read-Ahead", b"2")]
+            ))
+            .is_err()
+        );
+        for pages in [1, 64] {
+            let parsed = parse(head(
+                "GET",
+                &[("Racer-Read-Ahead", pages.to_string().as_bytes())],
+            ))
+            .unwrap();
+            assert!(matches!(parsed.kind, ReadKind::Get { read_ahead, .. } if read_ahead == pages));
+        }
+        // Removed credit and ordering headers are unknown fields now.
+        assert!(
+            parse(head(
+                "GET",
+                &[
+                    ("Racer-Page-Credits", b"0"),
+                    ("Racer-Byte-Credits", b"x"),
+                    ("Racer-Ordered", b"0"),
+                    ("racer-ordered", b"1"),
+                ]
             ))
             .is_ok()
         );
-        let mut missing = head("POST", &[]);
+        let mut missing = head("GET", &[]);
         missing.headers.retain(|h| h.name != "Content-Length");
-        assert!(parse(missing).is_err());
-        for value in [b"0".as_slice(), b"00", b"1"] {
-            assert!(parse(head("POST", &[("Content-Length", value)])).is_err());
+        assert!(parse(missing).is_ok());
+        assert!(parse(head("GET", &[("Content-Length", b"0")])).is_err());
+        for value in [b"00".as_slice(), b"1"] {
+            let mut request = head("GET", &[]);
+            request.headers.retain(|h| h.name != "Content-Length");
+            request.headers.push(Header {
+                name: "Content-Length".into(),
+                value: value.to_vec(),
+            });
+            assert!(parse(request).is_err(), "{value:?}");
         }
     }
     #[test]

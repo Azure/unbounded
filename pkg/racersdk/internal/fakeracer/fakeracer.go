@@ -16,16 +16,15 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/Azure/unbounded/pkg/racersdk/internal/wire"
 )
 
-// NewHandler serves client-socket HEAD, subscriptions, and the prefetch API
+// NewHandler serves client-socket HEAD, GET, and the prefetch API
 // through transport, which must reach an origin at http://racer. Client and
 // origin requests share one object path, so the caller must expose this handler
 // only on the client socket. The caller owns transport and server lifetime,
-// including canceling request contexts to close hijacked subscription sockets.
+// including canceling request contexts to close hijacked GET sockets.
 // Prefetch tickets use a default [Prefetches] in which every ref succeeds.
 func NewHandler(transport http.RoundTripper) http.Handler {
 	return NewHandlerWithPrefetch(transport, NewPrefetches(PrefetchConfig{}))
@@ -39,8 +38,8 @@ func NewHandlerWithPrefetch(transport http.RoundTripper, prefetches *Prefetches)
 			return
 		}
 
-		if r.Method == http.MethodPost {
-			serveSubscription(w, r, transport)
+		if r.Method == http.MethodGet {
+			serveGet(w, r, transport)
 			return
 		}
 
@@ -48,87 +47,15 @@ func NewHandlerWithPrefetch(transport http.RoundTripper, prefetches *Prefetches)
 	})
 }
 
-// Credits tracks outstanding slices for a subscription. Use NewCredits; its
-// methods are safe concurrently. Exported for SDK white-box protocol fixtures.
-type Credits struct {
-	mu          sync.Mutex
-	outstanding map[uint64]uint32
-	bytes       uint64
-	changed     chan struct{}
-}
-
-// NewCredits returns an empty credit ledger.
-func NewCredits() *Credits {
-	return &Credits{outstanding: make(map[uint64]uint32), changed: make(chan struct{})}
-}
-
-// Releases reads credit records until EOF or an invalid release, then cancels.
-// The caller must close reader to unblock this method during shutdown.
-func (c *Credits) Releases(reader io.Reader, cancel context.CancelFunc) {
-	defer cancel()
-
-	var release [wire.CreditSize]byte
-
-	for {
-		if _, err := io.ReadFull(reader, release[:]); err != nil {
-			return
-		}
-
-		credit := wire.DecodeCredit(release)
-		page, length := credit.Number, credit.Length
-
-		c.mu.Lock()
-
-		want, ok := c.outstanding[page]
-		if !ok || want != length {
-			c.mu.Unlock()
-			return
-		}
-
-		delete(c.outstanding, page)
-		c.bytes -= uint64(length)
-		close(c.changed)
-		c.changed = make(chan struct{})
-		c.mu.Unlock()
-	}
-}
-
-// Reserve waits for both page and byte credit before recording a selected slice.
-func (c *Credits) Reserve(ctx context.Context, s wire.SubscriptionRequest, page uint64, length uint32) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		c.mu.Lock()
-		if uint64(len(c.outstanding)) < s.PageCredits && c.bytes+uint64(length) <= s.ByteCredits {
-			c.outstanding[page] = length
-			c.bytes += uint64(length)
-			c.mu.Unlock()
-
-			return nil
-		}
-
-		changed := c.changed
-		c.mu.Unlock()
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-changed:
-		}
-	}
-}
-
-func serveSubscription(w http.ResponseWriter, r *http.Request, transport http.RoundTripper) {
-	s, err := wire.ParseSubscriptionRequest(r)
+func serveGet(w http.ResponseWriter, r *http.Request, transport http.RoundTripper) {
+	s, err := wire.ParseGetRequest(r)
 	if err != nil {
 		writeError(w, 400)
 		return
 	}
 
-	// Release records follow a CL=0 HTTP head, not an HTTP request body. Hijack
-	// before origin work so disconnects cancel even a pending origin callback.
+	// Write the head and body directly. Hijack before origin work so
+	// disconnects cancel even a pending origin callback.
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		return
@@ -141,18 +68,25 @@ func serveSubscription(w http.ResponseWriter, r *http.Request, transport http.Ro
 	unhook := context.AfterFunc(ctx, func() { closeBody(conn) })
 	defer unhook()
 
-	credits := NewCredits()
-	released := make(chan struct{})
+	// The client sends nothing after its head, so EOF on the socket means it
+	// went away. Cancel origin work then, like the real disconnect watch.
+	hungUp := make(chan struct{})
 
-	go func() { defer close(released); credits.Releases(rw.Reader, cancel) }()
+	go func() {
+		defer close(hungUp)
 
-	defer func() { closeBody(conn); <-released }()
+		_, _ = io.Copy(io.Discard, rw.Reader) //nolint:errcheck // Any end of input is a hangup.
 
-	servePages(ctx, rw.Writer, transport, s, credits)
+		cancel()
+	}()
+
+	defer func() { closeBody(conn); <-hungUp }()
+
+	servePages(ctx, rw.Writer, transport, s)
 }
 
 // servePages selects a snapshot and the first page before committing success.
-func servePages(ctx context.Context, w *bufio.Writer, transport http.RoundTripper, s wire.SubscriptionRequest, credits *Credits) {
+func servePages(ctx context.Context, w *bufio.Writer, transport http.RoundTripper, s wire.GetRequest) {
 	page := s.Request
 	if page.Pin == "" && s.First == 0 {
 		page.Operation, page.Range = wire.OperationBootstrap, wire.Range{Present: true, Last: wire.PageSize - 1}
@@ -198,13 +132,18 @@ func servePages(ctx context.Context, w *bufio.Writer, transport http.RoundTrippe
 		}
 	}
 
-	h, err := wire.SubscriptionHeaders(snapshot, s.First, end)
+	h, err := wire.GetHeaders(snapshot, s.First, end, s.Ranged)
 	if err != nil {
 		writeOriginError(w, nil, err)
 		return
 	}
 
-	if writeHead(w, http.StatusOK, h) != nil {
+	status := http.StatusOK
+	if s.Ranged {
+		status = http.StatusPartialContent
+	}
+
+	if writeHead(w, status, h) != nil {
 		return
 	}
 
@@ -212,7 +151,7 @@ func servePages(ctx context.Context, w *bufio.Writer, transport http.RoundTrippe
 	body := res.Body
 	res = nil
 
-	streamPages(ctx, w, transport, s, credits, response, body, end)
+	streamPages(ctx, w, transport, s, response, body, end)
 }
 
 func pinnedPage(request wire.Request, snapshot wire.Metadata, first uint64) wire.Request {
@@ -223,21 +162,17 @@ func pinnedPage(request wire.Request, snapshot wire.Metadata, first uint64) wire
 	return request
 }
 
-func streamPages(ctx context.Context, w *bufio.Writer, transport http.RoundTripper, s wire.SubscriptionRequest, credits *Credits, response wire.Response, body io.ReadCloser, end uint64) {
+func streamPages(ctx context.Context, w *bufio.Writer, transport http.RoundTripper, s wire.GetRequest, response wire.Response, body io.ReadCloser, end uint64) {
 	defer func() { closeBody(body) }()
 
 	snapshot := response.Metadata
 	buffer := make([]byte, 256*1024)
-	sequence := wire.NewSequence(s.First, end)
 
 	for first := s.First; first < end; {
 		number := first / wire.PageSize
 		pageEnd := min(wire.NominalPageEnd(number*wire.PageSize)+1, end)
 
 		n := uint32(pageEnd - first)
-		if credits.Reserve(ctx, s, number, n) != nil {
-			return
-		}
 
 		if first != s.First {
 			res, next, err := fetchPage(ctx, transport, pinnedPage(s.Request, snapshot, first), &snapshot)
@@ -252,10 +187,7 @@ func streamPages(ctx context.Context, w *bufio.Writer, transport http.RoundTripp
 			response = next
 		}
 
-		err := sequence.Write(w, wire.Frame{Kind: wire.PageFrame, Number: number, Offset: first, Length: n})
-		if err == nil {
-			err = copySlice(w, body, first-response.First, n, buffer)
-		}
+		err := copySlice(w, body, first-response.First, n, buffer)
 
 		closeBody(body)
 		body = nil
@@ -266,18 +198,10 @@ func streamPages(ctx context.Context, w *bufio.Writer, transport http.RoundTripp
 
 		first = pageEnd
 	}
-
-	if sequence.Write(w, wire.Frame{Kind: wire.CompleteFrame, Number: wire.PageCount(s.First, end), Offset: end - s.First}) != nil {
-		return
-	}
-
-	if w.Flush() != nil {
-		return
-	}
 }
 
 // copySlice skips the page prefix, copies the selected bytes, and drains the rest
-// so origin body errors still abort the subscription and connections can be reused.
+// so origin body errors still abort the GET and connections can be reused.
 func copySlice(w io.Writer, body io.Reader, skip uint64, length uint32, buffer []byte) error {
 	if _, err := io.CopyN(io.Discard, body, int64(skip)); err != nil {
 		return err
@@ -298,7 +222,7 @@ func copySlice(w io.Writer, body io.Reader, skip uint64, length uint32, buffer [
 }
 
 func writeHead(w *bufio.Writer, status int, headers http.Header) error {
-	if err := wire.WriteSubscriptionHead(w, status, headers); err != nil {
+	if err := wire.WriteGetHead(w, status, headers); err != nil {
 		return err
 	}
 

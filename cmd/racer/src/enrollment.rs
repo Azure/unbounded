@@ -10,9 +10,9 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use racer_crypto::identity;
-use racer_io::scoped::fs::prelude::*;
-use racer_io::scoped::fs::{
-    operations::ReplacementError,
+use racer_io::fs::prelude::*;
+use racer_io::fs::{
+    ReplacementError,
     secure::{self, Attempts, Host},
 };
 use racer_io::{Operation, Scope};
@@ -71,10 +71,10 @@ pub struct Enrollment<H: Host> {
 
     roots: RefCell<Vec<Vec<u8>>>,
 
-    /// Set when the last issued chain did not verify against `roots`. Each
-    /// seat signs with its own issuer root, and a key feed served by another
-    /// seat can lag the record that committed it, so startup may retry this
-    /// with fresh trust. Nothing that failed verification is ever accepted.
+    /// Set when the last issued chain did not verify against `roots`. A key
+    /// feed served by another seat can lag the record that committed the
+    /// cluster CA, so startup may retry this with fresh trust. Nothing that
+    /// failed verification is ever accepted.
     untrusted_chain: Cell<bool>,
 
     host: H,
@@ -1041,7 +1041,6 @@ mod tests {
         csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         customize(&mut csr.params);
         EnrollmentResponse {
-            block_devices: None,
             schema_version: racer_wire::control::SCHEMA_VERSION,
             cluster: request.cluster.clone(),
             node: NodeId(NODE.into()),

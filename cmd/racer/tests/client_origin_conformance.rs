@@ -53,7 +53,7 @@ const P: u64 = 16777216;
 const MAX: u64 = 9223372036854775807;
 
 struct Rig {
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<racer::admission::Quotas>,
     reactor: Rc<Reactor>,
     io: Rc<HttpIo>,
 }
@@ -76,13 +76,8 @@ impl Rig {
             outbound_connections: n,
             range_window_pages: n,
             header_bytes: NonZeroUsize::new(LIMIT).unwrap(),
-            placement_cache_bytes: n,
-            path_cache_bytes: n,
-            active_path_searches: n,
-            cached_paths: n,
             retained_snapshots: n,
             metadata_entries: n,
-            relay_transfers: n,
         })));
         let reactor = Rc::new(Reactor::new(admission.clone(), &racer_io::Env::host()));
         let io = Rc::new(racer::http::new_io(
@@ -181,8 +176,11 @@ fn raw_uds_exact_targets_methods_and_bodyless_framing() {
             Error::InvalidRequest,
         );
     }
-    reject(request("POST", b""), Error::InvalidRequest);
-    reject(request("GET", b""), Error::MethodNotAllowed);
+    reject(
+        request("POST", b"Content-Length: 0\r\n"),
+        Error::MethodNotAllowed,
+    );
+    reject(request("PUT", b""), Error::MethodNotAllowed);
     for target in [
         format!("{canonical}?"),
         format!("{canonical}#x"),
@@ -193,19 +191,17 @@ fn raw_uds_exact_targets_methods_and_bodyless_framing() {
         canonical.replace("objects/", "objects//"),
     ] {
         reject(
-            format!("POST {target} HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\n\r\n")
-                .into_bytes(),
+            format!("GET {target} HTTP/1.1\r\nHost: racer\r\n\r\n").into_bytes(),
             Error::InvalidRequest,
         );
     }
-    let parsed = raw_request(request("POST", b"Content-Length: 0\r\n")).unwrap();
+    let parsed = raw_request(request("GET", b"")).unwrap();
     assert_eq!(
         parsed.kind,
-        ReadKind::Subscription {
+        ReadKind::Get {
             pin: None,
             range: None,
-            page_credits: 2,
-            byte_credits: 2 * P,
+            read_ahead: 2,
         }
     );
     reject(
@@ -232,10 +228,7 @@ fn raw_uds_exact_targets_methods_and_bodyless_framing() {
             Error::InvalidRequest,
         );
         reject(
-            request(
-                "POST",
-                format!("Content-Length: 0\r\n{field}\r\n").as_bytes(),
-            ),
+            request("GET", format!("{field}\r\n").as_bytes()),
             Error::InvalidRequest,
         );
     }
@@ -259,18 +252,14 @@ fn raw_uds_all_singletons_reject_identical_case_insensitive_repeats() {
         ("Racer-Expires-At", "0"),
         ("Racer-Metadata", "opaque"),
         ("Authorization", "opaque"),
-        ("Racer-Page-Credits", "1"),
-        ("Racer-Byte-Credits", "16777216"),
+        ("Racer-Read-Ahead", "1"),
     ] {
         let fields = format!(
             "{name}: {value}\r\n{}: {value}\r\n",
             name.to_ascii_lowercase()
         );
         reject(request("HEAD", fields.as_bytes()), Error::InvalidRequest);
-        reject(
-            request("POST", format!("Content-Length: 0\r\n{fields}").as_bytes()),
-            Error::InvalidRequest,
-        );
+        reject(request("GET", fields.as_bytes()), Error::InvalidRequest);
     }
 }
 
@@ -377,8 +366,8 @@ fn raw_uds_pinned_head_tags_and_maxint64_ranges() {
     ] {
         assert!(
             raw_request(request(
-                "POST",
-                format!("Content-Length: 0\r\nIf-Match: \"v\"\r\nRange: {range}\r\n").as_bytes()
+                "GET",
+                format!("If-Match: \"v\"\r\nRange: {range}\r\n").as_bytes()
             ))
             .is_ok()
         );
@@ -394,8 +383,8 @@ fn raw_uds_pinned_head_tags_and_maxint64_ranges() {
     ] {
         assert!(
             raw_request(request(
-                "POST",
-                format!("Content-Length: 0\r\nIf-Match: \"v\"\r\nRange: {range}\r\n").as_bytes()
+                "GET",
+                format!("If-Match: \"v\"\r\nRange: {range}\r\n").as_bytes()
             ))
             .is_err()
         );
@@ -678,7 +667,7 @@ fn raw_uds_client_error_writer_is_empty_with_required_416_and_405_fields() {
         (Error::OriginRejected, 401, ""),
         (Error::OriginForbidden, 403, ""),
         (Error::NotFound, 404, ""),
-        (Error::MethodNotAllowed, 405, "allow: head, post\r\n"),
+        (Error::MethodNotAllowed, 405, "allow: get, head, post\r\n"),
         (Error::VersionUnavailable, 412, ""),
         (
             Error::UnsatisfiableRangeWithLength(17),
@@ -716,11 +705,10 @@ fn raw_uds_client_error_writer_is_empty_with_required_416_and_405_fields() {
 fn raw_uds_client_empty_bootstrap_and_head_success_writer() {
     for (kind, length) in [
         (
-            ReadKind::Subscription {
+            ReadKind::Get {
                 pin: None,
                 range: None,
-                page_credits: 1,
-                byte_credits: P,
+                read_ahead: 1,
             },
             0,
         ),
@@ -738,13 +726,13 @@ fn raw_uds_client_empty_bootstrap_and_head_success_writer() {
         let pinned = kind.pin().is_some();
         let reader = thread::spawn(move || {
             peer.write_all(&request(
-                if is_head { "HEAD" } else { "POST" },
+                if is_head { "HEAD" } else { "GET" },
                 if pinned {
                     b"If-Match: \"v\"\r\n"
                 } else if is_head {
                     b""
                 } else {
-                    b"Content-Length: 0\r\nRacer-Page-Credits: 1\r\nRacer-Byte-Credits: 16777216\r\n"
+                    b"Racer-Read-Ahead: 1\r\n"
                 },
             ))
             .unwrap();
@@ -781,9 +769,10 @@ fn raw_uds_client_empty_bootstrap_and_head_success_writer() {
             } else {
                 drop(
                     responses
-                        .send_subscription_unobserved(
+                        .send_get_unobserved(
                             received.connection,
                             response,
+                            kind.range().is_some(),
                             &scope,
                             Duration::from_secs(5),
                         )
@@ -798,21 +787,12 @@ fn raw_uds_client_empty_bootstrap_and_head_success_writer() {
             .unwrap()
             .to_ascii_lowercase();
         assert!(text.starts_with("http/1.1 200 "));
-        assert!(text.contains(&format!(
-            "content-length: {}\r\n",
-            if is_head { length } else { 21 }
-        )));
+        assert!(text.contains(&format!("content-length: {length}\r\n")));
         assert!(!text.contains("content-range:"));
-        if is_head {
-            assert_eq!(raw.len(), head_end);
-        } else {
-            assert!(text.contains("racer-object-length: 0\r\n"));
-            assert!(text.contains("racer-range-start: 0\r\n"));
-            assert!(text.contains("racer-range-end: 0\r\n"));
+        assert_eq!(raw.len(), head_end);
+        if !is_head {
+            assert!(!text.contains("racer-range-start:"));
             assert!(text.contains("connection: close\r\n"));
-            let mut complete = [0; 21];
-            complete[0] = 2;
-            assert_eq!(&raw[head_end..], &complete);
         }
     }
 }
@@ -841,7 +821,7 @@ mod sdk {
     // worktree. The Rust client-facing peer scripts data through production HTTP;
     // the origin-facing peer invokes the built production SDK server.
     #[test]
-    #[ignore = "set RACER_SDK_ROOT to the Go repository and run --ignored sdk_client"]
+    #[ignore = "needs Go; run make racer-sdk-conformance"]
     fn sdk_client_to_rust_http_and_request_parser_over_uds() {
         let root =
             PathBuf::from(std::env::var_os("RACER_SDK_ROOT").expect("RACER_SDK_ROOT required"));
@@ -923,7 +903,6 @@ mod sdk {
             let rig = Rig::new();
             rig.reactor.init().unwrap();
             let context_baseline = rig.admission.used(ResourceClass::RequestContext);
-            let mut releases = accepted.try_clone().unwrap();
             rig.drive(async {
                 let connection = rig.lease(accepted);
                 let scope = scope();
@@ -947,21 +926,19 @@ mod sdk {
                 );
                 assert_eq!(
                     parsed.kind,
-                    ReadKind::Subscription {
+                    ReadKind::Get {
                         pin: None,
                         range: None,
-                        page_credits: 2,
-                        byte_credits: 2 * P,
+                        read_ahead: 2,
                     }
                 );
                 drop(parsed);
-                send_subscription(
+                send_get(
                     &rig,
                     received.connection,
-                    &mut releases,
                     size,
-                    0,
-                    size,
+                    (0, size),
+                    false,
                     "application/vnd.oci.image.manifest.v1+json",
                 )
                 .await;
@@ -1074,7 +1051,6 @@ mod sdk {
             let first = size.saturating_sub(1).min(P - 3);
             let length = (size - first).min(P + 9);
             let accepted = accept();
-            let mut releases = accepted.try_clone().unwrap();
             rig.drive(async {
                 let scope = scope();
                 let received = rig
@@ -1087,7 +1063,7 @@ mod sdk {
                     .unwrap();
                 assert_eq!(
                     request.kind,
-                    ReadKind::Subscription {
+                    ReadKind::Get {
                         pin: Some(StrongEtag::parse(b"\"v\"").unwrap()),
                         range: if length == 0 {
                             None
@@ -1097,17 +1073,15 @@ mod sdk {
                                 last: first + length - 1,
                             })
                         },
-                        page_credits: 2,
-                        byte_credits: 2 * P,
+                        read_ahead: 2,
                     }
                 );
-                send_subscription(
+                send_get(
                     &rig,
                     received.connection,
-                    &mut releases,
                     size,
-                    first,
-                    first + length,
+                    (first, first + length),
+                    length != 0,
                     "text/plain",
                 )
                 .await;
@@ -1126,38 +1100,31 @@ mod sdk {
     }
 
     // A scripted peer exercises the real Rust HTTP writer and production Go SDK.
-    // One credit forces exact releases before the next page, including clipped pages.
-    async fn send_subscription(
+    // The body is written in small chunks so the SDK reads across many writes.
+    async fn send_get(
         rig: &Rig,
         connection: racer::http::ConnectionLease,
-        releases: &mut UnixStream,
         size: u64,
-        first: u64,
-        end: u64,
+        (first, end): (u64, u64),
+        partial: bool,
         content_type: &str,
     ) {
         let scope = scope();
-        let pages = if first == end {
-            0
-        } else {
-            (end - 1) / P - first / P + 1
-        };
-        let fields = [
-            (
-                "Content-Length",
-                (end - first + 21 * (pages + 1)).to_string(),
-            ),
+        let mut fields = vec![
+            ("Content-Length", (end - first).to_string()),
             ("Content-Type", "application/octet-stream".into()),
             ("Connection", "close".into()),
             ("ETag", "\"v\"".into()),
             ("Racer-Expires-At", "0".into()),
-            ("Racer-Object-Length", size.to_string()),
-            ("Racer-Range-Start", first.to_string()),
-            ("Racer-Range-End", end.to_string()),
             ("Racer-Content-Type", content_type.into()),
         ];
+        if partial {
+            fields.push(("Content-Range", format!("bytes {first}-{}/{size}", end - 1)));
+        }
         let head = MessageHead {
-            start: StartLine::Response { status: 200 },
+            start: StartLine::Response {
+                status: if partial { 206 } else { 200 },
+            },
             headers: fields
                 .into_iter()
                 .map(|(name, value)| Header {
@@ -1174,76 +1141,20 @@ mod sdk {
             .connection;
         let mut offset = first;
         while offset < end {
-            let number = offset / P;
-            let page_end = end.min((number + 1) * P);
-            let length = (page_end - offset) as u32;
-            let mut frame = rig.io.buffer(21).unwrap();
-            frame
-                .bytes_mut()
-                .unwrap()
-                .copy_from_slice(&subscription_frame(1, number, offset, length));
+            let n = (end - offset).min(32768) as usize;
+            let mut buffer = rig.io.buffer(n).unwrap();
+            for (i, b) in buffer.bytes_mut().unwrap().iter_mut().enumerate() {
+                *b = ((offset + i as u64) % 251) as u8;
+            }
             connection = rig
                 .io
-                .write_body(connection, frame, &scope)
+                .write_body(connection, buffer, &scope)
                 .await
                 .unwrap()
                 .lease;
-            while offset < page_end {
-                let n = (page_end - offset).min(32768) as usize;
-                let mut buffer = rig.io.buffer(n).unwrap();
-                for (i, b) in buffer.bytes_mut().unwrap().iter_mut().enumerate() {
-                    *b = ((offset + i as u64) % 251) as u8;
-                }
-                connection = rig
-                    .io
-                    .write_body(connection, buffer, &scope)
-                    .await
-                    .unwrap()
-                    .lease;
-                offset += n as u64;
-            }
-            if offset < end {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let mut release = [0; 12];
-                let mut used = 0;
-                while used < release.len() {
-                    match releases.read(&mut release[used..]) {
-                        Ok(0) => panic!("SDK closed before releasing page"),
-                        Ok(n) => used += n,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(Instant::now() < deadline, "SDK did not release page");
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(e) => panic!("SDK release: {e}"),
-                    }
-                }
-                assert_eq!(&release[..8], &number.to_be_bytes());
-                assert_eq!(&release[8..], &length.to_be_bytes());
-            }
+            offset += n as u64;
         }
-        let mut frame = rig.io.buffer(21).unwrap();
-        frame
-            .bytes_mut()
-            .unwrap()
-            .copy_from_slice(&subscription_frame(2, pages, end - first, 0));
-        connection = rig
-            .io
-            .write_body(connection, frame, &scope)
-            .await
-            .unwrap()
-            .lease;
         connection.finish_exchange().unwrap();
-        // Close both descriptors, including the release observer, at completion.
-        releases.shutdown(std::net::Shutdown::Both).unwrap();
-    }
-
-    fn subscription_frame(kind: u8, number: u64, offset: u64, length: u32) -> [u8; 21] {
-        let mut frame = [0; 21];
-        frame[0] = kind;
-        frame[1..9].copy_from_slice(&number.to_be_bytes());
-        frame[9..17].copy_from_slice(&offset.to_be_bytes());
-        frame[17..].copy_from_slice(&length.to_be_bytes());
-        frame
     }
 
     fn sdk_origin(binary: &std::path::Path, socket: &std::path::Path) {

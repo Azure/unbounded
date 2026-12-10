@@ -69,9 +69,9 @@ impl Harness {
     pub(super) fn malformed_client(&mut self) {
         let mut client = self.request(2, false, false);
         let (method, fields, status) = match self.rng.pick(3) {
-            0 => ("POST", "Host: racer\r\nHost: racer\r\n", 400),
-            1 => ("GET", "Host: racer\r\n", 405),
-            _ => ("POST", "Host: racer\r\nContent-Length: 1\r\n", 400),
+            0 => ("GET", "Host: racer\r\nHost: racer\r\n", 400),
+            1 => ("POST", "Host: racer\r\nContent-Length: 0\r\n", 405),
+            _ => ("GET", "Host: racer\r\nContent-Length: 1\r\n", 400),
         };
         client.request =
             format!("{method} /v1/objects/{} HTTP/1.1\r\n{fields}\r\n", key(2)).into_bytes();
@@ -142,9 +142,9 @@ impl Harness {
     pub(super) fn peer_security(&mut self, env: &racer_io::Env) {
         use crate::http::Codec;
         use crate::peer::protocol as p;
-        use crate::peer::protocol::encode_envelope;
         use http1::MessageHead;
         use http1::StartLine;
+        use peer_wire::encode_envelope;
         let receiver = self.rng.pick(self.nodes.len());
         let sender = (receiver + 1) % self.nodes.len();
         let keys = self.nodes[sender].workers[0].app.keys.clone();
@@ -170,10 +170,9 @@ impl Harness {
         );
         p::push(&mut head, "racer-membership", self.generation);
         p::push(&mut head, "racer-receiver", &peer.0);
-        let signed = signatures.sign(head).unwrap();
+        let signed = signatures.authenticate(head).unwrap();
         let envelope = crate::peer::forwarding::ForwardedHead {
             original: Arc::new(signed),
-            hops: vec![],
         };
         let wire = encode_envelope(&envelope, false, 0).unwrap();
         let bytes = Codec::new(32768).encode_head(&wire).unwrap();
@@ -196,39 +195,18 @@ impl Harness {
             );
             self.coverage.action("peer-replay");
         } else {
-            // The envelope wraps the signed original in a base64 field. Mutate the
-            // signed signature before encoding so the outer HTTP remains legal.
-            let original = &envelope.original;
-            let mut signed = clone_head(original);
-            let signature = signed
-                .head
-                .headers
-                .iter_mut()
-                .find(|h| h.name.eq_ignore_ascii_case("signature"))
-                .unwrap();
-            let at = signature.value.iter().position(|b| *b == b':').unwrap() + 1;
-            signature.value[at] = if signature.value[at] == b'A' {
-                b'B'
-            } else {
-                b'A'
-            };
-            signed.signature[0] ^= 1;
-            let wire = encode_envelope(
-                &crate::peer::forwarding::ForwardedHead {
-                    original: Arc::new(signed),
-                    hops: vec![],
-                },
-                false,
-                0,
-            )
-            .unwrap();
+            // A head carrying a forged session MAC on a socket that never
+            // completed a handshake must be rejected.
+            let mut wire = encode_envelope(&envelope, false, 0).unwrap();
+            p::push(&mut wire, "racer-sequence", 1);
+            p::push(&mut wire, "racer-mac", p::binary(&[0; 32]));
             let bytes = Codec::new(32768).encode_head(&wire).unwrap();
             let response = self.raw_peer(receiver, bytes);
             assert!(
                 !response.starts_with(b"HTTP/1.1 200"),
-                "corrupted signature accepted"
+                "forged session MAC accepted"
             );
-            self.coverage.action("peer-signature-corruption");
+            self.coverage.action("peer-mac-forgery");
         }
     }
 
@@ -292,7 +270,7 @@ impl Harness {
         // than a random range that may entirely miss that record.
         client.first = page.number.0 as usize * PAGE_BYTES as usize;
         client.end = (client.first + PAGE_BYTES as usize).min(client.size);
-        client.request = format!("POST /v1/objects/{} HTTP/1.1\r\nHost: racer\r\n{SUBSCRIPTION_FIELDS}If-Match: {}\r\nRange: bytes={}-{}\r\nRacer-Metadata: dst opaque metadata\r\nAuthorization: Bearer dst-fixture\r\nConnection: close\r\n\r\n", key(object), client.tag, client.first, client.end - 1).into_bytes();
+        client.request = format!("GET /v1/objects/{} HTTP/1.1\r\nHost: racer\r\n{GET_FIELDS}If-Match: {}\r\nRange: bytes={}-{}\r\nRacer-Metadata: dst opaque metadata\r\nAuthorization: Bearer dst-fixture\r\nConnection: close\r\n\r\n", key(object), client.tag, client.first, client.end - 1).into_bytes();
         let path = self.nodes[*node]
             .config
             .slab_directory
@@ -404,7 +382,7 @@ impl Harness {
             .take()
             .unwrap();
         listener_scope.cancel().unwrap();
-        self.nodes[index].workers[0].app.peer_task.take();
+        self.nodes[index].workers[0].app.tasks.peer.take();
         let endpoint = crate::http::Endpoint::Peer(address.to_string());
         for node in &self.nodes {
             node.workers[0].app.http.invalidate(&endpoint);
@@ -420,7 +398,7 @@ impl Harness {
         let listener_scope = scope(&env.ctx.clock, Duration::from_secs(365 * 24 * 3600)).unwrap();
         let peer_scope = listener_scope.clone();
         node.workers[0].app.listener_scope = Some(listener_scope);
-        node.workers[0].app.peer_task =
+        node.workers[0].app.tasks.peer =
             Some(Box::pin(
                 async move { peers.listen(address, &peer_scope).await },
             ));
@@ -559,7 +537,7 @@ impl Harness {
         self.tick();
         for node in &mut self.nodes {
             node.workers[0].app.control = None;
-            node.workers[0].app.control_task.take();
+            node.workers[0].app.tasks.control.task.take();
         }
         self.coverage.action("key-retirement");
     }

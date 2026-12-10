@@ -3,8 +3,8 @@
 
 use super::*;
 
-/// Golden values match the keys computed by the in-tree `internal/racerobject`
-/// library, so both produce the same Racer keys.
+/// Golden values pin the canonical identity bytes shared with the dataplane
+/// and clients.
 const GOLDEN: &[(&str, &str, &str, &str, &str)] = &[
     (
         "bucket",

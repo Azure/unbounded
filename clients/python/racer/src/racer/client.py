@@ -10,7 +10,6 @@ designs/racer-gpudirect.md.
 from __future__ import annotations
 
 import array
-import contextlib
 import json
 import logging
 import os
@@ -19,7 +18,6 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import Callable, Optional
 
 from . import _wire as wire
@@ -33,10 +31,6 @@ OnPage = Optional[Callable[[int, int], None]]
 GPU = "gpu"
 HOST = "host"
 STREAM = "stream"
-
-# Statuses that mean "this dataplane does not support the mode" on a first
-# attempt (designs/racer-gpudirect.md, Fallback).
-FALLBACK_STATUSES = frozenset({400, 404, 405, 501})
 
 DEFAULT_STAGING_BYTES = 4 * wire.PAGE_SIZE
 
@@ -53,22 +47,6 @@ log = logging.getLogger(__name__)
 class _ModeEntry:
     state: str
     since: float  # clock() when the state was recorded
-    socket_id: tuple | None  # (st_dev, st_ino) of the socket file then
-
-
-# Mode support per socket path. An entry is dropped when the socket file is
-# replaced (the dataplane restarted), and an unsupported entry also expires
-# after the client's mode_retry_seconds.
-_mode_lock = threading.Lock()
-_mode_state: dict[str, dict[str, _ModeEntry]] = {}
-
-
-def _socket_id(path: str) -> tuple | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino)
 
 
 def _dest_device(dest) -> int | None:
@@ -122,15 +100,6 @@ def socket_path_for(cache: str | None = None, socket_path: str | None = None) ->
     return f"/run/racer/{cache}/client/socket"
 
 
-def forget_modes(path: str | None = None) -> None:
-    """Clear remembered mode support (for tests, or after a dataplane upgrade)."""
-    with _mode_lock:
-        if path is None:
-            _mode_state.clear()
-        else:
-            _mode_state.pop(path, None)
-
-
 @dataclass(frozen=True)
 class Metadata:
     etag: str
@@ -175,12 +144,6 @@ class _Conn:
         sent = self.sock.sendmsg([head], anc)
         if sent < len(head):
             self.sock.sendall(head[sent:])
-
-    def send_credit(self, number: int, length: int) -> None:
-        # Racer may finish and close while a credit is in flight; the next read
-        # reports whether the transfer was cut short (object.go credit()).
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.sock.sendall(wire.encode_credit(number, length))
 
     def read_head(self) -> bytes:
         while True:
@@ -250,9 +213,11 @@ class Client:
         self.pin_staging = pin_staging
         if mode_retry_seconds is not None and mode_retry_seconds < 0:
             raise RacerError("mode_retry_seconds must not be negative")
-        # None keeps an unsupported mode until the socket file changes.
+        # None keeps an unsupported mode for the life of this Client.
         self.mode_retry_seconds = mode_retry_seconds
         self._clock = clock
+        self._modes: dict[str, _ModeEntry] = {}
+        self._mode_lock = threading.Lock()
         self._pool: list = []
         self._pool_lock = threading.Lock()
 
@@ -261,19 +226,11 @@ class Client:
     def mode_state(self, mode: str) -> str | None:
         """Return "supported", "unsupported", or None when unknown.
 
-        Memory is dropped when the socket file was replaced since it was
-        recorded, and "unsupported" expires after mode_retry_seconds.
+        "Unsupported" expires after mode_retry_seconds. Memory belongs to this
+        Client, so another Client on the same socket probes independently.
         """
-        sid = _socket_id(self.socket_path)
-        with _mode_lock:
-            modes = _mode_state.get(self.socket_path)
-            if not modes:
-                return None
-            if any(e.socket_id != sid for e in modes.values()):
-                # The dataplane restarted (or the socket is gone): forget all.
-                _mode_state.pop(self.socket_path, None)
-                return None
-            e = modes.get(mode)
+        with self._mode_lock:
+            e = self._modes.get(mode)
             if e is None:
                 return None
             if (
@@ -281,16 +238,14 @@ class Client:
                 and self.mode_retry_seconds is not None
                 and self._clock() - e.since >= self.mode_retry_seconds
             ):
-                del modes[mode]
+                del self._modes[mode]
                 return None
             return e.state
 
     def _set_mode(self, mode: str, state: str, reason: str | None = None, next_mode: str | None = None) -> None:
-        sid = _socket_id(self.socket_path)
-        with _mode_lock:
-            modes = _mode_state.setdefault(self.socket_path, {})
-            prev = modes.get(mode)
-            modes[mode] = _ModeEntry(state, self._clock(), sid)
+        with self._mode_lock:
+            prev = self._modes.get(mode)
+            self._modes[mode] = _ModeEntry(state, self._clock())
         if state == _UNSUPPORTED and (prev is None or prev.state != _UNSUPPORTED):
             log.warning(
                 "racer: %s-read is not available from %s (%s); falling back to %s until %s",
@@ -298,9 +253,9 @@ class Client:
                 self.socket_path,
                 reason or "unsupported",
                 f"{next_mode} mode" if next_mode else "the next mode",
-                "the dataplane restarts"
+                "the life of this client"
                 if self.mode_retry_seconds is None
-                else f"a retry in {self.mode_retry_seconds:g}s or a dataplane restart",
+                else f"a retry in {self.mode_retry_seconds:g}s",
             )
         elif state == _SUPPORTED and prev is not None and prev.state == _UNSUPPORTED:
             log.info("racer: %s-read is available again from %s", mode, self.socket_path)
@@ -410,26 +365,17 @@ class Client:
         status, data = self._json_call("PUT", f"{_prefetch.PREFETCH_PATH}/{prefetch_id}", headers, body)
         return self._decode_status(data, status == 201)
 
-    def prefetch_status(
-        self,
-        prefetch_id: str,
-        wait: float | timedelta | None = None,
-        coverage: bool = False,
-        refs: str | None = None,
-        cursor: str | None = None,
-    ) -> PrefetchStatus:
+    def prefetch_status(self, prefetch_id: str, refs: str | None = None) -> PrefetchStatus:
         """Return a ticket's status.
 
-        wait (seconds or timedelta) blocks until the ticket settles or the
-        wait ends. coverage probes resident bytes. refs is None, "failed",
-        or "all"; continue paging with cursor=status.next_cursor.
+        refs is None, "failed", or "all" and selects per-ref outcomes.
         """
         _prefetch.validate_id(prefetch_id)
         target = f"{_prefetch.PREFETCH_PATH}/{prefetch_id}"
-        query = _prefetch.status_query(wait, coverage, refs, cursor)
+        query = _prefetch.status_query(refs)
         if query:
             target += "?" + query
-        _, data = self._json_call("GET", target, "", None, _prefetch.wait_seconds(wait))
+        _, data = self._json_call("GET", target, "", None)
         return self._decode_status(data)
 
     def cancel_prefetch(self, prefetch_id: str) -> PrefetchStatus:
@@ -452,12 +398,12 @@ class Client:
         except (TypeError, ValueError) as exc:
             raise ProtocolError("bad prefetch status") from exc
 
-    def _json_call(self, method: str, target: str, headers: str, body: bytes | None, wait: float = 0.0):
+    def _json_call(self, method: str, target: str, headers: str, body: bytes | None):
         head = f"{method} {target} HTTP/1.1\r\nHost: racer\r\n" + headers
         if body is not None:
             head += f"Content-Length: {len(body)}\r\n"
         raw = self._head_bytes(head + "\r\n") + (body or b"")
-        conn = _Conn(self.socket_path, None if self.timeout is None else self.timeout + wait)
+        conn = _Conn(self.socket_path, self.timeout)
         try:
             try:
                 conn.send_head(raw)
@@ -532,14 +478,49 @@ class Client:
     def _check_selection(
         h: wire.ResponseHead, offset: int, length: int | None, if_match: str | None
     ) -> tuple[Metadata, int, int]:
-        """Validate a 200 subscription-style head (wire.ParseSubscriptionResponse)."""
+        """Validate a direct-read head (wire.ParseHostReadResponse)."""
         if not wire.connection_close(h) or h.get("content-range") is not None:
             raise ProtocolError("bad response head")
-        if h.get("content-type") != "application/octet-stream":
-            raise ProtocolError("bad Content-Type")
         size = wire.decimal(h.get("racer-object-length"))
         first = wire.decimal(h.get("racer-range-start"))
         end = wire.decimal(h.get("racer-range-end"))
+        return Client._selection(h, size, first, end, offset, length, if_match)
+
+    @staticmethod
+    def _check_get(
+        h: wire.ResponseHead, offset: int, length: int | None, if_match: str | None
+    ) -> tuple[Metadata, int, int]:
+        """Validate a GET head (wire.ParseGetResponse): 200 for an unranged
+        read, or 206 whose Content-Range is the requested range."""
+        ranged = offset != 0 or bool(length)
+        body = wire.decimal(h.get("content-length"))
+        if not wire.connection_close(h) or h.get("racer-delivery") is not None:
+            raise ProtocolError("bad response head")
+        if h.status == 200 and not ranged:
+            if h.get("content-range") is not None:
+                raise ProtocolError("bad response head")
+            size, first, end = body, 0, body
+        elif h.status == 206 and ranged:
+            first, last, size = wire.parse_content_range(h.get("content-range"))
+            if last - first + 1 != body:
+                raise ProtocolError("Content-Length does not match Content-Range")
+            end = last + 1
+        else:
+            raise ProtocolError("unexpected response status")
+        return Client._selection(h, size, first, end, offset, length, if_match)
+
+    @staticmethod
+    def _selection(
+        h: wire.ResponseHead,
+        size: int,
+        first: int,
+        end: int,
+        offset: int,
+        length: int | None,
+        if_match: str | None,
+    ) -> tuple[Metadata, int, int]:
+        if h.get("content-type") != "application/octet-stream":
+            raise ProtocolError("bad Content-Type")
         m = _response_metadata(h)
         if m is None or first > end or end > size or first != offset:
             raise ProtocolError("bad response selection")
@@ -568,10 +549,7 @@ class Client:
         max_length: int | None = None,
         on_head: Callable[[], None] | None = None,
     ) -> ReadResult:
-        head = (
-            f"POST {wire.OBJECT_PREFIX}{request.hex} HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\n"
-            f"Racer-Page-Credits: {wire.PAGE_CREDITS}\r\nRacer-Byte-Credits: {wire.BYTE_CREDITS}\r\n"
-        )
+        head = f"GET {wire.OBJECT_PREFIX}{request.hex} HTTP/1.1\r\nHost: racer\r\n"
         head += self._range_header(offset, length)
         if if_match:
             wire.validate_etag(if_match)
@@ -583,12 +561,8 @@ class Client:
         try:
             conn.send_head(self._head_bytes(head))
             h = wire.parse_response_head(conn.read_head())
-            wire.check_error_status(h)
-            meta, first, end = self._check_selection(h, offset, length, if_match)
-            pages = wire.page_count(first, end)
-            body = wire.decimal(h.get("content-length"))
-            if body != end - first + wire.FRAME_SIZE * (pages + 1):
-                raise ProtocolError("bad Content-Length")
+            wire.check_error_status(h, (200, 206))
+            meta, first, end = self._check_get(h, offset, length, if_match)
             if max_length is not None and end - first > max_length:
                 # An earlier direct mode may have refused this read with 400
                 # for the same reason; that refusal says nothing about support
@@ -596,26 +570,22 @@ class Client:
                 raise RacerError("destination is smaller than the range")
             if on_head:
                 on_head()
-            seq = wire.Sequence(first, end)
-            for _ in range(pages):
-                f = wire.decode_frame(conn.read_exact(wire.FRAME_SIZE))
-                seq.accept(f)
-                if f.kind != wire.PAGE_FRAME:
-                    raise ProtocolError("missing page frame")
-                pos = 0
-                while pos < f.length:
-                    n = min(len(scratch), f.length - pos)
+            # The body is the raw range; report it in page-sized pieces so
+            # callers can act on each page as it lands. Every byte was
+            # authenticated before Racer sent it, and a short body raises
+            # TruncatedError.
+            pos = first
+            while pos < end:
+                page_end = min(end, (pos // wire.PAGE_SIZE + 1) * wire.PAGE_SIZE)
+                start = pos
+                while pos < page_end:
+                    n = min(len(scratch), page_end - pos)
                     conn.readinto(scratch[:n])
-                    write(f.offset + pos, scratch[:n])
+                    write(pos, scratch[:n])
                     pos += n
-                conn.send_credit(f.number, f.length)
                 if on_page:
-                    on_page(f.offset, f.length)
-            f = wire.decode_frame(conn.read_exact(wire.FRAME_SIZE))
-            seq.accept(f)
-            if f.kind != wire.COMPLETE_FRAME:  # pragma: no cover - accept() enforces it
-                raise ProtocolError("missing completion")
-            return ReadResult(meta, first, end, STREAM, pages)
+                    on_page(start, page_end - start)
+            return ReadResult(meta, first, end, STREAM, wire.page_count(first, end))
         finally:
             conn.close()
 
@@ -744,47 +714,29 @@ class Client:
     # Fallback driver -------------------------------------------------------
 
     def _run_modes(self, attempts: list[tuple[str, Callable[[Callable[[], None]], ReadResult]]]) -> ReadResult:
-        """Try modes in order.
+        """Try modes in order, falling back only on HTTP 501.
 
-        A mode with no remembered state that answers 400/404/405/501 is
-        skipped. 501 marks it unsupported at once. 400/404/405 mark it
-        unsupported only once a later mode gets a 200 head, so a missing
-        object (404 everywhere) does not disable a mode for good.
+        A 501 means the dataplane does not implement the mode, so this Client
+        remembers it as unsupported and tries the next one. Other statuses are
+        request or object errors and are raised without changing mode memory.
         """
-        pending: list[tuple[str, str]] = []
-        last: StatusError | None = None
-        current = [""]
-
-        def understood() -> None:
-            for m, why in pending:
-                self._set_mode(m, _UNSUPPORTED, why, current[0])
-            pending.clear()
-
         for i, (mode, run) in enumerate(attempts):
-            current[0] = mode
             state = self.mode_state(mode) if mode != STREAM else _SUPPORTED
             if state == _UNSUPPORTED:
                 continue
             try:
-                result = run(understood)
+                result = run(lambda: None)
             except _Skip:
                 continue
             except StatusError as exc:
-                if mode == STREAM or state is not None or exc.status not in FALLBACK_STATUSES:
+                if mode == STREAM or exc.status != 501:
                     raise
-                why = f"status {exc.status}: {exc}"
-                if exc.status == 501:
-                    nxt = attempts[i + 1][0] if i + 1 < len(attempts) else None
-                    self._set_mode(mode, _UNSUPPORTED, why, nxt)
-                else:
-                    pending.append((mode, why))
-                last = exc
+                nxt = attempts[i + 1][0] if i + 1 < len(attempts) else None
+                self._set_mode(mode, _UNSUPPORTED, f"status {exc.status}: {exc}", nxt)
                 continue
             if mode != STREAM and state != _SUPPORTED:
                 self._set_mode(mode, _SUPPORTED)
             return result
-        if last is not None:  # pragma: no cover - stream always runs last
-            raise last
         raise RacerError("no read mode available")
 
     # High level: host ------------------------------------------------------

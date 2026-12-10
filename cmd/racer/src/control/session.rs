@@ -35,9 +35,8 @@ const RENEWAL_MAX_WAIT: Duration = Duration::from_secs(30);
 /// seat that is up but has not yet loaded current credentials can answer a
 /// valid bootstrap token or identity with 401/403. Each retry demotes the seats
 /// involved and backs off with the issuance policy (about 1s, 2s, 4s, 8s, 16s).
-/// Likewise a newly ready seat issues under its own issuer root while the key
-/// feed seat may still serve a keyring without it; that retry also refetches the
-/// keyring.
+/// Likewise a newly ready seat can issue under a cluster CA the key feed
+/// seat has not observed yet; that retry also refetches the keyring.
 /// Nothing rejected is accepted. Local and TLS-level authentication failures are
 /// not retried, and a persistent seat rejection still ends startup once this
 /// bound is spent.
@@ -45,7 +44,6 @@ pub(crate) const STARTUP_UNAUTHORIZED_RETRIES: u32 = 5;
 
 /// Owner-local session. Only the two polls own cursors, retry, and preparation jobs.
 pub struct Session {
-    block_devices: RefCell<Option<String>>,
     rails: RailJournal,
 
     /// Usable disk cache bytes, reported with the rails; set by
@@ -232,7 +230,7 @@ impl Client {
                     method: rest::Method::Get,
                     path,
                     bearer,
-                    header: digest.map(|digest| (poll::DIGEST_HEADER, digest)),
+                    header: digest.map(|digest| (racer_wire::control::DELTA_BASE_HEADER, digest)),
                     body: &[],
                     limit,
                 },
@@ -430,7 +428,6 @@ impl Session {
             serving: std::cell::Cell::new(false),
             endpoint,
             enrollment_transport,
-            block_devices: RefCell::new(None),
             auth: Rc::new(Authentication {
                 enrollment,
                 keys: RefCell::new(keys),
@@ -745,13 +742,11 @@ impl Session {
         self.report_rails(&nics);
         let request = self.auth.enrollment.prepare(nics, scope).await?;
         let response = self.enroll(&request, scope).await?;
-        let block_devices = response.block_devices.clone();
         let identity = self
             .auth
             .enrollment
             .accept_response(response, scope)
             .await?;
-        *self.block_devices.borrow_mut() = block_devices;
         *self.auth.identity.borrow_mut() = Some(identity.clone());
         self.auth.started.set(true);
         self.renewal_next.set(None);
@@ -793,11 +788,6 @@ impl Session {
     /// Lease the current locally validated signing identity.
     pub fn identity(&self) -> Option<LocalSigningIdentity> {
         self.auth.identity.borrow().clone()
-    }
-
-    /// Startup selector only. Renewal never changes a live device layout.
-    pub fn block_devices(&self) -> Option<String> {
-        self.block_devices.borrow().clone()
     }
 
     /// One publication poll turn, concurrent with independent renewal policy.
@@ -1818,7 +1808,7 @@ pub(super) mod tests {
             "sequence": "12", "membership_version": next.membership_version.0.to_string(),
             "content_hash": wire::content_hash(&next).unwrap(),
             "upsert_members": [], "remove_members": [], "caches": [],
-            "pools": [], "page_bytes": 16777216
+            "pools": []
         });
         let requests = Rc::new(RefCell::new(vec![]));
         let source = Script {

@@ -14,9 +14,9 @@
 //!
 //! # Enrollment and application ownership
 //!
-//! `racer_crypto::enrollment` owns durable node-private enrollment, certificate
+//! `racer::enrollment` owns durable node-private enrollment, certificate
 //! validation, projected token reads, and identity recovery. It uses
-//! `racer_io::scoped::fs::secure` for bounded descriptor-relative I/O,
+//! `racer_io::fs::secure` for bounded descriptor-relative I/O,
 //! private access checks, durable replacement, and fencing abandoned attempts.
 //! The caller supplies current NIC inventory and shares, persists NIC reservations
 //! before preparing enrollment, and exclusively owns the identity directory.
@@ -24,8 +24,8 @@
 //! and installation into its keyring; `racer::control::rest` owns reusable REST/TLS.
 //!
 //! In the full application, publication adapters bind these wire records to the
-//! `racer::control::plane` synchronization, immutable publication, retention,
-//! and generation-tagged rollout APIs. This crate does not depend on them. Application
+//! `racer::control` synchronization, immutable publication, retention, and
+//! generation-tagged rollout APIs. This crate does not depend on them. Application
 //! adapters own placement, cache/resource installation, credential policy, and
 //! error classification. Only owned preparation jobs and immutable shared
 //! generations cross threads, not worker-local I/O or credentials. Topology
@@ -46,15 +46,18 @@ pub use definitions::*;
 pub use origin::*;
 use std::time::Duration;
 
-/// Current control record schema version.
-pub const SCHEMA_VERSION: u32 = 2;
+/// Current control record schema version. Version 3 drops block-device
+/// selectors and the published page size.
+pub const SCHEMA_VERSION: u32 = 3;
 
-/// Keyring bundle schema version. Version 3 carries the compact key table and
-/// decrypt keys; it is incompatible with version 2 (flag day).
-pub const KEYRING_SCHEMA_VERSION: u32 = 3;
+/// Keyring bundle schema version. Version 3 carried the compact key table and
+/// decrypt keys. Version 4 carries the cluster CA as the only peer trust
+/// root instead of per-seat issuer roots; it is incompatible with version 3
+/// (flag day).
+pub const KEYRING_SCHEMA_VERSION: u32 = 4;
 
 /// Current incremental publication format version.
-pub const DELTA_VERSION: u32 = 2;
+pub const DELTA_VERSION: u32 = 3;
 
 /// Enrollment endpoint for a new node identity.
 pub const BOOTSTRAP_PATH: &str = "/v1/bootstrap";
@@ -64,6 +67,10 @@ pub const SNAPSHOT_PATH: &str = "/v1/snapshot";
 
 /// Key epoch distribution endpoint.
 pub const KEYRING_PATH: &str = "/v1/keyring";
+
+/// Snapshot request header carrying the content hash of the client's
+/// retained delta base.
+pub const DELTA_BASE_HEADER: &str = "X-Racer-Delta-Base";
 
 /// Projected bearer token audience used by control callers.
 pub const TOKEN_AUDIENCE: &str = "racer-control";
@@ -170,9 +177,6 @@ pub struct Publication {
 
     /// Node pools of the catalog's caches. Each cache is in exactly one pool.
     pub pools: Vec<Pool>,
-
-    /// Cluster-wide logical page size every node adopts.
-    pub page_size: crate::object::PageSize,
 }
 
 impl Publication {
@@ -222,8 +226,6 @@ pub struct EnrollmentRequest {
 /// Assigned node identity and certificate chain correlated to an enrollment.
 #[derive(Clone)]
 pub struct EnrollmentResponse {
-    pub block_devices: Option<String>,
-
     pub schema_version: u32,
 
     pub cluster: ClusterId,
@@ -475,18 +477,18 @@ pub struct ErrorResponse {
 }
 
 /// Pure identities, records, and syntax validation without runtime policy.
-/// One elected controller endpoint and the exact certificate it must present.
+/// One control seat endpoint and the CA its serving certificate must chain to.
 ///
-/// Discovery publishes these from coordination state. The certificate is
-/// both the sole trust anchor and the only accepted end-entity certificate,
-/// so hostname, validity, and signature checks still apply to the pin.
+/// Discovery publishes these from coordination state. The server
+/// certificate is verified with WebPKI against `ca` as the only trust
+/// anchor, for the IP address in `url`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredEndpoint {
     /// HTTPS authority without a path, query, or credentials.
     pub url: String,
 
-    /// DER self-signed serving certificate pinned for this endpoint.
-    pub certificate: Vec<u8>,
+    /// DER of the cluster CA certificate.
+    pub ca: Vec<u8>,
 
     /// Opaque election generation; a change invalidates pooled connections.
     pub generation: String,
@@ -531,9 +533,7 @@ mod definitions {
     #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct ClusterId(pub String);
 
-    /// Kubernetes ClusterCache UID, not its reusable resource name.
-    #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-    pub struct CacheId(pub String);
+    pub use racer_object_wire::CacheId;
 
     /// Kubernetes Node UID, not its reusable resource name.
     #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -1191,13 +1191,6 @@ mod codec {
         enrollment: String,
 
         certificate_chain: Vec<String>,
-
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "nonnull_gid"
-        )]
-        block_devices: Option<String>,
     }
 
     /// Decode enrollment correlation and certificate syntax without establishing trust.
@@ -1208,7 +1201,6 @@ mod codec {
         uuid(&r.enrollment)?;
         let chain = certificates(&r.certificate_chain)?;
         Ok(EnrollmentResponse {
-            block_devices: r.block_devices.filter(|s| !s.is_empty()),
             schema_version: r.schema_version,
             cluster: ClusterId(r.cluster),
             node: NodeId(r.node),
@@ -1221,7 +1213,6 @@ mod codec {
     pub fn encode_enrollment_response(r: &EnrollmentResponse) -> Result<Vec<u8>> {
         let b = encode(
             &Response {
-                block_devices: r.block_devices.clone().filter(|s| !s.is_empty()),
                 schema_version: r.schema_version,
                 cluster: r.cluster.0.clone(),
                 node: r.node.0.clone(),
@@ -1414,8 +1405,8 @@ mod codec {
             #[serde(rename = "clientID")]
             client_id: String,
 
-            #[serde(rename = "tenantID", default, skip_serializing_if = "Option::is_none")]
-            tenant_id: Option<String>,
+            #[serde(rename = "tenantID")]
+            tenant_id: String,
         },
     }
 
@@ -1534,8 +1525,6 @@ mod codec {
         caches: Vec<Cache>,
 
         pools: Vec<PoolDto>,
-
-        page_bytes: u64,
     }
 
     /// Pool JSON record. `members` is absent, never null, for the default pool.
@@ -1658,8 +1647,6 @@ mod codec {
             .collect::<Result<Vec<_>>>()?;
         validate_definitions(&caches)?;
         caches.sort_by(|a, b| a.id.cmp(&b.id));
-        let page_size =
-            crate::object::PageSize::new(p.page_bytes).map_err(|_| Error::InvalidRequest)?;
         let mut pools = pools_from_dto(p.pools);
         validate_pools(&pools, members.len(), &caches)?;
         for pool in &mut pools {
@@ -1673,7 +1660,6 @@ mod codec {
             members,
             caches,
             pools,
-            page_size,
         })
     }
 
@@ -1724,7 +1710,6 @@ mod codec {
             members,
             caches,
             pools: pools_to_dto(&p.pools),
-            page_bytes: p.page_size.get(),
         })
     }
 
@@ -1769,8 +1754,6 @@ mod codec {
             caches: &'a [Cache],
 
             pools: &'a [PoolDto],
-
-            page_bytes: u64,
         }
 
         /// Canonical membership bytes exclude cursors and cache definitions, but
@@ -1793,7 +1776,6 @@ mod codec {
                     members: &d.members,
                     caches: &d.caches,
                     pools: &d.pools,
-                    page_bytes: d.page_bytes,
                 },
                 MAX_PUBLICATION_BYTES,
             )?,
@@ -1835,8 +1817,6 @@ mod codec {
 
         /// Complete pool list of the target; member indexes refer to its members.
         pools: Vec<PoolDto>,
-
-        page_bytes: u64,
     }
 
     /// Hash the canonical publication content using lowercase SHA-256 hexadecimal.
@@ -1931,7 +1911,6 @@ mod codec {
         original.members = members.into_values().collect();
         original.caches = d.caches;
         original.pools = d.pools;
-        original.page_bytes = d.page_bytes;
         original.sequence = d.sequence;
         original.membership_version = d.membership_version;
         encode(&original, MAX_PUBLICATION_BYTES)?;
@@ -2360,11 +2339,11 @@ mod codec {
             next.members.push(added);
             let dto = dto(&next).unwrap();
             let mut delta = serde_json::json!({
-                "delta_version":2,"cluster":base.cluster.0,"base_sequence":base.sequence.0.to_string(),
+                "delta_version":3,"cluster":base.cluster.0,"base_sequence":base.sequence.0.to_string(),
                 "base_hash":content_hash(&base).unwrap(),"sequence":next.sequence.0.to_string(),
                 "membership_version":next.membership_version.0.to_string(),"content_hash":content_hash(&next).unwrap(),
                 "upsert_members":dto.members,"remove_members":[removed],"caches":dto.caches,
-                "pools":dto.pools,"page_bytes":dto.page_bytes
+                "pools":dto.pools
             });
             let bytes = serde_json::to_vec(&delta).unwrap();
             assert_eq!(
@@ -2456,7 +2435,7 @@ mod codec {
                 },
                 crate::control::AzureCredential::WorkloadIdentity {
                     client_id: guid.clone(),
-                    tenant_id: Some(guid.clone()),
+                    tenant_id: guid.clone(),
                 },
             ] {
                 let mut next = p.clone();
@@ -2480,12 +2459,12 @@ mod codec {
                 url.clone(),
                 crate::control::AzureCredential::WorkloadIdentity {
                     client_id: guid.clone(),
-                    tenant_id: None,
+                    tenant_id: guid.clone(),
                 },
             ));
             let text = String::from_utf8(encode_publication(&next).unwrap()).unwrap();
             let exact = format!(
-                "\"origin\":{{\"azure\":{{\"containerURL\":\"https://acct.blob.core.windows.net/models\",\"credential\":{{\"workloadIdentity\":{{\"clientID\":\"{guid}\"}}}}}},\"metadataTTLMillis\":3600000,\"requestTimeoutMillis\":60000,\"maxConcurrentRequests\":512}}"
+                "\"origin\":{{\"azure\":{{\"containerURL\":\"https://acct.blob.core.windows.net/models\",\"credential\":{{\"workloadIdentity\":{{\"clientID\":\"{guid}\",\"tenantID\":\"{guid}\"}}}}}},\"metadataTTLMillis\":3600000,\"requestTimeoutMillis\":60000,\"maxConcurrentRequests\":512}}"
             );
             assert!(text.contains(&exact), "{text}");
             // Not opted in: the flag is omitted and older parsers accept it.
@@ -2601,7 +2580,7 @@ mod codec {
         /// Site additions, changes, and removals agree with Go and reject replay.
         #[test]
         fn shared_site_vectors() {
-            // Generated by Go's opt-in TestGenerateSharedSiteVectors, never by Rust.
+            // Content and membership hashes are SHA-256 of the canonical bytes.
             // JSON strings preserve canonical field ordering for byte-for-byte comparisons.
             /// One Go-produced site transition with canonical bytes and hashes.
             #[derive(Deserialize)]
@@ -2739,68 +2718,6 @@ mod codec {
             ] {
                 let b = fixture(name);
                 assert_eq!(round_trip(name, &b).unwrap(), b, "{name}");
-            }
-        }
-
-        #[test]
-        fn optional_block_device_selector_is_omitted_when_absent_and_rejects_non_strings() {
-            let without_selector = fixture("bootstrap-response.json");
-            let mut response = decode_enrollment_response(&without_selector).unwrap();
-            assert!(response.block_devices.is_none());
-            for selector in ["nvme.*cache", "[", ""] {
-                response.block_devices = Some(selector.into());
-                let encoded = encode_enrollment_response(&response).unwrap();
-                let decoded = decode_enrollment_response(&encoded).unwrap();
-                assert_eq!(
-                    decoded.block_devices.as_deref(),
-                    (!selector.is_empty()).then_some(selector)
-                );
-                if selector.is_empty() {
-                    assert_eq!(encoded, without_selector);
-                }
-            }
-            for value in [
-                Value::Null,
-                serde_json::json!(1),
-                serde_json::json!(true),
-                serde_json::json!([]),
-            ] {
-                let mut json: Value = serde_json::from_slice(&without_selector).unwrap();
-                json["block_devices"] = value;
-                assert!(decode_enrollment_response(&serde_json::to_vec(&json).unwrap()).is_err());
-            }
-        }
-
-        #[test]
-        fn shared_block_device_selector_vectors() {
-            let without_selector = String::from_utf8(fixture("bootstrap-response.json")).unwrap();
-            let vectors: Vec<Value> =
-                serde_json::from_slice(&fixture("bootstrap-block-devices.json")).unwrap();
-            for vector in vectors {
-                let bytes = format!(
-                    "{}{} }}",
-                    without_selector.trim_end().strip_suffix('}').unwrap(),
-                    vector["fields"].as_str().unwrap()
-                );
-                let decoded = decode_enrollment_response(bytes.as_bytes());
-                if vector["code"] == "" {
-                    let decoded = decoded.unwrap();
-                    assert_eq!(
-                        decoded.block_devices.as_deref().unwrap_or(""),
-                        vector["pattern"].as_str().unwrap()
-                    );
-                    let encoded = encode_enrollment_response(&decoded).unwrap();
-                    assert_eq!(
-                        decode_enrollment_response(&encoded).unwrap().block_devices,
-                        decoded.block_devices
-                    );
-                } else {
-                    assert!(
-                        matches!(decoded, Err(Error::InvalidRequest)),
-                        "{}",
-                        vector["name"]
-                    );
-                }
             }
         }
 
@@ -3162,19 +3079,10 @@ mod codec {
             let mut no_pools: Value = serde_json::from_str(&raw).unwrap();
             no_pools.as_object_mut().unwrap().remove("pools");
             assert!(decode_publication(&serde_json::to_vec(&no_pools).unwrap()).is_err());
-            // The page size is required, validated, and part of the content hash.
+            // The page size is fixed by the protocol, not published.
             let mut paged: Value = serde_json::from_str(&raw).unwrap();
-            paged.as_object_mut().unwrap().remove("page_bytes");
+            paged["page_bytes"] = (16u64 << 20).into();
             assert!(decode_publication(&serde_json::to_vec(&paged).unwrap()).is_err());
-            for bad in [0u64, 4096, 98304, 32 << 20] {
-                paged["page_bytes"] = bad.into();
-                assert!(decode_publication(&serde_json::to_vec(&paged).unwrap()).is_err());
-            }
-            paged["page_bytes"] = (64u64 << 10).into();
-            let small = decode_publication(&serde_json::to_vec(&paged).unwrap()).unwrap();
-            assert_eq!(small.page_size.get(), 64 << 10);
-            let full = decode_publication(raw.as_bytes()).unwrap();
-            assert_ne!(content_hash(&small).unwrap(), content_hash(&full).unwrap());
         }
 
         /// The default pool helper covers every cache with the top priority.
@@ -3234,10 +3142,10 @@ mod codec {
             };
             let d = dto(&next).unwrap();
             let mut delta = serde_json::json!({
-                "delta_version":2,"cluster":base.cluster.0,"base_sequence":base.sequence.0.to_string(),
+                "delta_version":3,"cluster":base.cluster.0,"base_sequence":base.sequence.0.to_string(),
                 "base_hash":content_hash(&base).unwrap(),"sequence":next.sequence.0.to_string(),
                 "membership_version":next.membership_version.0.to_string(),"content_hash":content_hash(&next).unwrap(),
-                "upsert_members":[],"remove_members":[],"caches":d.caches,"pools":d.pools,"page_bytes":d.page_bytes
+                "upsert_members":[],"remove_members":[],"caches":d.caches,"pools":d.pools
             });
             let applied = apply_delta(&base, &serde_json::to_vec(&delta).unwrap()).unwrap();
             assert_eq!(applied.pools, next.pools);
@@ -3442,7 +3350,7 @@ mod codec {
                     r#""generation":"18446744073709551615""#,
                     r#""generation":"01""#,
                 ),
-                (r#""schema_version":3,"#, ""),
+                (r#""schema_version":4,"#, ""),
             ] {
                 let malformed = BUNDLE.replacen(old, new, 1);
                 assert_ne!(malformed, BUNDLE);
@@ -3524,7 +3432,7 @@ mod codec {
         /// The Go delta fixture applies exactly once and binds changed member content.
         #[test]
         fn go_delta_vector_applies_exactly_and_rejects_tampering() {
-            let base = decode_publication(br#"{"schema_version":2,"cluster":"11111111-1111-4111-8111-111111111111","sequence":"1","membership_version":"1","members":[{"node":"22222222-2222-4222-8222-222222222222","shares":4,"peer_endpoint":"127.0.0.1:7443","rdma_nics":[],"site":""},{"node":"33333333-3333-4333-8333-333333333333","shares":4,"peer_endpoint":"127.0.0.2:7443","rdma_nics":[],"site":""}],"caches":[],"pools":[],"page_bytes":16777216}"#).unwrap();
+            let base = decode_publication(br#"{"schema_version":3,"cluster":"11111111-1111-4111-8111-111111111111","sequence":"1","membership_version":"1","members":[{"node":"22222222-2222-4222-8222-222222222222","shares":4,"peer_endpoint":"127.0.0.1:7443","rdma_nics":[],"site":""},{"node":"33333333-3333-4333-8333-333333333333","shares":4,"peer_endpoint":"127.0.0.2:7443","rdma_nics":[],"site":""}],"caches":[],"pools":[]}"#).unwrap();
             let delta = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/delta.json"));
             let next = apply_delta(&base, delta.as_bytes()).unwrap();
             assert_eq!(next.sequence.0, 2);
@@ -3533,7 +3441,7 @@ mod codec {
             assert_eq!(next.members[1].shares.get(), 7);
             assert_eq!(
                 format!("{:x}", Sha256::digest(canonical_content(&next).unwrap().0)),
-                "11c9293a9cd1abf98844df94a5bc8f194a5358d6fbb08a5583ee32f32c7f4992"
+                "39ebb5276013e97b7fa58322f1f65a72079c6634005010e61d435ec5ee46237b"
             );
             assert!(apply_delta(&next, delta.as_bytes()).is_err());
             assert!(
@@ -3550,15 +3458,15 @@ mod codec {
         fn strict_numbers_duplicates_unknowns_and_bounds() {
             for (old, new) in [
                 (
-                    "\"schema_version\":2",
-                    "\"schema_version\":2,\"schema_versi\\u006fn\":1",
+                    "\"schema_version\":3",
+                    "\"schema_version\":3,\"schema_versi\\u006fn\":1",
                 ),
                 (
-                    "\"schema_version\":2",
-                    "\"schema_version\":2,\"future\":{\"x\":1,\"x\":2}",
+                    "\"schema_version\":3",
+                    "\"schema_version\":3,\"future\":{\"x\":1,\"x\":2}",
                 ),
-                ("\"schema_version\":2", "\"schema_version\":1"),
-                ("\"schema_version\":2", "\"schema_version\":3"),
+                ("\"schema_version\":3", "\"schema_version\":2"),
+                ("\"schema_version\":3", "\"schema_version\":4"),
                 ("\"rail\":0", "\"rail\":-0"),
                 ("\"shares\":4,", "\"shares\":4.0,"),
                 ("\"numa_node\":4294967295", "\"numa_node\":null"),
@@ -3580,8 +3488,8 @@ mod codec {
                 decode_publication(
                     PUBLICATION
                         .replacen(
-                            "\"schema_version\":2",
-                            "\"schema_version\":2,\"SCHEMA_VERSION\":42",
+                            "\"schema_version\":3",
+                            "\"schema_version\":3,\"SCHEMA_VERSION\":42",
                             1
                         )
                         .as_bytes()

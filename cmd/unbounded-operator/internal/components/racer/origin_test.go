@@ -14,7 +14,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
@@ -67,15 +66,6 @@ func originExists(t *testing.T, env *component.Env, cache string) (ds, sa bool) 
 	return exists(&appsv1.DaemonSet{}), exists(&corev1.ServiceAccount{})
 }
 
-func updateCache(t *testing.T, env *component.Env, name string, mutate func(*racerv1.ClusterCache)) {
-	t.Helper()
-
-	cache := &racerv1.ClusterCache{}
-	require.NoError(t, env.Client.Get(t.Context(), objectKey(&component.Env{}, name), cache))
-	mutate(cache)
-	require.NoError(t, env.Client.Update(t.Context(), cache))
-}
-
 func planResult(t *testing.T, env *component.Env) (*component.Plan, component.Result) {
 	t.Helper()
 
@@ -90,7 +80,7 @@ func TestOriginCachesNeedNoOriginWorkloads(t *testing.T) {
 		nil,
 		{Default: &racerv1.AzureDefaultCredential{}},
 		{Default: &racerv1.AzureDefaultCredential{ClientID: "00000000-0000-4000-8000-000000000001"}},
-		{WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "00000000-0000-4000-8000-000000000001"}},
+		{WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "00000000-0000-4000-8000-000000000001", TenantID: "00000000-0000-4000-8000-000000000001"}},
 	}
 
 	caches := []client.Object{cacheObject("plain")}
@@ -221,111 +211,42 @@ func TestLeftoverOriginsWaitForDataplane(t *testing.T) {
 	require.Equal(t, pendingRequeue, result.RequeueAfter)
 }
 
-func TestOriginInvalidCacheIsReported(t *testing.T) {
-	env := testEnv(t, originCache("bad", nil), originCache("good", nil))
+func TestWorkloadIdentityMissingTenantIsReported(t *testing.T) {
+	bad := originCache("no-tenant", &racerv1.AzureCredential{
+		WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "00000000-0000-4000-8000-000000000001"},
+	})
+	env := testEnv(t, bad, originCache("good", nil))
 	initialize(t, env)
 	persist(t, env, planPass(t, env))
 
-	// The fake client does not run CEL, modeling a cache that bypassed admission.
-	updateCache(t, env, "bad", func(c *racerv1.ClusterCache) { c.Spec.Origin.Azure.ContainerURL = "https://user@host/models" })
-	updateCache(t, env, "good", func(c *racerv1.ClusterCache) { c.Spec.Origin.MetadataTTL = &metav1.Duration{Duration: 7 * time.Second} })
-
 	plan, result := planResult(t, env)
 	require.False(t, result.Ready)
-	require.Equal(t, "OriginInvalid", result.Reason)
-	require.Contains(t, result.Message, "bad (")
+	require.Equal(t, "MissingTenantID", result.Reason)
+	require.Contains(t, result.Message, "no-tenant (")
 	require.NotContains(t, result.Message, "good")
 
-	// An invalid cache never withholds the dataplane.
+	// The cache without tenantID does not withhold the dataplane or other caches.
 	dataplaneOp(t, plan)
 }
 
-func TestOriginTerminatingCacheIsNotReported(t *testing.T) {
-	cache := originCache("held", nil)
+func TestMissingTenantTerminatingCacheIsNotReported(t *testing.T) {
+	cache := originCache("held", &racerv1.AzureCredential{
+		WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "00000000-0000-4000-8000-000000000001"},
+	})
 	cache.Finalizers = []string{"test/hold"}
-	cache.Spec.Origin.Azure.ContainerURL = "https://user@host/models"
 
 	env := testEnv(t, cache)
 	initialize(t, env)
 
 	_, result := planResult(t, env)
-	require.Equal(t, "OriginInvalid", result.Reason)
+	require.Equal(t, "MissingTenantID", result.Reason)
 
 	held := &racerv1.ClusterCache{}
 	require.NoError(t, env.Client.Get(t.Context(), objectKey(&component.Env{}, "held"), held))
 	require.NoError(t, env.Client.Delete(t.Context(), held))
 
 	_, result = planResult(t, env)
-	require.NotEqual(t, "OriginInvalid", result.Reason)
-}
-
-func containerURL(value string) func(*racerv1.ObjectOrigin) {
-	return func(o *racerv1.ObjectOrigin) { o.Azure.ContainerURL = value }
-}
-
-func TestValidateOriginRejectsInvalidSpecs(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		mutate func(*racerv1.ObjectOrigin)
-		want   string
-	}{
-		{"no-azure", func(o *racerv1.ObjectOrigin) { o.Azure = nil }, "azure is required"},
-		{"empty-credential", func(o *racerv1.ObjectOrigin) { o.Azure.Credential = &racerv1.AzureCredential{} }, "exactly one"},
-		{"both-credentials", func(o *racerv1.ObjectOrigin) {
-			o.Azure.Credential = &racerv1.AzureCredential{Default: &racerv1.AzureDefaultCredential{}, WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "c"}}
-		}, "exactly one"},
-		{"wi-no-client", func(o *racerv1.ObjectOrigin) {
-			o.Azure.Credential = &racerv1.AzureCredential{WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{}}
-		}, "clientID is required"},
-		{"default-secret-ref", func(o *racerv1.ObjectOrigin) {
-			o.Azure.Credential = &racerv1.AzureCredential{Default: &racerv1.AzureDefaultCredential{SecretRef: &racerv1.SecretReference{Name: "s"}}}
-		}, "secretRef is no longer supported"},
-		{"default-http", func(o *racerv1.ObjectOrigin) {
-			o.Azure.ContainerURL = "http://127.0.0.1:10000/devstoreaccount1/models"
-			o.Azure.Credential = &racerv1.AzureCredential{Default: &racerv1.AzureDefaultCredential{}}
-		}, "containerURL"},
-		{"empty-container-url", containerURL(""), "spec.origin.azure.containerURL"},
-		{"account-only", containerURL("https://account.blob.core.windows.net"), "spec.origin.azure.containerURL"},
-		{"trailing-slash", containerURL("https://account.blob.core.windows.net/models/"), "spec.origin.azure.containerURL"},
-		{"blob-path", containerURL("https://account.blob.core.windows.net/account/models/blob"), "spec.origin.azure.containerURL"},
-		{"bad-container", containerURL("https://account.blob.core.windows.net/a_b"), "spec.origin.azure.containerURL"},
-		{"long-container", containerURL("https://account.blob.core.windows.net/" + strings.Repeat("b", 64)), "spec.origin.azure.containerURL"},
-		{"negative-ttl", func(o *racerv1.ObjectOrigin) { o.MetadataTTL = &metav1.Duration{Duration: -time.Second} }, "metadataTTL"},
-		{"zero-timeout", func(o *racerv1.ObjectOrigin) { o.RequestTimeout = &metav1.Duration{} }, "requestTimeout"},
-		{"zero-requests", func(o *racerv1.ObjectOrigin) { o.MaxConcurrentRequests = ptr.To(int32(0)) }, "maxConcurrentRequests"},
-		{"too-many-requests", func(o *racerv1.ObjectOrigin) { o.MaxConcurrentRequests = ptr.To(int32(65537)) }, "maxConcurrentRequests"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cache := originCache("cache", nil)
-			tc.mutate(cache.Spec.Origin)
-			require.ErrorContains(t, validateOrigin(cache), tc.want)
-		})
-	}
-}
-
-func TestValidateOriginAcceptsValidSpecs(t *testing.T) {
-	for name, mutate := range map[string]func(*racerv1.ObjectOrigin){
-		"anonymous":      func(*racerv1.ObjectOrigin) {},
-		"anonymous-http": containerURL("http://127.0.0.1:10000/devstoreaccount1/models"),
-		"default": func(o *racerv1.ObjectOrigin) {
-			o.Azure.Credential = &racerv1.AzureCredential{Default: &racerv1.AzureDefaultCredential{}}
-		},
-		"workload-identity": func(o *racerv1.ObjectOrigin) {
-			o.Azure.Credential = &racerv1.AzureCredential{WorkloadIdentity: &racerv1.AzureWorkloadIdentityCredential{ClientID: "c", TenantID: "t"}}
-		},
-		"metadata-immutable": func(o *racerv1.ObjectOrigin) { o.MetadataImmutable = ptr.To(true) },
-		"tuning": func(o *racerv1.ObjectOrigin) {
-			o.MetadataTTL = &metav1.Duration{}
-			o.RequestTimeout = &metav1.Duration{Duration: time.Second}
-			o.MaxConcurrentRequests = ptr.To(int32(65536))
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			cache := originCache("cache", nil)
-			mutate(cache.Spec.Origin)
-			require.NoError(t, validateOrigin(cache))
-		})
-	}
+	require.NotEqual(t, "MissingTenantID", result.Reason)
 }
 
 func TestOriginWatchPredicates(t *testing.T) {

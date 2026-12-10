@@ -21,7 +21,6 @@ const (
 	PrefetchMaxCounter     = 1<<53 - 1
 	PrefetchDefaultRefs    = 16384
 	PrefetchDefaultBody    = 4194304
-	PrefetchRefsPage       = 256
 	PrefetchMaxRetryAfter  = 60
 	PrefetchDefaultTTLSecs = 600
 )
@@ -75,12 +74,6 @@ type PrefetchBytes struct {
 	Failed            uint64 `json:"failed"`
 }
 
-// PrefetchCoverage is the probed residency of the current desired set.
-type PrefetchCoverage struct {
-	ResidentBytes uint64 `json:"resident_bytes"`
-	ObservedAtMs  int64  `json:"observed_at_ms"`
-}
-
 // PrefetchRefStatus is the outcome of one ref.
 type PrefetchRefStatus struct {
 	Index   uint64  `json:"index"`
@@ -111,9 +104,7 @@ type PrefetchStatus struct {
 	RefsFailed    uint64              `json:"refs_failed,omitempty"`
 	RefsPending   uint64              `json:"refs_pending,omitempty"`
 	Bytes         PrefetchBytes       `json:"bytes"`
-	Coverage      *PrefetchCoverage   `json:"coverage,omitempty"`
 	Refs          []PrefetchRefStatus `json:"refs,omitempty"`
-	NextCursor    *string             `json:"next_cursor,omitempty"`
 }
 
 // PrefetchList is the collection response.
@@ -129,10 +120,7 @@ type PrefetchErrorBody struct {
 
 // PrefetchQuery holds GET status parameters.
 type PrefetchQuery struct {
-	Wait     time.Duration
-	Coverage bool
-	Refs     string
-	Cursor   string
+	Refs string
 }
 
 // ValidatePrefetchID checks [A-Za-z0-9._-]{1,128}, excluding "." and "..".
@@ -157,46 +145,18 @@ func ValidPriority(p string) bool {
 	return p == "high" || p == "normal" || p == "low"
 }
 
-// FormatWait encodes a wait as whole seconds ("30s") when exact, else as
-// milliseconds rounded up ("1500ms"). Zero encodes as "0s".
-func FormatWait(d time.Duration) string {
-	if d%time.Second == 0 {
-		return strconv.FormatInt(int64(d/time.Second), 10) + "s"
-	}
-
-	ms := d / time.Millisecond
-	if d%time.Millisecond != 0 {
-		ms++
-	}
-
-	return strconv.FormatInt(int64(ms), 10) + "ms"
-}
-
-// Encode returns the raw query string, with parameters in a fixed order.
+// Encode returns the raw query string.
 func (q PrefetchQuery) Encode() string {
-	var parts []string
-	if q.Wait > 0 {
-		parts = append(parts, "wait="+url.QueryEscape(FormatWait(q.Wait)))
+	if q.Refs == "" {
+		return ""
 	}
 
-	if q.Coverage {
-		parts = append(parts, "coverage=1")
-	}
-
-	if q.Refs != "" {
-		parts = append(parts, "refs="+url.QueryEscape(q.Refs))
-	}
-
-	if q.Cursor != "" {
-		parts = append(parts, "cursor="+url.QueryEscape(q.Cursor))
-	}
-
-	return strings.Join(parts, "&")
+	return "refs=" + url.QueryEscape(q.Refs)
 }
 
 // ParsePrefetchQuery strictly parses a status query: unknown or duplicate
-// parameters, an unknown refs filter, or a wait above maxWait fail.
-func ParsePrefetchQuery(raw string, maxWait time.Duration) (PrefetchQuery, error) {
+// parameters and an unknown refs filter fail.
+func ParsePrefetchQuery(raw string) (PrefetchQuery, error) {
 	var q PrefetchQuery
 
 	bad := failure(ErrorInvalidArgument, "prefetch query", nil)
@@ -214,60 +174,18 @@ func ParsePrefetchQuery(raw string, maxWait time.Duration) (PrefetchQuery, error
 		value := v[0]
 
 		switch name {
-		case "wait":
-			// Racer rejects signs that Go accepts.
-			d, err := time.ParseDuration(value)
-			if err != nil || strings.HasPrefix(value, "+") || strings.HasPrefix(value, "-") || d > maxWait {
-				return q, bad
-			}
-
-			q.Wait = d
-		case "coverage":
-			switch value {
-			case "1", "true":
-				q.Coverage = true
-			case "0", "false":
-			default:
-				return q, bad
-			}
 		case "refs":
 			if value != "failed" && value != "all" {
 				return q, bad
 			}
 
 			q.Refs = value
-		case "cursor":
-			if !validCursor(value) {
-				return q, bad
-			}
-
-			q.Cursor = value
 		default:
 			return q, bad
 		}
 	}
 
-	if q.Cursor != "" && q.Refs == "" {
-		return q, bad
-	}
-
 	return q, nil
-}
-
-// validCursor matches Racer's cursor syntax: [A-Za-z0-9._-]{1,256}.
-func validCursor(s string) bool {
-	if s == "" || len(s) > 256 {
-		return false
-	}
-
-	for i := range len(s) {
-		c := s[i]
-		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '.' && c != '_' && c != '-' {
-			return false
-		}
-	}
-
-	return true
 }
 
 // ParseRetryAfter parses an integer Retry-After in seconds. Invalid values are zero.

@@ -285,7 +285,7 @@ the worker rootfs at startup before mounting the source; no image modification
 is necessary. An empty mountpoint can remain after a mount is removed.
 
 Supply architecture-compatible executables that implement
-[containerd's image-verifier protocol](https://github.com/containerd/containerd/blob/v2.1.8/docs/image-verification.md),
+[containerd's image-verifier protocol](https://github.com/containerd/containerd/blob/v2.3.7/docs/image-verification.md),
 and ensure their interpreters, libraries, and other dependencies are available
 inside the machine. Keep unrelated files, including README files, out of the
 verifier directory. Containerd processes entries in name order, with a maximum

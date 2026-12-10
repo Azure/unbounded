@@ -9,12 +9,12 @@ use racer_wire::control::CacheMode;
 const MODES: [CacheMode; 2] = [CacheMode::PassthroughPeers, CacheMode::PassthroughLocal];
 
 fn acquire_plain(f: &mut Fixture) -> Result<PageResult> {
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     acquire(f, &mut budget)
 }
 
 fn acquire_cipher(f: &mut Fixture) -> Result<crate::memory::CiphertextCopy> {
-    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
     drive(
         f.fill.acquire_ciphertext(
             f.page.clone(),
@@ -98,7 +98,7 @@ fn passthrough_concurrent_reads_coalesce_into_one_origin_call() {
         f.set_mode(&env, mode);
         f.origin.blocked_pages.borrow_mut().insert(0);
         let mut budgets: Vec<_> = (0..3)
-            .map(|_| AcquisitionBudget::new(f.scope.deadline.0, 4, 8))
+            .map(|_| AcquisitionBudget::new(f.scope.deadline.0, 4))
             .collect();
         let [a, b, c] = &mut budgets[..] else {
             unreachable!()
@@ -222,7 +222,6 @@ fn local_origin_authority_requires_local_route() {
         )
         .unwrap();
     assert_eq!(authority.rank(), 0);
-    assert_eq!(authority.owners(), std::slice::from_ref(&policy.node));
     authority
         .validate(&f.page.version.object, f.page.number)
         .unwrap();
@@ -568,11 +567,10 @@ fn passthrough_stream_keeps_its_whole_window_of_origin_reads_in_flight() {
         f.origin.blocked_pages.borrow_mut().extend(0..7);
         let scope = RequestScope::host(f.scope.request, f.scope.deadline.0).unwrap();
         let request = ClientRequest {
-            kind: ReadKind::Subscription {
+            kind: ReadKind::Get {
                 pin: Some(f.page.version.etag.clone()),
                 range: None,
-                page_credits: 64,
-                byte_credits: 64 * PAGE_BYTES,
+                read_ahead: 64,
             },
             origin: OriginContext {
                 object: f.context.object.clone(),
@@ -638,7 +636,7 @@ fn passthrough_pinned_origin_miss_keeps_transient_predecessors_retryable() {
                 )
                 .unwrap()
                 .with_predecessor_evidence(evidence.clone());
-            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
+            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4);
             let result = drive_io(
                 service.copy_after_origin_miss(
                     &authority,

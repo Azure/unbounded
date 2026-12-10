@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn layout() -> Layout {
-    Layout::new("endpoint.lock", "endpoint.sock", "owned-", |name| {
+    Layout::new("endpoint.lock", "endpoint.sock", |name| {
         name.starts_with("pending-") && name.len() == 9
     })
     .unwrap()
@@ -180,23 +180,15 @@ fn stale(listener: UnixListener) {
 }
 
 #[test]
-fn recovery_requires_all_witnesses_and_preserves_live_or_foreign_paths() {
-    for kind in [
-        "live",
-        "foreign",
-        "bad-witness",
-        "bad-temporary",
-        "recover",
-        "unpublished",
-    ] {
+fn recovery_requires_known_sockets_and_preserves_live_or_foreign_paths() {
+    for kind in ["live", "foreign", "bad-temporary", "recover", "unpublished"] {
         let root = Root::new();
         let directory = root.directory();
         let anchor = file_path(&directory);
-        let witness = anchor.join("owned-pending-a");
-        let listener = UnixListener::bind(&witness).unwrap();
+        let staged = anchor.join("pending-a");
+        let listener = UnixListener::bind(&staged).unwrap();
         if kind != "unpublished" {
-            fs::hard_link(&witness, anchor.join(layout().canonical())).unwrap();
-            fs::hard_link(&witness, anchor.join("pending-a")).unwrap();
+            fs::hard_link(&staged, anchor.join(layout().canonical())).unwrap();
         }
         let live = if kind == "live" {
             Some(listener)
@@ -207,9 +199,8 @@ fn recovery_requires_all_witnesses_and_preserves_live_or_foreign_paths() {
         match kind {
             "foreign" => {
                 fs::remove_file(anchor.join(layout().canonical())).unwrap();
-                stale(UnixListener::bind(anchor.join(layout().canonical())).unwrap());
+                fs::write(anchor.join(layout().canonical()), b"preserve").unwrap();
             }
-            "bad-witness" => fs::write(anchor.join("owned-invalid"), b"preserve").unwrap(),
             "bad-temporary" => fs::write(anchor.join("pending-b"), b"preserve").unwrap(),
             _ => {}
         }
@@ -220,9 +211,13 @@ fn recovery_requires_all_witnesses_and_preserves_live_or_foreign_paths() {
             owner.validate(&directory).unwrap();
         } else {
             assert!(result.is_err(), "{kind}");
-            assert!(witness.exists());
-            assert!(anchor.join(layout().canonical()).exists());
-            assert!(anchor.join("pending-a").exists());
+            assert!(staged.exists());
+            if kind == "foreign" {
+                assert_eq!(
+                    fs::read(anchor.join(layout().canonical())).unwrap(),
+                    b"preserve"
+                );
+            }
         }
         drop(live);
     }
@@ -249,15 +244,14 @@ fn socket_pin_rejects_replacement_symlinks_and_wrong_inodes() {
 }
 
 #[test]
-fn bound_socket_accepts_and_cleans_up_published_names_before_unlock() {
+fn bound_socket_publishes_and_cleans_up_before_unlock() {
     use std::os::unix::net::UnixStream;
     use std::rc::Rc;
     let root = Root::new();
     let directory = root.directory();
     let anchor = file_path(&directory);
-    use racer::uds_endpoint::publication::{Publication, Replacement};
     let owner = Rc::new(EndpointOwner::acquire(&directory, layout()).unwrap());
-    let bound = Rc::new(BoundSocket::bind(owner, "pending-a").unwrap());
+    let bound = BoundSocket::bind(owner, "pending-a").unwrap();
     assert!(
         bound
             .accept()
@@ -267,20 +261,8 @@ fn bound_socket_accepts_and_cleans_up_published_names_before_unlock() {
     let pinned = pin_socket(&directory, "pending-a", device, inode).unwrap();
     bound.set_mode(0o666).unwrap();
     assert_eq!(pinned.metadata().unwrap().mode() & 0o777, 0o666);
-    let mut publication = Publication::default();
-    publication
-        .publish(
-            Replacement::prepare(
-                bound.clone(),
-                None,
-                "pending-a".into(),
-                layout().canonical().into(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    publication.commit();
-    drop(publication);
+    bound.publish(None).unwrap();
+    assert_eq!(bound.basename(), layout().canonical());
     let client = UnixStream::connect(anchor.join(layout().canonical())).unwrap();
     let _accepted = bound.accept().unwrap();
     assert!(EndpointOwner::acquire(&directory, layout()).is_err());
@@ -311,7 +293,6 @@ fn failed_bind_and_replaced_basename_preserve_foreign_paths() {
             drop(bound);
         }
         assert_eq!(fs::read(anchor.join("pending-a")).unwrap(), b"foreign");
-        assert!(!anchor.join("owned-pending-a").exists());
     }
 }
 
@@ -388,41 +369,36 @@ fn public_validation_rejects_bad_names_without_creating_paths() {
 }
 
 #[test]
-fn layouts_reject_static_overlap_and_callable_witness_overlap() {
+fn layouts_reject_static_overlap() {
     for result in [
-        Layout::new("same", "same", "owned-", |_| false),
-        Layout::new("owned-lock", "socket", "owned-", |_| false),
-        Layout::new("lock", "owned-socket", "owned-", |_| false),
-        Layout::new("lock", "socket", "owned-", |n| n == "lock"),
-        Layout::new("lock", "socket", "owned-", |n| n == "socket"),
-        Layout::new("lock", "socket", "owned-", |n| n == "owned-"),
+        Layout::new("same", "same", |_| false),
+        Layout::new("lock", "socket", |n| n == "lock"),
+        Layout::new("lock", "socket", |n| n == "socket"),
     ] {
         assert_eq!(semantic(&result.unwrap_err()), Some(&Error::InvalidLayout));
     }
     for result in [
-        Layout::new("../lock", "socket", "owned-", |_| false),
-        Layout::new("lock", "", "owned-", |_| false),
-        Layout::new("lock", "socket", "bad/", |_| false),
+        Layout::new("../lock", "socket", |_| false),
+        Layout::new("lock", "", |_| false),
+        Layout::new("lock", "bad/", |_| false),
     ] {
         assert_eq!(semantic(&result.unwrap_err()), Some(&Error::InvalidName));
     }
     let root = Root::new();
     let directory = root.directory();
     // Construction cannot prove an arbitrary function disjoint for all names.
-    let dynamic = Layout::new("lock", "socket", "owned-", |n| n.ends_with("-a")).unwrap();
+    let dynamic = Layout::new("lock", "socket", |n| n.ends_with("-a")).unwrap();
     let owner = std::rc::Rc::new(EndpointOwner::acquire(&directory, dynamic).unwrap());
     assert_eq!(
-        semantic(&BoundSocket::bind(owner.clone(), "pending-a").unwrap_err()),
+        semantic(&BoundSocket::bind(owner.clone(), "pending-b").unwrap_err()),
         Some(&Error::InvalidLayout)
     );
     assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
     drop(owner);
+    // A recognized temporary name is recovered after its listener dies.
     stale(UnixListener::bind(file_path(&directory).join("owned-pending-a")).unwrap());
-    assert_eq!(
-        semantic(&EndpointOwner::acquire(&directory, dynamic).unwrap_err()),
-        Some(&Error::InvalidLayout)
-    );
-    assert!(root.0.join("owned-pending-a").exists());
+    EndpointOwner::acquire(&directory, dynamic).unwrap();
+    assert!(!root.0.join("owned-pending-a").exists());
 }
 
 #[test]
@@ -484,28 +460,22 @@ fn lock_modes_are_fixed_private_and_directory_must_be_a_directory() {
 }
 
 #[test]
-fn non_socket_witnesses_and_pins_never_become_ownership_evidence() {
+fn non_socket_temporary_names_and_pins_never_become_ownership_evidence() {
     for is_symlink in [false, true] {
         let root = Root::new();
         let directory = root.directory();
         let target = root.0.join("foreign");
         fs::write(&target, b"preserve").unwrap();
-        let witness = root.0.join("owned-pending-a");
+        let staged = root.0.join("pending-a");
         if is_symlink {
-            symlink(&target, &witness).unwrap();
+            symlink(&target, &staged).unwrap();
         } else {
-            fs::hard_link(&target, &witness).unwrap();
+            fs::hard_link(&target, &staged).unwrap();
         }
-        let metadata = fs::symlink_metadata(&witness).unwrap();
+        let metadata = fs::symlink_metadata(&staged).unwrap();
         assert_eq!(
             semantic(
-                &pin_socket(
-                    &directory,
-                    "owned-pending-a",
-                    metadata.dev(),
-                    metadata.ino()
-                )
-                .unwrap_err()
+                &pin_socket(&directory, "pending-a", metadata.dev(), metadata.ino()).unwrap_err()
             ),
             Some(&Error::OwnershipChanged)
         );
@@ -515,7 +485,7 @@ fn non_socket_witnesses_and_pins_never_become_ownership_evidence() {
         );
         assert!(same_inode(
             &metadata,
-            &fs::symlink_metadata(&witness).unwrap()
+            &fs::symlink_metadata(&staged).unwrap()
         ));
         assert_eq!(fs::read(&target).unwrap(), b"preserve");
     }
@@ -527,7 +497,7 @@ fn bind_uses_only_owner_directory_and_rejects_invalid_socket_modes() {
     let other = Root::new();
     let directory = root.directory();
     let owner = std::rc::Rc::new(EndpointOwner::acquire(&directory, layout()).unwrap());
-    // The public bind signature has no directory or witness override.
+    // The public bind signature has no directory override.
     let bound = BoundSocket::bind(owner.clone(), "pending-a").unwrap();
     assert!(root.0.join("pending-a").exists());
     assert_eq!(fs::read_dir(&other.0).unwrap().count(), 0);
@@ -564,15 +534,14 @@ fn bind_uses_only_owner_directory_and_rejects_invalid_socket_modes() {
 fn long_components_and_unix_socket_paths_fail_without_staging_leaks() {
     let root = Root::new();
     let directory = root.directory();
-    let long_layout =
-        Layout::new("lock", "socket", "witness-", |n| n.starts_with("stage-")).unwrap();
+    let long_layout = Layout::new("lock", "socket", |n| n.starts_with("stage-")).unwrap();
     let owner = std::rc::Rc::new(EndpointOwner::acquire(&directory, long_layout).unwrap());
     // A legal filesystem component can still exceed sockaddr_un.sun_path.
     let too_long_for_socket = format!("stage-{}", "x".repeat(110));
     assert!(BoundSocket::bind(owner.clone(), &too_long_for_socket).is_err());
-    let too_long_for_witness = format!("stage-{}", "x".repeat(249));
+    let too_long_for_name = format!("stage-{}", "x".repeat(249));
     assert_eq!(
-        semantic(&BoundSocket::bind(owner, &too_long_for_witness).unwrap_err()),
+        semantic(&BoundSocket::bind(owner, &too_long_for_name).unwrap_err()),
         Some(&Error::InvalidName)
     );
     assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
@@ -586,7 +555,6 @@ fn long_components_and_unix_socket_paths_fail_without_staging_leaks() {
 #[test]
 #[ignore = "invoked by crash_recovery_subprocess_states with a private fixture"]
 fn crash_state_driver() {
-    use racer::uds_endpoint::publication::{Publication, Replacement};
     use std::rc::Rc;
     let root = PathBuf::from(std::env::var_os("UDS_CRASH_ROOT").expect("subprocess root"));
     let state = std::env::var("UDS_CRASH_STATE").unwrap();
@@ -594,10 +562,10 @@ fn crash_state_driver() {
     // SAFETY: this driver runs alone in a dedicated subprocess. No parallel test
     // can observe this process-wide umask, and exit below avoids restoration races.
     unsafe { libc::umask(0o777) };
-    if state == "witness-only" {
-        let _listener = UnixListener::bind(file_path(&directory).join("owned-pending-a")).unwrap();
+    if state == "temporary-only" {
+        let _listener = UnixListener::bind(file_path(&directory).join("pending-a")).unwrap();
         assert_eq!(
-            fs::metadata(root.join("owned-pending-a")).unwrap().mode() & 0o777,
+            fs::metadata(root.join("pending-a")).unwrap().mode() & 0o777,
             0
         );
         std::process::exit(73);
@@ -616,49 +584,20 @@ fn crash_state_driver() {
         old.set_mode(0).unwrap();
         std::process::exit(73);
     }
-    let mut initial = Publication::default();
-    initial
-        .publish(
-            Replacement::prepare(
-                old.clone(),
-                None,
-                "pending-a".into(),
-                layout().canonical().into(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    initial.commit();
-    drop(initial);
+    old.publish(None).unwrap();
     if state == "committed" {
         std::process::exit(73);
     }
-    assert_eq!(state, "exchanged-uncommitted");
+    assert_eq!(state, "replaced");
     let next = Rc::new(BoundSocket::bind(owner, "pending-b").unwrap());
-    let mut publication = Publication::default();
-    publication
-        .publish(
-            Replacement::prepare(
-                next,
-                Some(old),
-                "pending-b".into(),
-                layout().canonical().into(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    // exit bypasses Rust destructors, preserving the post-exchange journal state.
+    next.publish(Some(&old)).unwrap();
+    // exit bypasses Rust destructors, preserving the post-rename state.
     std::process::exit(73);
 }
 
 #[test]
 fn crash_recovery_subprocess_states() {
-    for state in [
-        "witness-only",
-        "prepared",
-        "committed",
-        "exchanged-uncommitted",
-    ] {
+    for state in ["temporary-only", "prepared", "committed", "replaced"] {
         let root = Root::new();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -672,31 +611,19 @@ fn crash_recovery_subprocess_states() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(73), "{state}");
-        let witness = fs::metadata(root.0.join("owned-pending-a")).unwrap();
         match state {
             "prepared" => {
-                assert!(same_inode(
-                    &witness,
-                    &fs::metadata(root.0.join("pending-a")).unwrap()
-                ));
+                let staged = fs::metadata(root.0.join("pending-a")).unwrap();
                 assert!(!root.0.join(layout().canonical()).exists());
-                assert_eq!(witness.mode() & 0o777, 0);
+                assert_eq!(staged.mode() & 0o777, 0);
             }
-            "committed" => assert!(same_inode(
-                &witness,
-                &fs::metadata(root.0.join(layout().canonical())).unwrap()
-            )),
-            "exchanged-uncommitted" => {
-                assert!(same_inode(
-                    &witness,
-                    &fs::metadata(root.0.join("pending-b")).unwrap()
-                ));
-                assert!(same_inode(
-                    &fs::metadata(root.0.join("owned-pending-b")).unwrap(),
-                    &fs::metadata(root.0.join(layout().canonical())).unwrap()
-                ));
+            "committed" | "replaced" => {
+                assert!(root.0.join(layout().canonical()).exists());
             }
-            "witness-only" => assert_eq!(witness.mode() & 0o777, 0),
+            "temporary-only" => {
+                let staged = fs::metadata(root.0.join("pending-a")).unwrap();
+                assert_eq!(staged.mode() & 0o777, 0);
+            }
             _ => unreachable!(),
         }
         let directory = root.directory();
@@ -712,18 +639,14 @@ fn crash_recovery_subprocess_states() {
 fn descriptor_limit_driver() {
     let root = PathBuf::from(std::env::var_os("UDS_RLIMIT_ROOT").expect("subprocess root"));
     let directory = open_directory(&root, 0o700).unwrap();
-    let layout = Layout::new("lock", "canonical", "witness-", |name| {
-        name.starts_with("stage-")
-    })
-    .unwrap();
+    let layout = Layout::new("lock", "canonical", |name| name.starts_with("stage-")).unwrap();
     let anchor = file_path(&directory);
-    // More witness inodes than the entire descriptor budget, all initially
+    // More staged sockets than the entire descriptor budget, all initially
     // unwritable. Setup itself opens at most one listener at a time.
     for index in 0..128 {
-        let witness = anchor.join(format!("witness-stage-{index}"));
-        stale(UnixListener::bind(&witness).unwrap());
-        fs::set_permissions(&witness, fs::Permissions::from_mode(0o000)).unwrap();
-        fs::hard_link(&witness, anchor.join(format!("stage-{index}"))).unwrap();
+        let staged = anchor.join(format!("stage-{index}"));
+        stale(UnixListener::bind(&staged).unwrap());
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o000)).unwrap();
     }
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -739,8 +662,7 @@ fn descriptor_limit_driver() {
     // hard limit stays unchanged. Exiting the subprocess discards the change.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
 
-    // Whole-namespace validation still precedes ALL permission repairs/removals,
-    // including when a foreign canonical entry is found after the witness scan.
+    // Whole-namespace validation still precedes ALL permission repairs/removals.
     fs::write(anchor.join("canonical"), b"foreign").unwrap();
     assert_eq!(
         semantic(&EndpointOwner::acquire(&directory, layout).unwrap_err()),
@@ -748,17 +670,15 @@ fn descriptor_limit_driver() {
     );
     for index in 0..128 {
         assert_eq!(
-            fs::metadata(anchor.join(format!("witness-stage-{index}")))
+            fs::metadata(anchor.join(format!("stage-{index}")))
                 .unwrap()
                 .mode()
                 & 0o777,
             0
         );
-        assert!(anchor.join(format!("stage-{index}")).exists());
     }
     assert_eq!(fs::read(anchor.join("canonical")).unwrap(), b"foreign");
     fs::remove_file(anchor.join("canonical")).unwrap();
-    fs::hard_link(anchor.join("witness-stage-0"), anchor.join("canonical")).unwrap();
     let owner = EndpointOwner::acquire(&directory, layout).unwrap();
     owner.validate(&directory).unwrap();
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);

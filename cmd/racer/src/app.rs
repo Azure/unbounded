@@ -6,7 +6,7 @@
 //! node-level owner distributing immutable snapshots/key epochs to worker handles.
 //!
 //! Shutdown stops admission, drains reads/relays and dirty writes to the deadline,
-//! optionally checkpoints a consistent all-worker cut, revokes RDMA permissions,
+//! writes each worker's checkpoint, revokes RDMA permissions,
 //! fences kernel/NIC references, then destroys buffers/devices and owned sockets.
 //! Cache removal closes new admission; accepted resource owners drain independently.
 //! Startup failures roll back created resources. Constructors perform no operational I/O.
@@ -39,7 +39,6 @@ use crate::model::RequestId;
 use crate::model::WorkerId;
 use crate::origin::Origin;
 use crate::origin::OriginClient;
-use crate::peer::Relay;
 use crate::peer::Requester;
 use crate::peer::forwarding::Forwarding;
 use crate::peer::protocol::Signatures;
@@ -55,10 +54,7 @@ use crate::read::dispatch::WorkerMap;
 use crate::read::fill::Fill;
 use crate::read::fill::FillDependencies;
 use crate::read::flight::Flights;
-use crate::read::metadata::MetadataDependencies;
-use crate::read::metadata::MetadataService;
-use crate::read::range_stream::RangeStreams;
-use crate::runtime::HashMap;
+use crate::runtime::FixedHash;
 use crate::runtime::Reactor;
 use crate::runtime::RequestScope;
 use crate::security::CredentialCrypto;
@@ -67,12 +63,12 @@ use crate::security::PageCryptoEngine;
 use crate::store::Store;
 use crate::store::StoreReader;
 use crate::store::StoreWriter;
-use crate::store::catalog::Index;
-use crate::store::catalog::SegmentClock;
 use crate::store::checkpoint::CheckpointGeometry;
 use crate::store::checkpoint::Checkpointer;
 use crate::store::checkpoint::Recovery;
 use crate::store::checkpoint::ShardImage;
+use crate::store::page_table::PageTable;
+use crate::store::page_table::SegmentClock;
 use crate::telemetry::Gauge;
 use crate::telemetry::Health;
 use crate::telemetry::Resources;
@@ -86,6 +82,7 @@ use crate::worker::AffinityPlan;
 use crate::worker::CryptoRuntime;
 use crate::worker::WorkerGroup;
 use crate::worker::WorkerRuntime;
+use indexmap::IndexMap;
 use racer_crypto::identity::BundleInstaller;
 use racer_crypto::identity::Certificates;
 use racer_crypto::identity::KeyEpochs;
@@ -107,7 +104,6 @@ use std::time::UNIX_EPOCH;
 
 use crate::drivers::poll_task;
 
-mod devices;
 /// Whole-application deterministic simulation harness: real worker graphs on
 /// `Driver::Sim`, driven by `racer-dst` (test support only, not a public API).
 #[cfg(any(test, feature = "dst"))]
@@ -117,8 +113,6 @@ mod file_storage;
 mod native;
 mod recovery;
 pub(crate) mod rollout;
-
-use recovery::CheckpointCut;
 
 /// Node-level composition and startup owner for the worker service group.
 pub struct Application {
@@ -139,30 +133,17 @@ pub struct Application {
 /// Shared immutable-publication and partitioned-admission roots. No Rc worker
 /// graph crosses a thread. Worker zero alone drives enrollment/control reloads.
 pub struct NodeState {
-    devices: Option<devices::Plan>,
     /// The process-wide GPU helper slot. In `RACER_ENABLE_GPU=auto` it
     /// starts on the first `gpu-read`; read it with `get()`, which never
     /// starts it.
     gpu: Arc<crate::gpu_slot::GpuSlot>,
     inventory: Arc<crate::rdma::Inventory>,
 
-    /// Startup-fixed selector and claimed disks for `/debug/hardware`.
-    /// Shared via `Arc` so each request clones a pointer, not the disk list;
-    /// the report's own copy is still charged against the walk budget.
-    hardware: Arc<crate::hardware::Context>,
-
     /// Startup-fixed effective sizing as JSON for `/debug/config`; empty until sized.
     sizing: Arc<str>,
 
-    send_tag: crate::telemetry::Samples,
-
-    profiling: std::sync::OnceLock<Arc<crate::profiling::ProfilingController>>,
-
-    hedges: std::sync::OnceLock<Arc<crate::read::candidates::Hedges>>,
-
-    peer_admission: Arc<crate::peer::AdaptivePeers>,
-
-    subscriptions: Arc<crate::peer::subscriptions::Subscriptions>,
+    /// Each worker's share of the node's peer admission limits.
+    peer_limits: crate::topology::PeerLimits,
 
     ingress: Arc<crate::admission::Ingress>,
 
@@ -188,11 +169,8 @@ pub struct NodeState {
     /// Usable disk cache bytes, summed by workers as they prepare storage.
     disk_capacity: AtomicU64,
 
-    checkpoint: Mutex<CheckpointCut>,
-
-    periodic_checkpoint: Mutex<CheckpointCut>,
-
-    recovery: Mutex<recovery::RecoveryCut>,
+    /// Workers that installed their checkpoint image or started cold.
+    recovered: AtomicUsize,
 
     observations: Observations,
 
@@ -202,6 +180,10 @@ pub struct NodeState {
 
     /// Process-wide memory-pressure level, written only by the control worker.
     pressure: crate::pressure::SharedPressure,
+
+    /// Node-wide diagnostics listener, started by the control worker and
+    /// joined after the worker group stops.
+    diagnostics: std::sync::Mutex<Option<crate::telemetry::RunningDiagnostics>>,
 
     /// Native Azure origin limits, token caches, and TLS trust roots.
     azure: crate::origin::azure::AzureNode,
@@ -227,38 +209,45 @@ impl NodeState {
 
     /// Allocate shared state with default peer admission for the registered workers.
     fn new(workers: Vec<WorkerId>, capacity: usize, ctx: racer_io::WorkerCtx) -> Result<Self> {
-        Self::with_peer_admission(workers, capacity, Default::default(), ctx)
+        Self::build(workers, capacity, NodeSetup::default(), ctx)
     }
 
     /// Allocate node-wide authorities and partitioned metrics for the worker set.
-    fn with_peer_admission(
+    fn build(
         workers: Vec<WorkerId>,
         capacity: usize,
-        peer_config: crate::peer::Config,
+        setup: NodeSetup<'_>,
         ctx: racer_io::WorkerCtx,
     ) -> Result<Self> {
         let clock = ctx.clock.clone();
         let count = workers.len();
         let map = Arc::new(WorkerMap::new(workers.clone())?);
         let metrics = crate::telemetry::Metrics::for_workers(count)?;
-        let peer_admission =
-            crate::peer::AdaptivePeers::new(peer_config, metrics[0].clone(), clock.clone())?;
+        let peer_config = setup.peer_admission;
+        peer_config.validate()?;
+        // The total is a fixed cap, published once for dashboards.
+        metrics[0].set_gauge(
+            crate::telemetry::Gauge::PeerAdmissionLimit,
+            peer_config.total as u64,
+        );
+        let gpu = match setup.gpu {
+            Some(start) => {
+                let gpu = start(metrics[0].gpu_shared())?;
+                metrics[0].gpu().attach_slot(gpu.clone());
+                gpu
+            }
+            None => Default::default(),
+        };
         Ok(Self {
-            peer_admission,
-            devices: None,
-            gpu: Default::default(),
+            peer_limits: peer_config.per_worker(count),
+            gpu,
             inventory: Arc::new(crate::rdma::Inventory::default()),
-            hardware: Default::default(),
-            sizing: Arc::from(""),
-            send_tag: Default::default(),
-            profiling: Default::default(),
-            hedges: std::sync::OnceLock::new(),
+            sizing: setup.sizing,
             ingress: Arc::new(crate::admission::Ingress::new(&workers)),
             peer_ingress: Arc::new(crate::admission::Ingress::for_peers(&workers)),
-            subscriptions: Arc::new(crate::peer::subscriptions::Subscriptions::new(
-                Default::default(),
-            )?),
-            publications: Arc::new(PublicationCell::new(Snapshot::retention(2))),
+            publications: Arc::new(PublicationCell::new(Snapshot::retention(
+                setup.retained_snapshots,
+            ))),
             metrics: workers.iter().copied().zip(metrics).collect(),
             failures: crate::telemetry::Failures::with_clock(clock.clone()),
             keys: Arc::new(KeyEpochs::with_clock(crate::enrollment::wall_clock(&clock))),
@@ -268,16 +257,54 @@ impl NodeState {
             count,
             prepared: AtomicUsize::new(0),
             disk_capacity: AtomicU64::new(0),
-            checkpoint: Mutex::new(CheckpointCut::default()),
-            periodic_checkpoint: Mutex::new(CheckpointCut::default()),
-            recovery: Mutex::new(recovery::RecoveryCut::default()),
+            recovered: AtomicUsize::new(0),
             observations: Observations::default(),
             native: native::NativeNode::default(),
             clock: clock.clone(),
-            azure: crate::origin::azure::AzureNode::unconfigured(),
+            azure: setup.azure,
             pressure: Default::default(),
+            diagnostics: std::sync::Mutex::new(None),
         })
     }
+}
+
+/// Starts the process GPU slot from the node's GPU telemetry.
+type GpuStart<'a> = Box<
+    dyn FnOnce(Arc<crate::gpu_telemetry::GpuTelemetry>) -> Result<Arc<crate::gpu_slot::GpuSlot>>
+        + 'a,
+>;
+
+/// Node-wide settings that startup fixes before the node is shared.
+struct NodeSetup<'a> {
+    peer_admission: crate::peer::Config,
+
+    /// Publications the shared publication cell retains.
+    retained_snapshots: usize,
+
+    /// Effective sizing as JSON for `/debug/config`.
+    sizing: Arc<str>,
+
+    azure: crate::origin::azure::AzureNode,
+
+    /// Starts the GPU slot; `None` leaves the default (disabled) slot.
+    gpu: Option<GpuStart<'a>>,
+}
+
+impl Default for NodeSetup<'_> {
+    fn default() -> Self {
+        Self {
+            peer_admission: Default::default(),
+            retained_snapshots: 2,
+            sizing: Arc::from(""),
+            azure: crate::origin::azure::AzureNode::unconfigured(),
+            gpu: None,
+        }
+    }
+}
+
+/// The slab file name of `worker` inside its slab directory.
+pub(crate) fn slab_file_name(worker: WorkerId) -> String {
+    format!("worker-{}-slab-0.dat", worker.0)
 }
 
 /// Remove slab files left by workers that no longer exist after a worker-count change.
@@ -404,6 +431,40 @@ fn prune_stale_slab_files(directory: &std::path::Path, workers: &[WorkerId]) {
     }
 }
 
+/// Remove checkpoints written by releases that kept both generations in the
+/// slab directory root. Current images live in per-worker directories, so these
+/// files are dead weight. A missing directory or file is not an error.
+fn prune_legacy_checkpoint_files(directory: &std::path::Path) {
+    use std::os::fd::AsRawFd;
+
+    let Some(dir) = open_slab_directory_nofollow(directory) else {
+        return;
+    };
+
+    for name in crate::store::checkpoint::CHECKPOINT_NAMES {
+        let path = directory.join(name);
+        let Ok(name) = std::ffi::CString::new(name) else {
+            continue;
+        };
+        // SAFETY: dir is a live directory descriptor and name is NUL-terminated.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+            eprintln!(
+                "racer: stage=slabs removed legacy checkpoint {}",
+                path.display()
+            );
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            eprintln!(
+                "racer: stage=slabs failed to remove legacy checkpoint {}: {}",
+                path.display(),
+                error
+            );
+        }
+    }
+}
+
 /// Open `directory` for reading by resolving each component relative to its
 /// already-open predecessor with `O_NOFOLLOW`, matching the slab startup path
 /// walk in `alloc/src/slab.rs` (`open_private_file`). Returns `None` when any
@@ -465,6 +526,7 @@ fn open_slab_directory_nofollow(directory: &std::path::Path) -> Option<std::fs::
 
 impl Application {
     /// Composition only. Does not open files, spawn threads, or accept requests.
+    #[cfg(test)]
     pub fn assemble(config: Config) -> Result<Self> {
         Ok(Self {
             resources: std::sync::OnceLock::new(),
@@ -477,93 +539,69 @@ impl Application {
     }
 
     /// Discover resources, enroll the node, and run its worker group until shutdown.
-    pub fn run(mut self) -> Result<()> {
-        self.discovered_nics = crate::rdma::inventory();
-        let mut plan = AffinityPlan::discover(&self.config)?;
+    pub fn run(mut config: Config) -> Result<()> {
+        let ctx = racer_io::WorkerCtx::host();
+        http1::tls::probe_kernel_tls();
+        let discovered_nics = crate::rdma::inventory();
+        let mut plan = AffinityPlan::discover(&config)?;
         log_worker_plan("planned", &plan);
-        // Defaulted limits are stated per worker. Scale them to node-wide totals
-        // before sizing partitions them back out, so lane budgets stay constant
-        // as cores are added instead of shrinking until workers are shed. Then
-        // fit the defaults to node memory and descriptors at the planned count;
-        // shedding workers afterwards only needs fewer descriptors.
         let memory = crate::sizing::MemoryFacts::read();
         let nofile_hard = crate::fd_limit::hard_limit()?;
-        let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
-        let unset = config.scaled_limits;
-        config.scale_limits(plan.pairs.len())?;
-        let floors = worker_floors(
+        let sized = size_node(
             &config.limits,
-            plan.pairs.len() as u64,
-            config.pprof_enabled,
-        );
-        crate::sizing::fit(
-            &mut config.limits,
-            &unset,
-            plan.pairs.len(),
-            config.enable_rdma,
-            &floors,
-            crate::sizing::memory_cap(&memory),
-            nofile_hard,
-        )?;
-        self.limits = size_workers_policy(
-            &self.config.limits,
             &mut plan,
-            self.config.enable_rdma,
-            self.config.pprof_enabled,
-            self.config.io_workers.is_some(),
-        )?;
-        self.config.admission_history_per_worker(plan.pairs.len())?;
-        // Every admitted connection is a descriptor; check before any opens.
-        crate::fd_limit::ensure(&self.config.limits, plan.pairs.len())?;
-        log_worker_plan("final", &plan);
-        let sizing = crate::sizing::Summary::new(
-            &self.config.limits,
-            plan.pairs.len(),
-            plan.crypto_groups().len(),
-            self.config.enable_rdma,
+            config.enable_rdma,
+            config.io_workers.is_some(),
             &memory,
             nofile_hard,
-        );
-        eprintln!("{}", sizing.log_line());
-        let mut node = NodeState::with_peer_admission(
-            plan.pairs.iter().map(|p| p.worker).collect(),
-            self.limits.queue_entries.get(),
-            self.config.peer_admission,
-            self.ctx.clone(),
         )?;
-        node.sizing = Arc::from(sizing.json());
-        node.azure = crate::origin::azure::AzureNode::new(&self.config.origin);
-        self.node = Arc::new(node);
-        self.node.workers.prefetch.configure(self.config.prefetch)?;
-        Arc::get_mut(&mut self.node)
-            .ok_or(Error::Internal)?
-            .publications = Arc::new(PublicationCell::new(Snapshot::retention(
-            self.config.limits.retained_snapshots.get(),
-        )));
-        self.node.inventory.update(self.discovered_nics.clone())?;
-        let gpu = self.gpu_slot()?;
-        self.node.metrics[0].1.gpu().attach_slot(gpu.clone());
-        Arc::get_mut(&mut self.node).ok_or(Error::Internal)?.gpu = gpu;
-        if self.config.enable_rdma {
-            self.node.native.place(&plan)?;
-            self.node
-                .native
-                .prepare(plan.pairs.iter().map(|p| p.worker), &self.limits)?;
+        config.limits = sized.node;
+        let limits = sized.worker;
+        config.admission_history_per_worker(plan.pairs.len())?;
+        // Every admitted connection is a descriptor; check before any opens.
+        crate::fd_limit::ensure(&config.limits, plan.pairs.len())?;
+        log_worker_plan("final", &plan);
+        eprintln!("{}", sized.summary.log_line());
+        let node = NodeState::build(
+            plan.pairs.iter().map(|p| p.worker).collect(),
+            limits.queue_entries.get(),
+            NodeSetup {
+                peer_admission: config.peer_admission,
+                retained_snapshots: config.limits.retained_snapshots.get(),
+                sizing: Arc::from(sized.summary.json()),
+                azure: crate::origin::azure::AzureNode::new(&config.origin, &limits, ctx.clone()),
+                gpu: Some(Box::new(|telemetry| {
+                    gpu_slot(
+                        &config,
+                        cfg!(feature = "cuda"),
+                        telemetry,
+                        Box::new(racer_gpu::Gpu::load),
+                    )
+                })),
+            },
+            ctx.clone(),
+        )?;
+        node.workers.prefetch.configure(Default::default())?;
+        node.inventory.update(discovered_nics.clone())?;
+        if config.enable_rdma {
+            node.native.place(&plan)?;
+            node.native
+                .prepare(plan.pairs.iter().map(|p| p.worker), &limits)?;
         }
         // Shares handlers the entry point may already hold across cluster bootstrap;
         // a stop requested before this point stays pending.
         let signals = StopSignals::install()?;
-        if self.config.managed() && self.config.managed_control.is_none() {
+        if config.managed() && config.managed_control.is_none() {
             // Managed mode has no static endpoint; startup must attach control first.
             return Err(Error::InvalidConfiguration);
         }
-        let (identity, enrolled_selector) = if self.config.managed() {
+        let identity = if config.managed() {
             // Election and enrollment outlive any data request deadline; keep the
             // embedded control alive and retry bounded attempts until stopped.
             let enrolled = retry_enrollment(
                 || {
-                    let attempt = scope(&self.node.clock, MANAGED_ENROLLMENT_ATTEMPT)?;
-                    bootstrap(&self.config, &self.node, &self.limits, &attempt, &self.ctx)
+                    let attempt = scope(&node.clock, MANAGED_ENROLLMENT_ATTEMPT)?;
+                    bootstrap(&config, &node, &limits, &attempt, &ctx)
                 },
                 stop_requested,
                 MANAGED_ENROLLMENT_PACE,
@@ -575,44 +613,42 @@ impl Application {
                 Err(error) => return Err(error),
             }
         } else {
-            let scope = scope(&self.node.clock, self.config.request_timeout)?;
-            bootstrap(&self.config, &self.node, &self.limits, &scope, &self.ctx)?
+            let scope = scope(&node.clock, config.request_timeout)?;
+            bootstrap(&config, &node, &limits, &scope, &ctx)?
         };
-        let selector = self
-            .config
-            .managed_control
-            .as_ref()
-            .and_then(|managed| managed.block_devices.clone())
-            .or(enrolled_selector);
-        let devices = devices::discover(&self.config, selector.as_deref(), plan.pairs.len());
-        let config = Arc::get_mut(&mut self.config).ok_or(Error::Internal)?;
-        if let Some(devices) = &devices {
-            config.segment_bytes = Some(devices::segment_bytes(config));
-            config.checkpoint_bytes =
-                Some(std::num::NonZeroUsize::new(devices.checkpoint_bytes).ok_or(Error::Internal)?);
-        } else {
-            let workers: Vec<_> = plan.pairs.iter().map(|p| p.worker).collect();
-            // Prune first, so sizing sees only the slab files this run keeps.
-            prune_stale_slab_files(&config.slab_directory, &workers);
-            let sizes = file_storage::size(config, &workers)?;
-            config.slab_bytes = Some(sizes.slab_bytes);
-            config.segment_bytes = Some(sizes.segment_bytes);
-            config.disk_page_entries =
-                std::num::NonZeroUsize::new(sizes.page_entries.saturating_mul(workers.len()));
-            config.checkpoint_bytes = std::num::NonZeroUsize::new(sizes.checkpoint_bytes);
+        let workers: Vec<_> = plan.pairs.iter().map(|p| p.worker).collect();
+        // Prune first, so sizing sees only the slab files this run keeps.
+        for directory in config.slab_directories() {
+            let placed: Vec<_> = workers
+                .iter()
+                .copied()
+                .filter(|&worker| config.slab_directory_for(worker) == directory.as_path())
+                .collect();
+            prune_stale_slab_files(directory, &placed);
         }
-        let node = Arc::get_mut(&mut self.node).ok_or(Error::Internal)?;
-        node.hardware = Arc::new(crate::hardware::Context {
-            block_device_selector: selector.clone(),
-            claimed_disks: devices
-                .as_ref()
-                .map(devices::Plan::claimed_disks)
-                .unwrap_or_default(),
-        });
-        node.devices = devices;
-        Arc::get_mut(&mut self.config)
-            .ok_or(Error::InvalidConfiguration)?
-            .node = identity;
+        // Legacy root checkpoints live in the checkpoint directory even when
+        // slab files use RACER_SLAB_DIRECTORIES.
+        prune_legacy_checkpoint_files(&config.slab_directory);
+        let sizes = file_storage::size(&config, &workers)?;
+        config.slab_bytes = Some(sizes.slab_bytes);
+        config.segment_bytes = Some(sizes.segment_bytes);
+        config.disk_page_entries =
+            std::num::NonZeroUsize::new(sizes.page_entries.saturating_mul(workers.len()));
+        config.checkpoint_bytes = std::num::NonZeroUsize::new(sizes.checkpoint_bytes);
+        config.node = identity;
+        let application = Self {
+            resources: std::sync::OnceLock::new(),
+            config: Arc::new(config),
+            node: Arc::new(node),
+            limits,
+            discovered_nics,
+            ctx,
+        };
+        application.serve(plan, signals)
+    }
+
+    /// Run the worker group for `plan` until shutdown.
+    fn serve(self, plan: AffinityPlan, signals: StopSignals) -> Result<()> {
         self.prepare_workers(Some(&plan))?;
         // The owner thread outlives the worker group: lanes and crypto jobs
         // return its page buffers while they drain, and dropping it after the
@@ -634,6 +670,31 @@ impl Application {
             workers.run(&self)
         };
         drop(workers);
+        // The token refresher is node-wide, so it stops after the worker
+        // group has released the caches. A slow token request is bounded by
+        // its own deadline; detach if it outlasts the teardown budget.
+        if !self
+            .node
+            .azure
+            .tokens
+            .shutdown(teardown_budget(self.config.shutdown_timeout))
+        {
+            eprintln!("racer: stage=azure-token-refresher state=detached");
+        }
+        // The diagnostics listener is node-wide, so it stops after the worker
+        // group has released it. Shutdown closes an idle or slow client rather
+        // than waiting for its I/O timeout; detach if it outlasts the budget.
+        let diagnostics = self
+            .node
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(diagnostics) = diagnostics
+            && !diagnostics.shutdown(teardown_budget(self.config.shutdown_timeout))
+        {
+            eprintln!("racer: stage=diagnostics state=detached");
+        }
         let stopped = owner.map_or(Ok(()), native::OwnerThread::shutdown);
         drop(signals);
         result.and(stopped)
@@ -801,7 +862,7 @@ fn bootstrap(
     limits: &Limits,
     startup: &RequestScope,
     ctx: &racer_io::WorkerCtx,
-) -> Result<(NodeId, Option<String>)> {
+) -> Result<NodeId> {
     let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
         limits.clone(),
     )));
@@ -833,7 +894,7 @@ fn bootstrap(
             node.keys.clone(),
         ));
         control.bind_keyring(keys)?;
-        Ok((identity.node().clone(), control.block_devices()))
+        Ok(identity.node().clone())
     });
     let result = drive_bootstrap(&reactor, Some(startup), true, operation.as_mut());
     drop(operation);
@@ -1055,89 +1116,12 @@ pub struct WorkerApplication {
 
     coordinator: Rc<Coordinator>,
 
-    metadata: Rc<MetadataService>,
-
     /// Same table as Fill; the worker drives abandoned work without user futures.
     flights: Rc<Flights>,
 
     links: Option<Rc<Links>>,
 
-    discovered_nics: Vec<racer_wire::control::RailMapping>,
-
-    actual_rails: Vec<racer_wire::control::RailMapping>,
-
-    inventory_generation: u64,
-
-    native_task: Option<Operation<'static, Vec<racer_wire::control::RailMapping>>>,
-
-    native_retry: std::time::Instant,
-
-    /// Consecutive failed activations, for the retry backoff.
-    native_failures: u32,
-
-    /// Managed-mode report sink, so a failed native activation can
-    /// withdraw this node's RDMA rails instead of advertising rails it cannot
-    /// serve. `None` outside managed mode.
-    rdma_report: Option<crate::control::Report>,
-
-    /// The rails were withdrawn after a failed activation.
-    rdma_withdrawn: bool,
-
-    /// The rails were advertised again after a withdrawal, and membership
-    /// may still list none for this node until the controller republishes.
-    rdma_readvertised: bool,
-
-    /// Device losses the owner reported so far (see
-    /// `rdma_verbs::Client::device_losses`), so only new ones close the round.
-    rdma_losses_seen: u64,
-
-    /// Rails lost to a removed device, as `(device, hardware key)`, until
-    /// RDMA reactivates. While set, activation waits for every key to be
-    /// back in sysfs and for the old round to drain.
-    rdma_lost: Option<Vec<(String, String)>>,
-
-    /// What reactivation after a device loss last waited for, as logged, so
-    /// each change logs once.
-    rdma_waiting: Option<String>,
-    /// The native task attaches GPU landings, not activates.
-    attaching_landings: bool,
-
-    /// Since when, and as which names per lost device, sysfs has shown the
-    /// lost devices back unchanged (see `RAIL_SETTLE`).
-    rdma_settle: Option<(std::time::Instant, Vec<Vec<String>>)>,
-
-    /// Reactivation attempts that found the lost devices back but unusable.
-    rdma_attempts: u32,
-
-    /// `RAIL_SETTLE`, shortened by tests.
-    rail_settle: std::time::Duration,
-
-    /// Verbs character devices in sysfs and where to create fresh nodes for
-    /// them before reactivating (see `crate::rdma::refresh_char_devices`).
-    /// `None` in tests, which must not create device nodes on the host.
-    rdma_char_devices: Option<(std::path::PathBuf, std::path::PathBuf)>,
-
-    /// The sysfs `(major, minor)` numbers the nodes were last refreshed for
-    /// since the last device loss; `None` before the first refresh. A device
-    /// that comes back with other numbers, or whose node went missing, is
-    /// refreshed again. The flag records whether that refresh succeeded.
-    rdma_char_refreshed: Option<(Vec<(u32, u32)>, bool)>,
-
-    /// Next sysfs presence probe of the active rails.
-    rail_probe: std::time::Instant,
-
-    /// Where the presence probe reads RDMA devices (sysfs, or a test tree).
-    rdma_sysfs: std::path::PathBuf,
-
-    /// Next sysfs rescan for RDMA devices while none is discovered.
-    rdma_rescan: std::time::Instant,
-
-    /// Discoverable devices the last rescan saw, so each change logs once.
-    rdma_rescan_seen: Option<Vec<String>>,
-
-    /// When the rescan last saw the discoverable devices change; they are
-    /// opened only once unchanged for the settle time.
-    rdma_rescan_changed: std::time::Instant,
+    rdma: native::WorkerRdma,
 
     telemetry: Rc<Telemetry>,
 
@@ -1147,40 +1131,13 @@ pub struct WorkerApplication {
 
     endpoint: Option<WorkerEndpoint>,
 
-    control_task: Option<Operation<'static, ()>>,
+    tasks: Tasks,
 
-    keyring_task: Option<Operation<'static, ()>>,
-
-    keyring_scope: Option<RequestScope>,
-
-    peer_task: Option<Operation<'static, ()>>,
-
-    writer_task: Option<Operation<'static, ()>>,
-
-    /// Successful I/O returns its reserved slot instead of toggling shared state blindly.
-    checkpoint_task: Option<Operation<'static, recovery::PeriodicOutcome>>,
-
-    checkpoint_snapshot: Option<Operation<'static, ShardImage>>,
-
-    checkpoint_generation: u64,
-
-    checkpoint_completed: u64,
+    checkpoint_slots: recovery::CheckpointSlots,
 
     checkpoint_budget: usize,
 
-    placement: Rc<Placement>,
-
-    candidates: Rc<CandidatePolicy>,
-
-    ownership_maintenance: OwnershipMaintenance,
-
-    placement_retry: std::time::Instant,
-
-    placement_warning: Option<std::time::Instant>,
-
-    diagnostic_task: Option<Operation<'static, ()>>,
-
-    diagnostic_scope: Option<RequestScope>,
+    diagnostics: Option<crate::telemetry::RunningDiagnostics>,
 
     diagnostics_address: std::net::SocketAddr,
 
@@ -1217,168 +1174,91 @@ pub struct WorkerApplication {
     /// This node.
     local: NodeId,
 
-    cache_prepare_task: Option<Operation<'static, ()>>,
-
     cache_preparing_generation: u64,
-
-    control_scope: Option<RequestScope>,
 }
 
-/// Ownership is optional eviction guidance. Even Progress may mean the ranking
-/// cache is pinned, so do not self-wake continuously or retry within one turn.
-///
-/// After two consecutive idle passes under the same membership the retry backs
-/// off to [`OWNERSHIP_SETTLED_RETRY`]; a membership change runs the next turn
-/// at once and resets the backoff.
-struct OwnershipMaintenance {
-    next: std::time::Instant,
+/// A restartable background turn: at most one running operation and the
+/// scope it was started under.
+#[derive(Default)]
+struct Turn {
+    task: Option<Operation<'static, ()>>,
 
-    /// Membership identity observed at the last idle pass, if any.
-    settled: Option<usize>,
+    scope: Option<RequestScope>,
 }
 
-/// Retry after an idle pass while membership is unchanged or unknown.
-const OWNERSHIP_IDLE_RETRY: Duration = Duration::from_millis(100);
-
-/// Retry after repeated idle passes under one membership. Recovered and newly
-/// appended residents are still revisited, only less often.
-const OWNERSHIP_SETTLED_RETRY: Duration = Duration::from_secs(1);
-
-impl OwnershipMaintenance {
-    /// Maintenance starting at `next` with no settled membership.
-    fn new(next: std::time::Instant) -> Self {
-        Self {
-            next,
-            settled: None,
+impl Turn {
+    /// Poll the running operation. A finished turn's transient error is
+    /// dropped so the next restart retries; any other error is returned.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        if let Some(result) = poll_task(&mut self.task, cx)
+            && !result.is_err_and(transient)
+        {
+            result?;
         }
+        Ok(())
     }
 
-    /// Advance eviction guidance at most once per scheduled maintenance turn.
-    /// `membership` identifies the current published membership, if any.
-    fn poll(
+    /// Start a turn under a fresh `scope` unless one is running.
+    fn restart(
         &mut self,
-        now: std::time::Instant,
-        stopping: bool,
-        membership: Option<usize>,
-        refresh: impl FnOnce() -> Result<crate::topology::Maintenance>,
-    ) {
-        if stopping {
-            return;
+        scope: impl FnOnce() -> Result<RequestScope>,
+        start: impl FnOnce(RequestScope) -> Operation<'static, ()>,
+    ) -> Result<()> {
+        if self.task.is_none() {
+            let scope = scope()?;
+            self.scope = Some(scope.clone());
+            self.task = Some(start(scope));
         }
-        let changed = self.settled.is_some() && membership != self.settled;
-        if changed {
-            self.settled = None;
-        } else if now < self.next {
-            return;
-        }
-        let delay = match refresh() {
-            Ok(crate::topology::Maintenance::Progress) => Duration::from_millis(1),
-            // Missing publications and unavailable capacity must not fail reads
-            // or permanently prevent a later pass over idle/recovered residents.
-            Ok(crate::topology::Maintenance::Idle | crate::topology::Maintenance::Blocked) => {
-                let settled = membership.is_some() && self.settled == membership;
-                self.settled = membership;
-                if settled {
-                    OWNERSHIP_SETTLED_RETRY
-                } else {
-                    OWNERSHIP_IDLE_RETRY
-                }
-            }
-            Err(_) => OWNERSHIP_IDLE_RETRY,
-        };
-        self.next = now + delay;
+        Ok(())
     }
 
-    /// Limit idle waiting by the next maintenance turn unless shutdown has begun.
-    fn wait_timeout(&self, now: std::time::Instant, stopping: bool, maximum: Duration) -> Duration {
-        if stopping {
-            maximum
-        } else {
-            maximum.min(self.next.saturating_duration_since(now))
+    /// Drop the running operation without canceling its scope.
+    fn abandon(&mut self) {
+        self.task.take();
+    }
+
+    /// Cancel the running turn's scope, then drop the operation.
+    fn stop(&mut self) -> Result<()> {
+        if let Some(scope) = self.scope.take() {
+            scope.cancel()?;
         }
+        self.task.take();
+        Ok(())
     }
 }
 
-#[cfg(test)]
-mod ownership_maintenance_tests {
-    //! Maintenance scheduling keeps progress bounded and shutdown idle.
+/// A worker's supervised background tasks. Each is polled and restarted by
+/// the service that owns it.
+#[derive(Default)]
+struct Tasks {
+    /// Control publication and renewal turns (control worker only).
+    control: Turn,
 
-    use super::*;
-    use crate::topology::Maintenance;
+    /// Key delivery turns (control worker only).
+    keyring: Turn,
 
-    #[test]
-    fn ownership_maintenance_backs_off_when_settled_and_resumes_on_membership_change() {
-        let start = std::time::Instant::now();
-        let mut maintenance = OwnershipMaintenance::new(start);
-        let idle = || Ok(Maintenance::Idle);
-        maintenance.poll(start, false, Some(1), idle);
-        assert_eq!(maintenance.next, start + OWNERSHIP_IDLE_RETRY);
-        let now = maintenance.next;
-        maintenance.poll(now, false, Some(1), idle);
-        assert_eq!(maintenance.next, now + OWNERSHIP_SETTLED_RETRY);
-        // Unchanged membership waits for the settled retry.
-        maintenance.poll(now, false, Some(1), || panic!("settled refresh"));
-        // A membership change refreshes at once and restarts the backoff.
-        let calls = std::cell::Cell::new(0);
-        maintenance.poll(now, false, Some(2), || {
-            calls.set(calls.get() + 1);
-            Ok(Maintenance::Idle)
-        });
-        assert_eq!(calls.get(), 1);
-        assert_eq!(maintenance.next, now + OWNERSHIP_IDLE_RETRY);
-        // Errors keep the short retry.
-        let now = maintenance.next;
-        maintenance.poll(now, false, Some(2), || Err(Error::Unavailable));
-        assert_eq!(maintenance.next, now + OWNERSHIP_IDLE_RETRY);
-    }
+    /// The peer listener (control worker only).
+    peer: Option<Operation<'static, ()>>,
 
-    #[test]
-    fn ownership_maintenance_bounds_progress_and_retries_idle_and_errors() {
-        let start = std::time::Instant::now();
-        let mut maintenance = OwnershipMaintenance::new(start);
-        let calls = std::cell::Cell::new(0);
-        for status in [
-            Ok(Maintenance::Progress),
-            Ok(Maintenance::Idle),
-            Ok(Maintenance::Blocked),
-            Err(Error::Unavailable),
-            Err(Error::Overloaded),
-        ] {
-            let now = maintenance.next;
-            maintenance.poll(now, false, None, || {
-                calls.set(calls.get() + 1);
-                status
-            });
-            let expected = if status == Ok(Maintenance::Progress) {
-                Duration::from_millis(1)
-            } else {
-                Duration::from_millis(100)
-            };
-            assert_eq!(maintenance.next, now + expected);
-            assert_eq!(
-                maintenance.wait_timeout(now, false, Duration::from_secs(1)),
-                expected
-            );
-            maintenance.poll(now, false, None, || panic!("same-turn refresh"));
-            maintenance.poll(
-                maintenance.next - Duration::from_nanos(1),
-                false,
-                None,
-                || panic!("early refresh"),
-            );
-        }
-        assert_eq!(calls.get(), 5);
-        maintenance.poll(maintenance.next, true, None, || {
-            panic!("refresh during shutdown")
-        });
-        assert_eq!(
-            maintenance.wait_timeout(maintenance.next, true, Duration::from_secs(1)),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            maintenance.wait_timeout(maintenance.next, false, Duration::from_secs(1)),
-            Duration::ZERO
-        );
+    /// One pipelined store writer pass.
+    writer: Option<Operation<'static, ()>>,
+
+    /// Successful I/O returns its reserved slot instead of toggling state blindly.
+    checkpoint: Option<Operation<'static, recovery::PeriodicOutcome>>,
+
+    checkpoint_snapshot: Option<Operation<'static, ShardImage>>,
+
+    /// Client listener preparation for the pending cache rollout.
+    cache_prepare: Option<Operation<'static, ()>>,
+}
+
+impl Tasks {
+    /// No listener, write, or checkpoint task is left to drain.
+    fn drained(&self) -> bool {
+        self.peer.is_none()
+            && self.writer.is_none()
+            && self.checkpoint.is_none()
+            && self.checkpoint_snapshot.is_none()
     }
 }
 
@@ -1388,7 +1268,7 @@ const HOLDER_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Record one ciphertext holder sample for the worker `admission` admits for.
 fn sample_ciphertext_holders(
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
     memory: &MemoryCache,
     writer: &StoreWriter,
 ) {
@@ -1435,18 +1315,6 @@ impl WorkerApplication {
             .set_failure_observer(node.failures.observer(worker));
         let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
         let admission = runtime.admission.clone();
-        config.page_hedge.validate()?;
-        let hedges = node
-            .hedges
-            .get_or_init(|| {
-                crate::read::candidates::Hedges::new(
-                    config.page_hedge,
-                    node.metrics[0].1.clone(),
-                    node.clock.clone(),
-                )
-                .expect("validated hedge config")
-            })
-            .for_worker(metrics.clone());
         admission
             .policy()
             .set_observer(node.failures.observer(worker));
@@ -1475,10 +1343,7 @@ impl WorkerApplication {
             certificates.clone(),
             reactor.ctx().clone(),
         ));
-        let forwarding = Rc::new(Forwarding::with_crypto(
-            signatures.clone(),
-            runtime.crypto.clone(),
-        ));
+        let forwarding = Rc::new(Forwarding::new(signatures.clone()));
         let credentials = Rc::new(CredentialCrypto::new(
             keys.clone(),
             admission.clone(),
@@ -1518,18 +1383,10 @@ impl WorkerApplication {
             admission.clone(),
             crate::model::PAGE_BYTES + 16,
         ));
-        // Aligned ciphertext matches this worker's store records (device
-        // alignment padded to the record unit) so pages can be written without
-        // copying; file-backed slabs use the 4 KiB default.
-        let buffers = BufferPool::with_alignment(
-            admission.clone(),
-            match node.devices.as_ref() {
-                Some(plan) => {
-                    crate::store::record_alignment(plan.workers[worker.0 as usize].alignment)?
-                }
-                None => crate::memory::default_disk_alignment(),
-            },
-        );
+        // Aligned ciphertext matches the 4 KiB record unit of file-backed
+        // slabs, so pages can be written without copying.
+        let buffers =
+            BufferPool::with_alignment(admission.clone(), crate::memory::default_disk_alignment());
         let memory = Rc::new(MemoryCache::new(buffers.clone(), availability.clone()));
         let crypto = Rc::new(PageCrypto::new(
             keys.clone(),
@@ -1573,29 +1430,19 @@ impl WorkerApplication {
             None
         };
 
-        let paths = Rc::new(
-            Paths::with_limits(
-                // Silence: the rank 0 watch's
-                // allowance, and one peer attempt per ping.
-                Rc::new(
-                    LinkHealth::new(
-                        crate::topology::LINK_HEALTH_CAPACITY,
-                        runtime.reactor.ctx().clock.clone(),
-                    )
-                    .with_silence(config.request_timeout / 2, config.peer_attempt_timeout),
-                ),
-                limits.cached_paths.get(),
-                limits.path_cache_bytes.get(),
-                limits.active_path_searches.get(),
-            )
-            // A cold start bursts past the search slots; a short queue keeps those reads from
-            // failing `Overloaded` (dst/MODEL.md, "Peer connection slots").
-            .with_queue(::topology::DEFAULT_SEARCH_QUEUE)
-            .with_peer_admission(node.peer_admission.for_worker(&metrics)),
-        );
-        let placement = Rc::new(Placement::with_memory_budget(
-            limits.placement_cache_bytes.get(),
+        let paths = Rc::new(Paths::new(
+            // Silence: the rank 0 watch's
+            // allowance, and one peer attempt per ping.
+            Rc::new(
+                LinkHealth::new(
+                    crate::topology::LINK_HEALTH_CAPACITY,
+                    runtime.reactor.ctx().clock.clone(),
+                )
+                .with_silence(config.request_timeout / 2, config.peer_attempt_timeout)
+                .with_limits(node.peer_limits, metrics.clone()),
+            ),
         ));
+        let placement = Rc::new(Placement::new(0));
         let network = Rc::new(crate::peer::PeerNetwork::new(
             config.node.clone(),
             node.publications.clone(),
@@ -1642,11 +1489,9 @@ impl WorkerApplication {
                 reactor.ctx().clone(),
                 drivers.clone(),
             )
-            .with_hedges(hedges)
             .with_reactor(reactor.clone())
             .with_replica_selection(config.replica_selection)
             .with_attempt_timeout(config.peer_attempt_timeout)
-            .with_rank0_hang_after(config.request_timeout / 2)
             .with_observer(admission.policy().observer().clone()),
         );
         let origin_io = Rc::new(
@@ -1694,8 +1539,9 @@ impl WorkerApplication {
             availability.clone(),
             reactor.ctx().clock.clone(),
             drivers.clone(),
+            reactor.clone(),
         ));
-        let (coordinator, metadata) = Self::assemble_reads(
+        let coordinator = Self::assemble_reads(
             config,
             snapshots.clone(),
             availability,
@@ -1715,13 +1561,6 @@ impl WorkerApplication {
                 metadata_owner: directory.clone(),
             },
         );
-        let relay = Rc::new(Relay::new(
-            paths,
-            forwarding.clone(),
-            requester.clone(),
-            admission.clone(),
-            network.clone(),
-        ));
         #[cfg(not(any(test, feature = "dst")))]
         let distributed = true;
         #[cfg(any(test, feature = "dst"))]
@@ -1731,10 +1570,9 @@ impl WorkerApplication {
             forwarding,
             admission.clone(),
             Rc::new(directory.clone()),
-            relay,
+            network.clone(),
             wire,
             signatures,
-            node.subscriptions.clone(),
             transfers,
             crate::peer::server::Settings {
                 tcp_nodelay: config.peer_tcp_nodelay,
@@ -1749,11 +1587,7 @@ impl WorkerApplication {
         )
         .with_page_size(origin.clone())
         .with_metrics(metrics.clone());
-        let peers = Rc::new(peers.with_send_tag(
-            config.send_tag_pair.clone(),
-            node.send_tag.clone(),
-            crypto,
-        ));
+        let peers = Rc::new(peers);
         let clients = Self::assemble_clients(
             config,
             &node,
@@ -1764,20 +1598,12 @@ impl WorkerApplication {
             distributed,
         );
 
-        let mut telemetry = Telemetry::default();
-        telemetry.send_tag = node.send_tag.clone();
-        telemetry.failures = node.failures.clone();
-        telemetry.metrics = metrics;
-        telemetry.health = node.observations.health.clone();
-        if worker == node.control_worker {
-            let controller = node
-                .profiling
-                .get_or_init(|| crate::profiling::ProfilingController::new(config.pprof_enabled))
-                .clone();
-            if config.pprof_enabled {
-                telemetry.profiling = Some(controller);
-            }
-        }
+        let telemetry = Telemetry {
+            failures: node.failures.clone(),
+            metrics,
+            health: node.observations.health.clone(),
+            ..Telemetry::default()
+        };
         Ok(Self {
             ingress_peers: futures::stream::FuturesUnordered::new(),
             #[cfg(test)]
@@ -1793,64 +1619,27 @@ impl WorkerApplication {
             clients,
             peers,
             coordinator,
-            metadata,
             flights,
             links,
-            discovered_nics,
-            actual_rails: Vec::new(),
-            inventory_generation: 0,
-            native_task: None,
-            native_retry: started,
-            native_failures: 0,
-            rdma_report: config
-                .managed_control
-                .as_ref()
-                .map(|managed| managed.report.clone()),
-            rdma_withdrawn: false,
-            rdma_readvertised: false,
-            rdma_losses_seen: 0,
-            rdma_lost: None,
-            rdma_waiting: None,
-            attaching_landings: false,
-            rdma_settle: None,
-            rdma_attempts: 0,
-            rail_settle: native::RAIL_SETTLE,
-            rdma_char_devices: (!cfg!(test)).then(|| {
-                (
-                    crate::rdma::SYSFS_INFINIBAND_VERBS.into(),
-                    crate::rdma::DEV_CHAR.into(),
-                )
-            }),
-            rdma_char_refreshed: None,
-            rail_probe: started,
-            rdma_sysfs: crate::rdma::SYSFS_INFINIBAND.into(),
-            rdma_rescan: started,
-            rdma_rescan_seen: None,
-            rdma_rescan_changed: started,
+            rdma: native::WorkerRdma::new(
+                discovered_nics,
+                config
+                    .managed_control
+                    .as_ref()
+                    .map(|managed| managed.report.clone()),
+                started,
+            ),
             telemetry: Rc::new(telemetry),
             directory: directory.clone(),
             node,
             endpoint: None,
-            control_task: None,
-            keyring_task: None,
-            keyring_scope: None,
-            peer_task: None,
-            writer_task: None,
-            checkpoint_task: None,
-            checkpoint_snapshot: None,
-            checkpoint_generation: 0,
-            checkpoint_completed: 0,
+            tasks: Tasks::default(),
+            checkpoint_slots: Default::default(),
             checkpoint_budget: config
                 .checkpoint_bytes
                 .ok_or(Error::InvalidConfiguration)?
                 .get(),
-            placement,
-            candidates,
-            ownership_maintenance: OwnershipMaintenance::new(started),
-            placement_retry: started,
-            placement_warning: None,
-            diagnostic_task: None,
-            diagnostic_scope: None,
+            diagnostics: None,
             diagnostics_address: config.diagnostics_listen,
             device_directory: config.device_directory.clone(),
             listener_scope: None,
@@ -1867,9 +1656,7 @@ impl WorkerApplication {
             prepared_listeners: Rc::new(std::cell::RefCell::new(None)),
             served_caches: Rc::new(RefCell::new(None)),
             local: config.node.clone(),
-            cache_prepare_task: None,
             cache_preparing_generation: 0,
-            control_scope: None,
             next_health: started,
             next_holder_sample: started,
             pressure: WorkerPressure::new(
@@ -1889,45 +1676,28 @@ impl WorkerApplication {
         delivery: Rc<Delivery>,
         metrics: &crate::telemetry::Metrics,
         dependencies: FillDependencies,
-    ) -> (Rc<Coordinator>, Rc<MetadataService>) {
-        let directory = dependencies.metadata_owner.clone();
-        let candidates = dependencies.candidates.clone();
-        let drivers = candidates.drivers().clone();
-        let origin = dependencies.origin.clone();
-        let credentials = dependencies.credentials.clone();
+    ) -> Rc<Coordinator> {
         let index = dependencies.writer.index().clone();
-        let admission = dependencies.admission.clone();
+        let entries = dependencies
+            .admission
+            .policy()
+            .limits()
+            .metadata_entries
+            .get();
         let fill = Rc::new(
             Fill::new(dependencies)
                 .with_metrics(metrics.clone())
                 .with_plaintext_wait(delivery.reactor().clone()),
         );
-        let metadata = Rc::new(MetadataService::new(
-            candidates,
-            origin,
-            credentials.clone(),
-            admission.policy().limits().metadata_entries.get(),
-            MetadataDependencies {
-                index,
-                fill: fill.clone(),
-                owners: directory.clone(),
-            },
-        ));
-        let streams = Rc::new(RangeStreams::new(
-            directory.clone(),
-            delivery,
-            config.limits.range_window_pages.get(),
-            drivers,
-        ));
-        let coordinator = Rc::new(Coordinator::new(
-            snapshots.published.clone(),
-            metadata.clone(),
+        Coordinator::assemble(
             fill,
-            streams,
-            credentials,
+            index,
+            snapshots.published.clone(),
             availability,
-        ));
-        (coordinator, metadata)
+            delivery,
+            entries,
+            config.limits.range_window_pages.get(),
+        )
     }
 
     /// Compose client framing and optional distributed ingress without binding sockets.
@@ -2025,7 +1795,7 @@ impl WorkerApplication {
         metrics: &crate::telemetry::Metrics,
     ) -> Result<Store> {
         let limits = runtime.admission.policy().limits();
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             worker,
             limits.metadata_entries.get(),
             availability.clone(),
@@ -2039,31 +1809,14 @@ impl WorkerApplication {
             index.clone(),
             segments.clone(),
             config.free_segment_reserve,
-            crate::store::catalog::FOREGROUND_RECLAIM_BUDGET,
+            crate::store::page_table::FOREGROUND_RECLAIM_BUDGET,
         ));
-        let devices = node
-            .devices
-            .as_ref()
-            .map(|plan| &plan.workers[worker.0 as usize]);
-        let slabs = Rc::new(if let Some(devices) = devices {
-            page_alloc::Slab::from_devices(
-                devices
-                    .placements
-                    .iter()
-                    .map(|placement| page_alloc::DevicePlacement {
-                        file: placement.file.clone(),
-                        offset: placement.offset,
-                    })
-                    .collect(),
-                segment_bytes,
-                crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
-                devices.alignment,
-            )?
-        } else {
+        let slab_file = config
+            .slab_directory_for(worker)
+            .join(slab_file_name(worker));
+        let slabs = Rc::new(
             page_alloc::Slab::new(
-                config
-                    .slab_directory
-                    .join(format!("worker-{}-slab-0.dat", worker.0)),
+                slab_file.clone(),
                 slab_bytes?,
                 segment_bytes,
                 crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
@@ -2075,11 +1828,8 @@ impl WorkerApplication {
             // turn its references to discarded pages into misses, as for any
             // checkpoint that outlives its payload.
             .reset_mismatched_size()
-        });
-        #[cfg(any(test, feature = "dst"))]
-        if let Some(sim) = runtime.reactor.sim_os() {
-            slabs.simulate_in(sim);
-        }
+            .in_os(runtime.reactor.sim_os()),
+        );
         let reader = Rc::new(
             StoreReader::new(
                 index.clone(),
@@ -2087,7 +1837,7 @@ impl WorkerApplication {
                 slabs.clone(),
                 runtime.admission.clone(),
                 runtime.reactor.clone(),
-                buffers,
+                buffers.clone(),
             )
             .with_metrics(metrics.clone()),
         );
@@ -2098,25 +1848,20 @@ impl WorkerApplication {
                 slabs,
                 runtime.admission.clone(),
                 runtime.reactor.clone(),
+                buffers,
                 availability,
             )
             .with_metrics(metrics.clone())
-            .with_disk_groups(match devices {
-                Some(devices) => devices.disk_groups.clone(),
-                None => vec![(
-                    format!("file:worker-{}-slab-0.dat", worker.0).into(),
-                    (slab_bytes? / segment_bytes) as usize,
-                )],
-            }),
+            .with_disk_groups(vec![(
+                format!("file:{}", slab_file_name(worker)).into(),
+                (slab_bytes? / segment_bytes) as usize,
+            )]),
         );
-        let disk_page_entries = match devices {
-            Some(devices) => devices.page_entries,
-            None => {
-                let entries = config
-                    .disk_page_entries
-                    .ok_or(Error::InvalidConfiguration)?;
-                (entries.get() / node.count).max(1)
-            }
+        let disk_page_entries = {
+            let entries = config
+                .disk_page_entries
+                .ok_or(Error::InvalidConfiguration)?;
+            (entries.get() / node.count).max(1)
         };
         writer.configure(
             runtime.admission.clone(),
@@ -2132,25 +1877,20 @@ impl WorkerApplication {
             config.admission_mode == crate::config::AdmissionMode::SecondSight,
             runtime.reactor.ctx().clock.clone(),
         )?));
-        // Disk shares use the same priority table as memory flow control.
-        writer
-            .retention()
-            .set_weights(runtime.admission.policy().weights().clone());
         metrics.observe_retention(writer.retention().snapshot());
         Ok(Store {
             reader,
             writer,
-            checkpoint: Rc::new(
-                Checkpointer::new(
-                    config.slab_directory.clone(),
-                    index.clone(),
-                    segments.clone(),
-                )
-                .with_layout(
-                    devices.map_or(crate::store::checkpoint::FILE_LAYOUT_DIGEST, |d| d.digest),
-                ),
+            checkpoint: Rc::new(Checkpointer::new(
+                recovery::checkpoint_directory(&config.slab_directory, worker),
+                index.clone(),
+                segments.clone(),
+            )),
+            recovery: Recovery::new(
+                recovery::checkpoint_directory(&config.slab_directory, worker),
+                index,
+                segments,
             ),
-            recovery: Recovery::new(config.slab_directory.clone(), index, segments),
             eviction,
         })
     }
@@ -2159,7 +1899,7 @@ impl WorkerApplication {
     /// pooled buffers are charged to the Pool class, not Ciphertext, so they
     /// are left to the pool's own sizing.
     fn ciphertext_reclaimer(
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         memory: Rc<MemoryCache>,
         writer: Rc<StoreWriter>,
     ) -> impl Fn(&racer_wire::control::CacheId, usize) {
@@ -2189,22 +1929,22 @@ impl WorkerApplication {
         if self
             .snapshot_sequence
             .is_some_and(|sequence| sequence != snapshot.sequence)
-            && self.native_task.is_some()
+            && self.rdma.task.is_some()
         {
-            self.native_task.take();
+            self.rdma.task.take();
             self.close_native();
         }
-        if !self.actual_rails.is_empty() {
+        if !self.rdma.actual_rails.is_empty() {
             let registered = self
                 .runtime
                 .admission
                 .limit(crate::admission::ResourceClass::Registered);
             let compatible = self.native_publication().is_ok_and(|published_rails| {
-                native::rails_compatible(published_rails, &self.actual_rails, registered)
+                native::rails_compatible(published_rails, &self.rdma.actual_rails, registered)
             });
             if !compatible {
                 self.close_native();
-                self.actual_rails.clear();
+                self.rdma.actual_rails.clear();
             }
         }
         if self.snapshot_sequence == Some(snapshot.sequence) {
@@ -2264,41 +2004,18 @@ impl WorkerApplication {
         if work_budget == 0 {
             return Ok(());
         }
-        if let Some(hedges) = self.node.hedges.get().filter(|hedges| hedges.enabled()) {
-            hedges.poll();
-        }
         let worker = self.worker;
         let budget = work_budget.min(64);
         stage_result(worker, "native", self.poll_native(cx))?;
         let now = self.ctx().now();
-        if !self.stopping
-            && now >= self.placement_retry
-            && let Ok(snapshot) = self.snapshots.current()
-        {
-            let status = self.placement.maintain(&snapshot.membership);
-            self.observe_placement_maintenance(status, now, cx);
-        }
-        // Independent of placement.maintain being Idle: recovered residents and
-        // changed membership need periodic refresh even without foreground reads.
-        let membership = self
-            .snapshots
-            .current()
-            .ok()
-            .map(|snapshot| std::sync::Arc::as_ptr(&snapshot.membership) as usize);
-        self.ownership_maintenance
-            .poll(now, self.stopping, membership, || {
-                self.candidates.refresh_ownership(self.store.writer.index())
-            });
         if !self.stopping {
-            self.coordinator.poll_offers(now);
+            self.coordinator.poll_pings(now);
         }
         stage_result(worker, "checkpoint", self.poll_checkpoint(cx))?;
         stage_result(worker, "ingress", self.poll_ingress(cx, budget))?;
         self.http.poll_waiters(budget);
         self.poll_pressure(now);
         self.maintain_pools(now);
-        // Expire metadata before advancing peer/listener tasks.
-        self.metadata.poll_deadlines(self.ctx().now(), budget);
         if !self.stopping {
             let prepared = self.poll_cache_preparation(cx);
             stage_result(worker, "cache-preparation", prepared)?;
@@ -2322,10 +2039,9 @@ impl WorkerApplication {
         Ok(())
     }
 
-    /// Advance demand sizing of the idle staging and aligned pools.
-    /// Each pool is O(1) until its observation window elapses.
+    /// Advance demand sizing of the idle buffer pool. O(1) until its
+    /// observation window elapses.
     fn maintain_pools(&self, now: std::time::Instant) {
-        self.store.writer.maintain_staging(now);
         // Under memory pressure, expire idle cache entries first so their
         // buffers reach the pools before those decay. At Normal, entries stay
         // until reservation, headroom, or pressure reclaim needs their space.
@@ -2338,8 +2054,6 @@ impl WorkerApplication {
             .sweep_unavailable(racer_core::cache::EXPIRY_BATCH);
         let index = self.store.writer.index();
         index.sweep_unavailable(racer_core::cache::EXPIRY_BATCH);
-        // Release expired hard holds, a bounded batch per turn.
-        index.expire_holds(racer_core::cache::EXPIRY_BATCH);
         self.memory.buffers().maintain_idle_buffers(now);
     }
 
@@ -2389,7 +2103,6 @@ impl WorkerApplication {
         if transition.reclaim {
             if actions.reclaim_idle_buffers {
                 self.memory.buffers().reclaim_idle_buffers();
-                self.store.writer.reclaim_idle_buffer();
                 self.maintain_pools(now);
             }
             if actions.clear_idle_connections {
@@ -2432,11 +2145,10 @@ impl WorkerApplication {
         sample_ciphertext_holders(&self.runtime.admission, &self.memory, &self.store.writer);
     }
 
-    /// Publish this worker's staging and page buffer pools and, on the sampling worker, the
+    /// Publish this worker's buffer pool and, on the sampling worker, the
     /// process memory sample at most once per second.
     fn observe_memory(&mut self, now: std::time::Instant) {
         let metrics = &self.telemetry.metrics;
-        metrics.observe_staging_pool(self.worker, self.store.writer.staging_pool_stats());
         metrics.observe_buffer_pool(self.worker, self.memory.buffers().pool_stats());
         if !self.pressure.samples_memory || now < self.pressure.next_memory_sample {
             return;
@@ -2452,55 +2164,15 @@ impl WorkerApplication {
         metrics.observe_memory(memory);
     }
 
-    /// Set the memory pressure every idle pool sizes for. The registered RDMA
-    /// pools are node-wide; every worker sees the same level, so setting it
-    /// from each is idempotent.
+    /// Set the memory pressure every idle pool sizes for.
     pub(crate) fn set_pool_pressure(&self, pressure: page_alloc::Pressure) {
-        self.store.writer.set_staging_pressure(pressure);
         self.memory.buffers().set_idle_pressure(pressure);
-        if let Some(links) = &self.links {
-            links.set_pool_pressure(pressure);
-        }
-    }
-
-    /// Idle statistics of the staging slab pool.
-    #[cfg(test)]
-    pub(crate) fn staging_pool_stats(&self) -> flow_control::PoolStats {
-        self.store.writer.staging_pool_stats()
     }
 
     /// Idle and trimming counters of this worker's buffer pool.
     #[cfg(test)]
     pub(crate) fn buffer_pool_stats(&self) -> page_alloc::PoolStats {
         self.memory.buffers().pool_stats()
-    }
-
-    /// Schedule placement progress or back off pinned capacity with a bounded warning rate.
-    fn observe_placement_maintenance(
-        &mut self,
-        status: crate::topology::Maintenance,
-        now: std::time::Instant,
-        cx: &mut Context<'_>,
-    ) {
-        match status {
-            crate::topology::Maintenance::Progress => cx.waker().wake_by_ref(),
-            crate::topology::Maintenance::Idle => (),
-            crate::topology::Maintenance::Blocked => {
-                // Foreground requests release pinned rankings. Back off background
-                // work and rate-limit the capacity diagnostic, not request service.
-                self.placement_retry = now + Duration::from_millis(100);
-                if self
-                    .placement_warning
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
-                {
-                    eprintln!(
-                        "racer: worker={} stage=placement-maintenance status=blocked retry_ms=100 action=check-inflight-requests-or-increase-RACER_PLACEMENT_CACHE_BYTES",
-                        self.worker.0
-                    );
-                    self.placement_warning = Some(now);
-                }
-            }
-        }
     }
 
     /// Admit a bounded batch of handed-off connections and poll active peer work.
@@ -2572,9 +2244,6 @@ impl WorkerApplication {
 
     /// Advance listeners, read flights, and native transfers while observing failures.
     fn poll_listeners(&mut self, cx: &mut Context<'_>, budget: usize) -> Result<()> {
-        if let Some(result) = poll_task(&mut self.diagnostic_task, cx) {
-            listener_completion(result, self.stopping, self.worker, "diagnostic-service")?;
-        }
         if let Some(endpoint) = &mut self.endpoint {
             endpoint.poll(cx, budget).inspect_err(|error| {
                 eprintln!(
@@ -2599,17 +2268,17 @@ impl WorkerApplication {
         if let Some(links) = &self.links {
             links.poll(cx);
         }
-        if let Some(result) = poll_task(&mut self.peer_task, cx) {
+        if let Some(result) = poll_task(&mut self.tasks.peer, cx) {
             listener_completion(result, self.stopping, self.worker, "peer-listener")?;
         }
         Ok(())
     }
 
-    /// Drive queued writes unless a periodic checkpoint is waiting for its cut.
+    /// Drive queued writes.
     fn poll_writer(&mut self, cx: &mut Context<'_>) -> Result<()> {
         // `Error::FlightFull` is not listed: it comes only from peer responses,
         // which the store writer never issues.
-        if let Some(result) = poll_task(&mut self.writer_task, cx)
+        if let Some(result) = poll_task(&mut self.tasks.writer, cx)
             && !matches!(
                 result,
                 Err(Error::Io
@@ -2623,24 +2292,13 @@ impl WorkerApplication {
         {
             result?;
         }
-        // A periodic cut fences new batches only until this worker's own
-        // snapshot is taken: the snapshot then thaws appends while segment
-        // reuse stays frozen through publication.
-        let checkpoint_waiting = self.node.periodic_checkpoint.lock().is_ok_and(|cut| {
-            cut.blocks_writer_before(self.checkpoint_generation)
-                || self.checkpoint_snapshot.is_some()
-        });
-        // A pending cut also stops an active batch from refilling, so this
-        // worker can vote once its in-flight writes drain.
-        self.store.writer.set_refill_fence(checkpoint_waiting);
-        if !checkpoint_waiting
-            && self.writer_task.is_none()
+        if self.tasks.writer.is_none()
             && self.store.writer.can_start_progress()
             && self.store.writer.pending_count() != 0
         {
             let writer = self.store.writer.clone();
             let write_scope = scope(&self.ctx().clock, self.timeout)?;
-            self.writer_task = Some(Box::pin(async move {
+            self.tasks.writer = Some(Box::pin(async move {
                 writer
                     .progress_pipelined(
                         crate::store::WRITER_WINDOW,
@@ -2659,51 +2317,44 @@ impl WorkerApplication {
         // Raw filesystem errno and uncertain publication outcomes are not blanket
         // retries: the owner must reconcile namespace state before another mutation.
         self.poll_keyring(cx)?;
-        if let Some(result) = poll_task(&mut self.control_task, cx)
-            && !result.is_err_and(transient)
-        {
-            result?;
-        }
-        if self.control_task.is_none()
-            && let Some(control) = &self.control
-        {
+        self.tasks.control.poll(cx)?;
+        if let Some(control) = &self.control {
             let control = control.clone();
-            let turn = scope(
-                &self.ctx().clock,
-                racer_wire::control::POLL_WAIT + Duration::from_secs(10),
+            let clock = self.ctx().clock.clone();
+            self.tasks.control.restart(
+                || {
+                    scope(
+                        &clock,
+                        racer_wire::control::POLL_WAIT + Duration::from_secs(10),
+                    )
+                },
+                |turn| Box::pin(async move { control.progress(&turn).await }),
             )?;
-            self.control_scope = Some(turn.clone());
-            self.control_task = Some(Box::pin(async move { control.progress(&turn).await }));
         }
         Ok(())
     }
 
     /// Keep one scoped keyring turn active and preserve nontransient failures.
     fn poll_keyring(&mut self, cx: &mut Context<'_>) -> Result<()> {
-        if let Some(result) = poll_task(&mut self.keyring_task, cx)
-            && !result.is_err_and(transient)
-        {
-            result?;
-        }
-        if self.keyring_task.is_none()
-            && let Some(control) = &self.control
-        {
+        self.tasks.keyring.poll(cx)?;
+        if let Some(control) = &self.control {
             let control = control.clone();
-            let turn = scope(&self.ctx().clock, Duration::from_secs(80))?;
-            self.keyring_scope = Some(turn.clone());
-            self.keyring_task = Some(Box::pin(
-                async move { control.keyring_progress(&turn).await },
-            ));
+            let clock = self.ctx().clock.clone();
+            self.tasks.keyring.restart(
+                || scope(&clock, Duration::from_secs(80)),
+                |turn| Box::pin(async move { control.keyring_progress(&turn).await }),
+            )?;
         }
         Ok(())
     }
 
-    /// Fence control preparation and release this worker's remaining service owners.
-    pub fn shutdown<'a>(&'a mut self, shutdown_scope: &'a RequestScope) -> Operation<'a, ()> {
+    /// Finish teardown after drain: stop profiling and control, uninstall the
+    /// endpoint, and mark the worker stopped. Runs before the ownership fence,
+    /// so any I/O it starts is fenced.
+    pub fn finish<'a>(&'a mut self, shutdown_scope: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async move {
-            self.stop_profiling(shutdown_scope).await?;
-            self.control_task.take();
-            self.keyring_task.take();
+            self.tasks.control.abandon();
+            self.tasks.keyring.abandon();
             if let Some(control) = &self.control {
                 control.shutdown(shutdown_scope).await?;
             }
@@ -2711,7 +2362,6 @@ impl WorkerApplication {
                 endpoint.uninstall()?;
             }
             self.endpoint.take();
-            self.store.checkpoint.finish_snapshot();
             self.started = false;
             self.telemetry
                 .health
@@ -2719,40 +2369,9 @@ impl WorkerApplication {
             Ok(())
         })
     }
-
-    async fn stop_profiling(&self, deadline: &RequestScope) -> Result<()> {
-        if self.worker == self.node.control_worker
-            && let Some(profiling) = self.node.profiling.get()
-        {
-            profiling.stop();
-            let timer = ReactorControlIo::new(self.runtime.reactor.clone());
-            while !profiling.poll_stopped() {
-                // Notification can precede thread exit. Recheck the join fence
-                // with a bounded kernel timer, not a blocking join or self-wake.
-                timer
-                    .sleep(self.ctx().now() + Duration::from_millis(10), deadline)
-                    .await?;
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Application {
-    /// Resolve `RACER_ENABLE_GPU` into the process GPU slot; see
-    /// [`gpu_slot`].
-    fn gpu_slot(&self) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
-        gpu_slot(
-            &self.config,
-            cfg!(feature = "cuda"),
-            self.node.metrics[0].1.gpu_shared(),
-            self.config
-                .enable_rdma
-                .then(|| self.node.native.link_node()),
-            Box::new(racer_gpu::Gpu::load),
-        )
-    }
-
     /// Allocate paired worker resources once before building service lanes.
     /// With a plan, crypto helpers on one NUMA node share their queued jobs.
     fn prepare_workers(&self, plan: Option<&AffinityPlan>) -> Result<()> {
@@ -2779,7 +2398,7 @@ impl Application {
         &self,
         worker: WorkerId,
         runtime: WorkerRuntime,
-    ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn crate::lifecycle::Service>> {
         let application = WorkerApplication::assemble(
             &self.config,
             self.node.clone(),
@@ -2795,30 +2414,27 @@ impl Application {
         &self,
         _worker: WorkerId,
         runtime: CryptoRuntime,
-    ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn crate::lifecycle::Service>> {
         Ok(Box::new(PageCryptoEngine::new(runtime)))
     }
 }
 
-/// Teardown runs the configured drain, then control shutdown, fences, and
-/// the shutdown phase, so it gets the drain budget plus the fixed lifecycle
+/// Teardown runs the configured drain, the final checkpoint, control
+/// shutdown, and the ownership fence, so it gets the drain budget plus the fixed lifecycle
 /// budget. A shorter fixed deadline would fail a drain the operator allowed.
 fn teardown_budget(shutdown_timeout: Duration) -> Duration {
     shutdown_timeout.saturating_add(crate::worker::LIFECYCLE_TIMEOUT)
 }
 
-impl crate::lifecycle::Factory<RequestScope> for Application {
-    fn build_lane(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+impl crate::lifecycle::Factory for Application {
+    fn build_lane(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service>> {
         self.resources
             .get()
             .ok_or(Error::InvalidConfiguration)?
             .build_lane(lane, |worker, runtime| self.build(worker, runtime))
     }
 
-    fn build_helper(
-        &self,
-        lane: usize,
-    ) -> Result<Box<dyn crate::lifecycle::Service<RequestScope>>> {
+    fn build_helper(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service>> {
         self.resources
             .get()
             .ok_or(Error::InvalidConfiguration)?
@@ -2841,20 +2457,15 @@ impl crate::lifecycle::Factory<RequestScope> for Application {
     }
 }
 
-impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
+impl crate::lifecycle::Service for WorkerApplication {
     fn wait_timeout(&self, maximum: Duration) -> Duration {
-        let maximum =
-            self.ownership_maintenance
-                .wait_timeout(self.ctx().now(), self.stopping, maximum);
-        self.metadata
-            .next_deadline()
+        self.endpoint
+            .as_ref()
+            .and_then(WorkerEndpoint::next_deadline)
             .into_iter()
-            .chain(self.flights.next_deadline())
-            .chain(
-                self.endpoint
-                    .as_ref()
-                    .and_then(WorkerEndpoint::next_deadline),
-            )
+            // An idle worker must still renew its health observation before
+            // it lapses, or the node reports not ready while serving.
+            .chain(Some(self.next_health))
             .min()
             .map_or(maximum, |deadline| {
                 maximum.min(deadline.saturating_duration_since(self.ctx().now()))
@@ -2874,15 +2485,12 @@ impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
 
     fn stop_admission(&mut self) -> Result<()> {
         self.stopping = true;
-        if let Some(profiling) = self.node.profiling.get() {
-            profiling.stop();
-        }
         self.node.ingress.close(self.worker);
         self.node.peer_ingress.close(self.worker);
         if let Some(scope) = &self.task_scope {
             scope.cancel()?;
         }
-        self.cache_prepare_task.take();
+        self.tasks.cache_prepare.take();
         self.prepared_listeners.borrow_mut().take();
         let now = self.node.clock.now();
         if self.telemetry.health.state_at(now)? != crate::telemetry::State::Stopped {
@@ -2900,19 +2508,26 @@ impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
         if let Some(control) = &self.control {
             control.stop();
         }
-        self.control_task.take();
-        if let Some(scope) = self.keyring_scope.take() {
-            scope.cancel()?;
-        }
-        self.keyring_task.take();
+        self.tasks.control.abandon();
+        self.tasks.keyring.stop()?;
         Ok(())
     }
 
-    fn drain<'a>(&'a mut self, _scope: &'a RequestScope) -> Operation<'a, ()> {
+    fn drain<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async move {
-            self.stop_admission()?;
+            let drained = self.drain_work().await;
+            let finished = self.finish(scope).await;
+            drained.and(finished)
+        })
+    }
+}
+
+impl WorkerApplication {
+    /// Drain accepted work, then take the final checkpoint.
+    fn drain_work(&mut self) -> Operation<'_, ()> {
+        Box::pin(async move {
+            crate::lifecycle::Service::stop_admission(self)?;
             let deadline = scope(&self.ctx().clock, self.shutdown_timeout)?;
-            self.stop_profiling(&deadline).await?;
             if let Some(control) = &self.control {
                 control.shutdown(&deadline).await?;
             }
@@ -2958,12 +2573,8 @@ impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
                         .endpoint
                         .as_ref()
                         .is_none_or(WorkerEndpoint::is_drained)
-                    && self.peer_task.is_none()
+                    && self.tasks.drained()
                     && self.ingress_peers.is_empty()
-                    && self.writer_task.is_none()
-                    && self.checkpoint_task.is_none()
-                    && self.checkpoint_snapshot.is_none()
-                    && self.checkpoint_generation == 0
                     && self.store.writer.is_idle()
                 {
                     Poll::Ready(())
@@ -2976,25 +2587,17 @@ impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
             if let Some(links) = &self.links {
                 links.drain().await?;
             }
-            if let Some(scope) = &self.diagnostic_scope {
-                scope.cancel()?;
-            }
-            std::future::poll_fn(|cx| match poll_task(&mut self.diagnostic_task, cx) {
-                Some(Ok(()) | Err(Error::Canceled | Error::DeadlineExceeded)) | None
-                    if self.diagnostic_task.is_none() =>
-                {
-                    Poll::Ready(Ok(()))
-                }
-                Some(Err(error)) => Poll::Ready(Err(error)),
-                _ => Poll::Pending,
-            })
-            .await?;
-            if let Some(error) = first_error {
-                self.node
-                    .checkpoint
+            // The diagnostics listener is node-wide. Hand it to the node so
+            // the node-level shutdown path can join it after the worker group
+            // stops; dropping it here would only detach it.
+            if let Some(diagnostics) = self.diagnostics.take() {
+                *self
+                    .node
+                    .diagnostics
                     .lock()
-                    .map_err(|_| Error::Unavailable)?
-                    .fail(error);
+                    .unwrap_or_else(|error| error.into_inner()) = Some(diagnostics);
+            }
+            if let Some(error) = first_error {
                 return Err(error);
             }
             if self.started {
@@ -3002,10 +2605,6 @@ impl crate::lifecycle::Service<RequestScope> for WorkerApplication {
             }
             Ok(())
         })
-    }
-
-    fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
-        WorkerApplication::shutdown(self, scope)
     }
 }
 
@@ -3157,7 +2756,7 @@ impl WorkerApplication {
         let generation = proposal.generation;
         let definitions = proposal.value;
         if self.cache_preparing_generation != generation {
-            self.cache_prepare_task.take();
+            self.tasks.cache_prepare.take();
             self.prepared_listeners.borrow_mut().take();
             self.cache_preparing_generation = generation;
         }
@@ -3174,7 +2773,7 @@ impl WorkerApplication {
             return Ok(());
         }
         if self.control.is_some() && self.prepared_listeners.borrow().is_none() {
-            if self.cache_prepare_task.is_none() {
+            if self.tasks.cache_prepare.is_none() {
                 let clients = self.clients.clone();
                 let prepared = self.prepared_listeners.clone();
                 let startup = scope(&self.ctx().clock, self.timeout)?;
@@ -3184,12 +2783,12 @@ impl WorkerApplication {
                     .borrow()
                     .clone()
                     .unwrap_or_else(|| definitions.clone());
-                self.cache_prepare_task = Some(Box::pin(async move {
+                self.tasks.cache_prepare = Some(Box::pin(async move {
                     *prepared.borrow_mut() = Some(clients.prepare(&served, &startup).await?);
                     Ok(())
                 }));
             }
-            if let Some(result) = poll_task(&mut self.cache_prepare_task, cx) {
+            if let Some(result) = poll_task(&mut self.tasks.cache_prepare, cx) {
                 match result {
                     Ok(()) => (),
                     Err(error) if transient(error) => (),
@@ -3213,8 +2812,13 @@ impl WorkerApplication {
 struct Observations {
     pub health: Health,
 
-    workers:
-        Mutex<HashMap<WorkerId, (Resources, Option<racer_wire::control::PublicationSequence>)>>,
+    workers: Mutex<
+        IndexMap<
+            WorkerId,
+            (Resources, Option<racer_wire::control::PublicationSequence>),
+            FixedHash,
+        >,
+    >,
 }
 
 impl Observations {
@@ -3297,23 +2901,18 @@ impl Observations {
 }
 
 impl WorkerApplication {
-    /// Start diagnostics on the control worker using its live publication observer.
-    fn start_diagnostics(&mut self, cx: &mut Context<'_>) -> Result<()> {
+    /// Start the blocking diagnostics server on the control worker using its
+    /// live publication observer.
+    fn start_diagnostics(&mut self) -> Result<()> {
         if self.control.is_none() {
             return Ok(());
         }
-        let control = self.control.as_ref().unwrap().clone();
-        let node = self.node.clone();
-        let clock = self.ctx().clock.clone();
+        let membership = Arc::new(crate::telemetry::MembershipSnapshot::default());
         self.telemetry
             .membership
-            .set(Rc::new(move || {
-                let mut diagnostic = control.membership_diagnostic()?;
-                node.observations
-                    .membership_workers(&mut diagnostic, node.count, clock.now())?;
-                Ok(diagnostic)
-            }))
+            .set(membership)
             .map_err(|_| Error::InvalidConfiguration)?;
+        self.refresh_membership()?;
         self.telemetry
             .config
             .set(self.node.sizing.clone())
@@ -3322,9 +2921,8 @@ impl WorkerApplication {
         let device_directory = self.device_directory.clone();
         self.telemetry
             .hardware
-            .set(Rc::new(move || -> crate::telemetry::HardwareJob {
-                // Capture the small Racer view here; the helper thread walks sysfs.
-                let context = Arc::clone(&node.hardware);
+            .set(Arc::new(move || -> crate::telemetry::HardwareJob {
+                // Capture the rails here; the diagnostics thread walks sysfs.
                 let snapshot = node
                     .inventory
                     .snapshot()
@@ -3335,35 +2933,41 @@ impl WorkerApplication {
                         walk,
                         std::path::Path::new("/sys"),
                         &device_directory,
-                        &context,
                         snapshot,
                     )
                 })
             }))
             .map_err(|_| Error::InvalidConfiguration)?;
-        self.telemetry
-            .attach_io(self.runtime.reactor.clone(), self.runtime.admission.clone())?;
-        let diagnostic_scope = untimed(&self.ctx().clock)?;
-        let task_scope = diagnostic_scope.clone();
-        let telemetry = self.telemetry.clone();
-        let address = self.diagnostics_address;
-        self.diagnostic_scope = Some(diagnostic_scope);
-        self.diagnostic_task = Some(Box::pin(async move {
-            telemetry.serve(address, &task_scope).await
-        }));
-        if let Some(result) = poll_task(&mut self.diagnostic_task, cx) {
-            result?;
-            return Err(Error::Unavailable);
-        }
+        let diagnostics = self.telemetry.diagnostics(self.runtime.admission.shared());
+        self.diagnostics = Some(crate::telemetry::RunningDiagnostics::start(
+            diagnostics,
+            self.diagnostics_address,
+        )?);
+        Ok(())
+    }
+
+    /// Publish the control worker's latest membership for diagnostics.
+    fn refresh_membership(&self) -> Result<()> {
+        let Some(control) = &self.control else {
+            return Ok(());
+        };
+        let Some(membership) = self.telemetry.membership.get() else {
+            return Ok(());
+        };
+        let mut diagnostic = control.membership_diagnostic()?;
+        self.node.observations.membership_workers(
+            &mut diagnostic,
+            self.node.count,
+            self.ctx().clock.now(),
+        )?;
+        membership.set(diagnostic);
         Ok(())
     }
 
     /// Report this worker's current resources and credential lifetime.
     fn observe_health(&self) -> Result<()> {
         let node = &self.node;
-        self.telemetry
-            .metrics
-            .observe_held(self.store.writer.index().held_snapshot());
+        self.refresh_membership()?;
         self.store.writer.observe_disks();
         self.store.writer.observe_cache_disks(&self.caches);
         self.telemetry
@@ -3396,7 +3000,7 @@ impl WorkerApplication {
                 storage_usable: self.store.writer.slabs().alignment().is_ok(),
                 listeners_usable: self.started
                     && (self.control.is_none()
-                        || self.peer_task.is_some() && self.diagnostic_task.is_some()),
+                        || self.tasks.peer.is_some() && self.diagnostics.is_some()),
                 membership_usable: self.membership_usable(snapshot.as_deref()),
                 admission_usable: !self.runtime.admission.is_stopped() && !self.stopping,
                 credentials_valid_until: credentials,
@@ -3442,7 +3046,7 @@ impl WorkerApplication {
             self.accept_initial_publication(startup).await?;
             self.wait_for_prepared_workers(startup).await?;
             // Recovery must consult the accepted cache UID set, not only secrets.
-            self.recover_node(geometry, startup).await?;
+            self.recover_worker(geometry, startup).await?;
             self.refresh_snapshot(startup)?;
             self.activate_native(startup).await?;
             self.start_listeners().await?;
@@ -3554,21 +3158,21 @@ impl WorkerApplication {
 
     /// Start diagnostics and bind the control worker's peer listener before readiness.
     async fn start_listeners(&mut self) -> Result<()> {
-        std::future::poll_fn(|cx| Poll::Ready(self.start_diagnostics(cx))).await?;
+        std::future::poll_fn(|_| Poll::Ready(self.start_diagnostics())).await?;
         self.task_scope = Some(untimed(&self.ctx().clock)?);
         if self.control.is_some() {
             let listener_scope = untimed(&self.ctx().clock)?;
             let peers = self.peers.clone();
             let peer_scope = listener_scope.clone();
             let address = self.peer_address;
-            self.peer_task = Some(Box::pin(
+            self.tasks.peer = Some(Box::pin(
                 async move { peers.listen(address, &peer_scope).await },
             ));
             self.listener_scope = Some(listener_scope);
             // The first poll actually binds the socket. A failed bind is a
             // startup error, never a successful readiness transition.
             if let Some(result) =
-                std::future::poll_fn(|cx| Poll::Ready(poll_task(&mut self.peer_task, cx))).await
+                std::future::poll_fn(|cx| Poll::Ready(poll_task(&mut self.tasks.peer, cx))).await
             {
                 result?;
                 return Err(Error::Unavailable);
@@ -3599,17 +3203,13 @@ fn partition_limits_with_cause(
         ("client_connections", &mut limits.client_connections),
         ("peer_connections", &mut limits.peer_connections),
         ("outbound_connections", &mut limits.outbound_connections),
-        ("placement_cache_bytes", &mut limits.placement_cache_bytes),
-        ("cached_paths", &mut limits.cached_paths),
-        ("path_cache_bytes", &mut limits.path_cache_bytes),
         ("metadata_entries", &mut limits.metadata_entries),
-        ("relay_transfers", &mut limits.relay_transfers),
     ] {
         *value = NonZeroUsize::new(value.get() / workers).ok_or_else(|| invalid(dimension))?;
     }
     // Registered memory is one node-wide pool owned by a single native thread;
     // it is never divided per worker.
-    let floors = worker_floors(&limits, 1, false);
+    let floors = worker_floors(&limits, 1);
     let below = |value: NonZeroUsize, floor: u64| (value.get() as u64) < floor;
     for (dimension, insufficient) in [
         (
@@ -3622,10 +3222,6 @@ fn partition_limits_with_cause(
         ),
         ("dirty_bytes", below(limits.dirty_bytes, floors.dirty_bytes)),
         (
-            "placement_cache_bytes",
-            below(limits.placement_cache_bytes, floors.placement_cache_bytes),
-        ),
-        (
             "registered_bytes",
             rdma && native::buffer_count(&limits) == 0,
         ),
@@ -3633,12 +3229,8 @@ fn partition_limits_with_cause(
             "request_context_bytes",
             below(limits.request_context_bytes, floors.request_context_bytes),
         ),
-        // Diagnostics permanently partition the reactor and ControlProgress
-        // quota. Preserve the ordinary two-slot progress floor alongside them.
-        (
-            "queue_entries",
-            limits.queue_entries.get() < crate::telemetry::CONTROL_SLOTS + 2,
-        ),
+        // Preserve the ordinary two-slot progress floor.
+        ("queue_entries", limits.queue_entries.get() < 2),
         (
             "outbound_connections",
             limits.outbound_connections < limits.connections_per_neighbor,
@@ -3657,30 +3249,21 @@ fn partition_limits_with_cause(
 }
 
 /// Node-wide floors for `workers` I/O workers: each worker's progress floor
-/// checked by [`partition_limits_with_cause`] (and, when `profiling`, by
-/// [`size_workers_policy`]) times the worker count. The registered pool is
-/// not divided, so its floor is one buffer for the whole node.
-fn worker_floors(limits: &Limits, workers: u64, profiling: bool) -> crate::sizing::Floors {
+/// checked by [`partition_limits_with_cause`] times the worker count. The
+/// registered pool is not divided, so its floor is one buffer for the whole
+/// node. The diagnostics thread has its own blocking stack and buffers, so it
+/// contributes no per-worker request-context or queue floor.
+fn worker_floors(limits: &Limits, workers: u64) -> crate::sizing::Floors {
     let page = crate::model::PAGE_BYTES;
     let window = limits.range_window_pages.get() as u64;
-    let profiling_bytes = if profiling {
-        crate::telemetry::primitives::server::BINARY_CONTROL_SLOTS
-            * racer_io::scoped::SUBMISSION_BYTES
-    } else {
-        0
-    };
-    let request_context = crate::telemetry::RESERVED_BYTES
-        + crate::peer::protocol::MIN_REQUEST_CONTEXT_BYTES
-        + 4 * limits.header_bytes.get().max(crate::model::MAX_FIELD_BYTES)
-        + profiling_bytes;
+    let request_context = crate::peer::protocol::MIN_REQUEST_CONTEXT_BYTES
+        + 4 * limits.header_bytes.get().max(crate::model::MAX_FIELD_BYTES);
     let per_worker = |floor: u64| floor.saturating_mul(workers);
     crate::sizing::Floors {
         plaintext_bytes: per_worker((window + 1) * page),
         ciphertext_bytes: per_worker(crate::config::min_ciphertext_bytes(window)),
         dirty_bytes: per_worker(page + 16),
         request_context_bytes: per_worker(request_context as u64),
-        placement_cache_bytes: per_worker(crate::topology::RANKING_BYTES as u64),
-        path_cache_bytes: per_worker(1),
         registered_bytes: crate::rdma::BUFFER_LEN as u64,
         // A quarter of each worker's client share, up to three, is control.
         client_connections: per_worker(12),
@@ -3718,24 +3301,64 @@ fn log_worker_plan(stage: &str, plan: &AffinityPlan) {
 /// Reduce worker count until each shard can fund its required progress resources.
 #[cfg(test)]
 fn size_workers(node: &Limits, plan: &mut AffinityPlan, rdma: bool) -> Result<Limits> {
-    size_workers_configured(node, plan, rdma, false)
+    size_workers_policy(node, plan, rdma, false)
 }
 
-#[cfg(test)]
-fn size_workers_configured(
-    node: &Limits,
+/// Startup sizing for one affinity plan.
+struct Sizing {
+    /// Node-wide limits after fitting to memory and descriptors.
+    node: Limits,
+    /// One worker's share of `node`.
+    worker: Limits,
+    summary: crate::sizing::Summary,
+}
+
+/// Scale per-worker `limits` to node totals for `plan`, fit them to node
+/// memory and descriptors, and partition them per worker, shedding workers
+/// from `plan` when a share cannot fund progress (never with `exact`).
+fn size_node(
+    limits: &Limits,
     plan: &mut AffinityPlan,
     rdma: bool,
-    profiling: bool,
-) -> Result<Limits> {
-    size_workers_policy(node, plan, rdma, profiling, false)
+    exact: bool,
+    memory: &crate::sizing::MemoryFacts,
+    nofile_hard: u64,
+) -> Result<Sizing> {
+    // Limits are stated per worker. Scale them to node-wide totals before
+    // sizing partitions them back out, so lane budgets stay constant as
+    // cores are added instead of shrinking until workers are shed. Then fit
+    // them to node memory and descriptors at the planned count; shedding
+    // workers afterwards only needs fewer descriptors.
+    let mut node = crate::sizing::scale(limits, plan.pairs.len())?;
+    let floors = worker_floors(&node, plan.pairs.len() as u64);
+    crate::sizing::fit(
+        &mut node,
+        plan.pairs.len(),
+        rdma,
+        &floors,
+        crate::sizing::memory_cap(memory),
+        nofile_hard,
+    )?;
+    let worker = size_workers_policy(&node, plan, rdma, exact)?;
+    let summary = crate::sizing::Summary::new(
+        &node,
+        plan.pairs.len(),
+        plan.crypto_groups().len(),
+        rdma,
+        memory,
+        nofile_hard,
+    );
+    Ok(Sizing {
+        node,
+        worker,
+        summary,
+    })
 }
 
 fn size_workers_policy(
     node: &Limits,
     plan: &mut AffinityPlan,
     rdma: bool,
-    profiling: bool,
     exact: bool,
 ) -> Result<Limits> {
     // Reduce shards to fund progress, then rebalance shared crypto execution.
@@ -3746,23 +3369,7 @@ fn size_workers_policy(
     let floor = plan.pairs.len().div_ceil(2).max(1);
     let mut limiting_resource = None;
     loop {
-        let partition = partition_limits_with_cause(node, count, rdma).and_then(|limits| {
-            if profiling {
-                if (limits.request_context_bytes.get() as u64)
-                    < worker_floors(&limits, 1, true).request_context_bytes
-                {
-                    return Err(("pprof_context_bytes", Error::InvalidConfiguration));
-                }
-                if limits.queue_entries.get()
-                    < crate::telemetry::CONTROL_SLOTS
-                        + crate::telemetry::primitives::server::BINARY_CONTROL_SLOTS
-                        + 2
-                {
-                    return Err(("pprof_queue_entries", Error::InvalidConfiguration));
-                }
-            }
-            Ok(limits)
-        });
+        let partition = partition_limits_with_cause(node, count, rdma);
         match partition {
             Ok(limits) => {
                 if count != plan.pairs.len() {
@@ -3791,6 +3398,81 @@ fn size_workers_policy(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Bound the per-cache origin pool by outbound admission so the pool's
+/// metadata reservation engages before page fetches hold every outbound slot.
+pub(crate) fn origin_pool_capacity(configured: usize, outbound: usize) -> usize {
+    configured.min(outbound).max(1)
+}
+
+/// Per-worker memory-pressure state. Every worker applies the shared level;
+/// only the sampling worker owns the cgroup monitor and trims the allocator.
+struct WorkerPressure {
+    /// None when memory-pressure monitoring is disabled.
+    shared: Option<crate::pressure::SharedPressure>,
+    responder: crate::pressure::PressureResponder,
+    monitor: Option<crate::pressure::PressureMonitor>,
+    trims: crate::pressure::TrimSchedule,
+    /// Whether this worker publishes process memory telemetry.
+    samples_memory: bool,
+    next_memory_sample: std::time::Instant,
+}
+
+impl WorkerPressure {
+    fn new(
+        enabled: bool,
+        shared: &crate::pressure::SharedPressure,
+        sampler: bool,
+        now: std::time::Instant,
+    ) -> Self {
+        Self {
+            shared: enabled.then(|| shared.clone()),
+            responder: Default::default(),
+            monitor: (enabled && sampler)
+                .then(|| crate::pressure::PressureMonitor::new(shared.clone())),
+            trims: Default::default(),
+            samples_memory: sampler,
+            next_memory_sample: now,
+        }
+    }
+}
+
+/// Resolve `RACER_ENABLE_GPU` into the process GPU slot. `built` says
+/// whether the binary has the `cuda` feature; `loader` loads the driver.
+///
+/// - `false`: off; nothing GPU-related runs.
+/// - `true`: an explicit request. Start the helper now and fail startup when
+///   no GPU is usable.
+/// - `auto` with `cuda`: touch no GPU now. The helper (driver load and
+///   contexts) starts on the first `gpu-read` request head, once per process;
+///   if that start fails or finds no usable GPU, GPU mode stays off (501) and
+///   is never retried.
+/// - `auto` without `cuda`: off, logged as `reason=not-built`.
+pub(crate) fn gpu_slot(
+    config: &Config,
+    built: bool,
+    telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
+    loader: crate::gpu::Loader,
+) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
+    use crate::config::GpuMode;
+    let on_start = move |gpu: &Arc<crate::gpu::GpuHelper>| {
+        telemetry.attach_helper(gpu.clone());
+    };
+    let mode = config.enable_gpu;
+    let options = crate::gpu::GpuOptions::default();
+    if mode == GpuMode::Auto && built {
+        eprintln!("racer: stage=gpu state=standby start=first-gpu-read");
+        return Ok(Arc::new(crate::gpu_slot::GpuSlot::lazy(
+            Box::new(move || crate::gpu::GpuHelper::start_built(mode, built, options, loader)),
+            Box::new(on_start),
+        )));
+    }
+    let gpu = crate::gpu::GpuHelper::start_built(mode, built, options, loader)?;
+    if let Some(gpu) = &gpu {
+        on_start(gpu);
+    }
+    Ok(Arc::new(crate::gpu_slot::GpuSlot::ready(gpu)))
+}
 
 #[cfg(test)]
 mod lifecycle_policy_tests {
@@ -3957,7 +3639,7 @@ mod lifecycle_policy_tests {
         .unwrap();
         config.io_workers = Some(20);
         config.crypto_helpers = Some(20);
-        config.max_threads = 40;
+        config.max_threads = 43;
         let mut plan = AffinityPlan::from_topology(
             &config,
             crate::affinity::EffectiveTopology {
@@ -3977,7 +3659,7 @@ mod lifecycle_policy_tests {
         .unwrap();
         let mut limits = config.limits.clone();
         limits.queue_entries = NonZeroUsize::new(1).unwrap();
-        assert!(size_workers_policy(&limits, &mut plan, false, false, true).is_err());
+        assert!(size_workers_policy(&limits, &mut plan, false, true).is_err());
         assert_eq!(plan.pairs.len(), 20);
         assert_eq!(plan.crypto_groups().len(), 20);
         for (index, pair) in plan.pairs.iter().enumerate() {
@@ -3989,27 +3671,25 @@ mod lifecycle_policy_tests {
     #[test]
     fn exact_helper_counts_preserve_successful_per_io_budgets() {
         let make = |helpers: usize| {
-            let config = Config::from_lookup(|name| {
+            let mut config = Config::from_lookup(|name| {
                 Ok(match name {
                     "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
                     "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
                     "RACER_ENABLE_RDMA" => Some("false".into()),
-                    "RACER_IO_WORKERS" => Some("20".into()),
-                    "RACER_CRYPTO_HELPERS" => Some(helpers.to_string()),
-                    "RACER_MAX_THREADS" => Some((20 + helpers).to_string()),
+                    "RACER_MAX_THREADS" => Some((23 + helpers).to_string()),
                     "RACER_PLAINTEXT_BYTES" => Some("4294967296".into()),
                     "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
                     "RACER_DIRTY_BYTES" => Some("1073741824".into()),
                     // Each worker funds the 1 MiB diagnostic response buffers.
                     "RACER_REQUEST_CONTEXT_BYTES" => Some("536870912".into()),
-                    "RACER_QUEUE_ENTRIES"
-                    | "RACER_CLIENT_CONNECTIONS"
-                    | "RACER_OUTBOUND_CONNECTIONS" => Some("1024".into()),
-                    "RACER_RELAY_TRANSFERS" => Some("64".into()),
+                    "RACER_QUEUE_ENTRIES" | "RACER_CLIENT_CONNECTIONS" => Some("1024".into()),
                     _ => None,
                 })
             })
             .unwrap();
+            config.io_workers = Some(20);
+            config.crypto_helpers = Some(helpers);
+            config.limits.outbound_connections = NonZeroUsize::new(1024).unwrap();
             let mut plan = AffinityPlan::from_topology(
                 &config,
                 crate::affinity::EffectiveTopology {
@@ -4027,7 +3707,7 @@ mod lifecycle_policy_tests {
                 &[],
             )
             .unwrap();
-            let limits = size_workers_policy(&config.limits, &mut plan, false, true, true).unwrap();
+            let limits = size_workers_policy(&config.limits, &mut plan, false, true).unwrap();
             assert_eq!(plan.pairs.len(), 20);
             assert_eq!(plan.crypto_groups().len(), helpers);
             assert_eq!(limits.plaintext_bytes.get(), 4294967296 / 20);
@@ -4040,109 +3720,156 @@ mod lifecycle_policy_tests {
         assert_eq!(make(10), make(20));
     }
 
+    /// Pins startup sizing for representative node shapes.
     #[test]
-    fn profiling_worker_sizing_preserves_memory_and_ordinary_slots() {
-        let mut config = Config::from_lookup(|name| {
-            Ok(match name {
-                "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
-                "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
-                "RACER_ENABLE_RDMA" => Some("false".into()),
-                "RACER_PPROF_ENABLED" => Some("true".into()),
-                _ => None,
+    fn sizing_outputs_are_pinned_for_representative_nodes() {
+        const GIB: u64 = 1 << 30;
+        let shape = |workers: usize, rdma: bool, memory, nofile_hard| {
+            let config = Config::from_lookup(|name| {
+                Ok(match name {
+                    "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                    "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                    "RACER_ENABLE_RDMA" => Some(rdma.to_string()),
+                    _ => None,
+                })
             })
-        })
-        .unwrap();
-        let mut plan = AffinityPlan::from_topology(
-            &config,
-            crate::affinity::EffectiveTopology {
-                cpus: (0..16)
-                    .map(|cpu| crate::affinity::CpuLocation {
-                        cpu,
-                        package: 0,
-                        core: cpu,
-                        numa_node: Some(0),
+            .unwrap();
+            let cpu = |cpu| crate::affinity::CpuLocation {
+                cpu,
+                package: 0,
+                core: cpu,
+                numa_node: Some(0),
+            };
+            let mut plan = AffinityPlan {
+                max_threads: 2 * workers + 1,
+                pairs: (0..workers)
+                    .map(|id| crate::worker::WorkerPair {
+                        worker: WorkerId(id as u16),
+                        io: cpu(id),
+                        crypto: cpu(workers + id),
+                        nic: None,
                     })
                     .collect(),
-                quota: None,
-                nics: vec![],
-            },
-            &[],
-        )
-        .unwrap();
-        let mut ordinary_plan = AffinityPlan {
-            pairs: plan.pairs.clone(),
-            max_threads: plan.max_threads,
-            owner_cpu: None,
+                owner_cpu: None,
+            };
+            let sized =
+                size_node(&config.limits, &mut plan, rdma, false, &memory, nofile_hard).unwrap();
+            format!(
+                "workers={} node={:?}\nworker={:?}\n{}",
+                plan.pairs.len(),
+                sized.node,
+                sized.worker,
+                sized.summary.log_line()
+            )
         };
-        config.scale_limits(plan.pairs.len()).unwrap();
-        let limits = size_workers_configured(&config.limits, &mut plan, false, true).unwrap();
-        size_workers_configured(&config.limits, &mut ordinary_plan, false, false).unwrap();
-        assert_eq!(plan.pairs.len(), ordinary_plan.pairs.len());
-        assert!(
-            plan.pairs.len() > 3,
-            "profiling must not impose a 16MiB per-worker floor"
-        );
-        assert!(
-            limits.queue_entries.get()
-                >= crate::telemetry::CONTROL_SLOTS
-                    + crate::telemetry::primitives::server::BINARY_CONTROL_SLOTS
-                    + 2
-        );
-        let mut small = config.limits.clone();
-        small.queue_entries = NonZeroUsize::new(8).unwrap();
-        assert!(size_workers_configured(&small, &mut plan, false, true).is_err());
-        small.queue_entries = config.limits.queue_entries;
-        small.request_context_bytes = NonZeroUsize::new(crate::telemetry::RESERVED_BYTES).unwrap();
-        assert!(size_workers_configured(&small, &mut plan, false, true).is_err());
+        let unknown = crate::sizing::MemoryFacts::default();
+        let cgroup = |bytes| crate::sizing::MemoryFacts {
+            cgroup_limit: Some(bytes),
+            mem_total: Some(512 * GIB),
+        };
+        let host = |bytes| crate::sizing::MemoryFacts {
+            cgroup_limit: None,
+            mem_total: Some(bytes),
+        };
+        let outputs = [
+            shape(2, false, unknown, 1 << 20),
+            shape(4, false, cgroup(8 * GIB), 1 << 20),
+            shape(16, false, host(64 * GIB), 4096),
+            shape(8, true, cgroup(64 * GIB), 65536),
+            shape(32, true, cgroup(4 * GIB), 8192),
+        ];
+        let expected = [
+            concat!(
+                "workers=2 node=Limits { plaintext_bytes: 268435456, ciphertext_bytes: 268435456, dirty_bytes: 335544320, registered_bytes: 805306368, request_context_bytes: 67108864, flights: 128, waiters_per_flight: 64, queue_entries: 512, connections_per_neighbor: 8, client_connections: 128, peer_connections: 4096, outbound_connections: 128, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 8192 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 805306368, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 2048, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=none ciphertext_bytes=268435456 client_connections=128 crypto_helpers=2 dirty_bytes=335544320 host_budget_bytes=939524096 io_workers=2 mem_total_bytes=none memory_cap_bytes=none memory_cap_source=unknown nofile_hard=1048576 nofile_required=5504 outbound_connections=128 peer_connections=4096 plaintext_bytes=268435456 registered_bytes=none request_context_bytes=67108864",
+            ),
+            concat!(
+                "workers=4 node=Limits { plaintext_bytes: 536870912, ciphertext_bytes: 536870912, dirty_bytes: 671088640, registered_bytes: 1610612736, request_context_bytes: 134217728, flights: 256, waiters_per_flight: 64, queue_entries: 1024, connections_per_neighbor: 8, client_connections: 256, peer_connections: 8192, outbound_connections: 256, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 16384 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 1610612736, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 2048, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=8589934592 ciphertext_bytes=536870912 client_connections=256 crypto_helpers=4 dirty_bytes=671088640 host_budget_bytes=1879048192 io_workers=4 mem_total_bytes=549755813888 memory_cap_bytes=4294967296 memory_cap_source=cgroup nofile_hard=1048576 nofile_required=9984 outbound_connections=256 peer_connections=8192 plaintext_bytes=536870912 registered_bytes=none request_context_bytes=134217728",
+            ),
+            concat!(
+                "workers=16 node=Limits { plaintext_bytes: 2147483648, ciphertext_bytes: 2147483648, dirty_bytes: 2684354560, registered_bytes: 6442450944, request_context_bytes: 536870912, flights: 1024, waiters_per_flight: 64, queue_entries: 4096, connections_per_neighbor: 8, client_connections: 1008, peer_connections: 16, outbound_connections: 1024, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 65536 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 6442450944, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 63, peer_connections: 1, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=none ciphertext_bytes=2147483648 client_connections=1008 crypto_helpers=16 dirty_bytes=2684354560 host_budget_bytes=7516192768 io_workers=16 mem_total_bytes=68719476736 memory_cap_bytes=17179869184 memory_cap_source=mem_total nofile_hard=4096 nofile_required=4096 outbound_connections=1024 peer_connections=16 plaintext_bytes=2147483648 registered_bytes=none request_context_bytes=536870912",
+            ),
+            concat!(
+                "workers=8 node=Limits { plaintext_bytes: 1073741824, ciphertext_bytes: 1073741824, dirty_bytes: 1342177280, registered_bytes: 3221225472, request_context_bytes: 268435456, flights: 512, waiters_per_flight: 64, queue_entries: 2048, connections_per_neighbor: 8, client_connections: 512, peer_connections: 16384, outbound_connections: 512, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 32768 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 3221225472, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 2048, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=68719476736 ciphertext_bytes=1073741824 client_connections=512 crypto_helpers=8 dirty_bytes=1342177280 host_budget_bytes=6979321856 io_workers=8 mem_total_bytes=549755813888 memory_cap_bytes=34359738368 memory_cap_source=cgroup nofile_hard=65536 nofile_required=18944 outbound_connections=512 peer_connections=16384 plaintext_bytes=1073741824 registered_bytes=3221225472 request_context_bytes=268435456",
+            ),
+            concat!(
+                "workers=32 node=Limits { plaintext_bytes: 2684354560, ciphertext_bytes: 2685012480, dirty_bytes: 536871424, registered_bytes: 18874368, request_context_bytes: 19590144, flights: 2048, waiters_per_flight: 64, queue_entries: 8192, connections_per_neighbor: 8, client_connections: 2048, peer_connections: 1024, outbound_connections: 2048, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 131072 }\n",
+                "worker=Limits { plaintext_bytes: 83886080, ciphertext_bytes: 83906640, dirty_bytes: 16777232, registered_bytes: 18874368, request_context_bytes: 612192, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 32, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=4294967296 ciphertext_bytes=2685012480 client_connections=2048 crypto_helpers=32 dirty_bytes=536871424 host_budget_bytes=5944702976 io_workers=32 mem_total_bytes=549755813888 memory_cap_bytes=2147483648 memory_cap_source=cgroup nofile_hard=8192 nofile_required=8192 outbound_connections=2048 peer_connections=1024 plaintext_bytes=2684354560 registered_bytes=18874368 request_context_bytes=19590144",
+            ),
+        ];
+        for (output, expected) in outputs.iter().zip(expected) {
+            assert_eq!(output, expected);
+        }
     }
 
+    /// A finished turn's transient error is absorbed and the next restart
+    /// starts a fresh turn; any other error is returned.
     #[test]
-    fn profiling_preserves_ten_io_five_crypto_benchmark_plan() {
-        let mut config = Config::from_lookup(|name| {
-            Ok(match name {
-                "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
-                "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
-                "RACER_ENABLE_RDMA" => Some("false".into()),
-                "RACER_MAX_THREADS" => Some("15".into()),
-                "RACER_PLAINTEXT_BYTES" | "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
-                "RACER_DIRTY_BYTES" => Some("1073741824".into()),
-                "RACER_REQUEST_CONTEXT_BYTES" => Some("268435456".into()),
-                _ => None,
-            })
-        })
-        .unwrap();
-        let mut enabled = AffinityPlan::from_topology(
-            &config,
-            crate::affinity::EffectiveTopology {
-                cpus: (0..15)
-                    .map(|cpu| crate::affinity::CpuLocation {
-                        cpu,
-                        core: cpu,
-                        package: 0,
-                        numa_node: Some(0),
-                    })
-                    .collect(),
-                quota: None,
-                nics: vec![],
-            },
-            &[],
+    fn turn_absorbs_transient_errors_and_restarts_only_when_idle() {
+        let clock = racer_io::Clock::host();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut turn = Turn::default();
+        let mut starts = 0;
+        for _ in 0..2 {
+            turn.restart(
+                || scope(&clock, Duration::from_secs(1)),
+                |_| {
+                    starts += 1;
+                    Box::pin(std::future::pending())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(starts, 1, "a running turn is never replaced");
+        assert_eq!(turn.poll(&mut cx), Ok(()));
+        assert!(turn.task.is_some());
+
+        turn.task = Some(Box::pin(async { Err(Error::Unavailable) }));
+        assert_eq!(turn.poll(&mut cx), Ok(()));
+        assert!(turn.task.is_none());
+        turn.restart(
+            || scope(&clock, Duration::from_secs(1)),
+            |_| Box::pin(async { Err(Error::Unauthorized) }),
         )
         .unwrap();
-        let mut disabled = AffinityPlan {
-            pairs: enabled.pairs.clone(),
-            max_threads: enabled.max_threads,
-            owner_cpu: None,
-        };
-        config.scale_limits(enabled.pairs.len()).unwrap();
-        size_workers_configured(&config.limits, &mut enabled, false, true).unwrap();
-        size_workers_configured(&config.limits, &mut disabled, false, false).unwrap();
-        assert_eq!(enabled.pairs.len(), 10);
-        assert_eq!(enabled.crypto_groups().len(), 5);
-        assert_eq!(enabled.pairs.len(), disabled.pairs.len());
-        assert_eq!(
-            enabled.crypto_groups().len(),
-            disabled.crypto_groups().len()
-        );
+        assert_eq!(turn.poll(&mut cx), Err(Error::Unauthorized));
+        assert!(turn.task.is_none());
+
+        // A failed scope leaves the turn idle.
+        turn.restart(|| Err(Error::Internal), |_| unreachable!())
+            .unwrap_err();
+        assert!(turn.task.is_none());
+    }
+
+    /// `stop` cancels the running turn's scope; `abandon` only drops it.
+    #[test]
+    fn turn_stop_cancels_its_scope_and_abandon_does_not() {
+        let clock = racer_io::Clock::host();
+        let mut turn = Turn::default();
+        let mut started = None;
+        turn.restart(
+            || scope(&clock, Duration::from_secs(60)),
+            |scope| {
+                started = Some(scope);
+                Box::pin(std::future::pending())
+            },
+        )
+        .unwrap();
+        let started = started.unwrap();
+        turn.abandon();
+        assert!(turn.task.is_none());
+        assert_eq!(started.check(), Ok(()));
+        turn.stop().unwrap();
+        assert_eq!(started.check(), Err(Error::Canceled));
+        assert!(turn.scope.is_none());
     }
 
     /// Only cancellation and deadline expiry become successful shutdown outcomes.
@@ -4181,96 +3908,4 @@ mod lifecycle_policy_tests {
         assert!(poll_task(&mut task, &mut cx).is_none());
         assert!(task.is_some());
     }
-}
-
-/// Bound the per-cache origin pool by outbound admission so the pool's
-/// metadata reservation engages before page fetches hold every outbound slot.
-pub(crate) fn origin_pool_capacity(configured: usize, outbound: usize) -> usize {
-    configured.min(outbound).max(1)
-}
-
-/// Per-worker memory-pressure state. Every worker applies the shared level;
-/// only the sampling worker owns the cgroup monitor and trims the allocator.
-struct WorkerPressure {
-    /// None when `RACER_MEMORY_PRESSURE=false`.
-    shared: Option<crate::pressure::SharedPressure>,
-    responder: crate::pressure::PressureResponder,
-    monitor: Option<crate::pressure::PressureMonitor>,
-    trims: crate::pressure::TrimSchedule,
-    /// Whether this worker publishes process memory telemetry.
-    samples_memory: bool,
-    next_memory_sample: std::time::Instant,
-}
-
-impl WorkerPressure {
-    fn new(
-        enabled: bool,
-        shared: &crate::pressure::SharedPressure,
-        sampler: bool,
-        now: std::time::Instant,
-    ) -> Self {
-        Self {
-            shared: enabled.then(|| shared.clone()),
-            responder: Default::default(),
-            monitor: (enabled && sampler)
-                .then(|| crate::pressure::PressureMonitor::new(shared.clone())),
-            trims: Default::default(),
-            samples_memory: sampler,
-            next_memory_sample: now,
-        }
-    }
-}
-
-/// Resolve `RACER_ENABLE_GPU` into the process GPU slot. `built` says
-/// whether the binary has the `cuda` feature; `loader` loads the driver.
-///
-/// - `false`: off; nothing GPU-related runs.
-/// - `true`: an explicit request. Start the helper now and fail startup when
-///   no GPU is usable.
-/// - `auto` with `cuda`: touch no GPU now. The helper (driver load, cuInit,
-///   contexts, decrypt probe, cuFile open) starts on the first `gpu-read`
-///   request head, once per process; if that start fails or finds no usable
-///   GPU, GPU mode stays off (501) and is never retried.
-/// - `auto` without `cuda`: off, logged as `reason=not-built`.
-///
-/// Once a helper exists, metrics report it and, with RDMA on (`links`),
-/// peers' NICs may write `gpu-read` pages into GPU landing buffers
-/// (GPUDirect RDMA): activation registers them per rail, and rails already
-/// active when a lazy start finishes get them on the owner worker's next
-/// turn.
-pub(crate) fn gpu_slot(
-    config: &Config,
-    built: bool,
-    telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
-    links: Option<Arc<crate::rdma::LinkNode>>,
-    loader: crate::gpu::Loader,
-) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
-    use crate::config::GpuMode;
-    let landing_bytes = config.gpu_landing_bytes;
-    let on_start = move |gpu: &Arc<crate::gpu::GpuHelper>| {
-        telemetry.attach_helper(gpu.clone());
-        if let Some(links) = links {
-            links.set_gpu_landing(gpu.clone(), landing_bytes);
-            telemetry.attach_landing(links.gpu_landing().clone());
-        }
-    };
-    let mode = config.enable_gpu;
-    let options = crate::gpu::GpuOptions {
-        staging_bytes: config.gpu_staging_bytes,
-        pci_p2pdma: crate::gpu::pci_p2pdma(config.gpu_pci_p2pdma, &config.device_directory),
-        peer: config.gpu_peer,
-        ..crate::gpu::GpuOptions::default()
-    };
-    if mode == GpuMode::Auto && built {
-        eprintln!("racer: stage=gpu state=standby start=first-gpu-read");
-        return Ok(Arc::new(crate::gpu_slot::GpuSlot::lazy(
-            Box::new(move || crate::gpu::GpuHelper::start_built(mode, built, options, loader)),
-            Box::new(on_start),
-        )));
-    }
-    let gpu = crate::gpu::GpuHelper::start_built(mode, built, options, loader)?;
-    if let Some(gpu) = &gpu {
-        on_start(gpu);
-    }
-    Ok(Arc::new(crate::gpu_slot::GpuSlot::ready(gpu)))
 }

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package wire implements Racer HTTP heads, metadata grammar, and subscription framing.
+// Package wire implements Racer HTTP heads, metadata grammar, and direct-read framing.
 // It owns no connections, deadlines, admission, or payload storage.
 package wire
 
@@ -27,7 +27,7 @@ const (
 	ObjectPrefix       = "/v1/objects/"
 	PageSize           = 16 * 1024 * 1024
 	FrameSize          = 21
-	CreditSize         = 12
+	MaxReadAhead       = 64
 	PageFrame     byte = 1
 	CompleteFrame byte = 2
 )
@@ -597,7 +597,7 @@ func singletonHeader(name string) bool {
 	switch name {
 	case "host", "content-length", "content-type", "content-range", "etag", "if-match", "range",
 		"racer-expires-at", "racer-content-type", "racer-metadata", "authorization", "racer-object-length",
-		"racer-cache", "racer-range-start", "racer-range-end", "racer-page-credits", "racer-byte-credits":
+		"racer-cache", "racer-range-start", "racer-range-end", "racer-read-ahead":
 		return true
 	default:
 		return false
@@ -618,7 +618,7 @@ func HeadHeaders(head []byte) http.Header {
 		switch strings.ToLower(name) {
 		case "content-length", "content-range", "range", "racer-expires-at",
 			"racer-object-length", "racer-range-start", "racer-range-end",
-			"racer-page-credits", "racer-byte-credits":
+			"racer-read-ahead":
 			value = strings.TrimPrefix(value, " ")
 		default:
 			value = strings.Trim(value, " \t")
@@ -713,6 +713,44 @@ func ParseRequestHead(head []byte, origin bool) (Request, error) {
 	return result, nil
 }
 
+// ParseOriginRequest validates a request that net/http already parsed for an
+// origin server. Header values are canonicalized by net/http, so opaque fields
+// are checked with ValidateOpaque rather than reparsed from raw bytes.
+func ParseOriginRequest(r *http.Request) (Request, error) {
+	var result Request
+
+	bad := failure(ErrorInvalidArgument, "request", nil)
+	if r == nil || r.Host != "racer" || r.ContentLength != 0 || len(r.TransferEncoding) != 0 || len(r.Trailer) != 0 {
+		return result, bad
+	}
+
+	h := r.Header
+	if ForbiddenHeaders(h) || hasAnyHeader(h, "Content-Range", "Etag", "Racer-Expires-At", "Racer-Content-Type") {
+		return result, bad
+	}
+
+	if len(r.RequestURI) != len(ObjectPrefix)+64 || !strings.HasPrefix(r.RequestURI, ObjectPrefix) {
+		return result, bad
+	}
+
+	key, err := ParseKey(r.RequestURI[len(ObjectPrefix):])
+	if err != nil {
+		return result, bad
+	}
+
+	result, err = requestFields(h)
+	if err != nil {
+		return Request{}, err
+	}
+
+	result.Key = key
+	if err := result.selectOperation(r.Method, true); err != nil {
+		return Request{}, err
+	}
+
+	return result, nil
+}
+
 func hasAnyHeader(h http.Header, names ...string) bool {
 	for _, name := range names {
 		if _, ok := h[name]; ok {
@@ -761,6 +799,10 @@ func requestFields(h http.Header) (Request, error) {
 		{"Racer-Cache", &result.CacheUID, ValidateOpaque},
 	} {
 		if values, ok := h[field.name]; ok {
+			if len(values) != 1 {
+				return Request{}, failure(ErrorInvalidArgument, "request", nil)
+			}
+
 			*field.dest = values[0]
 			if err := field.validate(values[0]); err != nil {
 				return Request{}, err
@@ -769,6 +811,10 @@ func requestFields(h http.Header) (Request, error) {
 	}
 
 	if values, ok := h["Range"]; ok {
+		if len(values) != 1 {
+			return Request{}, failure(ErrorInvalidArgument, "request", nil)
+		}
+
 		var err error
 
 		result.Range, err = ParseRange(values[0])
@@ -1052,7 +1098,7 @@ func responseStatusError(h http.Header, status int, length uint64, request Reque
 	return statusErr
 }
 
-// responseMetadata reads the fields shared by HTTP and subscription responses.
+// responseMetadata reads the fields shared by HEAD, GET, and direct-read responses.
 // The caller supplies object size and maps invalid fields to its own operation.
 func responseMetadata(h http.Header) (Metadata, bool) {
 	tag := h.Get("Etag")
@@ -1182,33 +1228,33 @@ func OriginResponse(request Request, m Metadata) (Response, error) {
 	return result, nil
 }
 
-// SubscriptionOptions carries the requested range, credits, and trusted snapshot.
-type SubscriptionOptions struct {
+// GetOptions carries the requested range, read-ahead, and trusted snapshot.
+// ReadAhead zero lets Racer choose its default window.
+type GetOptions struct {
 	Offset, Length uint64
-	PageCredits    int
-	ByteCredits    uint64
+	ReadAhead      int
 	SmallObject    bool
 	Pin            string
 	Metadata       *Metadata
 }
 
-// SubscriptionHead builds the client POST envelope after SDK option validation.
-func SubscriptionHead(r Request, o SubscriptionOptions) ([]byte, error) {
+func (o GetOptions) ranged() bool { return o.Offset != 0 || o.Length != 0 }
+
+// GetHead builds the client GET envelope after SDK option validation.
+func GetHead(r Request, o GetOptions) ([]byte, error) {
+	if o.ReadAhead < 0 || o.ReadAhead > MaxReadAhead {
+		return nil, failure(ErrorInvalidArgument, "read ahead", nil)
+	}
+
 	var b strings.Builder
 
-	fmt.Fprintf(&b, "POST %s%s HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\n"+
-		"Racer-Page-Credits: %d\r\nRacer-Byte-Credits: %d\r\n",
-		ObjectPrefix, hex.EncodeToString(r.Key[:]), o.PageCredits, o.ByteCredits)
+	fmt.Fprintf(&b, "GET %s%s HTTP/1.1\r\nHost: racer\r\n", ObjectPrefix, hex.EncodeToString(r.Key[:]))
 
-	if o.Offset != 0 || o.Length != 0 {
-		fmt.Fprintf(&b, "Range: bytes=%d-", o.Offset)
-
-		if o.Length != 0 {
-			fmt.Fprintf(&b, "%d", o.Offset+o.Length-1)
-		}
-
-		b.WriteString("\r\n")
+	if o.ReadAhead != 0 {
+		fmt.Fprintf(&b, "Racer-Read-Ahead: %d\r\n", o.ReadAhead)
 	}
+
+	writeRange(&b, o.Offset, o.Length)
 
 	for name, values := range RequestHeaders(r) {
 		fmt.Fprintf(&b, "%s: %s\r\n", name, values[0])
@@ -1220,13 +1266,113 @@ func SubscriptionHead(r Request, o SubscriptionOptions) ([]byte, error) {
 	return head, ValidateRawHead(head, false)
 }
 
-type SubscriptionResponse struct {
-	Metadata          Metadata
-	First, End, Pages uint64
+func writeRange(b *strings.Builder, offset, length uint64) {
+	if offset == 0 && length == 0 {
+		return
+	}
+
+	fmt.Fprintf(b, "Range: bytes=%d-", offset)
+
+	if length != 0 {
+		fmt.Fprintf(b, "%d", offset+length-1)
+	}
+
+	b.WriteString("\r\n")
 }
 
-func ParseSubscriptionResponse(head []byte, o SubscriptionOptions) (SubscriptionResponse, error) {
-	return parseBodyResponse(head, o, "")
+// GetResponse is a validated GET head. The body is exactly End-First bytes.
+type GetResponse struct {
+	Metadata   Metadata
+	First, End uint64
+}
+
+// ParseGetResponse validates a GET head: 200 with the whole object for an
+// unranged request, or 206 with a Content-Range matching the requested range.
+func ParseGetResponse(head []byte, o GetOptions) (GetResponse, error) {
+	var result GetResponse
+
+	const op = "get response"
+
+	h, status, length, err := parseStatusHead(head, op)
+	if err != nil {
+		return result, err
+	}
+
+	bad := failure(ErrorProtocol, op, nil)
+
+	size := length
+
+	switch {
+	case status == 200 && !o.ranged():
+		if h.Get("Content-Range") != "" {
+			return result, bad
+		}
+
+		result.First, result.End = 0, length
+	case status == 206 && o.ranged():
+		r, err := ParseContentRange(h.Get("Content-Range"))
+		if err != nil || r.Unsatisfied || r.Last-r.First+1 != length {
+			return result, bad
+		}
+
+		result.First, result.End, size = r.First, r.Last+1, r.Size
+	case status == 200 || status == 206:
+		return result, bad
+	default:
+		return result, statusError(h, status, length, op)
+	}
+
+	if !ConnectionClose(h) || h.Get("Content-Type") != "application/octet-stream" || h.Get("Racer-Delivery") != "" {
+		return result, bad
+	}
+
+	m, ok := responseMetadata(h)
+	if !ok {
+		return result, bad
+	}
+
+	m.Size = size
+
+	if err := validateSelection(m, result.First, result.End, o, op); err != nil {
+		return result, err
+	}
+
+	if o.Metadata != nil {
+		m = *o.Metadata
+	}
+
+	result.Metadata = m
+
+	return result, nil
+}
+
+// parseStatusHead validates a raw response head and returns its fields, status
+// and Content-Length.
+func parseStatusHead(head []byte, op string) (http.Header, int, uint64, error) {
+	bad := failure(ErrorProtocol, op, nil)
+
+	if err := ValidateRawHead(head, true); err != nil {
+		return nil, 0, 0, err
+	}
+
+	h := HeadHeaders(head)
+
+	line := string(head[:bytes.Index(head, []byte("\r\n"))])
+	if len(line) < 12 || !strings.HasPrefix(line, "HTTP/1.1 ") || len(line) > 12 && line[12] != ' ' || ForbiddenHeaders(h) {
+		return nil, 0, 0, bad
+	}
+
+	status, err := strconv.Atoi(line[9:12])
+	if err != nil {
+		return nil, 0, 0, bad
+	}
+
+	length, err := Decimal(h.Get("Content-Length"))
+	if err != nil {
+		return nil, 0, 0, bad
+	}
+
+	return h, status, length, nil
 }
 
 // HostDelivery is the Racer-Delivery value of a host-read response.
@@ -1240,13 +1386,19 @@ type HostReadOptions struct {
 	DestinationOffset, DestinationLength uint64
 }
 
-func (o HostReadOptions) subscription() SubscriptionOptions {
-	return SubscriptionOptions{Offset: o.Offset, Length: o.Length, Pin: o.Pin}
+func (o HostReadOptions) get() GetOptions {
+	return GetOptions{Offset: o.Offset, Length: o.Length, Pin: o.Pin}
+}
+
+// HostReadResponse is a validated host-read head.
+type HostReadResponse struct {
+	Metadata          Metadata
+	First, End, Pages uint64
 }
 
 // HostReadHead builds the POST /v1/objects/<key>/host-read request head.
 // The caller sends exactly one writable regular-file descriptor with it as
-// SCM_RIGHTS data. Direct reads send no credits.
+// SCM_RIGHTS data. Racer paces direct reads itself.
 func HostReadHead(r Request, o HostReadOptions) ([]byte, error) {
 	if o.DestinationLength == 0 || o.DestinationLength > math.MaxInt64 || o.DestinationOffset > math.MaxInt64-o.DestinationLength ||
 		o.Length != 0 && o.Length > o.DestinationLength {
@@ -1259,15 +1411,7 @@ func HostReadHead(r Request, o HostReadOptions) ([]byte, error) {
 		"Racer-Destination-Offset: %d\r\nRacer-Destination-Length: %d\r\n",
 		ObjectPrefix, hex.EncodeToString(r.Key[:]), o.DestinationOffset, o.DestinationLength)
 
-	if o.Offset != 0 || o.Length != 0 {
-		fmt.Fprintf(&b, "Range: bytes=%d-", o.Offset)
-
-		if o.Length != 0 {
-			fmt.Fprintf(&b, "%d", o.Offset+o.Length-1)
-		}
-
-		b.WriteString("\r\n")
-	}
+	writeRange(&b, o.Offset, o.Length)
 
 	// RequestHeaders carries the pin as If-Match; the caller sets r.Pin.
 	for name, values := range RequestHeaders(r) {
@@ -1282,53 +1426,24 @@ func HostReadHead(r Request, o HostReadOptions) ([]byte, error) {
 
 // ParseHostReadResponse validates a host-read head. Its page frames carry no
 // payload, so the body is FrameSize*(Pages+1) bytes.
-func ParseHostReadResponse(head []byte, o HostReadOptions) (SubscriptionResponse, error) {
-	result, err := parseBodyResponse(head, o.subscription(), HostDelivery)
+func ParseHostReadResponse(head []byte, o HostReadOptions) (HostReadResponse, error) {
+	var result HostReadResponse
+
+	const op = "host-read response"
+
+	h, status, length, err := parseStatusHead(head, op)
 	if err != nil {
 		return result, err
 	}
 
-	if result.End-result.First > o.DestinationLength {
-		return SubscriptionResponse{}, failure(ErrorProtocol, "host-read response", nil)
-	}
-
-	return result, nil
-}
-
-// parseBodyResponse parses a Get-style head. An empty delivery expects page
-// payloads on the socket; otherwise Racer-Delivery must match and pages carry
-// no payload.
-func parseBodyResponse(head []byte, o SubscriptionOptions, delivery string) (SubscriptionResponse, error) {
-	var result SubscriptionResponse
-
-	bad := failure(ErrorProtocol, "subscription response", nil)
-
-	if err := ValidateRawHead(head, true); err != nil {
-		return result, err
-	}
-
-	h := HeadHeaders(head)
-
-	line := string(head[:bytes.Index(head, []byte("\r\n"))])
-	if len(line) < 12 || !strings.HasPrefix(line, "HTTP/1.1 ") || len(line) > 12 && line[12] != ' ' || ForbiddenHeaders(h) {
-		return result, bad
-	}
-
-	status, err := strconv.Atoi(line[9:12])
-	if err != nil {
-		return result, bad
-	}
-
-	length, err := Decimal(h.Get("Content-Length"))
-	if err != nil {
-		return result, bad
-	}
+	bad := failure(ErrorProtocol, op, nil)
 
 	if status != 200 {
-		return result, subscriptionStatusError(h, status, length)
+		return result, statusError(h, status, length, op)
 	}
 
-	if !ConnectionClose(h) || h.Get("Content-Range") != "" || h.Get("Content-Type") != "application/octet-stream" {
+	if !ConnectionClose(h) || h.Get("Content-Range") != "" || h.Get("Content-Type") != "application/octet-stream" ||
+		h.Get("Racer-Delivery") != HostDelivery {
 		return result, bad
 	}
 
@@ -1353,36 +1468,23 @@ func parseBodyResponse(head []byte, o SubscriptionOptions, delivery string) (Sub
 	}
 
 	m.Size = size
-	if err := validateSubscriptionSelection(m, first, end, o); err != nil {
+	if err := validateSelection(m, first, end, o.get(), op); err != nil {
 		return result, err
 	}
 
-	if h.Get("Racer-Delivery") != delivery {
-		return result, bad
-	}
-
-	payload := end - first
-	if delivery != "" {
-		payload = 0
-	}
-
 	pages := PageCount(first, end)
-	if pages+1 > (math.MaxInt64-payload)/FrameSize || length != payload+FrameSize*(pages+1) {
+	if pages+1 > math.MaxInt64/FrameSize || length != FrameSize*(pages+1) || end-first > o.DestinationLength {
 		return result, bad
 	}
 
-	if o.Metadata != nil {
-		m = *o.Metadata
-	}
-
-	return SubscriptionResponse{Metadata: m, First: first, End: end, Pages: pages}, nil
+	return HostReadResponse{Metadata: m, First: first, End: end, Pages: pages}, nil
 }
 
-// Subscription error envelopes intentionally have fewer restrictions than origin
+// Body-read error envelopes intentionally have fewer restrictions than origin
 // errors: unknown statuses are classified by StatusError, and empty range fields
 // are allowed except for 416. Keep this separate from responseStatusError.
-func subscriptionStatusError(h http.Header, status int, length uint64) error {
-	bad := failure(ErrorProtocol, "subscription response", nil)
+func statusError(h http.Header, status int, length uint64, op string) error {
+	bad := failure(ErrorProtocol, op, nil)
 	if length != 0 {
 		return bad
 	}
@@ -1403,15 +1505,15 @@ func subscriptionStatusError(h http.Header, status int, length uint64) error {
 	return StatusError(status)
 }
 
-func validateSubscriptionSelection(m Metadata, first, end uint64, o SubscriptionOptions) error {
-	bad := failure(ErrorProtocol, "subscription response", nil)
+func validateSelection(m Metadata, first, end uint64, o GetOptions, op string) error {
+	bad := failure(ErrorProtocol, op, nil)
 	if m.Validate() != nil || first > end || end > m.Size || first != o.Offset || o.Length == 0 && end != m.Size || o.Pin != "" && o.Pin != m.ETag {
 		return bad
 	}
 
 	if o.Length != 0 && end-first != o.Length {
 		if end == m.Size && o.Length > end-first {
-			return failure(ErrorUnsatisfiableRange, "subscription range", nil)
+			return failure(ErrorUnsatisfiableRange, "range", nil)
 		}
 
 		return bad
@@ -1428,44 +1530,49 @@ func validateSubscriptionSelection(m Metadata, first, end uint64, o Subscription
 	return nil
 }
 
-type SubscriptionRequest struct {
-	Request                  Request
-	First, End               uint64
-	Ranged                   bool
-	PageCredits, ByteCredits uint64
+// GetRequest is a client GET as the fake dataplane sees it.
+type GetRequest struct {
+	Request    Request
+	First, End uint64
+	Ranged     bool
+	ReadAhead  uint64
 }
 
-// ParseSubscriptionRequest translates a normalized HTTP envelope for the fake peer.
+// ParseGetRequest translates a normalized HTTP envelope for the fake peer.
 // Raw socket servers must validate the head before net/http normalizes it.
-func ParseSubscriptionRequest(r *http.Request) (SubscriptionRequest, error) {
-	s := SubscriptionRequest{End: math.MaxInt64, PageCredits: 2, ByteCredits: 2 * PageSize}
-	bad := failure(ErrorInvalidArgument, "fake subscription", nil)
+func ParseGetRequest(r *http.Request) (GetRequest, error) {
+	s := GetRequest{End: math.MaxInt64, ReadAhead: 2}
+	bad := failure(ErrorInvalidArgument, "fake get", nil)
 
 	const prefix = ObjectPrefix
-	if r.Method != http.MethodPost || r.Proto != "HTTP/1.1" || r.Host != "racer" ||
+	if r.Method != http.MethodGet || r.Proto != "HTTP/1.1" || r.Host != "racer" ||
 		len(r.RequestURI) != len(prefix)+64 || !strings.HasPrefix(r.RequestURI, prefix) ||
-		r.Header.Get("Content-Length") != "0" || len(r.TransferEncoding) != 0 || ForbiddenHeaders(r.Header) {
+		r.ContentLength > 0 || len(r.TransferEncoding) != 0 || ForbiddenHeaders(r.Header) {
 		return s, bad
 	}
 
 	for _, name := range []string{
-		"Content-Length", "If-Match", "Range", "Racer-Page-Credits", "Racer-Byte-Credits",
-		"Racer-Metadata", "Authorization",
+		"Content-Length", "If-Match", "Range", "Racer-Read-Ahead", "Racer-Metadata", "Authorization",
 	} {
 		if len(r.Header.Values(name)) > 1 {
 			return s, bad
 		}
 	}
 
-	if err := s.parseCredits(r.Header); err != nil {
-		return s, err
+	if values, ok := r.Header["Racer-Read-Ahead"]; ok {
+		n, err := Decimal(values[0])
+		if err != nil || n < 1 || n > MaxReadAhead {
+			return s, bad
+		}
+
+		s.ReadAhead = n
 	}
 
 	h := r.Header.Clone()
 	if values, ok := h["Range"]; ok {
 		s.Ranged = true
 
-		first, end, err := subscriptionRange(values[0])
+		first, end, err := requestRange(values[0])
 		if err != nil {
 			return s, bad
 		}
@@ -1474,6 +1581,7 @@ func ParseSubscriptionRequest(r *http.Request) (SubscriptionRequest, error) {
 	}
 
 	h.Del("Range")
+	h.Del("Content-Length")
 
 	var raw bytes.Buffer
 	fmt.Fprintf(&raw, "HEAD %s%s HTTP/1.1\r\nHost: racer\r\n", ObjectPrefix, r.RequestURI[len(prefix):])
@@ -1489,32 +1597,8 @@ func ParseSubscriptionRequest(r *http.Request) (SubscriptionRequest, error) {
 	return s, err
 }
 
-func (s *SubscriptionRequest) parseCredits(h http.Header) error {
-	bad := failure(ErrorInvalidArgument, "fake subscription", nil)
-
-	for _, credit := range []struct {
-		name     string
-		dest     *uint64
-		min, max uint64
-	}{
-		{"Racer-Page-Credits", &s.PageCredits, 1, 64},
-		{"Racer-Byte-Credits", &s.ByteCredits, PageSize, 64 * PageSize},
-	} {
-		if values, ok := h[credit.name]; ok {
-			n, err := Decimal(values[0])
-			if err != nil || n < credit.min || n > credit.max {
-				return bad
-			}
-
-			*credit.dest = n
-		}
-	}
-
-	return nil
-}
-
-// subscriptionRange converts an inclusive or open HTTP range to exclusive bounds.
-func subscriptionRange(value string) (uint64, uint64, error) {
+// requestRange converts an inclusive or open HTTP range to exclusive bounds.
+func requestRange(value string) (uint64, uint64, error) {
 	if strings.HasPrefix(value, "bytes=") && strings.HasSuffix(value, "-") {
 		first, err := Decimal(strings.TrimSuffix(strings.TrimPrefix(value, "bytes="), "-"))
 		return first, math.MaxInt64, err
@@ -1525,8 +1609,8 @@ func subscriptionRange(value string) (uint64, uint64, error) {
 	return bounds.First, bounds.Last + 1, err
 }
 
-// WriteSubscriptionHead writes success or error headers and forces connection closure.
-func WriteSubscriptionHead(w io.Writer, status int, h http.Header) error {
+// WriteGetHead writes success or error headers and forces connection closure.
+func WriteGetHead(w io.Writer, status int, h http.Header) error {
 	h.Set("Connection", "close")
 
 	if _, err := fmt.Fprintf(w, "HTTP/1.1 %d %s\r\n", status, http.StatusText(status)); err != nil {
@@ -1542,23 +1626,25 @@ func WriteSubscriptionHead(w io.Writer, status int, h http.Header) error {
 	return err
 }
 
-// SubscriptionHeaders builds a bounded success envelope; oversized framing is rejected.
-func SubscriptionHeaders(m Metadata, first, end uint64) (http.Header, error) {
-	length, pages := end-first, PageCount(first, end)
-	if pages+1 > (math.MaxInt64-length)/FrameSize {
-		return nil, failure(ErrorProtocol, "subscription response", nil)
-	}
-
+// GetHeaders builds a success envelope for [first, end). A ranged response
+// carries Content-Range and is sent as 206.
+func GetHeaders(m Metadata, first, end uint64, ranged bool) (http.Header, error) {
 	h, err := MetadataHeaders(m)
 	if err != nil {
 		return nil, err
 	}
 
 	h.Set("Content-Type", "application/octet-stream")
-	h.Set("Racer-Object-Length", strconv.FormatUint(m.Size, 10))
-	h.Set("Racer-Range-Start", strconv.FormatUint(first, 10))
-	h.Set("Racer-Range-End", strconv.FormatUint(end, 10))
-	h.Set("Content-Length", strconv.FormatUint(length+FrameSize*(pages+1), 10))
+	h.Set("Content-Length", strconv.FormatUint(end-first, 10))
+
+	if ranged {
+		value, err := ContentRangeValue(first, end-1, m.Size)
+		if err != nil {
+			return nil, err
+		}
+
+		h.Set("Content-Range", value)
+	}
 
 	return h, nil
 }
@@ -1630,47 +1716,17 @@ func WriteFrame(w io.Writer, f Frame) error {
 	return err
 }
 
-type Credit struct {
-	Number uint64
-	Length uint32
-}
-
-func DecodeCredit(b [CreditSize]byte) Credit {
-	return Credit{Number: binary.BigEndian.Uint64(b[:8]), Length: binary.BigEndian.Uint32(b[8:])}
-}
-
-func (c Credit) Encode() [CreditSize]byte {
-	var b [CreditSize]byte
-	binary.BigEndian.PutUint64(b[:8], c.Number)
-	binary.BigEndian.PutUint32(b[8:], c.Length)
-
-	return b
-}
-
-type pageInterval struct{ first, end uint64 }
-
-// Sequence validates frame headers without reading payload, so callers can splice it.
-// Call Accept only in the single receive goroutine, and do not continue after an error.
-// Counts advance on accepted headers; callers must consume each payload before the next.
+// Sequence validates direct-read frame headers. Call Accept only in the single
+// receive goroutine, and do not continue after an error.
 type Sequence struct {
 	first, end, pages, delivered, bytes uint64
 	complete                            bool
-	intervals                           []pageInterval
 }
 
-// NewSequence tracks one subscription range. Pages must arrive strictly in order:
+// NewSequence tracks one direct-read range. Pages arrive strictly in order:
 // the server may fetch out of order, but it always delivers in page order.
 func NewSequence(first, end uint64) *Sequence {
 	return &Sequence{first: first, end: end, pages: PageCount(first, end)}
-}
-
-// Intervals reports bounded tracking storage for diagnostics after a receive operation.
-func (s *Sequence) Intervals() int {
-	if s == nil {
-		return 0
-	}
-
-	return len(s.intervals)
 }
 
 func PageCount(first, end uint64) uint64 {
@@ -1681,7 +1737,7 @@ func PageCount(first, end uint64) uint64 {
 	return (end-1)/PageSize - first/PageSize + 1
 }
 
-// Accept checks page identity, shape, uniqueness, ordering, and terminal totals.
+// Accept checks page identity, shape, ordering, and terminal totals.
 // The operation names the SDK consumer in diagnostics.
 func (s *Sequence) Accept(f Frame, operation string) error {
 	bad := failure(ErrorProtocol, operation, nil)
@@ -1710,59 +1766,8 @@ func (s *Sequence) Accept(f Frame, operation string) error {
 		return bad
 	}
 
-	if !s.record(f.Number) {
-		return bad
-	}
-
 	s.delivered++
 	s.bytes += uint64(f.Length)
 
 	return nil
-}
-
-// Write validates the same sequence as the decoder before encoding a frame header.
-// The caller streams exactly Length payload bytes after each page header.
-func (s *Sequence) Write(w io.Writer, f Frame) error {
-	if err := s.Accept(f, "subscription frame"); err != nil {
-		return err
-	}
-
-	return WriteFrame(w, f)
-}
-
-// record merges adjacent intervals with a hard memory limit for fragmented streams.
-func (s *Sequence) record(n uint64) bool {
-	i := 0
-	for i < len(s.intervals) && s.intervals[i].end <= n {
-		i++
-	}
-
-	if i < len(s.intervals) && s.intervals[i].first <= n {
-		return false
-	}
-
-	if i > 0 && s.intervals[i-1].end == n {
-		s.intervals[i-1].end++
-		if i < len(s.intervals) && s.intervals[i].first == n+1 {
-			s.intervals[i-1].end = s.intervals[i].end
-			s.intervals = append(s.intervals[:i], s.intervals[i+1:]...)
-		}
-
-		return true
-	}
-
-	if i < len(s.intervals) && s.intervals[i].first == n+1 {
-		s.intervals[i].first = n
-		return true
-	}
-
-	if len(s.intervals) == 4096 {
-		return false
-	}
-
-	s.intervals = append(s.intervals, pageInterval{})
-	copy(s.intervals[i+1:], s.intervals[i:])
-	s.intervals[i] = pageInterval{n, n + 1}
-
-	return true
 }

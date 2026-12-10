@@ -9,7 +9,6 @@ use crate::error::Error;
 use crate::error::Operation;
 use crate::error::Result;
 use crate::memory::PageResult;
-use crate::model::AttemptId;
 use crate::model::MetadataSelector;
 use crate::model::ObjectId;
 use crate::model::ObjectMetadata;
@@ -22,11 +21,10 @@ use crate::peer::protocol::PeerResponse;
 use crate::peer::server::LocalPageService;
 use crate::runtime::Cancellation;
 use crate::runtime::RequestScope;
+use crate::security::ChargedOriginContext;
 use crate::security::OriginContext;
-use crate::security::PeerOriginContext;
 use racer_io::xthread::command as mailbox;
 use std::cell::RefCell;
-#[cfg(test)]
 use std::future::Future;
 #[cfg(test)]
 use std::pin::Pin;
@@ -51,17 +49,18 @@ type Handoff = mailbox::Mailbox<Work, Result<Value>, AcquisitionBudget, RequestS
 struct Mailbox {
     worker: WorkerId,
     inner: Arc<Handoff>,
-    /// Failed GPU verdicts the mailbox could not carry. The owning endpoint
-    /// applies them on its next poll so a corrupt copy is never left eligible.
+    /// Failed host-read verdicts the mailbox could not carry. The owning
+    /// endpoint applies them on its next poll so a corrupt copy is never left
+    /// eligible.
     failed_verdicts: std::sync::Mutex<Vec<super::sealed::SealedReport>>,
     /// Failed verdicts lost because `failed_verdicts` was full; the owner
     /// counts them so a corrupt copy left eligible is visible.
     dropped_verdicts: std::sync::atomic::AtomicU64,
 }
 
-/// Bound on retained failed verdicts per worker. Each entry is one failed GPU
-/// verification; beyond this the owner is far behind: the oldest are kept and
-/// the rest are counted in `racer_failed_verdicts_dropped_total`.
+/// Bound on retained failed verdicts per worker. Each entry is one failed
+/// host-read verification; beyond this the owner is far behind: the oldest
+/// are kept and the rest are counted in `racer_failed_verdicts_dropped_total`.
 const FAILED_VERDICT_LIMIT: usize = 4096;
 
 impl Mailbox {
@@ -101,8 +100,8 @@ impl std::ops::Deref for Mailbox {
 /// plus this worker's own coordinator, bound by [`WorkerDirectory::install`].
 /// Each worker thread builds its own view from the node graph, so no Rc
 /// enters the shared directory and no thread-local lookup is needed. Tests that
-/// model several workers on one thread may share one view and select the
-/// current worker with `simulation_scope`.
+/// run several workers on one thread may share one view and select the current
+/// worker with `simulation_scope`.
 pub struct WorkerDirectory {
     shared: Arc<NodeDirectory>,
     local: RefCell<Option<(WorkerId, Weak<Coordinator>)>>,
@@ -120,7 +119,6 @@ impl std::ops::Deref for WorkerDirectory {
 pub struct NodeDirectory {
     /// Node-wide prefetch tickets, scheduler, and owner budget.
     pub prefetch: Arc<crate::prefetch::service::Prefetch>,
-    pub(crate) subscriptions: Arc<super::range_stream::Scheduler>,
     map: Arc<WorkerMap>,
     mailboxes: Vec<Arc<Mailbox>>,
     sequence: AtomicU64,
@@ -133,45 +131,32 @@ enum Work {
         PageId,
         crate::model::VersionMetadata,
         Arc<crate::topology::Membership>,
-        PeerOriginContext,
+        ChargedOriginContext,
     ),
     /// Whether this worker's disk index holds the page.
     Probe(PageId),
-    Select(
-        ObjectVersion,
-        super::range_stream::Selection,
-        std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
-    ),
-    Selected(crate::memory::CiphertextCopy),
     Cached(PageId),
-    Observed(PageResult),
     Resolve(
         MetadataSelector,
         std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
+        ChargedOriginContext,
     ),
-    Acquire(
-        PageId,
-        std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
-    ),
-    AcquireUnobserved(PageId, Arc<crate::topology::Membership>, PeerOriginContext),
     /// One read window page through ordinary Fill.
     Fetch(
         PageId,
         std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
+        ChargedOriginContext,
     ),
-    /// One read window page for direct GPU delivery: like `Fetch`, but
-    /// ciphertext the GPU can verify is returned sealed.
+    /// One read window page for direct host-read delivery: like `Fetch`,
+    /// but ciphertext the CPU verifies into the client's mapping is returned
+    /// sealed.
     FetchSealed(
         PageId,
         std::sync::Arc<crate::topology::Membership>,
-        PeerOriginContext,
+        ChargedOriginContext,
         super::sealed::SealedTarget,
     ),
-    /// The GPU's verdict on a sealed page this worker supplied.
+    /// A host-read sink's verdict on a sealed page this worker supplied.
     SealedVerdict(super::sealed::SealedReport, bool),
     Publish(VersionMetadata),
     Retained(ObjectVersion),
@@ -228,116 +213,25 @@ pub struct WorkerEndpoint {
 }
 
 impl WorkerDirectory {
-    #[cfg(test)]
-    pub(super) fn test_observation_mailbox(&self) -> usize {
-        for mailbox in &self.mailboxes {
-            if !mailbox.has_queued() && mailbox.outstanding() == 0 {
-                let _ = mailbox.install();
-            }
-        }
-        self.mailboxes
-            .iter()
-            .map(|mailbox| mailbox.outstanding())
-            .sum()
-    }
-    /// Scheduler fanout bypasses Fill flights. Count each consuming subscription
-    /// on the stable page owner, retaining its original verified ciphertext.
-    /// A full mailbox only loses an optional retention hint, never a page read.
-    pub(crate) fn observe_verified(
-        &self,
-        drivers: &std::rc::Rc<crate::drivers::DriverQueue>,
-        page: PageResult,
-        scope: &RequestScope,
-    ) {
-        let Ok(owner) = self.page_owner(page.plaintext.page()) else {
-            return;
-        };
-        // Reserve bounded worker-owned progress BEFORE retaining a mailbox
-        // receipt. Dropping or delaying this optional task cannot hold delivery.
-        let Ok(permit) = drivers.reserve() else {
-            return;
-        };
-        if self.is_local(owner) {
-            if let Ok(local) = self.local() {
-                let fill = local.fill.clone();
-                let scope = scope.clone();
-                permit.submit_detached(Box::pin(async move {
-                    fill.observe_verified_scoped(&page, &scope).await;
-                    Ok::<(), Error>(())
-                }));
-            }
-        } else if let Ok(receipt) = self.submit(owner, Work::Observed(page), scope, None) {
-            permit.submit_detached(Box::pin(async move {
-                let _ = receipt.await;
-                Ok::<(), Error>(())
-            }));
-        }
-    }
     pub(crate) async fn cached_page(
         &self,
         page: PageId,
         scope: &RequestScope,
     ) -> Result<Option<PageResult>> {
         let owner = self.page_owner(&page)?;
-        if self.is_local(owner) {
-            return self.local()?.fill.cached_page(&page, scope);
-        }
-        match self
-            .submit(owner, Work::Cached(page), scope, None)?
-            .await?
-            .value?
-        {
-            Value::Cached(result) => Ok(result),
-            _ => Err(Error::StaleFlight),
-        }
-    }
-    pub(crate) fn start_selection(
-        &self,
-        version: ObjectVersion,
-        selection: super::range_stream::Selection,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: AcquisitionBudget,
-    ) -> Result<Operation<'static, PageResult>> {
-        // Always use the owned worker driver, even for local ingress. Detaching the
-        // stream must not free the provider contract before accepted I/O fences.
-        let owner = self.metadata_owner(&version.object)?;
-        let receipt = self.submit(
+        let local_page = page.clone();
+        self.dispatch(
             owner,
-            Work::Select(version, selection, membership, self.seal(context, scope)?),
             scope,
-            Some(budget),
-        )?;
-        Ok(Box::pin(async move {
-            match receipt.await?.value? {
-                Value::Page(result) => Ok(result),
+            None,
+            || Ok(Work::Cached(page)),
+            move |local, _| Box::pin(async move { local.fill.cached_page(&local_page, scope) }),
+            |value| match value {
+                Value::Cached(result) => Ok(result),
                 _ => Err(Error::StaleFlight),
-            }
-        }))
-    }
-    pub(crate) async fn accept_selected(
-        &self,
-        copy: crate::memory::CiphertextCopy,
-        scope: &RequestScope,
-    ) -> Result<PageResult> {
-        let owner = self.page_owner(&copy.ciphertext.envelope().page)?;
-        if self.is_local(owner) {
-            return self
-                .local()?
-                .fill
-                .accept_selected_unobserved(copy, scope)
-                .await;
-        }
-        let receipt = self.submit(owner, Work::Selected(copy), scope, None)?;
-        // Cancellation notifies the owner, but the selection keeps its provider
-        // contract until its accepted crypto and publication work completes.
-        let completion = std::future::poll_fn(|cx| receipt.poll_completion(cx)).await?;
-        scope.check()?;
-        match completion.value? {
-            Value::Page(result) => Ok(result),
-            _ => Err(Error::StaleFlight),
-        }
+            },
+        )
+        .await
     }
     /// A simulated process loss discards queued messages and their producer permits.
     /// Remaining receipts observe producer loss, not successful completion fences.
@@ -422,32 +316,63 @@ impl WorkerDirectory {
             .as_ref()
             .is_some_and(|(worker, _)| *worker == owner)
     }
-    fn seal(&self, context: &OriginContext, scope: &RequestScope) -> Result<PeerOriginContext> {
-        let sequence = self
-            .sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::Unavailable)?;
-        let mut attempt = [0; 16];
-        attempt[8..].copy_from_slice(&sequence.to_be_bytes());
-        self.local()?
-            .credentials
-            .seal(context, AttemptId(attempt), scope)
+    fn context(
+        &self,
+        context: &OriginContext,
+        scope: &RequestScope,
+    ) -> Result<ChargedOriginContext> {
+        self.local()?.credentials.local_context(context, scope)
+    }
+
+    /// Run one owner command locally, or submit it to the owner's mailbox. The
+    /// local closure uses the caller's borrowed context directly; the work
+    /// closure builds the owned command only when the owner is remote.
+    async fn dispatch<'a, T>(
+        &'a self,
+        owner: WorkerId,
+        scope: &'a RequestScope,
+        budget: Option<&'a mut AcquisitionBudget>,
+        work: impl FnOnce() -> Result<Work>,
+        local: impl FnOnce(
+            Rc<Coordinator>,
+            Option<&'a mut AcquisitionBudget>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + 'a>>,
+        extract: impl FnOnce(Value) -> Result<T>,
+    ) -> Result<T> {
+        if self.is_local(owner) {
+            return local(self.local()?, budget).await;
+        }
+        let work = work()?;
+        let completion = match budget {
+            Some(budget) => {
+                let owned = budget.transfer();
+                let mut completion = self.submit(owner, work, scope, Some(owned))?.await?;
+                *budget = completion.budget.take().ok_or(Error::StaleFlight)?;
+                completion
+            }
+            None => self.submit(owner, work, scope, None)?.await?,
+        };
+        extract(completion.value?)
     }
 
     /// Read a page this node holds: memory first, then the held disk copy.
     pub(super) async fn held_page(&self, page: PageId, scope: &RequestScope) -> Result<PageResult> {
         let owner = self.page_owner(&page)?;
-        if self.is_local(owner) {
-            return self.local()?.fill.warm_local(&page, scope).await;
-        }
-        match self
-            .submit(owner, Work::WarmLocal(page), scope, None)?
-            .await?
-            .value?
-        {
-            Value::Page(page) => Ok(page),
-            _ => Err(Error::StaleFlight),
-        }
+        let local_page = page.clone();
+        self.dispatch(
+            owner,
+            scope,
+            None,
+            || Ok(Work::WarmLocal(page)),
+            move |local, _| {
+                Box::pin(async move { local.fill.warm_local(&local_page, scope).await })
+            },
+            |value| match value {
+                Value::Page(page) => Ok(page),
+                _ => Err(Error::StaleFlight),
+            },
+        )
+        .await
     }
 
     /// Read a page this node holds without any network transfer: live
@@ -481,7 +406,7 @@ impl WorkerDirectory {
         scope: &RequestScope,
     ) -> Result<racer_core::prefetch::PageResult> {
         let owner = self.page_owner(&page)?;
-        let work = Work::PrefetchFill(page, metadata, membership, self.seal(context, scope)?);
+        let work = Work::PrefetchFill(page, metadata, membership, self.context(context, scope)?);
         let receipt = self.submit(owner, work, scope, Some(super::default_budget(scope)))?;
         match std::future::poll_fn(|cx| receipt.poll_completion(cx))
             .await?
@@ -495,32 +420,19 @@ impl WorkerDirectory {
     /// Whether the page's owning worker has it on disk.
     pub(crate) async fn probe_page(&self, page: PageId, scope: &RequestScope) -> Result<bool> {
         let owner = self.page_owner(&page)?;
-        if self.is_local(owner) {
-            return probe(&*self.local()?, &page);
-        }
-        match self
-            .submit(owner, Work::Probe(page), scope, None)?
-            .await?
-            .value?
-        {
-            Value::Resident(resident) => Ok(resident),
-            _ => Err(Error::StaleFlight),
-        }
-    }
-
-    async fn budgeted(
-        &self,
-        owner: WorkerId,
-        work: Work,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<Value> {
-        // Exclusive transfer, not a clone or reset. Cancellation leaves zero credits
-        // with the caller while accepted work retains the original until fenced.
-        let owned = budget.transfer();
-        let completion = self.submit(owner, work, scope, Some(owned))?.await?;
-        *budget = completion.budget.ok_or(Error::StaleFlight)?;
-        completion.value
+        let local_page = page.clone();
+        self.dispatch(
+            owner,
+            scope,
+            None,
+            || Ok(Work::Probe(page)),
+            move |local, _| Box::pin(async move { probe(&local, &local_page) }),
+            |value| match value {
+                Value::Resident(resident) => Ok(resident),
+                _ => Err(Error::StaleFlight),
+            },
+        )
+        .await
     }
 
     pub fn resolve_with_budget<'a>(
@@ -533,71 +445,42 @@ impl WorkerDirectory {
     ) -> Operation<'a, ObjectMetadata> {
         Box::pin(async move {
             let owner = self.metadata_owner(&context.object)?;
-            if self.is_local(owner) {
-                return self
-                    .local()?
-                    .metadata
-                    .resolve_with_budget(selector, membership, context, scope, budget)
-                    .await;
-            }
-            let work = Work::Resolve(selector, membership, self.seal(context, scope)?);
-            match self.budgeted(owner, work, scope, budget).await? {
-                Value::Metadata(value) => Ok(value),
-                _ => Err(Error::StaleFlight),
-            }
+            let work_selector = selector.clone();
+            let work_membership = membership.clone();
+            let local_selector = selector;
+            let local_membership = membership;
+            self.dispatch(
+                owner,
+                scope,
+                Some(budget),
+                move || {
+                    Ok(Work::Resolve(
+                        work_selector,
+                        work_membership,
+                        self.context(context, scope)?,
+                    ))
+                },
+                move |local, budget| {
+                    Box::pin(async move {
+                        local
+                            .metadata
+                            .resolve_with_budget(
+                                local_selector,
+                                local_membership,
+                                context,
+                                scope,
+                                budget.ok_or(Error::StaleFlight)?,
+                            )
+                            .await
+                    })
+                },
+                |value| match value {
+                    Value::Metadata(value) => Ok(value),
+                    _ => Err(Error::StaleFlight),
+                },
+            )
+            .await
         })
-    }
-    pub fn acquire<'a>(
-        &'a self,
-        page: PageId,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &'a OriginContext,
-        scope: &'a RequestScope,
-        budget: &'a mut AcquisitionBudget,
-    ) -> Operation<'a, PageResult> {
-        Box::pin(async move {
-            if page.version.object != context.object {
-                return Err(Error::InvalidRequest);
-            }
-            let owner = self.page_owner(&page)?;
-            if self.is_local(owner) {
-                return self
-                    .local()?
-                    .fill
-                    .acquire(page, membership, context, scope, budget)
-                    .await;
-            }
-            let work = Work::Acquire(page.clone(), membership, self.seal(context, scope)?);
-            match self.budgeted(owner, work, scope, budget).await? {
-                Value::Page(value) => {
-                    value.validate_for(&page)?;
-                    Ok(value)
-                }
-                _ => Err(Error::StaleFlight),
-            }
-        })
-    }
-    pub(crate) async fn acquire_unobserved(
-        &self,
-        page: PageId,
-        membership: Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<PageResult> {
-        let owner = self.page_owner(&page)?;
-        if self.is_local(owner) {
-            return self
-                .local()?
-                .fill
-                .acquire_unobserved(page, membership, context, scope, budget)
-                .await;
-        }
-        let work = Work::AcquireUnobserved(page, membership, self.seal(context, scope)?);
-        match self.budgeted(owner, work, scope, budget).await? {
-            Value::Page(page) => Ok(page),
-            _ => Err(Error::StaleFlight),
-        }
     }
     /// Fetch one read window page on its owner. Always enqueue, including local
     /// ingress, so the owner's worker keeps accepted work fenced after the
@@ -616,7 +499,7 @@ impl WorkerDirectory {
         let owner = self.page_owner(&page)?;
         let receipt = self.submit(
             owner,
-            Work::Fetch(page, membership, self.seal(context, scope)?),
+            Work::Fetch(page, membership, self.context(context, scope)?),
             scope,
             Some(budget),
         )?;
@@ -627,8 +510,8 @@ impl WorkerDirectory {
             }
         }))
     }
-    /// Like [`Self::start_page`], but ciphertext the GPU behind `target`
-    /// can verify comes back sealed instead of decrypted on the CPU.
+    /// Like [`Self::start_page`], but ciphertext the host-read sink behind
+    /// `target` verifies comes back sealed instead of decrypted on the CPU.
     pub(crate) fn start_page_sealed(
         &self,
         page: PageId,
@@ -644,7 +527,7 @@ impl WorkerDirectory {
         let owner = self.page_owner(&page)?;
         let receipt = self.submit(
             owner,
-            Work::FetchSealed(page, membership, self.seal(context, scope)?, target),
+            Work::FetchSealed(page, membership, self.context(context, scope)?, target),
             scope,
             Some(budget),
         )?;
@@ -656,7 +539,8 @@ impl WorkerDirectory {
         }))
     }
 
-    /// Tell a sealed page's owner what the GPU decided, in the background.
+    /// Tell a sealed page's owner what the CPU decrypt decided, in the
+    /// background.
     pub(crate) fn report_sealed(
         &self,
         drivers: &std::rc::Rc<crate::drivers::DriverQueue>,
@@ -667,9 +551,6 @@ impl WorkerDirectory {
         let Ok(owner) = self.page_owner(&report.page) else {
             return;
         };
-        // A passed landed page has nothing for its owner to act on, so its
-        // verdict is settled here and never takes a retained slot. A failed
-        // one goes to the owner, which may be sharing the landed copy.
         if self.is_local(owner) || !report.has_owner_state(passed) {
             if let Ok(local) = self.local() {
                 local.fill.sealed_verdict(report, passed);
@@ -716,17 +597,19 @@ impl WorkerDirectory {
         Box::pin(async move {
             scope.check()?;
             let owner = self.metadata_owner(&metadata.version.object)?;
-            if self.is_local(owner) {
-                return self.local()?.metadata.publish_version(metadata);
-            }
-            match self
-                .submit(owner, Work::Publish(metadata), scope, None)?
-                .await?
-                .value?
-            {
-                Value::Published => Ok(()),
-                _ => Err(Error::StaleFlight),
-            }
+            let work_metadata = metadata.clone();
+            self.dispatch(
+                owner,
+                scope,
+                None,
+                || Ok(Work::Publish(work_metadata)),
+                move |local, _| Box::pin(async move { local.metadata.publish_version(metadata) }),
+                |value| match value {
+                    Value::Published => Ok(()),
+                    _ => Err(Error::StaleFlight),
+                },
+            )
+            .await
         })
     }
     /// Run `f` as if this thread did not own its installed worker, so local
@@ -765,13 +648,28 @@ impl WorkerDirectory {
         Box::pin(async move {
             let mut found: Option<VersionMetadata> = None;
             for mailbox in &self.mailboxes {
-                let value = if self.is_local(mailbox.worker) {
-                    Value::Retained(self.local()?.fill.retained_metadata(version, scope).await?)
-                } else {
-                    self.submit(mailbox.worker, Work::Retained(version.clone()), scope, None)?
-                        .await?
-                        .value?
-                };
+                let work_version = version.clone();
+                let value = self
+                    .dispatch(
+                        mailbox.worker,
+                        scope,
+                        None,
+                        || Ok(Work::Retained(work_version)),
+                        move |local, _| {
+                            Box::pin(async move {
+                                local
+                                    .fill
+                                    .retained_metadata(version, scope)
+                                    .await
+                                    .map(Value::Retained)
+                            })
+                        },
+                        |value| match value {
+                            Value::Retained(_) => Ok(value),
+                            _ => Err(Error::StaleFlight),
+                        },
+                    )
+                    .await?;
                 match value {
                     Value::Retained(Some(value)) => {
                         super::merge_metadata(&mut found, value, version)?;
@@ -791,13 +689,6 @@ impl WorkerDirectory {
     ) -> Operation<'a, PeerResponse> {
         Box::pin(async move {
             let owner = match &request.request().operation {
-                // PeerServer must authenticate and project a provider selection.
-                crate::peer::protocol::Operation::Subscribe { .. } => {
-                    return Err(Error::InvalidRequest);
-                }
-                crate::peer::protocol::Operation::Bootstrap { object, .. } => {
-                    self.metadata_owner(object)?
-                }
                 crate::peer::protocol::Operation::Page { page, .. } => self.page_owner(page)?,
                 crate::peer::protocol::Operation::Metadata { object, .. } => {
                     self.metadata_owner(object)?
@@ -849,7 +740,8 @@ impl WorkerEndpoint {
         self.directory.simulation_crash();
         self.active.simulation_crash();
     }
-    /// Apply failed GPU verdicts other workers could not send through the mailbox.
+    /// Apply failed host-read verdicts other workers could not send through
+    /// the mailbox.
     fn apply_failed_verdicts(&self) {
         let dropped = self
             .mailbox
@@ -897,7 +789,7 @@ impl WorkerEndpoint {
     /// node-wide prefetch expiry. The owning lane parks no later than this.
     pub fn next_deadline(&self) -> Option<std::time::Instant> {
         self.active
-            .next_deadline(&self.mailbox)
+            .next_deadline()
             .into_iter()
             .chain(self.directory.prefetch.next_wake())
             .min()
@@ -966,7 +858,7 @@ async fn execute(
                     racer_core::prefetch::PageResult::Resident,
                 ));
             }
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             let result = local
                 .fill
                 .acquire_warm(
@@ -994,36 +886,9 @@ async fn execute(
                 racer_core::prefetch::PageResult::Admitted,
             ))
         }
-        Work::Observed(page) => {
-            local.fill.observe_verified_scoped(&page, scope).await;
-            Ok(Value::Published)
-        }
-        Work::Select(version, selection, membership, envelope) => {
-            if selection.version != version {
-                return Err(Error::InvalidRequest);
-            }
-            let context = local.open_context(envelope)?;
-            let page = local
-                .fill
-                .select_subscription(
-                    &selection,
-                    membership,
-                    &context,
-                    scope,
-                    budget.ok_or(Error::StaleFlight)?,
-                )
-                .await?;
-            selection.complete(page.clone())?;
-            Ok(Value::Page(page))
-        }
-        Work::Selected(copy) => local
-            .fill
-            .accept_selected_unobserved(copy, scope)
-            .await
-            .map(Value::Page),
         Work::Cached(page) => local.fill.cached_page(&page, scope).map(Value::Cached),
         Work::Resolve(selector, membership, envelope) => {
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             local
                 .metadata
                 .resolve_with_budget(
@@ -1036,38 +901,10 @@ async fn execute(
                 .await
                 .map(Value::Metadata)
         }
-        Work::Acquire(page, membership, envelope) => {
-            let context = local.open_context(envelope)?;
-            local
-                .fill
-                .acquire(
-                    page,
-                    membership,
-                    &context,
-                    scope,
-                    budget.ok_or(Error::StaleFlight)?,
-                )
-                .await
-                .map(Value::Page)
-        }
-        Work::AcquireUnobserved(page, membership, envelope) => {
-            let context = local.open_context(envelope)?;
-            local
-                .fill
-                .acquire_unobserved(
-                    page,
-                    membership,
-                    &context,
-                    scope,
-                    budget.ok_or(Error::StaleFlight)?,
-                )
-                .await
-                .map(Value::Page)
-        }
         Work::Fetch(page, membership, envelope) => {
             // A demand read joining a prefetch flight promotes it.
             let _promoted = local.streams.directory().prefetch.promote(&page);
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             local
                 .fill
                 .acquire(
@@ -1083,7 +920,7 @@ async fn execute(
         Work::FetchSealed(page, membership, envelope, target) => {
             // A demand read joining a prefetch flight promotes it.
             let _promoted = local.streams.directory().prefetch.promote(&page);
-            let context = local.open_context(envelope)?;
+            let context = envelope;
             local
                 .fill
                 .acquire_sealed(
@@ -1102,12 +939,9 @@ async fn execute(
             Ok(Value::Published)
         }
         Work::Publish(metadata) => {
-            // A fill queued while the cache was cached may arrive after the
-            // switch to passthrough and its one-time purge. Drop it so the
-            // catalog never retains passthrough metadata.
-            if !local.fill.passthrough(&metadata.version.object.cache) {
-                local.metadata.publish_version(metadata)?;
-            }
+            // The catalog drops passthrough metadata itself, including a fill
+            // queued before a switch to passthrough.
+            local.metadata.publish_version(metadata)?;
             Ok(Value::Published)
         }
         Work::Retained(version) => local
@@ -1139,11 +973,7 @@ impl NodeDirectory {
             return Err(Error::InvalidConfiguration);
         }
         Ok(Self {
-            prefetch: Arc::new(crate::prefetch::service::Prefetch::new(ctx.clone())),
-            subscriptions: super::range_stream::Scheduler::new(
-                capacity.saturating_mul(workers.len()),
-                ctx,
-            ),
+            prefetch: Arc::new(crate::prefetch::service::Prefetch::new(ctx)),
             map,
             mailboxes: workers
                 .into_iter()
@@ -1262,17 +1092,6 @@ mod tests {
             page: page.clone(),
             copy: None,
             token: Some(crate::store::ReadToken::for_test(page)),
-            landed: false,
-        }
-    }
-    /// A landed page's report: nothing for the owner to persist or drop,
-    /// but a failure must reach the owner's shared GPU copies.
-    fn landed_report(page: PageId) -> super::super::sealed::SealedReport {
-        super::super::sealed::SealedReport {
-            page,
-            copy: None,
-            token: None,
-            landed: true,
         }
     }
     /// Deliver retained verdicts through the owner's endpoint and count them.
@@ -1344,53 +1163,6 @@ mod tests {
             directory.report_sealed(&queue, failed_report(page), false, &scope());
         }
         assert_eq!(directory.mailboxes[1].take_failed_verdicts().len(), 1);
-    }
-    /// Run `report_sealed` for a landed page owned by worker 1 from worker 0,
-    /// and return worker 0's new CorruptMiss count and worker 1's mailbox.
-    fn landed_verdict(env: &racer_io::Env, passed: bool) -> (u64, usize) {
-        let queue = Rc::new(crate::drivers::DriverQueue::new(64));
-        let workers = vec![WorkerId(0), WorkerId(1)];
-        let directory = std::rc::Rc::new(
-            WorkerDirectory::new(
-                Arc::new(WorkerMap::new(workers.clone()).unwrap()),
-                workers,
-                4,
-                racer_io::WorkerCtx::host(),
-            )
-            .unwrap(),
-        );
-        directory.mailboxes[1].install().unwrap();
-        let page = page_owned_by(&directory, WorkerId(1));
-        let (local, _fixture) = crate::read::tests::admission_coordinator(env);
-        let before = local
-            .fill
-            .metrics
-            .count(crate::telemetry::Event::CorruptMiss);
-        {
-            let _local = directory.simulation_scope(Some((WorkerId(0), local.clone())));
-            directory.report_sealed(&queue, landed_report(page), passed, &scope());
-        }
-        let local_misses = local
-            .fill
-            .metrics
-            .count(crate::telemetry::Event::CorruptMiss)
-            - before;
-        let outstanding = directory.mailboxes[1].outstanding();
-        assert!(directory.mailboxes[1].take_failed_verdicts().is_empty());
-        (local_misses, outstanding)
-    }
-    #[test]
-    /// The owner may share a landed copy with other sealed fetches, so a
-    /// failed verdict goes to it rather than settling on the reporter.
-    fn failed_landed_verdict_goes_to_the_owner() {
-        let env = racer_io::Env::host();
-        assert_eq!(landed_verdict(&env, false), (0, 1));
-    }
-    #[test]
-    /// A passed landed page leaves the owner nothing to do.
-    fn passed_landed_verdict_settles_locally() {
-        let env = racer_io::Env::host();
-        assert_eq!(landed_verdict(&env, true), (0, 0));
     }
     #[test]
     fn failed_sealed_verdicts_are_bounded() {
@@ -1551,126 +1323,6 @@ mod tests {
     }
 
     #[test]
-    fn selected_owner_cancellation_waits_for_actual_completion() {
-        let directory = directory(1);
-        let scope = scope();
-        let admission = Rc::new(flow_control::Quotas::new(
-            crate::admission::AdmissionPolicy::new(
-                crate::test_support::cluster::config(false).limits,
-            ),
-        ));
-        let page = crate::memory::tests::bundle_for(
-            &admission,
-            VersionMetadata {
-                version: version(),
-                length: 3,
-                content_type: None,
-            },
-        );
-        let owner = directory.page_owner(page.plaintext.page()).unwrap();
-        let mut selected = Box::pin(directory.accept_selected(page.copy(), &scope));
-        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(selected.as_mut().poll(&mut cx).is_pending());
-        let command = directory.mailbox(owner).unwrap().pop().unwrap();
-        assert!(
-            matches!(&command.work, Work::Selected(copy) if copy.metadata.version == version())
-        );
-        scope.cancel().unwrap();
-        assert!(selected.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(directory.mailbox(owner).unwrap().outstanding(), 1);
-        command
-            .reply
-            .complete(
-                command.generation,
-                Completion {
-                    value: Err(Error::Canceled),
-                    budget: None,
-                },
-            )
-            .unwrap();
-        assert!(matches!(
-            selected.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Error::Canceled))
-        ));
-        drop((selected, command));
-        assert_eq!(directory.mailbox(owner).unwrap().outstanding(), 0);
-    }
-
-    #[test]
-    fn expired_drain_completes_queued_selected_waiters_and_reclaims_ciphertext() {
-        use crate::admission::ResourceClass;
-        let env = racer_io::Env::host();
-        for cancel_caller in [false, true] {
-            let directory = Rc::new(directory(1));
-            let caller = scope();
-            let admission = Rc::new(flow_control::Quotas::new(
-                crate::admission::AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                ),
-            ));
-            let page = crate::memory::tests::bundle_for(
-                &admission,
-                VersionMetadata {
-                    version: version(),
-                    length: 3,
-                    content_type: None,
-                },
-            );
-            let owner = directory.page_owner(page.plaintext.page()).unwrap();
-            let mailbox = directory.mailbox(owner).unwrap().clone();
-            let mut endpoint = WorkerEndpoint {
-                mailbox: mailbox.clone(),
-                directory: directory.clone(),
-                local: crate::test_support::wake_test_coordinator(&env),
-                active: Executor::default(),
-            };
-            // Model ingress on the other worker so the real selected handoff is used.
-            let _ingress =
-                directory.simulation_scope(Some((WorkerId(1 - owner.0), endpoint.local.clone())));
-            let mut selected = Box::pin(directory.accept_selected(page.copy(), &caller));
-            drop(page);
-            let count = Arc::new(crate::test_support::WakeCounter::default());
-            let waker = Waker::from(count.clone());
-            let mut cx = Context::from_waker(&waker);
-            assert!(selected.as_mut().poll(&mut cx).is_pending());
-            assert!(mailbox.has_queued());
-            assert_eq!(mailbox.outstanding(), 1);
-            assert_eq!(
-                admission.used(ResourceClass::Ciphertext),
-                page_alloc::buf::GRANULE
-            );
-            if cancel_caller {
-                caller.cancel().unwrap();
-                assert!(selected.as_mut().poll(&mut cx).is_pending());
-            }
-            let shutdown = RequestScope::host(RequestId([2; 16]), Instant::now()).unwrap();
-            assert_eq!(shutdown.check(), Err(Error::DeadlineExceeded));
-            let mut drain = endpoint.drain(&shutdown);
-            let before = count.count();
-            assert!(drain.as_mut().poll(&mut cx).is_pending());
-            assert!(
-                count.count() > before,
-                "queued completion must wake its waiter"
-            );
-            assert!(!mailbox.has_queued());
-            assert_eq!(admission.used(ResourceClass::Ciphertext), 0);
-            assert_eq!(mailbox.outstanding(), 1, "unread receipt retains its slot");
-            assert!(matches!(
-                selected.as_mut().poll(&mut cx),
-                Poll::Ready(Err(Error::Canceled))
-            ));
-            assert_eq!(mailbox.outstanding(), 0);
-            assert_eq!(drain.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
-            drop(drain);
-            assert!(
-                endpoint.active.is_empty(),
-                "queued work was never submitted"
-            );
-            endpoint.uninstall().unwrap();
-        }
-    }
-
-    #[test]
     fn expired_drain_returns_queued_budget_and_reclaims_detached_receipts() {
         let env = racer_io::Env::host();
         for detach in [false, true] {
@@ -1682,11 +1334,10 @@ mod tests {
                 active: Executor::default(),
             };
             let caller = scope();
-            let mut budget = AcquisitionBudget::new(caller.deadline.0, 4, 8);
+            let mut budget = AcquisitionBudget::new(caller.deadline.0, 4);
             budget
                 .begin_attempt(Instant::now(), caller.deadline.0)
                 .unwrap();
-            budget.charge_links(3).unwrap();
             let mut receipt = directory
                 .submit(
                     WorkerId(0),
@@ -1711,7 +1362,6 @@ mod tests {
                 assert!(matches!(completion.value, Err(Error::Canceled)));
                 let budget = completion.budget.unwrap();
                 assert_eq!(budget.remaining_attempts(), 3);
-                assert_eq!(budget.remaining_links(), 5);
                 assert_eq!(budget.deadline(), caller.deadline.0);
                 assert_eq!(directory.mailboxes[0].outstanding(), 1);
                 drop(receipt);
@@ -1860,7 +1510,8 @@ mod tests {
                 }
                 let before = count.count();
                 endpoint.poll(&mut cx, 1).unwrap();
-                assert_eq!(count.count(), before + usize::from(!complete_before_poll));
+                // Starting the command may also wake the lane through the task executor.
+                assert!(count.count() >= before + usize::from(!complete_before_poll));
                 let Poll::Ready(Ok(completion)) = Pin::new(&mut receipt).poll(&mut cx) else {
                     panic!("completion was lost across registration");
                 };
@@ -1903,10 +1554,7 @@ mod tests {
             metadata: None,
             authorization: None,
         };
-        let envelope = local
-            .credentials
-            .seal(&context, AttemptId([3; 16]), &caller)
-            .unwrap();
+        let envelope = local.credentials.local_context(&context, &caller).unwrap();
         let membership = Arc::new(
             crate::topology::Membership::validate(
                 racer_wire::control::MembershipVersion(1),
@@ -1917,9 +1565,9 @@ mod tests {
         let mut waiting = directory
             .submit(
                 WorkerId(0),
-                Work::Acquire(page.clone(), membership, envelope),
+                Work::Fetch(page.clone(), membership, envelope),
                 &caller,
-                Some(AcquisitionBudget::new(caller.deadline.0, 4, 8)),
+                Some(AcquisitionBudget::new(caller.deadline.0, 4)),
             )
             .unwrap();
         let mut cx = Context::from_waker(Waker::noop());
@@ -2008,7 +1656,7 @@ mod tests {
                     WorkerId(0),
                     Work::Retained(version()),
                     &scope,
-                    Some(AcquisitionBudget::new(scope.deadline.0, 4, 8)),
+                    Some(AcquisitionBudget::new(scope.deadline.0, 4)),
                 )
                 .unwrap(),
         );
@@ -2030,7 +1678,6 @@ mod tests {
         budget
             .begin_attempt(Instant::now(), scope.deadline.0)
             .unwrap();
-        budget.charge_links(3).unwrap();
         command
             .reply
             .complete(
@@ -2062,12 +1709,8 @@ mod tests {
         };
         let budget = completion.budget.unwrap();
         assert_eq!(
-            (
-                budget.remaining_attempts(),
-                budget.remaining_links(),
-                budget.deadline()
-            ),
-            (3, 5, scope.deadline.0)
+            (budget.remaining_attempts(), budget.deadline()),
+            (3, scope.deadline.0)
         );
         assert!(matches!(completion.value, Ok(Value::Retained(None))));
         drop(receipt);

@@ -259,7 +259,6 @@ fn version_change_fails_only_that_ref_and_gives_partial() {
     assert_eq!(refs[0].index, 1);
     assert_eq!(refs[0].outcome, RefOutcome::Failed);
     assert_eq!(refs[0].error, Some(RefError::VersionChanged));
-    assert_eq!(listed.next_cursor, Some(None));
     // Every ref failing is FAILED.
     let mut r = rig(Config::default());
     r.put("t", spec("", &[&pages(KEY_A, 0, 1)])).unwrap();
@@ -751,32 +750,17 @@ fn node_limits_answer_429_with_retry_after() {
 }
 
 #[test]
-fn refs_paging_uses_cursors_bound_to_the_window() {
+fn refs_listing_returns_every_matching_ref() {
     let mut r = rig(Config::default());
     let refs: Vec<String> = (0..300).map(|_| pages(KEY_A, 0, 1)).collect();
     let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
     r.put("t", spec("\"sequence\":4,", &refs)).unwrap();
-    let first = r
+    let all = r
         .registry
         .status(&cache(), "t", Some(RefsFilter::All), None)
         .unwrap();
-    assert_eq!(first.refs.as_ref().unwrap().len(), 256);
-    let cursor = first.next_cursor.unwrap().unwrap();
-    let second = r
-        .registry
-        .status(&cache(), "t", Some(RefsFilter::All), Some(&cursor))
-        .unwrap();
-    assert_eq!(second.refs.as_ref().unwrap().len(), 44);
-    assert_eq!(second.refs.unwrap()[0].index, 256);
-    assert_eq!(second.next_cursor, Some(None));
-    r.put("t", spec("\"sequence\":5,", &refs)).unwrap();
-    assert_eq!(
-        r.registry
-            .status(&cache(), "t", Some(RefsFilter::All), Some(&cursor))
-            .unwrap_err()
-            .code,
-        ErrorCode::InvalidRequest
-    );
+    assert_eq!(all.refs.as_ref().unwrap().len(), 300);
+    assert_eq!(all.refs.unwrap()[256].index, 256);
 }
 
 #[test]
@@ -898,15 +882,6 @@ fn owner_fill_slot_is_released_on_drop_and_refcounted() {
     assert_eq!(prefetch.filling_for_test(), 0);
 }
 
-/// A long-poll keeps one waker however often it is polled, and removes it
-/// when it ends.
-#[test]
-fn status_waiters_are_deduplicated_and_removed() {
-    let prefetch = super::service::Prefetch::new(racer_io::WorkerCtx::host());
-    let waker = futures::task::noop_waker();
-    assert_eq!(prefetch.wait_for_test(&waker, 100), 1);
-}
-
 #[test]
 fn owner_and_peer_records_map_to_unit_outcomes() {
     use super::service::{classify, outcome_of};
@@ -946,21 +921,6 @@ fn owner_and_peer_records_map_to_unit_outcomes() {
         classify(Error::OriginForbidden),
         UnitOutcome::Failed(RefError::Forbidden)
     );
-}
-
-#[test]
-fn coverage_deadline_reserves_part_of_the_request_budget() {
-    use super::service::coverage_deadline;
-    let at = Instant::now();
-    // A short request budget leaves time to send the status response.
-    let deadline = coverage_deadline(at, at + Duration::from_secs(4)).unwrap();
-    assert_eq!(deadline, at + Duration::from_secs(3));
-    // A long-poll budget is still capped by the dispatch timeout.
-    let deadline = coverage_deadline(at, at + Duration::from_secs(3600)).unwrap();
-    assert_eq!(deadline, at + Duration::from_secs(120));
-    // No remaining budget means no probing.
-    assert!(coverage_deadline(at, at).is_none());
-    assert!(coverage_deadline(at + Duration::from_secs(1), at).is_none());
 }
 
 fn auth_spec(extra: &str, refs: &[&str]) -> api::Spec {
@@ -1045,103 +1005,6 @@ fn fills_use_the_highest_priority_ticket_credential() {
 
 /// An origin refusal fails only the tickets holding the refused credential;
 /// the unit is retried once with each next distinct credential.
-#[test]
-fn rejected_credentials_fail_only_their_tickets() {
-    let mut r = rig(Config::default());
-    let page = pages(KEY_A, 0, 1);
-    r.put_with(
-        "a",
-        auth_spec("\"priority\":\"high\",", &[&page]),
-        token("Bearer a"),
-    )
-    .unwrap();
-    r.put_with(
-        "a2",
-        auth_spec("\"priority\":\"high\",", &[&page]),
-        token("Bearer a"),
-    )
-    .unwrap();
-    r.put_with(
-        "b",
-        auth_spec("\"priority\":\"normal\",", &[&page]),
-        token("Bearer b"),
-    )
-    .unwrap();
-    r.put_with("c", spec("\"priority\":\"low\",", &[&page]), None)
-        .unwrap();
-    let forbidden = UnitOutcome::Failed(RefError::Forbidden);
-    assert_eq!(r.fill_once(forbidden), Some(Some(b"Bearer a".to_vec())));
-    for id in ["a", "a2"] {
-        assert_eq!(
-            r.outcome(id),
-            (RefOutcome::Failed, Some(RefError::Forbidden))
-        );
-        assert!(r.status(id).settled);
-    }
-    assert_eq!(r.outcome("b").0, RefOutcome::Pending);
-    assert_eq!(r.fill_once(forbidden), Some(Some(b"Bearer b".to_vec())));
-    assert_eq!(r.outcome("b").1, Some(RefError::Forbidden));
-    // The ticket without a credential is filled without one.
-    assert_eq!(r.fill_once(UnitOutcome::Admitted), Some(None));
-    assert_eq!(r.outcome("c").0, RefOutcome::Succeeded);
-    assert_eq!(r.outcome("a").1, Some(RefError::Forbidden));
-    assert!(r.fill_once(UnitOutcome::Admitted).is_none());
-    // The last remaining credential's refusal fails the unit as before.
-    let mut r = rig(Config::default());
-    r.put_with("only", auth_spec("", &[&page]), token("Bearer x"))
-        .unwrap();
-    assert_eq!(r.fill_once(forbidden), Some(Some(b"Bearer x".to_vec())));
-    assert_eq!(
-        r.outcome("only"),
-        (RefOutcome::Failed, Some(RefError::Forbidden))
-    );
-    assert!(r.fill_once(UnitOutcome::Admitted).is_none());
-}
-
-/// A re-PUT that moves a ticket onto a credential the origin already refused
-/// for a shared unit drops the ticket's interest; when it was the last
-/// interest, the queued unit is removed and its page released.
-#[test]
-fn rejected_reput_releases_an_unwanted_unit() {
-    let mut r = rig(Config::default());
-    let page = pages(KEY_A, 0, 1);
-    r.put_with(
-        "a",
-        auth_spec(
-            "\"priority\":\"high\",\"generation\":1,\"sequence\":1,",
-            &[&page],
-        ),
-        token("Bearer one"),
-    )
-    .unwrap();
-    r.put_with(
-        "b",
-        auth_spec(
-            "\"priority\":\"low\",\"generation\":1,\"sequence\":1,",
-            &[&page],
-        ),
-        token("Bearer two"),
-    )
-    .unwrap();
-    let forbidden = UnitOutcome::Failed(RefError::Forbidden);
-    assert_eq!(r.fill_once(forbidden), Some(Some(b"Bearer one".to_vec())));
-    assert_eq!(r.outcome("a").1, Some(RefError::Forbidden));
-    assert_ne!(r.registry.pending_bytes(), 0);
-    // B moves onto the refused credential with a new spec for the same unit.
-    r.put_with(
-        "b",
-        auth_spec(
-            "\"priority\":\"normal\",\"generation\":1,\"sequence\":2,",
-            &[&page],
-        ),
-        token("Bearer one"),
-    )
-    .unwrap();
-    assert_eq!(r.outcome("b").1, Some(RefError::Forbidden));
-    assert_eq!(r.registry.pending_bytes(), 0);
-    assert!(r.fill_once(UnitOutcome::Admitted).is_none());
-}
-
 /// Every accepted PUT replaces the credential, including a same-body replay
 /// with a rotated token, and a refused ticket is filled again with its new one.
 #[test]
@@ -1200,104 +1063,4 @@ fn put_replaces_the_ticket_credential() {
     );
     assert_eq!(r.outcome("t").0, RefOutcome::Succeeded);
     assert_eq!(r.outcome("other").0, RefOutcome::Succeeded);
-}
-
-/// A status-wait wake survives registry changes and is reported to the
-/// owning lane's park deadline.
-#[test]
-fn status_wait_wake_survives_registry_changes() {
-    let prefetch = super::service::Prefetch::new(racer_io::WorkerCtx::host());
-    assert_eq!(prefetch.next_wake(), None);
-    let until = Instant::now() + Duration::from_secs(60);
-    prefetch.wake_at(until);
-    assert_eq!(prefetch.next_wake(), Some(until));
-    prefetch.passthrough_caches(&std::collections::HashSet::from([cache()]));
-    assert_eq!(prefetch.next_wake(), Some(until));
-    prefetch.tick();
-    assert_eq!(prefetch.next_wake(), Some(until));
-}
-
-/// A unit failed because its only credential was refused is reopened by a
-/// same-body PUT with a rotated token, and filled with the new token.
-#[test]
-fn rotated_token_reopens_a_unit_whose_only_credential_was_refused() {
-    let mut r = rig(Config::default());
-    let page = pages(KEY_A, 0, 1);
-    let body = auth_spec("\"generation\":1,\"sequence\":1,", &[&page]);
-    r.put_with("t", body.clone(), token("Bearer old")).unwrap();
-    assert_eq!(
-        r.fill_once(UnitOutcome::Failed(RefError::Forbidden)),
-        Some(Some(b"Bearer old".to_vec()))
-    );
-    assert_eq!(
-        r.outcome("t"),
-        (RefOutcome::Failed, Some(RefError::Forbidden))
-    );
-    assert_eq!(r.registry.pending_bytes(), 0);
-    assert_eq!(
-        r.put_with("t", body.clone(), token("Bearer new"))
-            .unwrap()
-            .0,
-        200
-    );
-    assert_ne!(r.registry.pending_bytes(), 0);
-    assert_eq!(
-        r.fill_once(UnitOutcome::Admitted),
-        Some(Some(b"Bearer new".to_vec()))
-    );
-    assert_eq!(r.outcome("t").0, RefOutcome::Succeeded);
-    assert!(r.status("t").settled);
-    assert_eq!(r.registry.pending_bytes(), 0);
-    // A restart re-plans the settled page, so the refused token is tried
-    // again. It is refused again rather than reported as satisfied.
-    let mut r = rig(Config::default());
-    r.put_with("t", body.clone(), token("Bearer old")).unwrap();
-    r.fill_once(UnitOutcome::Failed(RefError::Forbidden));
-    let again = auth_spec("\"generation\":1,\"sequence\":2,", &[&page]);
-    r.put_with("t", again, token("Bearer old")).unwrap();
-    assert_eq!(
-        r.fill_once(UnitOutcome::Failed(RefError::Forbidden)),
-        Some(Some(b"Bearer old".to_vec()))
-    );
-    assert_eq!(r.outcome("t").1, Some(RefError::Forbidden));
-}
-
-/// Two status long-polls with different waits each get woken at their own
-/// deadline: the earlier waiter's tick does not consume the later one's wake.
-#[test]
-fn status_waiters_each_keep_their_own_deadline() {
-    use std::future::Future;
-    use std::task::{Context, Poll};
-    let sim = racer_io::SimClock::new(1);
-    let ctx = sim.ctx(1);
-    let prefetch = super::service::Prefetch::new(ctx.clone());
-    let start = ctx.now();
-    let scope = crate::runtime::RequestScope::on(
-        &ctx.clock,
-        crate::model::RequestId([0; 16]),
-        start + Duration::from_secs(600),
-    )
-    .unwrap();
-    let early = start + Duration::from_secs(1);
-    let late = start + Duration::from_secs(5);
-    let mut first = Box::pin(super::service::wait_until(&prefetch, early, &scope, || {
-        false
-    }));
-    let mut second = Box::pin(super::service::wait_until(&prefetch, late, &scope, || {
-        false
-    }));
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    assert!(first.as_mut().poll(&mut cx).is_pending());
-    assert!(second.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(prefetch.next_wake(), Some(early));
-    sim.advance(Duration::from_secs(1));
-    prefetch.tick();
-    // Waiters woken by the tick poll again.
-    assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(()));
-    assert!(second.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(prefetch.next_wake(), Some(late));
-    sim.advance(Duration::from_secs(4));
-    assert_eq!(prefetch.next_wake(), Some(late));
-    prefetch.tick();
-    assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(()));
 }

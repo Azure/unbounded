@@ -5,7 +5,8 @@
 // Every dataplane Pod runs the Racer control plane, so the operator only
 // installs static objects: the DaemonSet, its identity, RBAC, admission
 // policies, the webhook configuration, and empty runtime state. It holds no
-// keys, certificates, or authority state.
+// Racer keys, certificates, or authority state. The operator itself serves
+// the object sidecar webhook.
 package racer
 
 import (
@@ -28,14 +29,19 @@ import (
 	manifests "github.com/Azure/unbounded/deploy/racer"
 )
 
+// WebhookConfiguration names the MutatingWebhookConfiguration this component
+// installs. The operator serves it and keeps its caBundle.
+const WebhookConfiguration = "racer-object-sidecar-injector"
+
+// ObjectImage is the racer-object sidecar image the webhook injects.
+func ObjectImage(cfg component.Config) string { return cfg.Image(objectImageName) }
+
 const (
-	name                = "racer"
-	webhookConfigName   = "racer-object-sidecar-injector"
-	pendingRequeue      = 5 * time.Second
-	reasonMigrating     = "MigratingController"
-	reasonGuards        = "AdmissionGuardUnavailable"
-	reasonInitializing  = "Initializing"
-	reasonOriginInvalid = "OriginInvalid"
+	name                  = "racer"
+	pendingRequeue        = 5 * time.Second
+	reasonGuards          = "AdmissionGuardUnavailable"
+	reasonInitializing    = "Initializing"
+	reasonMissingTenantID = "MissingTenantID"
 )
 
 // Component owns the Racer dataplane workloads and their inputs.
@@ -72,22 +78,6 @@ func (Component) Plan(ctx context.Context, env *component.Env, _ []machinav1.Sit
 			return nil, component.Result{}, err
 		}
 
-		renamed, err := planRenamedContainment(ctx, env)
-		if err != nil {
-			return nil, component.Result{}, err
-		}
-
-		// Pre-rename grants retained here are guarded the same way. The rename
-		// cleanup itself waits for a ClusterCache, consistent with retaining
-		// the existing installation.
-		if renamed != nil {
-			if containment == nil {
-				containment = component.NewPlan()
-			}
-
-			containment.Merge(renamed)
-		}
-
 		if containment != nil {
 			return containment, component.NotReadyAfter(reasonGuards, "revoking Racer dataplane permissions until its admission policies are restored", pendingRequeue), nil
 		}
@@ -95,14 +85,7 @@ func (Component) Plan(ctx context.Context, env *component.Env, _ []machinav1.Sit
 		return component.NewPlan(), component.ReconciledAfter("no ClusterCache; existing Racer resources retained with admission guards enforced", time.Hour), nil
 	}
 
-	plan, done, err := planLegacy(ctx, env)
-	if err != nil {
-		return nil, component.Result{}, err
-	}
-
-	if !done {
-		return plan, component.NotReadyAfter(reasonMigrating, "waiting for the retired racer-controller to stop", pendingRequeue), nil
-	}
+	plan := component.NewPlan()
 
 	policies, err := decodePolicies(env)
 	if err != nil {
@@ -112,19 +95,6 @@ func (Component) Plan(ctx context.Context, env *component.Env, _ []machinav1.Sit
 	containment, err := planContainment(ctx, env, policies)
 	if err != nil {
 		return nil, component.Result{}, err
-	}
-
-	renamed, err := planRenamedContainment(ctx, env)
-	if err != nil {
-		return nil, component.Result{}, err
-	}
-
-	if renamed != nil {
-		if containment == nil {
-			containment = component.NewPlan()
-		}
-
-		containment.Merge(renamed)
 	}
 
 	if containment != nil {
@@ -175,6 +145,10 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 		plan.Add(op)
 	}
 
+	if err := planRetiredWebhookCleanup(ctx, env, plan); err != nil {
+		return nil, component.Result{}, err
+	}
+
 	recorded, err := recordedStateUID(ctx, env)
 	if err != nil {
 		return nil, component.Result{}, err
@@ -190,56 +164,100 @@ func planInstall(ctx context.Context, env *component.Env, plan *component.Plan, 
 		return nil, component.Result{}, err
 	}
 
+	// Below-floor thread caps are raised by the dataplane, so they do not
+	// fail the plan. Surface them on the component condition as a warning.
+	warning := ""
+	if warnings := dataplaneConfigWarnings(config.Data, false); len(warnings) != 0 {
+		warning = "warning: " + strings.Join(warnings, "; ")
+	}
+
+	withWarning := func(message string) string {
+		if warning == "" {
+			return message
+		}
+
+		return message + "; " + warning
+	}
+
 	if state.uid == "" {
 		// The DaemonSet records the state UID, so it waits for the Secret.
-		return plan, component.NotReadyAfter(reasonInitializing, "creating Racer control state", pendingRequeue), nil
+		return plan, component.NotReadyAfter(reasonInitializing, withWarning("creating Racer control state"), pendingRequeue), nil
 	}
 
 	if err := planDataplane(ctx, env, plan, config, state.uid, bindings); err != nil {
 		return nil, component.Result{}, err
 	}
 
-	// Remove what this operator applied under the pre-rename names once the
-	// new DaemonSet is observed live. A config with a UID was read live. The
-	// cleanup is staged across passes and the old objects are not watched, so
-	// a pending cleanup requeues shortly rather than waiting for the hourly
-	// resync.
-	cleaning, err := planRenamedCleanup(ctx, env, plan, config.UID != "")
+	cutover, err := planCutover(ctx, env, plan)
 	if err != nil {
 		return nil, component.Result{}, err
 	}
 
+	out, result, err := planInstallResult(ctx, env, plan, withWarning)
+	if cutover && err == nil && result.RequeueAfter > pendingRequeue {
+		// Pods are not watched, so the cutover is re-checked soon.
+		result.RequeueAfter = pendingRequeue
+		if result.Ready {
+			result.Message = "Racer dataplane installation reconciled; replacing dataplane Pods of an earlier protocol epoch"
+		}
+	}
+
+	return out, result, err
+}
+
+// planInstallResult adds the origin plan and reports the installation result.
+func planInstallResult(ctx context.Context, env *component.Env, plan *component.Plan, withWarning func(string) string) (*component.Plan, component.Result, error) {
 	invalid, originsWaiting, err := planOrigins(ctx, env, plan)
 	if err != nil {
 		return nil, component.Result{}, err
 	}
 
 	if len(invalid) != 0 {
-		return plan, component.NotReadyAfter(reasonOriginInvalid, "Racer origins invalid for ClusterCache "+strings.Join(invalid, "; "), time.Minute), nil
+		return plan, invalidOriginsResult(invalid, withWarning), nil
+	}
+
+	oversized, err := oversizedPools(ctx, env)
+	if err != nil {
+		return nil, component.Result{}, err
+	}
+
+	if len(oversized) != 0 {
+		return plan, component.NotReadyAfter(reasonPoolTooLarge, poolTooLargeMessage(oversized), time.Minute), nil
 	}
 
 	if originsWaiting {
 		// Legacy origin DaemonSets stay until every dataplane Pod reads
 		// origins in-process; their workloads are watched, but the rollout
 		// is re-checked soon regardless.
-		return plan, component.ReconciledAfter("Racer dataplane installation reconciled; waiting for the dataplane rollout before removing legacy origin DaemonSets", pendingRequeue), nil
+		return plan, component.ReconciledAfter(withWarning("Racer dataplane installation reconciled; waiting for the dataplane rollout before removing legacy origin DaemonSets"), pendingRequeue), nil
 	}
 
-	if cleaning {
-		// The new installation is in place; only pre-rename leftovers remain,
-		// so this stays ready and just re-checks soon.
-		return plan, component.ReconciledAfter("Racer dataplane installation reconciled; removing pre-rename objects", pendingRequeue), nil
+	if originsWaiting {
+		// Legacy origin DaemonSets stay until every dataplane Pod reads
+		// origins in-process; their workloads are watched, but the rollout
+		// is re-checked soon regardless.
+		return plan, component.ReconciledAfter(withWarning("Racer dataplane installation reconciled; waiting for the dataplane rollout before removing legacy origin DaemonSets"), pendingRequeue), nil
 	}
 
-	return plan, component.ReconciledAfter("Racer dataplane installation reconciled", time.Hour), nil
+	return plan, component.ReconciledAfter(withWarning("Racer dataplane installation reconciled"), time.Hour), nil
+}
+
+// invalidOriginsResult reports caches the authority cannot serve. The plan
+// still carries the dataplane operations, so valid caches keep converging.
+func invalidOriginsResult(invalid []invalidOrigin, withWarning func(string) string) component.Result {
+	details := make([]string, 0, len(invalid))
+	for _, inv := range invalid {
+		details = append(details, inv.String())
+	}
+
+	return component.NotReadyAfter(reasonMissingTenantID, withWarning("Racer origins invalid for ClusterCache "+strings.Join(details, "; ")), time.Minute)
 }
 
 func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 	b.Watches(&admissionv1.ValidatingAdmissionPolicy{}, env.RequestSingleton(), builder.WithPredicates(guardPredicate()))
 	b.Watches(&admissionv1.ValidatingAdmissionPolicyBinding{}, env.RequestSingleton(), builder.WithPredicates(guardPredicate()))
-	b.Watches(&admissionv1.MutatingWebhookConfiguration{}, env.RequestSingleton(), builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool { return obj.GetName() == webhookConfigName })))
+	b.Watches(&admissionv1.MutatingWebhookConfiguration{}, env.RequestSingleton(), builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool { return obj.GetName() == WebhookConfiguration })))
 	b.Watches(&racerv1.ClusterCache{}, env.RequestSingleton(), builder.WithPredicates(clusterCachePredicate()))
-	b.Watches(&appsv1.Deployment{}, env.RequestSingleton(), builder.WithPredicates(env.ManagedWorkloadPredicate(env.InNamespaceNamed(legacyController))))
 	b.Watches(&appsv1.DaemonSet{}, env.RequestSingleton(), builder.WithPredicates(env.ManagedWorkloadPredicate(runtimeWorkload(env))))
 	b.Watches(&corev1.ServiceAccount{}, env.RequestSingleton(), builder.WithPredicates(predicate.NewPredicateFuncs(runtimeWorkload(env))))
 	b.Watches(&corev1.ConfigMap{}, env.RequestSingleton(), builder.WithPredicates(env.ManagedConfigPredicate(env.InNamespaceNamed(dataplaneConfigName))))

@@ -1,5 +1,4 @@
 use super::*;
-use publication::{Endpoint, Replacement};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,18 +33,16 @@ impl Drop for Root {
 }
 
 fn layout() -> Layout {
-    Layout::new("lock", "socket", "witness-", |s| s.starts_with("stage-")).unwrap()
+    Layout::new("lock", "socket", |s| s.starts_with("stage-")).unwrap()
 }
 
 #[test]
-fn recovery_repairs_unwritable_witness_before_distinguishing_live_and_dead() {
+fn recovery_repairs_unwritable_socket_before_distinguishing_live_and_dead() {
     for live in [false, true] {
         let root = Root::new();
         let directory = root.directory();
-        let witness = root.0.join("witness-stage-a");
-        let listener = UnixListener::bind(file_path(&directory).join("witness-stage-a")).unwrap();
-        fs::hard_link(&witness, root.0.join("socket")).unwrap();
-        fs::set_permissions(&witness, fs::Permissions::from_mode(0o000)).unwrap();
+        let listener = UnixListener::bind(file_path(&directory).join("stage-a")).unwrap();
+        fs::set_permissions(root.0.join("stage-a"), fs::Permissions::from_mode(0o000)).unwrap();
         let listener = if live {
             Some(listener)
         } else {
@@ -59,20 +56,21 @@ fn recovery_repairs_unwritable_witness_before_distinguishing_live_and_dead() {
                 e.get_ref().unwrap().downcast_ref::<Error>(),
                 Some(&Error::LiveSocket)
             );
-            assert!(witness.exists());
-            assert!(root.0.join("socket").exists());
-            assert_ne!(fs::metadata(witness).unwrap().mode() & 0o200, 0);
+            assert!(root.0.join("stage-a").exists());
+            assert_ne!(
+                fs::metadata(root.0.join("stage-a")).unwrap().mode() & 0o200,
+                0
+            );
         } else {
             result.unwrap();
-            assert!(!witness.exists());
-            assert!(!root.0.join("socket").exists());
+            assert!(!root.0.join("stage-a").exists());
         }
         drop(listener);
     }
 }
 
 #[test]
-fn drop_preserves_witness_on_basename_stat_failure() {
+fn drop_preserves_temporary_on_basename_stat_failure() {
     let root = Root::new();
     let directory = root.directory();
     let owner = Rc::new(EndpointOwner::acquire(&directory, layout()).unwrap());
@@ -81,25 +79,21 @@ fn drop_preserves_witness_on_basename_stat_failure() {
     drop(bound);
     directory::FAIL_METADATA.with(|failure| *failure.borrow_mut() = None);
     assert!(root.0.join("stage-a").exists());
-    assert!(root.0.join("witness-stage-a").exists());
     drop(owner);
     EndpointOwner::acquire(&directory, layout()).unwrap();
     assert!(!root.0.join("stage-a").exists());
-    assert!(!root.0.join("witness-stage-a").exists());
 }
 
 #[test]
-fn pinned_mode_change_never_follows_replaced_basename_or_witness() {
+fn pinned_mode_change_never_follows_replaced_basename() {
     let root = Root::new();
     let directory = root.directory();
     let owner = Rc::new(EndpointOwner::acquire(&directory, layout()).unwrap());
     let bound = BoundSocket::bind(owner, "stage-a").unwrap();
     fs::write(root.0.join("foreign"), b"preserve").unwrap();
     fs::set_permissions(root.0.join("foreign"), fs::Permissions::from_mode(0o400)).unwrap();
-    for name in ["stage-a", "witness-stage-a"] {
-        fs::remove_file(root.0.join(name)).unwrap();
-        symlink("foreign", root.0.join(name)).unwrap();
-    }
+    fs::remove_file(root.0.join("stage-a")).unwrap();
+    symlink("foreign", root.0.join("stage-a")).unwrap();
     bound.set_mode(0o666).unwrap();
     assert_eq!(
         fs::metadata(root.0.join("foreign")).unwrap().mode() & 0o777,
@@ -119,13 +113,12 @@ fn checked_publication_probe_preserves_stat_error() {
     let root = Root::new();
     let directory = root.directory();
     let owner = Rc::new(EndpointOwner::acquire(&directory, layout()).unwrap());
-    let bound = Rc::new(BoundSocket::bind(owner, "stage-a").unwrap());
+    let bound = BoundSocket::bind(owner, "stage-a").unwrap();
     directory::FAIL_METADATA.with(|failure| *failure.borrow_mut() = Some("stage-a".into()));
-    let e =
-        Replacement::prepare(bound.clone(), None, "stage-a".into(), "socket".into()).unwrap_err();
+    let e = bound.owns("stage-a").unwrap_err();
     directory::FAIL_METADATA.with(|failure| *failure.borrow_mut() = None);
     assert_eq!(e.raw_os_error(), Some(libc::EACCES));
-    assert!(bound.owns("stage-a"));
+    assert!(bound.owns("stage-a").unwrap());
 }
 
 #[test]
@@ -158,7 +151,7 @@ fn explicit_unlock_releases_cloned_open_file_description() {
 }
 
 #[test]
-fn stat_failure_does_not_remove_foreign_path_or_recovery_witness() {
+fn stat_failure_does_not_remove_foreign_path_or_recovery_socket() {
     let root = Root::new();
     let directory = root.directory();
     let owner = Rc::new(EndpointOwner::acquire(&directory, layout()).unwrap());
@@ -169,9 +162,7 @@ fn stat_failure_does_not_remove_foreign_path_or_recovery_witness() {
     drop(bound);
     directory::FAIL_METADATA.with(|failure| *failure.borrow_mut() = None);
     assert_eq!(fs::read(root.0.join("stage-a")).unwrap(), b"foreign");
-    assert!(root.0.join("witness-stage-a").exists());
     drop(owner);
     assert!(EndpointOwner::acquire(&directory, layout()).is_err());
-    assert!(root.0.join("witness-stage-a").exists());
     assert_eq!(fs::read(root.0.join("stage-a")).unwrap(), b"foreign");
 }

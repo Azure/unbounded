@@ -6,14 +6,12 @@
 //! the native thread through bounded command queues.
 //!
 //! This crate runs no executor. Its only threads are short-lived helpers
-//! that pin and register page and device pools (`ibv_reg_mr`,
-//! `ibv_reg_dmabuf_mr`) so the owner keeps serving meanwhile, and a few
-//! reaper threads that destroy queue pairs and connection manager ids, paced,
-//! because those calls can hang in the kernel on a failing device (see
-//! `reaper.rs`); the RDMA
-//! connection manager is an event-driven state machine the owner advances
-//! when polled. Time and randomness come from the explicit
-//! `racer_io::WorkerCtx` passed to `Owner::new`.
+//! that pin and register page pools (`ibv_reg_mr`) so the owner keeps serving
+//! meanwhile, and a few reaper threads that destroy queue pairs and
+//! connection manager ids, paced, because those calls can hang in the kernel
+//! on a failing device; the RDMA connection manager is an event-driven state
+//! machine the owner advances when polled. Time and randomness come from the
+//! explicit `racer_io::WorkerCtx` passed to `Owner::new`.
 //!
 //! # Basics
 //!
@@ -28,9 +26,10 @@
 //! 4. Set up a link with [`Client::open`] and [`Client::accept`], exchanging
 //!    [`Setup`] values with the peer over your own channel, then
 //!    [`Client::connect`].
-//! 5. Per page, the receiver calls [`Client::grant`], the sender
-//!    [`Client::write`] or [`Client::release`], and the receiver gets an
-//!    [`Arrival`] holding a [`RegisteredPage`].
+//! 5. Per page, the receiver calls [`Client::grant`] and names the returned
+//!    rkey and address in its signed HTTP grant; the sender calls
+//!    [`Client::write`], and the receiver gets an [`Arrival`] holding a
+//!    [`RegisteredPage`].
 //!
 //! See `designs/racer-verbs.md`.
 //!
@@ -68,16 +67,18 @@
 //!
 //! A connection manager `DEVICE_REMOVAL` event (registration mode) breaks
 //! every link on the device's rail with [`BreakReason::DeviceLost`], fails
-//! their ops at once, and refuses new links on the rail for the rest of the
-//! round. [`Client::device_losses`] and [`Client::lost_rails`] report it; the
-//! caller closes the round and activates again once the device is back.
+//! their ops at once, and refuses new links on the rail. The loss latches the
+//! node off for the life of the process: [`Client::reopen`] returns
+//! [`Error::Unavailable`], so the caller serves HTTP until it restarts.
+//! [`Client::device_losses`] and [`Client::lost_rails`] report the loss.
 //!
 //! # Shutdown and reuse
 //!
 //! [`Client::close`] breaks every link. The owner frees everything once no
 //! page is held. Once it has drained, [`Client::reopen`] can start a new
-//! round. [`OwnerRole`] runs the owner on a dedicated thread, parked on its
-//! wake sources, and finishes once [`OwnerStop::stop`] was called and the
+//! round unless a device was lost, which disables RDMA until the process
+//! restarts. [`OwnerRole`] runs the owner on a dedicated thread, parked on
+//! its wake sources, and finishes once [`OwnerStop::stop`] was called and the
 //! owner drained. Drain waits for every page buffer to come back, however
 //! long that takes: the NIC may still own memory that is freed early.
 //!
@@ -95,7 +96,7 @@
 //! - Poll budgets count steps, not time. A slow NIC call blocks the thread.
 //! - The caller owns auth, topology, admission sizing, retries, and timeouts.
 //!
-//! Hardware-free tests: `cargo test -p rdma-verbs --features simulation`.
+//! Hardware-free tests: `cargo test -p rdma-verbs --features dst`.
 mod channel;
 mod control;
 mod ffi;
@@ -104,21 +105,19 @@ mod node;
 mod pool;
 mod reaper;
 mod role;
-mod sizing;
 
 pub use channel::Op;
 pub use ffi::Endpoint;
 pub use link::{Arrival, DirectBytes, Epoch, Granted, Source};
 pub use node::{
     BACKOFF_MAX, BACKOFF_MIN, BACKOFF_RESET, BreakReason, COMMAND_QUEUE, Client, DrainBlocker,
-    EXPOSED_GRACE, ImmediateWake, LinkCounts, LinkKey, LinkSelector, LinkState, NodeConfig, Opened,
-    Owner, OwnerLoop, OwnerPort, SETUP_TIMEOUT, Setup, node,
+    ImmediateWake, LinkCounts, LinkKey, LinkSelector, LinkState, NodeConfig, Opened, Owner,
+    OwnerLoop, OwnerPort, SETUP_TIMEOUT, Setup, node,
 };
-pub use pool::{BufferState, DevicePage, RegisteredPage};
+pub use pool::{BufferState, RegisteredPage};
 pub use role::{DRAIN_REPORT, OwnerRole, OwnerStop};
-pub use sizing::{BlockCharge, Growth, PoolSizing, PoolSizings};
 
-#[cfg(any(test, feature = "simulation"))]
+#[cfg(any(test, feature = "dst"))]
 pub use ffi::simulation;
 
 pub mod discovery;
@@ -142,37 +141,6 @@ pub fn inventory() -> Result<Vec<PortInfo>> {
         })
         .collect())
 }
-
-/// Memory outside this crate that the NIC reaches through a Linux dma-buf,
-/// such as GPU memory exported with `cuMemGetHandleForAddressRange`.
-///
-/// A device pool built over it (see [`Client::attach_device`]) lets peers
-/// write pages straight into this memory. The CPU never maps or copies it:
-/// device pages can only receive, and their bytes are only reachable through
-/// the owner (for example a GPU kernel).
-///
-/// The crate keeps the owning [`DeviceMemory`] alive while the memory is
-/// registered. If deregistration fails, the owner is leaked on purpose, like a
-/// [`Guard`], so the memory is never freed while the NIC may still write it.
-pub trait DmabufMemory: Send + Sync {
-    /// The dma-buf descriptor. Read only on the native thread, during
-    /// registration. The kernel keeps its own reference after that.
-    fn fd(&self) -> std::os::fd::BorrowedFd<'_>;
-
-    /// Byte offset of this memory inside the dma-buf.
-    fn offset(&self) -> u64;
-
-    /// Usable bytes from [`Self::offset`]. Split into page buffers of the
-    /// node's buffer length.
-    fn length(&self) -> usize;
-
-    /// The address the NIC uses for the first byte. Windows over this memory
-    /// bind from it.
-    fn iova(&self) -> u64;
-}
-
-/// The owner of a device pool's memory. See [`DmabufMemory`].
-pub type DeviceMemory = Arc<dyn DmabufMemory>;
 
 /// Any value you want kept alive as long as a slot's RDMA resources live.
 ///

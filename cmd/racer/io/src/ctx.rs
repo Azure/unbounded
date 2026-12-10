@@ -2,13 +2,13 @@
 //!
 //! Production builds a [`WorkerCtx`] with [`WorkerCtx::host`]: the host
 //! monotonic and wall clocks plus operating-system entropy. Deterministic runs
-//! build one with [`WorkerCtx::simulated`], which pairs a [`VirtualClock`] with a
+//! build one with `WorkerCtx::simulated`, which pairs a [`VirtualClock`] with a
 //! seeded [`Rng`]. No clock or entropy source is reachable through thread-local
 //! or process-global state, so many simulated nodes can share one thread.
 //!
-//! Guard: a reactor using the kernel driver rejects a simulated context
-//! ([`crate::ring::Reactor::new`]), so a production reactor can never be paired
-//! with seeded nonces.
+//! Guard: virtual-clock and seeded-context constructors exist only in test and
+//! `dst` builds, so a production reactor always uses host time and
+//! operating-system entropy.
 use crate::{Error, Result};
 use std::{
     sync::{Arc, Mutex, OnceLock},
@@ -182,7 +182,8 @@ impl From<VirtualClock> for Clock {
 
 impl VirtualClock {
     /// Test support: a virtual clock starting at a fixed process-local instant
-    /// and a fixed wall epoch (2027-01-15).
+    /// and a fixed wall epoch (2027-01-15). Available in test and `dst` builds.
+    #[cfg(any(test, feature = "dst"))]
     pub fn new() -> Self {
         static ORIGIN: OnceLock<Instant> = OnceLock::new();
         Self::new_at(
@@ -191,7 +192,9 @@ impl VirtualClock {
         )
     }
 
-    /// Test support: a virtual clock with explicit anchors.
+    /// Test support: a virtual clock with explicit anchors. Available in test
+    /// and `dst` builds.
+    #[cfg(any(test, feature = "dst"))]
     pub fn new_at(origin: Instant, wall: SystemTime) -> Self {
         Self(Arc::new(VirtualState {
             origin,
@@ -327,6 +330,7 @@ pub struct SimClock {
 
 impl SimClock {
     /// A world on [`VirtualClock::new`]'s fixed anchors.
+    #[cfg(any(test, feature = "dst"))]
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
@@ -335,6 +339,7 @@ impl SimClock {
     }
 
     /// A world with explicit monotonic and wall-clock anchors.
+    #[cfg(any(test, feature = "dst"))]
     pub fn new_at(seed: u64, monotonic: Instant, wall: SystemTime) -> Self {
         Self {
             seed,
@@ -349,6 +354,7 @@ impl SimClock {
 
     /// A role context on this world's clock with entropy stream `stream`.
     /// Calling again with the same stream replays its bytes.
+    #[cfg(any(test, feature = "dst"))]
     pub fn ctx(&self, stream: u64) -> WorkerCtx {
         WorkerCtx::simulated(&self.clock, self.seed, stream)
     }
@@ -395,6 +401,7 @@ impl SimClock {
     }
 }
 
+#[cfg(any(test, feature = "dst"))]
 impl Default for VirtualClock {
     /// Same as [`VirtualClock::new`].
     fn default() -> Self {
@@ -405,7 +412,7 @@ impl Default for VirtualClock {
 /// An external stream of raw choices for simulation.
 ///
 /// A deterministic simulation harness implements this over its single choice
-/// stream so that seeded entropy ([`Rng::from_source`]) and simulated OS
+/// stream so that seeded entropy (`Rng::from_source`) and simulated OS
 /// scheduling ([`crate::sim::SimOs::with_choices`]) are drawn from it
 /// directly. Derived choices map the raw draw `0` to the simplest outcome
 /// (no delay, identity order, cancel CQE first), so shrinking a stream toward
@@ -440,6 +447,7 @@ pub struct Rng(RngRepr);
 #[derive(Clone)]
 enum RngRepr {
     Os,
+    #[cfg(any(test, feature = "dst"))]
     Simulated(Arc<Mutex<dyn ChoiceSource + Send>>),
 }
 
@@ -447,6 +455,7 @@ impl std::fmt::Debug for Rng {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.0 {
             RngRepr::Os => "Rng::Os",
+            #[cfg(any(test, feature = "dst"))]
             RngRepr::Simulated(_) => "Rng::Simulated",
         })
     }
@@ -459,26 +468,35 @@ impl Rng {
     }
 
     /// Test support: a replayable stream. The same `(seed, stream)` always
-    /// yields the same bytes; clones share one cursor.
+    /// yields the same bytes; clones share one cursor. Available in test and
+    /// `dst` builds.
+    #[cfg(any(test, feature = "dst"))]
     pub fn seeded(seed: u64, stream: u64) -> Self {
         Self::from_source(Xoshiro::new(seed, stream))
     }
 
     /// Test support: entropy drawn from an external choice stream, one raw
-    /// draw per eight bytes. Clones share the source.
+    /// draw per eight bytes. Clones share the source. Available in test and
+    /// `dst` builds.
+    #[cfg(any(test, feature = "dst"))]
     pub fn from_source(source: impl ChoiceSource + Send + 'static) -> Self {
         Self(RngRepr::Simulated(Arc::new(Mutex::new(source))))
     }
 
     /// Whether this stream is simulated (never true in production).
     pub fn is_seeded(&self) -> bool {
-        matches!(self.0, RngRepr::Simulated(_))
+        match self.0 {
+            RngRepr::Os => false,
+            #[cfg(any(test, feature = "dst"))]
+            RngRepr::Simulated(_) => true,
+        }
     }
 
     /// Fill `bytes` with entropy.
     pub fn fill(&self, bytes: &mut [u8]) -> Result<()> {
         match &self.0 {
             RngRepr::Os => getrandom::getrandom(bytes).map_err(|_| Error::Unavailable),
+            #[cfg(any(test, feature = "dst"))]
             RngRepr::Simulated(state) => {
                 let mut state = state.lock().map_err(|_| Error::Unavailable)?;
                 for chunk in bytes.chunks_mut(8) {
@@ -564,6 +582,8 @@ impl WorkerCtx {
     }
 
     /// Test support: a deterministic context sharing `clock` with its world.
+    /// Available in test and `dst` builds.
+    #[cfg(any(test, feature = "dst"))]
     pub fn simulated(clock: &VirtualClock, seed: u64, stream: u64) -> Self {
         Self {
             clock: clock.clone().into(),

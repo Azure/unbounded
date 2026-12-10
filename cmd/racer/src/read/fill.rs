@@ -7,16 +7,11 @@
 
 use super::candidates::CandidatePolicy;
 use super::flight::AcquisitionBudget;
-use super::flight::AcquisitionEvent;
-use super::flight::AcquisitionFailure;
-use super::flight::AcquisitionWaiter;
 use super::flight::FlightLeader;
 use super::flight::Flights;
-use super::flight::JoinedCopy;
-use super::flight::JoinedFlight;
+use super::flight::Joined;
 use super::flight::{DriverDiagnostic, DriverStage};
 use super::merge_metadata;
-use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
 use crate::error::Operation;
@@ -62,14 +57,14 @@ pub struct FillDependencies {
     pub flights: Rc<Flights>,
     pub crypto: Rc<PageCrypto>,
     pub credentials: Rc<CredentialCrypto>,
-    pub admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    pub admission: Rc<crate::admission::Quotas>,
     /// Publish immutable descriptors to the page-zero owner over bounded commands.
     /// Page workers keep their own page-attached descriptor even if that catalog evicts it.
     pub metadata_owner: std::rc::Rc<super::dispatch::WorkerDirectory>,
 }
 type LocalCopies = super::shared::Table<PageId, Result<Option<UnverifiedPage>>>;
 /// Local plaintext recovery keyed by page: one decrypt of a retained or local
-/// copy is shared by every concurrent warm reader and by elected acquisitions
+/// copy is shared by every concurrent warm reader and by flight drivers
 /// that find the page cached. Local-only readers never start acquisition.
 type LocalPlaintext = super::shared::Table<PageId, Result<Option<PageResult>>>;
 /// Source key of each running local plaintext job, once its copy is chosen.
@@ -87,19 +82,8 @@ pub(super) const PLAINTEXT_WAIT_MAX: Duration = Duration::from_millis(50);
 /// Wait `count` (1 for the first) for local plaintext, jittered into its upper half by a hash of
 /// `seed` and `count` so readers released by one charge do not retry in lockstep.
 pub(super) fn plaintext_wait(seed: u64, count: u8) -> Duration {
-    let shift = u32::from(count.saturating_sub(1)).min(16);
-    let full = PLAINTEXT_WAIT_MIN
-        .saturating_mul(1 << shift)
-        .min(PLAINTEXT_WAIT_MAX);
-    let half = full / 2;
-    let mut mix = seed ^ (u64::from(count) << 56) ^ 0x9e37_79b9_7f4a_7c15;
-    mix = (mix ^ (mix >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    mix = (mix ^ (mix >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    mix ^= mix >> 31;
-    let span = u64::try_from(half.as_nanos())
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    half + Duration::from_nanos(mix % span)
+    racer_core::backoff::Backoff::new(PLAINTEXT_WAIT_MIN, PLAINTEXT_WAIT_MAX)
+        .jittered(u32::from(count), seed)
 }
 
 /// The free receive buffers a pool of `total` keeps for window heads before
@@ -122,18 +106,41 @@ pub(crate) fn ahead_registered_reserve(total: usize) -> usize {
     (total / 8).max(1)
 }
 
-/// A host descriptor to hand to cuFile, or None for simulated descriptors.
-fn host_descriptor(descriptor: &racer_io::ring::Descriptor) -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::AsFd;
-    #[cfg(any(test, feature = "dst"))]
-    if descriptor.as_sim().is_some() {
-        return None;
-    }
-    descriptor.as_fd().try_clone_to_owned().ok()
-}
-
 use racer_core::read::LeaderSource;
 pub(super) use racer_core::read::optional_headroom;
+
+/// How one acquisition runs, chosen by its entry point.
+#[derive(Clone, Copy, Debug)]
+struct AcquireMode {
+    /// The caller needs verified plaintext; otherwise ciphertext is enough.
+    plaintext: bool,
+    /// Record second-sight history; unobserved reads serve writeback and preflights.
+    observe: bool,
+    /// Wait for the flight to finish even after this caller's scope ends: warm gates own
+    /// transfer exclusion until the joined work is done.
+    fence: bool,
+    /// A host-read sealed fetch: a driver that acquires a registered RDMA page leaves it out of
+    /// the memory cache, so the sink's fused pass makes the only copy and its verdict publishes
+    /// it. See [`Fill::publish_acquired_ciphertext`].
+    defer_registered_publish: bool,
+}
+
+impl AcquireMode {
+    const PLAINTEXT: Self = Self {
+        plaintext: true,
+        observe: true,
+        fence: false,
+        defer_registered_publish: false,
+    };
+    const CIPHERTEXT: Self = Self {
+        plaintext: false,
+        ..Self::PLAINTEXT
+    };
+    const UNOBSERVED: Self = Self {
+        observe: false,
+        ..Self::PLAINTEXT
+    };
+}
 #[derive(Clone)]
 pub struct Fill {
     pub(super) dependencies: FillDependencies,
@@ -141,16 +148,7 @@ pub struct Fill {
     pub(super) local_copies: Rc<LocalCopies>,
     pub(super) local_plaintext: Rc<LocalPlaintext>,
     local_plaintext_keys: Rc<LocalPlaintextKeys>,
-    /// GPU copies of sealed ciphertext that concurrent sealed fetches share.
-    pub(super) gpu_copies: Rc<super::gpu_copies::GpuCopies>,
-
     diagnostic: Option<DriverDiagnostic>,
-    fence_acquisition: bool,
-    /// Set for a host-read sealed fetch. An elected driver that acquires a
-    /// registered RDMA page then leaves it out of the memory cache, so the
-    /// host-read sink's fused pass makes the only copy; the verdict
-    /// publishes that copy. See [`Self::publish_acquired_ciphertext`].
-    pub(super) defer_registered_publish: bool,
     /// Timers for waiting out local plaintext pressure. Without one, a network fill fails
     /// `Overloaded` once its reclaim attempt cannot make room.
     plaintext_wait: Option<Rc<crate::runtime::Reactor>>,
@@ -203,16 +201,6 @@ fn stage_events(stage: DriverStage) -> Option<(Event, Event)> {
 /// Bound on retries after a joined local plaintext job fails under its
 /// starter's inherited scope.
 const LOCAL_PLAINTEXT_JOIN_RETRIES: usize = 2;
-/// Bound on looking again after a shared GPU fetch that this sealed fetch
-/// waited for was abandoned by the request that started it.
-const GPU_COPY_JOIN_RETRIES: usize = 2;
-
-/// Providers a `gpu-read` asks, in visit order, to land a page in GPU
-/// memory before it takes the usual path. Each is one CopyOnly request
-/// against the read's acquisition budget; more would add a round trip per
-/// miss before the usual path asks the same providers again.
-const LANDING_PROVIDERS: usize = 2;
-
 impl Fill {
     /// This worker's detached driver queue.
     #[cfg(test)]
@@ -266,17 +254,16 @@ impl Fill {
         }
     }
 
-    /// Coalesce local decrypts so concurrent warm readers and elected
-    /// acquisitions reserve and decrypt one plaintext. A detached worker driver
+    /// Coalesce local decrypts so concurrent warm readers and flight
+    /// drivers reserve and decrypt one plaintext. A detached worker driver
     /// owns the shared work, so one caller's cancellation never fails another
     /// caller. The driver only reads pending, cached, or disk copies; it never
     /// contacts peers or origin, so a local-only caller cannot start acquisition.
     ///
     /// A `probe` caller owns its own Waiter charge, and a probe that starts the
     /// job reserves a Flight charge retained by the detached driver until the
-    /// job completes. An elected acquisition already holds both through its
-    /// flight registration and awaits the job inside its retained operation,
-    /// staying attached through cancellation until the job completes.
+    /// job completes. A flight driver already holds both through its flight
+    /// and stays attached through cancellation until the job completes.
     /// New followers recheck current cache and source-key admission; callers
     /// admitted earlier keep their completion rights.
     async fn local_plaintext_copy(
@@ -399,8 +386,8 @@ impl Fill {
             }
         }
     }
-    /// Decrypt the memory cache's retained ciphertext, the same copy an elected
-    /// acquisition previously decrypted on its own. A rejected copy is
+    /// Decrypt the memory cache's retained ciphertext, the same copy a flight driver
+    /// previously decrypted on its own. A rejected copy is
     /// invalidated, with its disk record, and reported as a miss so the caller
     /// can try pending or disk copies.
     async fn retained_plaintext(
@@ -501,10 +488,6 @@ impl Fill {
         result
     }
 
-    #[cfg(test)]
-    pub(crate) fn hedge_owner(&self) -> Option<&std::sync::Arc<super::candidates::Hedges>> {
-        self.dependencies.candidates.hedge_owner()
-    }
     pub(crate) fn cached_page(
         &self,
         page: &PageId,
@@ -518,168 +501,6 @@ impl Fill {
             result.validate_for(page)?;
             self.metrics.record(Event::MemoryHit, 1);
         }
-        Ok(result)
-    }
-    pub(crate) async fn select_subscription(
-        &self,
-        selection: &super::range_stream::Selection,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-    ) -> Result<PageResult> {
-        let version = selection.version.clone();
-        let first = crate::model::PageNumber(
-            selection
-                .demand
-                .intervals()
-                .first()
-                .ok_or(Error::InvalidRequest)?
-                .start,
-        );
-        let head = PageId {
-            version: version.clone(),
-            number: first,
-        };
-        if version.object != context.object {
-            return Err(Error::InvalidRequest);
-        }
-        // A subscription opened while the cache was cached can outlive a
-        // switch to passthrough. Passthrough caches retain nothing, so a
-        // provider cannot hold a usable copy, and the local route must
-        // never contact peers. Fill only the head through the ordinary page
-        // flight, which applies the current mode.
-        if self.passthrough(&version.object.cache) {
-            return self
-                .dependencies
-                .metadata_owner
-                .acquire_unobserved(head, membership, context, scope, budget)
-                .await;
-        }
-        // A new or credit-starved subscriber can lag behind provider completion.
-        // Reuse its verified local head before asking for another node transfer.
-        // The stable page owner rechecks current cache/key admission.
-        if let Some(result) = self
-            .dependencies
-            .metadata_owner
-            .local_page(head, scope)
-            .await?
-        {
-            return Ok(result);
-        }
-        if let Some(response) = self
-            .dependencies
-            .candidates
-            .subscribe(
-                selection,
-                super::range_stream::REQUESTED_FLIGHTS,
-                membership.clone(),
-                context,
-                scope,
-                budget,
-            )
-            .await?
-        {
-            let PeerResponse::Selected { grant, .. } = response.response() else {
-                return Err(Error::CorruptRecord);
-            };
-            let page = grant.page.clone();
-            let accepted = async {
-                let copy = response_copy(response.response(), &page, self.page_size()?)?;
-                drop(response);
-                // Allocate and authenticate on the stable owner, which can reclaim
-                // every payload charge retained by its page cache.
-                self.dependencies
-                    .metadata_owner
-                    .accept_selected(copy, scope)
-                    .await
-            }
-            .await;
-            match accepted {
-                Ok(page) => return Ok(page),
-                // A signed selection is not evidence of usable ciphertext. Fall
-                // through once to ordinary ranked acquisition with the SAME
-                // context and remaining budget; never recursively resubscribe.
-                Err(Error::CorruptRecord | Error::MissingKey) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        self.dependencies
-            .metadata_owner
-            .acquire_unobserved(
-                crate::model::PageId {
-                    version,
-                    number: first,
-                },
-                membership,
-                context,
-                scope,
-                budget,
-            )
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn accept_selected(
-        &self,
-        copy: crate::memory::CiphertextCopy,
-        scope: &RequestScope,
-    ) -> Result<PageResult> {
-        self.accept_selected_inner(copy, scope, true).await
-    }
-    pub(crate) async fn accept_selected_unobserved(
-        &self,
-        copy: crate::memory::CiphertextCopy,
-        scope: &RequestScope,
-    ) -> Result<PageResult> {
-        self.accept_selected_inner(copy, scope, false).await
-    }
-    async fn accept_selected_inner(
-        &self,
-        mut copy: crate::memory::CiphertextCopy,
-        scope: &RequestScope,
-        observe: bool,
-    ) -> Result<PageResult> {
-        scope.check()?;
-        copy.validate_metadata()?;
-        let page = copy.ciphertext.envelope().page.clone();
-        let interest = crate::retention::Interest::default();
-        let observation = self.retention_observation(&page, &interest, observe);
-        if !self
-            .dependencies
-            .admission
-            .owns(copy.ciphertext.inner.reservation())
-        {
-            let reservation = self.observe_reservation(
-                scope,
-                &page,
-                FillAdmissionSite::SelectedCiphertext,
-                || {
-                    self.reserve_with_reclamation(
-                        &page.version.object.cache,
-                        ResourceClass::Ciphertext,
-                        self.selected_capacity(&copy.ciphertext),
-                    )
-                },
-            )?;
-            copy.ciphertext = self
-                .dependencies
-                .buffers
-                .rehome_aligned(copy.ciphertext, reservation)?;
-        }
-        let reservation =
-            self.observe_reservation(scope, &page, FillAdmissionSite::SelectedPlaintext, || {
-                self.reserve_copy_plaintext(&page, &copy)
-            })?;
-        let result = self
-            .decrypt(&page, copy, reservation, scope, DecryptSource::Peer)
-            .await?;
-        self.publish(result.clone(), None, scope).await?;
-        self.persist_verified(&result, observation);
-        self.refresh_verified_background(&result, observation, scope);
-        // Selected subscription pages bypass acquire_inner's source accounting.
-        // Count only authenticated, published reception on the stable owner.
-        self.metrics.record(Event::PeerHit, 1);
         Ok(result)
     }
     pub(crate) fn observe_peer_error(
@@ -701,7 +522,7 @@ impl Fill {
         cache: &racer_wire::control::CacheId,
         class: ResourceClass,
         amount: usize,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         self.reserve_reclaiming(cache, class, amount, || {
             self.dependencies
                 .admission
@@ -715,8 +536,8 @@ impl Fill {
         cache: &racer_wire::control::CacheId,
         class: ResourceClass,
         amount: usize,
-        reserve: impl Fn() -> Result<flow_control::Charge<AdmissionPolicy>>,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        reserve: impl Fn() -> Result<crate::admission::Charge>,
+    ) -> Result<crate::admission::Charge> {
         // At most two bounded scans, rechecking cache/global pressure each time.
         // Zero released bytes does not mean exhaustion: the memory cursor may
         // have crossed only busy or other-cache entries. No await allows new
@@ -733,8 +554,8 @@ impl Fill {
         cache: &racer_wire::control::CacheId,
         class: ResourceClass,
         amount: usize,
-        reserve: impl Fn() -> Result<flow_control::Charge<AdmissionPolicy>>,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        reserve: impl Fn() -> Result<crate::admission::Charge>,
+    ) -> Result<crate::admission::Charge> {
         flow_control::progress::reclaim_retry(2, reserve, |error| {
             if *error != Error::Overloaded {
                 return false;
@@ -759,12 +580,12 @@ impl Fill {
         })
     }
 
-    /// Observe mandatory acquisition only, never optional persistence or hedges.
+    /// Observe mandatory acquisition only, never optional persistence.
     pub(super) async fn reserve_network_plaintext(
         &self,
         scope: &RequestScope,
         page: &PageId,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         self.reserve_network_plaintext_with(scope, page, || {
             self.dependencies
                 .admission
@@ -782,8 +603,8 @@ impl Fill {
         &self,
         scope: &RequestScope,
         page: &PageId,
-        mut reserve: impl FnMut() -> Result<flow_control::Charge<AdmissionPolicy>>,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        mut reserve: impl FnMut() -> Result<crate::admission::Charge>,
+    ) -> Result<crate::admission::Charge> {
         let admission = &self.dependencies.admission;
         let cache = &page.version.object.cache;
         let amount = self.page_plaintext_bytes()?;
@@ -881,7 +702,7 @@ impl Fill {
         }
     }
 
-    /// Observe mandatory acquisition only, never optional persistence or hedges.
+    /// Observe mandatory acquisition only, never optional persistence.
     pub(super) fn observe_reservation<T>(
         &self,
         scope: &RequestScope,
@@ -925,7 +746,7 @@ impl Fill {
         &self,
         page: &PageId,
         scope: &RequestScope,
-        reserve: impl Fn(usize) -> Result<flow_control::Charge<AdmissionPolicy>>,
+        reserve: impl Fn(usize) -> Result<crate::admission::Charge>,
     ) -> Result<Option<(crate::memory::CiphertextCopy, crate::store::ReadToken)>> {
         let rejected = std::cell::Cell::new(None::<Detail>);
         let result = self
@@ -955,18 +776,17 @@ impl Fill {
         result
     }
 
-    /// Fresh metadata has no page identity yet. Admit its page-zero plaintext
-    /// before origin I/O using the same bounded reclamation as ordinary fills.
-    pub(crate) fn reserve_bootstrap(
+    /// Admit one page's plaintext before origin I/O, while reclamation can run.
+    pub(crate) fn reserve_origin_plaintext(
         &self,
         cache: &racer_wire::control::CacheId,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         let amount = self.page_plaintext_bytes()?;
         self.reserve_with_reclamation(cache, ResourceClass::Plaintext, amount)
     }
 
-    /// One page's plaintext at the published cluster page size: what an origin fill or
-    /// bootstrap reserves before the page length is known.
+    /// One page's plaintext at the published cluster page size, reserved before the page length is
+    /// known.
     pub(crate) fn page_plaintext_bytes(&self) -> Result<usize> {
         Ok(self.page_size()?.get() as usize)
     }
@@ -985,12 +805,12 @@ impl Fill {
     }
 
     /// A received or retained copy already fixes the output length. Validate it
-    /// before reclaiming, without changing unknown-origin or hedge admission.
+    /// before reclaiming, without changing unknown-origin admission.
     pub(super) fn reserve_copy_plaintext(
         &self,
         page: &PageId,
         copy: &crate::memory::CiphertextCopy,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    ) -> Result<crate::admission::Charge> {
         validate_copy(copy, page, self.page_size()?)?;
         // Charge the pooled capacity up front so reclamation covers it.
         let capacity = self
@@ -1008,20 +828,13 @@ impl Fill {
             .writer
             .retention()
             .set_ownership(dependencies.candidates.ownership_callback());
-        dependencies
-            .writer
-            .retention()
-            .set_ownership_pass(dependencies.candidates.ownership_pass());
         Self {
             dependencies,
             metrics: Metrics::default(),
             local_copies: Rc::new(LocalCopies::default()),
             local_plaintext: Rc::new(LocalPlaintext::default()),
             local_plaintext_keys: Rc::default(),
-            gpu_copies: Rc::default(),
             diagnostic: None,
-            fence_acquisition: false,
-            defer_registered_publish: false,
             plaintext_wait: None,
         }
     }
@@ -1061,11 +874,10 @@ impl Fill {
             Ok(found)
         })
     }
-    /// Join the shared flight with this request's borrowed context and original
-    /// budget. Drive only an elected AcquisitionEvent::Lead; on retry re-resolve
-    /// candidates using that waiter's membership, never a previous leader's grant.
-    /// Publish the full PageResult after validation. Driver drop abandons leadership
-    /// but worker-owned operations remain retained until actual completion fences.
+    /// Join the page's flight, or start one with this request's context, membership and
+    /// original budget. A retry starts with this caller's own rights, never a previous
+    /// leader's. The flight publishes the full PageResult after validation; its detached
+    /// driver owns the work until it finishes, even if this caller goes away.
     pub fn acquire<'a>(
         &'a self,
         page: PageId,
@@ -1075,16 +887,21 @@ impl Fill {
         budget: &'a mut AcquisitionBudget,
     ) -> Operation<'a, PageResult> {
         Box::pin(async move {
-            match self
-                .acquire_with_prefetch(page, membership, context, scope, budget, None, true, true)
-                .await?
-            {
-                AcquiredPage::Plaintext(page) => Ok(page),
-                AcquiredPage::Ciphertext(_) => Err(Error::CorruptRecord),
-            }
+            self.acquire_page(
+                page,
+                membership,
+                context,
+                scope,
+                budget,
+                AcquireMode::PLAINTEXT,
+            )
+            .await
+            .and_then(plaintext)
         })
     }
 
+    /// [`Self::acquire`] without recording second-sight history.
+    #[cfg(test)]
     pub(crate) async fn acquire_unobserved(
         &self,
         page: PageId,
@@ -1093,33 +910,21 @@ impl Fill {
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
     ) -> Result<PageResult> {
-        match self
-            .acquire_with_prefetch(page, membership, context, scope, budget, None, true, false)
-            .await?
-        {
-            AcquiredPage::Plaintext(page) => Ok(page),
-            AcquiredPage::Ciphertext(_) => Err(Error::CorruptRecord),
-        }
+        self.acquire_page(
+            page,
+            membership,
+            context,
+            scope,
+            budget,
+            AcquireMode::UNOBSERVED,
+        )
+        .await
+        .and_then(plaintext)
     }
 
-    /// Acquire one page for direct GPU delivery: verified plaintext when a
-    /// reader still holds it on the CPU, otherwise ciphertext for the GPU to
-    /// verify and decrypt.
-    ///
-    /// Ciphertext kept in memory is sealed from host memory. Otherwise the
-    /// page is read from local disk into GPU staging with cuFile, or landed
-    /// by a peer straight into GPU memory. Those GPU copies are shared among
-    /// concurrent sealed fetches of the page through `gpu_copies`: a fetch
-    /// for the same GPU, or for a GPU that can copy from it over a peer
-    /// path, reuses a live copy or waits for the fetch in progress instead
-    /// of reading the page again. GPU copies are never published to memory
-    /// or shared with plaintext readers. When no GPU copy can be made, the
-    /// page takes the usual path through host memory, which keeps the usual
-    /// single-flight sharing, memory publication and disk persistence; only
-    /// the CPU decrypt and the plaintext publication are skipped.
-    ///
-    /// A host target ([`super::sealed::SealedTarget::host`]) always takes
-    /// that host-memory path; its sink decrypts into the client's file.
+    /// Acquire one page for a host-read sink that verifies and decrypts it on
+    /// the CPU. GPU reads no longer use sealed pages: the read path verifies
+    /// them first and delivers plaintext, so only host targets call this.
     pub(crate) async fn acquire_sealed(
         &self,
         page: PageId,
@@ -1127,7 +932,7 @@ impl Fill {
         context: &OriginContext,
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
-        target: &super::sealed::SealedTarget,
+        _target: &super::sealed::SealedTarget,
     ) -> Result<super::sealed::Fetched> {
         use super::sealed::Fetched;
         // Verified memory, and pages another reader already authenticates,
@@ -1138,367 +943,54 @@ impl Fill {
                 .await
                 .map(Fetched::Page);
         }
-        // The memory cache keeps only ciphertext once readers drop the
-        // plaintext. A cached copy skips the disk and peer paths and is sealed
-        // for the GPU from host memory below.
-        let cached = self.dependencies.memory.unverified(&page)?.is_some();
-        // Passthrough never serves a retained copy, so a residual disk copy
-        // awaiting the worker purge is not staged, and a local-route read
-        // never contacts peers. A host target has no GPU copies: its pages
-        // always come through host memory.
-        let mode = self.mode(&page.version.object.cache);
-        if !cached
-            && target.helper.is_some()
-            && mode != racer_wire::control::CacheMode::PassthroughLocal
-            && let Some(fetched) = self
-                .shared_gpu_copy(&page, membership.clone(), context, scope, budget, target)
-                .await?
-        {
-            return Ok(fetched);
-        }
-        // A host sink copies a registered page out during its decrypt, so
-        // an elected driver must not copy it out first for the memory cache.
-        let mut host = self.clone();
-        host.defer_registered_publish = target.helper.is_none();
-        let acquired = host
-            .acquire_with_prefetch(
+        // A host sink copies a registered page out during its decrypt, so a
+        // flight driver must not copy it out first for the memory cache.
+        let acquired = self
+            .acquire_page(
                 page.clone(),
                 membership.clone(),
                 context,
                 scope,
                 budget,
-                None,
-                false,
-                true,
+                AcquireMode {
+                    defer_registered_publish: true,
+                    ..AcquireMode::CIPHERTEXT
+                },
             )
             .await?;
         match acquired {
             AcquiredPage::Plaintext(result) => Ok(Fetched::Page(result)),
-            AcquiredPage::Ciphertext(copy) => match self.seal_for(
-                &page,
-                copy,
-                target.helper.is_none().then_some(scope.reader_numa),
-                scope.ahead,
-            ) {
-                Ok(sealed) => Ok(Fetched::Sealed(sealed)),
-                // An ahead page that could not leave its receive buffer: the
-                // window retries it later, by then possibly as its head.
-                Err(Error::Overloaded) => Err(Error::Overloaded),
-                // A key the GPU cannot use, or an AAD too long for it: the
-                // CPU authenticates the page as for a Get.
-                Err(_) => self
-                    .acquire(page, membership, context, scope, budget)
-                    .await
-                    .map(Fetched::Page),
-            },
-        }
-    }
-
-    /// A GPU copy of `page` for `target`, shared with concurrent sealed
-    /// fetches: a live copy on a reachable GPU, the result of a reachable
-    /// fetch in progress, or a fetch of our own that others may then share,
-    /// tracked alongside any fetch in progress on a GPU this one cannot reach.
-    /// None means use the path through host memory. A waiter whose leader
-    /// finished without a GPU copy returns None rather than retrying the
-    /// GPU fetch itself; a waiter whose leader was abandoned looks again.
-    async fn shared_gpu_copy(
-        &self,
-        page: &PageId,
-        membership: Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-        target: &super::sealed::SealedTarget,
-    ) -> Result<Option<super::sealed::Fetched>> {
-        use super::gpu_copies::Lookup;
-        use super::gpu_copies::Outcome;
-        let mut retries = GPU_COPY_JOIN_RETRIES;
-        loop {
-            scope.check()?;
-            match self
-                .gpu_copies
-                .lookup(page, target.helper()?, target.ordinal)
-            {
-                Lookup::Live(copy) => {
-                    if let Some(fetched) = self.joined_gpu_copy(page, &copy, target) {
-                        return Ok(Some(fetched));
-                    }
-                    return self
-                        .private_gpu_copy(page, membership, context, scope, budget, target)
-                        .await;
-                }
-                Lookup::Join(receive) => match self.await_gpu_copy(receive, scope).await? {
-                    Outcome::Copy(copy) => {
-                        if let Some(fetched) = self.joined_gpu_copy(page, &copy, target) {
-                            return Ok(Some(fetched));
-                        }
-                        return self
-                            .private_gpu_copy(page, membership, context, scope, budget, target)
-                            .await;
-                    }
-                    // The leader finished without a GPU copy: cuFile and the
-                    // landing failed or did not apply, its GPU had no free
-                    // slot, or the page came through host memory. Repeating
-                    // its attempt would likely fail the same way, once per
-                    // waiter, so take the host single flight instead. This
-                    // includes slot exhaustion on the leader's GPU even when
-                    // this request's GPU differs and might have a free slot:
-                    // the host path is always correct, and it is cheaper than
-                    // N repeated disk or landing attempts under load.
-                    Outcome::Nothing => return Ok(None),
-                    Outcome::Abandoned if retries > 0 => retries -= 1,
-                    Outcome::Abandoned => {
-                        return self
-                            .private_gpu_copy(page, membership, context, scope, budget, target)
-                            .await;
-                    }
-                },
-                Lookup::Lead(lead) => {
-                    // Dropping `lead` on cancellation tells waiters to look again.
-                    let result = self
-                        .private_gpu_copy(page, membership, context, scope, budget, target)
-                        .await;
-                    lead.finish(match &result {
-                        Ok(Some(super::sealed::Fetched::Sealed(sealed))) => {
-                            super::gpu_copies::SharedCopy::from_sealed(sealed)
-                                .map_or(Outcome::Nothing, Outcome::Copy)
-                        }
-                        Err(Error::Canceled | Error::DeadlineExceeded) => Outcome::Abandoned,
-                        _ => Outcome::Nothing,
-                    });
-                    return result;
-                }
-                Lookup::Private => {
-                    return self
-                        .private_gpu_copy(page, membership, context, scope, budget, target)
-                        .await;
+            AcquiredPage::Ciphertext(copy) => {
+                match self.seal_for(&page, copy, Some(scope.reader_numa), scope.ahead) {
+                    Ok(sealed) => Ok(Fetched::Sealed(sealed)),
+                    // An ahead page that could not leave its receive buffer: the
+                    // window retries it later, by then possibly as its head.
+                    Err(Error::Overloaded) => Err(Error::Overloaded),
+                    // A key or AAD the CPU path cannot use: authenticate the page
+                    // as for a Get.
+                    Err(_) => self
+                        .acquire(page, membership, context, scope, budget)
+                        .await
+                        .map(Fetched::Page),
                 }
             }
         }
     }
 
-    /// Wait for another request's GPU fetch, or for this request to end.
-    async fn await_gpu_copy(
-        &self,
-        mut receive: super::gpu_copies::Receiver,
-        scope: &RequestScope,
-    ) -> Result<super::gpu_copies::Outcome> {
-        use std::future::Future;
-        let cancellation = scope.cancellation.subscribe()?;
-        std::future::poll_fn(|cx| {
-            cancellation.register(cx.waker());
-            scope.check()?;
-            let outcome = std::task::ready!(std::pin::Pin::new(&mut receive).poll(cx));
-            std::task::Poll::Ready(Ok(outcome))
-        })
-        .await
-    }
-
-    /// A sealed page around a copy another request fetched, counted as joined.
-    /// None when the copy cannot be used here.
-    fn joined_gpu_copy(
-        &self,
-        page: &PageId,
-        copy: &super::gpu_copies::SharedCopy,
-        target: &super::sealed::SealedTarget,
-    ) -> Option<super::sealed::Fetched> {
-        let sealed = copy.sealed(&self.dependencies.crypto, page).ok()?;
-        if let Ok(helper) = target.helper() {
-            helper.record_joined();
-        }
-        self.metrics.record(Event::GpuDirectJoined, 1);
-        Some(super::sealed::Fetched::Sealed(sealed))
-    }
-
-    /// This request's own GPU fetch: cuFile from local disk, then a peer
-    /// landing. None means use the path through host memory.
-    async fn private_gpu_copy(
-        &self,
-        page: &PageId,
-        membership: Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-        target: &super::sealed::SealedTarget,
-    ) -> Result<Option<super::sealed::Fetched>> {
-        if !self.passthrough(&page.version.object.cache)
-            && target.helper()?.cufile()
-            && self
-                .dependencies
-                .writer
-                .copy_only(page)
-                .ok()
-                .flatten()
-                .is_none()
-        {
-            match self.stage_from_disk(page, scope, target).await {
-                Ok(Some(sealed)) => return Ok(Some(super::sealed::Fetched::Sealed(sealed))),
-                Ok(None) => {}
-                Err(error @ (Error::Canceled | Error::DeadlineExceeded)) => return Err(error),
-                // Any other failure reads the page through host memory.
-                Err(_) => {}
-            }
-        }
-        if self.mode(&page.version.object.cache) == racer_wire::control::CacheMode::PassthroughLocal
-        {
-            return Ok(None);
-        }
-        match self
-            .land_from_peer(page, membership, context, scope, budget, target)
-            .await
-        {
-            Ok(fetched) => Ok(fetched),
-            Err(error @ (Error::Canceled | Error::DeadlineExceeded)) => Err(error),
-            // Any other failure takes the usual path through host memory.
-            Err(_) => Ok(None),
-        }
-    }
-
-    /// Fetch a page from a peer straight into a GPU landing buffer (GPUDirect
-    /// RDMA). It does not join or create the host single flight, and a landed
-    /// page is never published to memory or persisted, because there are no
-    /// host bytes. Concurrent sealed fetches share the landed copy through
-    /// `gpu_copies` instead.
+    /// Package host ciphertext for a host-read decrypt.
     ///
-    /// Up to [`LANDING_PROVIDERS`] providers are asked in visit order, one
-    /// CopyOnly request each; a miss or failure moves on to the next. None
-    /// means use the usual path: no landing buffer on the request's GPU, a
-    /// local copy exists, this node owns the page, or every provider asked
-    /// missed or failed. A page a provider sent to host memory instead (no
-    /// free landing slot, or HTTP) is used privately in the same way, so it
-    /// is not fetched twice.
-    async fn land_from_peer(
-        &self,
-        page: &PageId,
-        membership: Arc<crate::topology::Membership>,
-        context: &OriginContext,
-        scope: &RequestScope,
-        budget: &mut AcquisitionBudget,
-        target: &super::sealed::SealedTarget,
-    ) -> Result<Option<super::sealed::Fetched>> {
-        let resolver = &self.dependencies.candidates;
-        if !resolver.landing_ready(target.ordinal)
-            || self
-                .dependencies
-                .writer
-                .copy_only(page)
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            return Ok(None);
-        }
-        if let Some(local) = self.acquire_local_copy(page, scope, false).await? {
-            return Ok(Some(match local {
-                AcquiredPage::Plaintext(result) => super::sealed::Fetched::Page(result),
-                AcquiredPage::Ciphertext(copy) => match self.seal(page, copy, None) {
-                    Ok(sealed) => super::sealed::Fetched::Sealed(sealed),
-                    Err(_) => return Ok(None),
-                },
-            }));
-        }
-        let candidates = resolver
-            .candidates_scoped(membership.clone(), &page.version.object, page.number, scope)
-            .await?;
-        if resolver.is_candidate(&candidates) {
-            return Ok(None);
-        }
-        let order = resolver.visit_order(&candidates, &page.version.object, page.number);
-        let ranks: Vec<usize> = order.ranks().take(LANDING_PROVIDERS).collect();
-        let mut landed = None;
-        for rank in ranks {
-            let destination = candidates.ordered[rank].clone();
-            let delivered = match resolver
-                .request_landing(
-                    &membership,
-                    &destination,
-                    context,
-                    page,
-                    scope,
-                    budget,
-                    target.ordinal,
-                )
-                .await
-            {
-                Ok(delivered) => delivered,
-                Err(error @ (Error::Canceled | Error::DeadlineExceeded)) => return Err(error),
-                // A failed provider: ask the next one.
-                Err(_) => continue,
-            };
-            match delivered {
-                crate::peer::Delivered::Landed(answer) => {
-                    landed = Some(answer);
-                    break;
-                }
-                // The provider sent the page to host memory (no free landing
-                // slot, or HTTP): use it privately rather than fetch it again.
-                crate::peer::Delivered::Response(response) => {
-                    // A miss or unusable answer: ask the next provider.
-                    let Ok(copy) = response_copy(response.response(), page, self.page_size()?)
-                    else {
-                        continue;
-                    };
-                    return Ok(self
-                        .seal(
-                            page,
-                            UnverifiedPage {
-                                copy,
-                                disk_token: None,
-                            },
-                            None,
-                        )
-                        .ok()
-                        .map(super::sealed::Fetched::Sealed));
-                }
-            }
-        }
-        let Some(landed) = landed else {
-            return Ok(None);
-        };
-        let crate::peer::transport::LandedResponse {
-            metadata,
-            envelope,
-            landed,
-            ..
-        } = *landed;
-        if landed.ordinal() != target.ordinal || envelope.page != *page {
-            return Ok(None);
-        }
-        metadata
-            .immutable()
-            .validate_page_in(&envelope, self.page_size()?)?;
-        let sealed = Box::new(super::sealed::SealedPage {
-            fused_store: None,
-            aad: crate::security::page_aad(&envelope)?,
-            key: self.dependencies.crypto.derive_page_key(&envelope)?,
-            metadata,
-            envelope,
-            source: super::sealed::SealedSource::Landed(Arc::new(landed)),
-        });
-        sealed.validate_for(page)?;
-        self.metrics.record(Event::PeerHit, 1);
-        Ok(Some(super::sealed::Fetched::Sealed(sealed)))
-    }
-
-    /// Package host ciphertext for GPU verification or a host-read decrypt.
-    ///
-    /// For a GPU, a registered RDMA page is copied out first, as
-    /// [`Self::decrypt`] does: the sealed page lives until the GPU's decrypt
-    /// and the verdict's persist finish, and a registered buffer held that
-    /// long throttles RDMA receive to the client and disk rate.
-    ///
-    /// For a host-read sink (`host`), a registered page instead keeps its
-    /// buffer and gets empty aligned storage: the crypto worker copies and
-    /// decrypts it in one chunked pass (`DecryptInto::run`), so the page is
-    /// read from memory once instead of twice. The buffer is held only until
+    /// A registered RDMA page keeps its buffer and gets empty aligned storage:
+    /// the crypto worker copies and decrypts it in one chunked pass
+    /// (`DecryptInto::run`), so the page is read from memory once instead of
+    /// twice. The buffer is held only until
     /// that pass ends; the client loop then swaps the verdict's copy for the
-    /// detached one. When the storage cannot be reserved, it detaches as for
-    /// a GPU.
+    /// detached one. When the storage cannot be reserved, it detaches first.
     ///
     /// `host` is Some for a host-read sink, holding the NUMA node of the
     /// crypto helper expected to decrypt the page (the requester's
     /// `reader_numa`); the storage is bound to that node, since its write is
     /// the most NUMA-sensitive part of the fused pass.
+    #[cfg(test)]
     pub(super) fn seal(
         &self,
         page: &PageId,
@@ -1564,95 +1056,10 @@ impl Fill {
         Ok(sealed)
     }
 
-    /// Read a local v2 record's ciphertext straight into GPU staging with
-    /// cuFile. Only the header passes through host memory. None means the
-    /// page must be read through host memory: a miss, a v1 or unaligned
-    /// record, no free staging slot, or cuFile unavailable.
-    async fn stage_from_disk(
-        &self,
-        page: &PageId,
-        scope: &RequestScope,
-        target: &super::sealed::SealedTarget,
-    ) -> Result<Option<Box<super::sealed::SealedPage>>> {
-        let helper = target.helper()?;
-        if helper.free_slots(target.ordinal) == 0 {
-            helper
-                .counters()
-                .exhausted
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Ok(None);
-        }
-        let Some(record) = self
-            .dependencies
-            .disk
-            .direct_read(page, scope, |amount| {
-                self.reserve_with_reclamation(
-                    &page.version.object.cache,
-                    ResourceClass::Ciphertext,
-                    amount,
-                )
-            })
-            .await?
-        else {
-            return Ok(None);
-        };
-        if !record.ciphertext.aligned {
-            return Ok(None);
-        }
-        let Some(fd) = host_descriptor(&record.ciphertext.descriptor) else {
-            return Ok(None);
-        };
-        let envelope = record.envelope.clone();
-        if record.ciphertext.length != envelope.ciphertext_length as usize {
-            return Ok(None);
-        }
-        let aad = crate::security::page_aad(&envelope)?;
-        let key = self.dependencies.crypto.derive_page_key(&envelope)?;
-        let read_length = record.read_length;
-        let staged = helper
-            .stage_file(
-                target.ordinal,
-                fd,
-                record.ciphertext.offset,
-                read_length as u64,
-                scope,
-            )
-            .await;
-        // The read finished (or was abandoned): the bytes may now be recycled.
-        let crate::store::DirectRecord {
-            token,
-            metadata,
-            lease,
-            ..
-        } = record;
-        drop(lease);
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(error @ (Error::Canceled | Error::DeadlineExceeded)) => return Err(error),
-            Err(_) => return Ok(None),
-        };
-        let sealed = Box::new(super::sealed::SealedPage {
-            fused_store: None,
-            metadata,
-            envelope,
-            aad,
-            key,
-            source: super::sealed::SealedSource::Staged {
-                staged: Arc::new(staged),
-                token,
-            },
-        });
-        sealed.validate_for(page)?;
-        self.metrics.record(Event::DiskHit, 1);
-        self.metrics.record(Event::GpuDirectDiskRead, 1);
-        self.metrics
-            .record(Event::GpuDirectDiskReadBytes, read_length as u64);
-        Ok(Some(sealed))
-    }
-
-    /// Act on the GPU's verdict for a sealed page this worker supplied: a
-    /// rejected copy is dropped from memory and disk, as a failed CPU decrypt
-    /// would drop it; an authenticated network copy may now be persisted.
+    /// Act on a host-read sink's verdict for a sealed page this worker
+    /// supplied: a rejected copy is dropped from memory and disk, as a failed
+    /// CPU decrypt would drop it; an authenticated network copy may now be
+    /// persisted.
     pub(crate) fn sealed_verdict(&self, report: super::sealed::SealedReport, passed: bool) {
         let super::sealed::SealedReport {
             page, copy, token, ..
@@ -1683,8 +1090,6 @@ impl Fill {
         if let Some(token) = &token {
             let _ = self.dependencies.disk.invalidate(token);
         }
-        // Later sealed fetches must not reuse the rejected GPU copy.
-        self.gpu_copies.forget(&page);
     }
 
     /// Warm gates own transfer exclusion until accepted acquisition work is fenced.
@@ -1696,10 +1101,19 @@ impl Fill {
         scope: &RequestScope,
         budget: &mut AcquisitionBudget,
     ) -> Result<PageResult> {
-        let mut fill = self.clone();
-        fill.fence_acquisition = true;
-        fill.acquire_unobserved(page, membership, context, scope, budget)
-            .await
+        self.acquire_page(
+            page,
+            membership,
+            context,
+            scope,
+            budget,
+            AcquireMode {
+                fence: true,
+                ..AcquireMode::UNOBSERVED
+            },
+        )
+        .await
+        .and_then(plaintext)
     }
 
     pub fn acquire_ciphertext<'a>(
@@ -1712,60 +1126,32 @@ impl Fill {
     ) -> Operation<'a, crate::memory::CiphertextCopy> {
         Box::pin(async move {
             Ok(self
-                .acquire_with_prefetch(page, membership, context, scope, budget, None, false, true)
-                .await?
-                .copy())
-        })
-    }
-
-    /// An initial GET discovers the identity before its body can enter a page
-    /// flight. Join that exact flight; an existing leader wins and this redundant
-    /// plaintext is dropped. Only the elected supplier encrypts/publishes it.
-    pub fn publish_bootstrap_with_context<'a>(
-        &'a self,
-        origin: crate::origin::OriginPage,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        context: &'a OriginContext,
-        scope: &'a RequestScope,
-        budget: &'a mut AcquisitionBudget,
-    ) -> Operation<'a, PageResult> {
-        let page = PageId {
-            version: origin.metadata.version.clone(),
-            number: crate::model::PageNumber(0),
-        };
-        Box::pin(async move {
-            match self
-                .acquire_with_prefetch(
+                .acquire_page(
                     page,
                     membership,
                     context,
                     scope,
                     budget,
-                    Some(origin),
-                    true,
-                    false,
+                    AcquireMode::CIPHERTEXT,
                 )
                 .await?
-            {
-                AcquiredPage::Plaintext(page) => Ok(page),
-                AcquiredPage::Ciphertext(_) => Err(Error::CorruptRecord),
-            }
+                .copy())
         })
     }
 
-    /// Acquire one page with the caller's prefetch, budget, and observation policy.
-    #[allow(clippy::too_many_arguments)] // Keep acquisition inputs and borrowed budget explicit.
-    fn acquire_with_prefetch<'a>(
+    /// Acquire one page with the caller's budget, as `mode` says.
+    fn acquire_page<'a>(
         &'a self,
         page: PageId,
         membership: std::sync::Arc<crate::topology::Membership>,
         context: &'a OriginContext,
         scope: &'a RequestScope,
         budget: &'a mut AcquisitionBudget,
-        mut prefetch: Option<crate::origin::OriginPage>,
-        plaintext: bool,
-        observe: bool,
+        mode: AcquireMode,
     ) -> Operation<'a, AcquiredPage> {
+        let AcquireMode {
+            plaintext, observe, ..
+        } = mode;
         Box::pin(async move {
             scope.check()?;
             if page.version.object != context.object {
@@ -1774,7 +1160,7 @@ impl Fill {
             // Plaintext another reader still holds is already deliverable.
             // Optional cold ownership ranking must not introduce a
             // yield/deadline failure before it. Cached ciphertext without live
-            // plaintext is decrypted by the elected flight below.
+            // plaintext is decrypted by the flight's driver below.
             let interest = crate::retention::Interest::default();
             if let Some(result) = self
                 .metrics
@@ -1789,98 +1175,103 @@ impl Fill {
             }
             // Each independent follower observes before joining. Retries inside
             // this operation reuse this decision, never their own inserted bit.
-            let _ = self
-                .dependencies
-                .candidates
-                .refresh_ownership_scoped(&page, scope)
-                .await;
             scope.check()?;
             let observation = self.retention_observation(&page, &interest, observe);
-            let joined = if plaintext && prefetch.is_none() {
-                self.dependencies
-                    .flights
-                    .join_wait(page.clone(), membership, context, scope, budget)
-                    .await
-            } else {
-                self.dependencies.flights.join_for(
-                    page.clone(),
-                    membership,
-                    context,
-                    scope,
-                    budget,
-                    plaintext,
-                )
-            };
-            let mut waiter = match joined? {
-                JoinedFlight::Complete(result) => {
-                    // join checks current UID/key admission before sharing a
-                    // completed bundle; registered waiters retain their own rights.
-                    result.validate_for(&page)?;
-                    self.persist_verified(&result, observation);
-                    return Ok(result.into());
-                }
-                JoinedFlight::Ciphertext(copy) => return Ok(AcquiredPage::Ciphertext(copy)),
-                JoinedFlight::Waiter(waiter) => waiter,
-            };
+            // Ciphertext another flight shared with this plaintext caller, decrypted by the next
+            // flight this caller starts.
+            let mut retained = None;
             loop {
-                let event = waiter.wait().await;
-                if self.fence_acquisition
-                    && matches!(event, Err(_) | Ok(AcquisitionEvent::Failed(_)))
-                {
-                    waiter.wait_operations().await?;
+                let joined = if plaintext {
+                    self.dependencies
+                        .flights
+                        .join_wait(page.clone(), context, scope, budget)
+                        .await?
+                } else {
+                    self.dependencies
+                        .flights
+                        .join(page.clone(), context, scope, budget)?
+                };
+                let (mut waiter, mut returned) = match joined {
+                    Joined::Lead(leader, waiter) => {
+                        let returned = self.start_driver(
+                            leader,
+                            &membership,
+                            context,
+                            scope,
+                            budget,
+                            mode,
+                            observation,
+                            retained.take(),
+                        )?;
+                        (waiter, Some(returned))
+                    }
+                    Joined::Waiter(waiter) => (waiter, None),
+                };
+                let led = returned.is_some();
+                let result = if mode.fence {
+                    // Warm gates own transfer exclusion until the joined work is done.
+                    waiter.settled().await
+                } else {
+                    waiter.wait().await
+                };
+                // A driver returns the budget it debited before its flight settles.
+                if let Some(Ok(Some(remaining))) = returned.as_mut().map(|r| r.try_recv()) {
+                    *budget = remaining;
                 }
-                match event? {
-                    AcquisitionEvent::Complete(result) => {
+                drop(waiter);
+                if mode.fence {
+                    scope.check()?;
+                }
+                match result {
+                    Ok(AcquiredPage::Plaintext(result)) => {
                         result.validate_for(&page)?;
                         self.persist_verified(&result, observation);
                         return Ok(result.into());
                     }
-                    AcquisitionEvent::Ciphertext(copy) => {
-                        return Ok(AcquiredPage::Ciphertext(copy));
+                    Ok(AcquiredPage::Ciphertext(copy)) if plaintext && !led => {
+                        scope.check()?;
+                        retained = Some(copy);
                     }
-                    AcquisitionEvent::Failed(error) => return Err(error),
-                    AcquisitionEvent::Lead(leader) => {
-                        self.drive_elected_acquisition(
-                            &page,
-                            leader,
-                            &mut waiter,
-                            &mut prefetch,
-                            plaintext,
-                            observation,
-                        )
-                        .await?;
+                    Ok(acquired) => return Ok(acquired),
+                    Err(error) => {
+                        scope.check()?;
+                        if led || !super::flight::leader_failure(error) {
+                            return Err(error);
+                        }
                     }
                 }
             }
         })
     }
 
-    /// Transfer elected work to the worker driver. The caller only waits for its
-    /// remaining budget; dropping that wait cannot release accepted work before
-    /// the operation completes.
-    // Keep the reader's latched observation explicit at the driver handoff rather
-    // than re-observing retries or coupling it to the flight's ownership guards.
+    /// Hand the new flight's work to a detached worker driver, which owns the leader and a
+    /// transferred budget until it finishes. The returned receiver yields the remaining budget.
+    /// The driver stops once the starting caller's scope ends or no waiter remains.
     #[allow(clippy::too_many_arguments)]
-    async fn drive_elected_acquisition(
+    fn start_driver(
         &self,
-        page: &PageId,
-        leader: FlightLeader,
-        waiter: &mut AcquisitionWaiter<'_>,
-        prefetch: &mut Option<crate::origin::OriginPage>,
-        plaintext: bool,
+        mut leader: FlightLeader,
+        membership: &Arc<crate::topology::Membership>,
+        context: &OriginContext,
+        scope: &RequestScope,
+        budget: &mut AcquisitionBudget,
+        mode: AcquireMode,
         observation: crate::retention::Observation,
-    ) -> Result<()> {
+        retained: Option<UnverifiedPage>,
+    ) -> Result<futures::channel::oneshot::Receiver<AcquisitionBudget>> {
         use std::future::Future;
 
+        let plaintext = mode.plaintext;
+
+        let page = leader.page().clone();
         let mut shared_local = false;
-        let retained = self.dependencies.flights.ciphertext_for(&leader)?;
         // racer-core orders the local sources. Cached pages retain only
         // ciphertext; a plaintext acquisition decrypts it through the shared
         // local plaintext job, so range probes and warm readers of the same
         // page share one reservation and one decrypt in either arrival order.
-        let local_job = || self.local_plaintext.get(page).is_some();
+        let local_job = || self.local_plaintext.get(&page).is_some();
         let unverified =
-            || -> Result<bool> { Ok(self.dependencies.memory.unverified(page)?.is_some()) };
+            || -> Result<bool> { Ok(self.dependencies.memory.unverified(&page)?.is_some()) };
         let source = racer_core::read::leader_source(
             retained.is_some(),
             plaintext,
@@ -1896,7 +1287,7 @@ impl Fill {
             LeaderSource::Cached => {
                 let cached = self.metrics.lookup(
                     LookupTier::Ciphertext,
-                    self.dependencies.memory.unverified(page),
+                    self.dependencies.memory.unverified(&page),
                 )?;
                 // Disk-sourced copies already counted their disk hit.
                 if cached
@@ -1914,44 +1305,24 @@ impl Fill {
             .drivers()
             .reserve()
             .map_err(Error::from)?;
-        let acquisition = waiter.acquisition(&leader)?;
         // The driver stays on this owner. Admit an independent zeroizing context
         // without crossing an AEAD domain.
         let owned_context = self
             .dependencies
             .credentials
-            .local_context(acquisition.origin, acquisition.scope)?;
+            .local_context(context, scope)?;
         // Peer callers may share a worker-lifetime cancellation domain. Driver
         // abandonment must cancel only this work.
-        let caller_scope = acquisition.scope.clone();
+        let caller_scope = scope.clone();
         let caller_cancellation = caller_scope.cancellation.subscribe()?;
-        // Unless the caller fences on this work (warm gates), the running fill continues for
-        // another live acquisition waiter when the leader expires or is canceled, instead of being
-        // canceled and restarted from scratch by the next leader. The owned scope then runs to a
-        // hard ceiling; the driver cancels it as soon as no live waiter remains
-        // (`FlightOperation::poll_cancellation`). Attempts and links stay charged to the leader's
-        // budget; the extra time is within the adopting waiter's own deadline and budget.
-        let handover = !self.fence_acquisition;
-        let ceiling = racer_core::read::flight::handover_ceiling(
-            caller_scope.clock().now(),
-            caller_scope.deadline.0,
-            handover,
-        );
-        let owned_scope = caller_scope.child(caller_scope.request, ceiling)?;
-        let mut operation = self.dependencies.flights.retain_driver_operation(
-            &leader,
-            self.metrics.lease_local(Gauge::ActiveFills)?,
-            handover,
-        )?;
-        let mut owned_budget = acquisition.budget.transfer();
-        let owned_membership = acquisition.membership.clone();
-        let owned_page = page.clone();
-        let prefetched = prefetch.take();
+        let owned_scope = caller_scope.child(caller_scope.request, caller_scope.deadline.0)?;
+        leader.retain(self.metrics.lease_local(Gauge::ActiveFills)?)?;
+        let mut owned_budget = budget.transfer();
+        let owned_membership = membership.clone();
         let mut fill = self.clone();
-        fill.diagnostic = self.dependencies.flights.driver_diagnostic(&leader);
+        fill.diagnostic = Some(leader.diagnostic());
         let diagnostic_lifetime = DriverDiagnostic::lifetime(fill.diagnostic.clone());
-        let flights = self.dependencies.flights.clone();
-        let (send, mut receive) = futures::channel::oneshot::channel();
+        let (send, receive) = futures::channel::oneshot::channel();
         let submitted = self.dependencies.flights.clock().now();
         driver_permit.submit_detached(Box::pin(async move {
             fill.metrics.record_duration(
@@ -1962,85 +1333,22 @@ impl Fill {
             );
             let started = fill.dependencies.flights.clock().now();
             let _diagnostic_lifetime = diagnostic_lifetime;
-            let mut work = Box::pin(async {
-                if shared_local {
-                    // A local miss or a rejected local copy falls through to
-                    // ordinary acquisition with this flight's own rights.
-                    match fill
-                        .local_plaintext_copy(&owned_page, &owned_scope, false)
-                        .await
-                    {
-                        Ok(Some(result)) => return Ok(result.into()),
-                        Ok(None) | Err(Error::MissingKey | Error::Unavailable) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                if let Some(copy) = ready {
-                    if !plaintext {
-                        return Ok(AcquiredPage::Ciphertext(copy));
-                    }
-                    let result = async {
-                        let reservation = fill.observe_reservation(
-                            &owned_scope,
-                            &owned_page,
-                            FillAdmissionSite::RetainedPlaintext,
-                            || fill.reserve_copy_plaintext(&owned_page, &copy.copy),
-                        )?;
-                        fill.call(
-                            DriverStage::DecryptCall,
-                            fill.decrypt(
-                                &owned_page,
-                                copy.copy.clone(),
-                                reservation,
-                                &owned_scope,
-                                DecryptSource::Retained,
-                            ),
-                        )
-                        .await
-                    }
-                    .await;
-                    match result {
-                        Ok(result) => {
-                            fill.call(
-                                DriverStage::PublishCall,
-                                fill.publish(result.clone(), None, &owned_scope),
-                            )
-                            .await?;
-                            return Ok(result.into());
-                        }
-                        Err(Error::CorruptRecord | Error::MissingKey) => {
-                            fill.dependencies.memory.invalidate_ciphertext(&copy);
-                            flights.discard_ciphertext(&leader)?;
-                            if let Some(token) = copy.disk_token {
-                                fill.dependencies.disk.invalidate(&token)?;
-                            }
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                if let Some(origin) = prefetched {
-                    fill.admit_bootstrap(origin, &owned_page, owned_membership, &owned_scope)
-                        .await
-                        .map(AcquiredPage::from)
-                } else {
-                    fill.acquire_once(
-                        &owned_page,
-                        owned_membership,
-                        &owned_context,
-                        &owned_scope,
-                        &mut owned_budget,
-                        plaintext,
-                    )
-                    .await
-                }
-            });
+            let mut work = Box::pin(fill.drive(
+                &page,
+                shared_local,
+                ready,
+                owned_membership,
+                &owned_context,
+                &owned_scope,
+                &mut owned_budget,
+                plaintext,
+            ));
             let result = std::future::poll_fn(|cx| {
                 if !caller_scope.cancellation.is_canceled() {
                     caller_cancellation.register(cx.waker());
                 }
                 if !owned_scope.cancellation.is_canceled()
-                    && ((!handover && caller_scope.check().is_err())
-                        || operation.poll_cancellation(cx))
+                    && (caller_scope.check().is_err() || leader.poll_unwanted(cx))
                 {
                     if let Some(diagnostic) = &fill.diagnostic {
                         diagnostic.cancellation_seen();
@@ -2058,7 +1366,7 @@ impl Fill {
                 fill.dependencies.flights.clock().now(),
             );
             drop(work);
-            operation.complete()?;
+            let _ = send.send(owned_budget);
             match result {
                 Ok(result) => {
                     if let AcquiredPage::Plaintext(page) = &result {
@@ -2067,127 +1375,89 @@ impl Fill {
                         fill.persist_verified(page, observation);
                     }
                     if let AcquiredPage::Ciphertext(copy) = &result {
-                        fill.publish_acquired_ciphertext(copy)?;
+                        fill.publish_acquired_ciphertext(copy, mode.defer_registered_publish)?;
                     }
-                    let _ = flights.publish_acquired(leader, result);
+                    let _ = leader.publish(result);
                 }
-                Err(error) => {
-                    use racer_core::read::FailureKind;
-                    let failure = match racer_core::read::Error::try_from(error)
-                        .map(racer_core::read::acquisition_failure)
-                    {
-                        Ok(FailureKind::OriginRejected) => AcquisitionFailure::OriginRejected,
-                        Ok(FailureKind::OriginForbidden) => AcquisitionFailure::OriginForbidden,
-                        _ => AcquisitionFailure::Terminal(error),
-                    };
-                    let _ = flights.fail(leader, failure);
-                }
+                Err(error) => leader.fail(error),
             }
-            let _ = send.send(owned_budget);
             Ok::<(), Error>(())
         }));
-        let remaining = std::future::poll_fn(|cx| {
-            self.dependencies.candidates.drivers().poll(cx, 64);
-            if !self.fence_acquisition || !acquisition.scope.cancellation.is_canceled() {
-                acquisition.cancellation.register(cx.waker());
-            }
-            if !self.fence_acquisition {
-                acquisition.scope.check()?;
-            }
-            std::pin::Pin::new(&mut receive)
-                .poll(cx)
-                .map(|result| result.map_err(|_| Error::Unavailable))
-        })
-        .await?;
-        *acquisition.budget = remaining;
-        if self.fence_acquisition {
-            acquisition.scope.check()?;
-        }
-        Ok(())
+        Ok(receive)
     }
 
-    async fn admit_bootstrap(
+    /// The driver's work: the shared local plaintext job, then a retained or cached copy, then
+    /// ordinary acquisition with this flight's own rights.
+    #[allow(clippy::too_many_arguments)]
+    async fn drive(
         &self,
-        origin: crate::origin::OriginPage,
         page: &PageId,
-        membership: std::sync::Arc<crate::topology::Membership>,
+        shared_local: bool,
+        ready: Option<UnverifiedPage>,
+        membership: Arc<crate::topology::Membership>,
+        context: &OriginContext,
         scope: &RequestScope,
-    ) -> Result<PageResult> {
-        scope.check()?;
-        if origin.metadata.version != page.version {
-            return Err(Error::CorruptRecord);
-        }
-        use crate::admission::ResourceClass;
-        if origin.plaintext.bytes()?.len()
-            != origin
-                .metadata
-                .immutable()
-                .page_length_in(page, origin.page_size)? as usize
-        {
-            return Err(Error::CorruptRecord);
-        }
-        let mode = self.mode(&page.version.object.cache);
-        if mode == racer_wire::control::CacheMode::PassthroughLocal {
-            // A local-route bootstrap comes from this node's own origin.
-            self.dependencies.candidates.local_authority(
-                membership,
-                &page.version.object,
-                page.number,
-                mode,
-            )?;
-        } else {
-            let candidates = self
-                .call(
-                    DriverStage::CandidateCompositeCall,
-                    self.dependencies.candidates.candidates_scoped(
-                        membership,
-                        &page.version.object,
-                        page.number,
-                        scope,
-                    ),
-                )
-                .await?;
-            if !self.dependencies.candidates.is_candidate(&candidates) {
-                return Err(Error::Unauthorized);
+        budget: &mut AcquisitionBudget,
+        plaintext: bool,
+    ) -> Result<AcquiredPage> {
+        if shared_local {
+            // A local miss or a rejected local copy falls through to
+            // ordinary acquisition with this flight's own rights.
+            match self.local_plaintext_copy(page, scope, false).await {
+                Ok(Some(result)) => return Ok(result.into()),
+                Ok(None) | Err(Error::MissingKey | Error::Unavailable) => {}
+                Err(error) => return Err(error),
             }
         }
-        let ciphertext =
-            self.observe_reservation(scope, page, FillAdmissionSite::OriginCiphertext, || {
-                self.reserve_with_reclamation(
-                    &page.version.object.cache,
-                    ResourceClass::Ciphertext,
-                    self.encryption_capacity(origin.page_size.get() as usize)?,
-                )
-            })?;
-        let (plaintext, ciphertext) = self
-            .call(
-                DriverStage::EncryptCall,
-                self.dependencies.crypto.encrypt(
-                    page.clone(),
-                    origin.page_size,
-                    origin.plaintext,
-                    ciphertext,
+        if let Some(copy) = ready {
+            if !plaintext {
+                return Ok(AcquiredPage::Ciphertext(copy));
+            }
+            let result = async {
+                let reservation = self.observe_reservation(
                     scope,
-                ),
-            )
-            .await?;
-        let result = PageResult {
-            metadata: origin.metadata,
-            plaintext,
-            ciphertext,
-        };
-        result.validate_for(page)?;
-        self.call(
-            DriverStage::PublishCall,
-            self.publish(result.clone(), None, scope),
-        )
-        .await?;
-        self.metrics.record(Event::OriginFill, 1);
-        Ok(result)
+                    page,
+                    FillAdmissionSite::RetainedPlaintext,
+                    || self.reserve_copy_plaintext(page, &copy.copy),
+                )?;
+                self.call(
+                    DriverStage::DecryptCall,
+                    self.decrypt(
+                        page,
+                        copy.copy.clone(),
+                        reservation,
+                        scope,
+                        DecryptSource::Retained,
+                    ),
+                )
+                .await
+            }
+            .await;
+            match result {
+                Ok(result) => {
+                    self.call(
+                        DriverStage::PublishCall,
+                        self.publish(result.clone(), None, scope),
+                    )
+                    .await?;
+                    return Ok(result.into());
+                }
+                Err(Error::CorruptRecord | Error::MissingKey) => {
+                    self.dependencies.memory.invalidate_ciphertext(&copy);
+                    if let Some(token) = copy.disk_token {
+                        self.dependencies.disk.invalidate(&token)?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.acquire_once(page, membership, context, scope, budget, plaintext)
+            .await
     }
+
     /// Whether this node holds a copy of `page` in memory, pending write, or
-    /// the disk index, without reading it (orphan notices and copy offers).
-    /// Lookup errors count as not held.
+    /// the disk index, without reading it. Lookup errors count as not held.
+    #[cfg(test)]
     pub(crate) fn holds(&self, page: &PageId) -> bool {
         let deps = &self.dependencies;
         // A passthrough page is never retained, so it is never offered.
@@ -2255,20 +1525,23 @@ impl Fill {
             if !join {
                 return Ok(None);
             }
-            match self.dependencies.flights.join_copy(page, scope)? {
-                JoinedCopy::Ciphertext(copy) => {
-                    Ok(Some((copy.copy.metadata, copy.copy.ciphertext)))
-                }
-                JoinedCopy::Miss => Ok(None),
-                JoinedCopy::Complete(result) => {
-                    result.validate_for(page)?;
-                    Ok(Some((result.metadata, result.ciphertext)))
-                }
-                JoinedCopy::Waiter(mut waiter) => {
-                    let result = waiter.wait().await?;
+            let Some(mut waiter) = self.dependencies.flights.join_copy(page, scope)? else {
+                return Ok(None);
+            };
+            match waiter.wait().await {
+                Ok(result) => {
                     result.validate_for(page)?;
                     let copy = result.copy();
                     Ok(Some((copy.metadata, copy.ciphertext)))
+                }
+                Err(error) => {
+                    scope.check()?;
+                    // The flight failed for its leader's own reasons, with nothing to share.
+                    Err(if super::flight::leader_failure(error) {
+                        Error::Unavailable
+                    } else {
+                        error
+                    })
                 }
             }
         })
@@ -2532,7 +1805,7 @@ impl Fill {
 
     /// Drive the read's racer-core acquisition
     /// ([`super::candidates::CandidatePolicy::drive`]): it decides each step,
-    /// and this loop performs the hedge, origin fetch, and publication.
+    /// and this loop performs the origin fetch and publication.
     /// Errors raised by the I/O itself return directly.
     pub(super) async fn acquire_once(
         &self,
@@ -2544,7 +1817,6 @@ impl Fill {
         want_plaintext: bool,
     ) -> Result<AcquiredPage> {
         use super::candidates::{AcqInput, AcqIo};
-        use racer_core::read::Source;
         use racer_core::read::acquisition::Terminal;
         let mode = self.mode(&page.version.object.cache);
         if mode == racer_wire::control::CacheMode::PassthroughLocal {
@@ -2609,8 +1881,7 @@ impl Fill {
             }) as Operation<'_, AcquiredPage>
         };
         let policy = &self.dependencies.candidates;
-        let mut acquisition =
-            policy.acquisition(candidates, &operation, scope, want_plaintext, false);
+        let mut acquisition = policy.acquisition(candidates, &operation, scope, false);
         let mut acquired = None;
         acquisition.feed(
             AcqInput::Start { local_hit: false },
@@ -2620,25 +1891,13 @@ impl Fill {
         loop {
             let input = match acquisition.next()?.split() {
                 Err(Terminal::Report(report)) => {
-                    policy.report(&acquisition, report, &operation, scope, budget);
+                    policy.report(&acquisition, report, &operation);
                     continue;
                 }
                 Err(Terminal::Done(done)) => {
                     return match done.result {
                         Ok(source) => {
-                            match source {
-                                Source::Local => {}
-                                Source::Origin => {
-                                    self.metrics.record(Event::OriginFill, 1);
-                                    if let Some(reason) = acquisition.origin_reason() {
-                                        self.metrics
-                                            .record(crate::telemetry::origin_walk_event(reason), 1);
-                                    }
-                                }
-                                Source::Hedge | Source::Peer => {
-                                    self.metrics.record(Event::PeerHit, 1)
-                                }
-                            }
+                            self.record_source(source, &acquisition);
                             Ok(acquired.expect("acquired page"))
                         }
                         Err(error) => {
@@ -2654,168 +1913,24 @@ impl Fill {
                         }
                     };
                 }
-                Ok(AcqIo::Hedge {
-                    id,
-                    eligible,
-                    first,
-                    second,
-                }) => {
-                    let hedge_start = self.dependencies.flights.clock().now();
-                    let (result, end) = self
-                        .timed(
-                            Event::FillHedgeCount,
-                            Event::FillHedgeNs,
-                            self.call(
-                                DriverStage::CandidateCompositeCall,
-                                policy.hedge_page(
-                                    acquisition.candidates(),
-                                    (first, second, eligible),
-                                    context,
-                                    &operation,
-                                    scope,
-                                    budget,
-                                    &self.dependencies.admission,
-                                    self.page_plaintext_bytes()?,
-                                    |response, child| {
-                                        Box::pin(async move {
-                                            self.metrics.record_duration(
-                                                Event::FillPeerResponseCount,
-                                                Event::FillPeerResponseNs,
-                                                hedge_start,
-                                                self.dependencies.flights.clock().now(),
-                                            );
-                                            let copy = response_copy(
-                                                response.response(),
-                                                page,
-                                                self.page_size()?,
-                                            )?;
-                                            if let Some(existing) = self
-                                                .retained_metadata(&page.version, &child)
-                                                .await?
-                                                && !existing.compatible(&copy.metadata.immutable())
-                                            {
-                                                return Err(Error::CorruptRecord);
-                                            }
-                                            let result = self
-                                                .timed(
-                                                    Event::FillPeerDecryptCount,
-                                                    Event::FillPeerDecryptNs,
-                                                    self.decrypt_response(
-                                                        page, response, None, &child,
-                                                    ),
-                                                )
-                                                .await?;
-                                            // A sibling may publish while crypto runs. Recheck before
-                                            // election, not only after a winner has canceled its peer.
-                                            if let Some(existing) = self
-                                                .retained_metadata(&page.version, &child)
-                                                .await?
-                                                && !existing
-                                                    .compatible(&result.metadata.immutable())
-                                            {
-                                                return Err(Error::CorruptRecord);
-                                            }
-                                            Ok(result)
-                                        })
-                                    },
-                                ),
-                            ),
-                        )
-                        .await?;
-                    acquisition.trail.hedge_history_unavailable =
-                        !matches!(end, racer_core::read::walk::HedgeEnd::NotStarted);
-                    acquired = result.map(AcquiredPage::from);
-                    AcqInput::Hedged {
-                        id,
-                        end,
-                        copy: acquired.is_some(),
-                    }
-                }
                 Ok(AcqIo::Origin { id, authority }) => {
                     // The machine funded the attempt before planning the fetch.
                     let authority = policy.authority(&mut acquisition, authority.rank, &operation);
-                    authority.validate(&context.object, page.number)?;
-                    scope.check()?;
-                    // Peer reception owns its ciphertext allocation. Reserve encryption
-                    // output only when this candidate actually needs an origin fill.
-                    let ciphertext = self.observe_reservation(
-                        scope,
-                        page,
-                        FillAdmissionSite::OriginCiphertext,
-                        || {
-                            self.reserve_with_reclamation(
-                                &context.object.cache,
-                                ResourceClass::Ciphertext,
-                                self.encryption_capacity(self.page_plaintext_bytes()?)?,
-                            )
-                        },
-                    )?;
-                    let plaintext = match plaintext.take() {
-                        Some(reserved) => reserved,
-                        None => self.observe_reservation(
-                            scope,
-                            page,
-                            FillAdmissionSite::OriginPlaintext,
-                            || self.reserve_bootstrap(&context.object.cache),
-                        )?,
-                    };
-                    match self
-                        .call(
-                            DriverStage::OriginCall,
-                            self.dependencies
-                                .origin
-                                .page_reserved(authority, context, page, plaintext, scope),
-                        )
-                        .await
+                    let result = match self
+                        .origin_fill(page, authority, context, scope, plaintext.take())
+                        .await?
                     {
-                        Ok(origin) => {
-                            // An owner after rank 0 holds a copy rank 0 may not know of: offer it
-                            // later. The authority's owners: a walk that refreshed its membership
-                            // ranks under the newer one.
-                            if policy.note_orphan(
-                                page,
-                                authority.owners(),
-                                authority.rank(),
-                                authority.predecessor_evidence(),
-                            ) {
-                                self.metrics.record(Event::OrphanNotice, 1);
-                            }
-                            acquired = Some(
-                                self.encrypt_origin_page(page, origin, ciphertext, scope)
-                                    .await?
-                                    .into(),
-                            );
-                            AcqInput::Origin { id, result: Ok(()) }
+                        Ok(page) => {
+                            acquired = Some(page);
+                            Ok(())
                         }
-                        Err(error) => {
-                            if error != Error::VersionUnavailable {
-                                policy.note_origin_failure(
-                                    page,
-                                    authority.owners(),
-                                    authority.rank(),
-                                    &error,
-                                );
-                            }
-                            AcqInput::Origin {
-                                id,
-                                result: Err(error.try_into()?),
-                            }
-                        }
-                    }
+                        Err(error) => Err(error),
+                    };
+                    AcqInput::Origin { id, result }
                 }
                 Ok(AcqIo::Publish { id, .. }) => {
                     let result = acquired.as_ref().expect("acquired page");
-                    result.validate_for(page)?;
-                    scope.check()?;
-                    if let AcquiredPage::Plaintext(page) = result {
-                        // Origin encryption already produced a verified whole page. Preserve
-                        // that evidence even when the supplier requested only ciphertext.
-                        self.call(
-                            DriverStage::PublishCall,
-                            self.publish(page.clone(), None, scope),
-                        )
-                        .await?;
-                    }
+                    self.publish_filled(page, result, scope).await?;
                     AcqInput::Published { id, result: Ok(()) }
                 }
                 Ok(io) => {
@@ -2837,6 +1952,93 @@ impl Fill {
             };
             acquisition.feed(input, budget, scope.clock().now())?;
         }
+    }
+
+    /// Count where a finished acquisition found its page.
+    fn record_source(
+        &self,
+        source: racer_core::read::Source,
+        acquisition: &super::candidates::Acquisition,
+    ) {
+        use racer_core::read::Source;
+        match source {
+            Source::Local => {}
+            Source::Origin => {
+                self.metrics.record(Event::OriginFill, 1);
+                if let Some(reason) = acquisition.origin_reason() {
+                    self.metrics
+                        .record(crate::telemetry::origin_walk_event(reason), 1);
+                }
+            }
+            Source::Peer => self.metrics.record(Event::PeerHit, 1),
+        }
+    }
+
+    /// Fetch `page` from origin under `authority` and encrypt it. The outer error ends the
+    /// acquisition; the inner one is the origin's answer for the walk.
+    async fn origin_fill(
+        &self,
+        page: &PageId,
+        authority: &super::candidates::OriginAuthority,
+        context: &OriginContext,
+        scope: &RequestScope,
+        plaintext: Option<crate::admission::Charge>,
+    ) -> Result<std::result::Result<AcquiredPage, racer_core::read::Error>> {
+        authority.validate(&context.object, page.number)?;
+        scope.check()?;
+        // Peer reception owns its ciphertext allocation. Reserve encryption
+        // output only when this candidate actually needs an origin fill.
+        let ciphertext =
+            self.observe_reservation(scope, page, FillAdmissionSite::OriginCiphertext, || {
+                self.reserve_with_reclamation(
+                    &context.object.cache,
+                    ResourceClass::Ciphertext,
+                    self.encryption_capacity(self.page_plaintext_bytes()?)?,
+                )
+            })?;
+        let plaintext = match plaintext {
+            Some(reserved) => reserved,
+            None => {
+                self.observe_reservation(scope, page, FillAdmissionSite::OriginPlaintext, || {
+                    self.reserve_origin_plaintext(&context.object.cache)
+                })?
+            }
+        };
+        match self
+            .call(
+                DriverStage::OriginCall,
+                self.dependencies
+                    .origin
+                    .page_reserved(authority, context, page, plaintext, scope),
+            )
+            .await
+        {
+            Ok(origin) => Ok(Ok(self
+                .encrypt_origin_page(page, origin, ciphertext, scope)
+                .await?
+                .into())),
+            Err(error) => Ok(Err(error.try_into()?)),
+        }
+    }
+
+    /// Publish a page the walk acquired. Origin encryption already produced a verified whole
+    /// page; preserve that evidence even when the supplier requested only ciphertext.
+    async fn publish_filled(
+        &self,
+        page: &PageId,
+        result: &AcquiredPage,
+        scope: &RequestScope,
+    ) -> Result<()> {
+        result.validate_for(page)?;
+        scope.check()?;
+        if let AcquiredPage::Plaintext(page) = result {
+            self.call(
+                DriverStage::PublishCall,
+                self.publish(page.clone(), None, scope),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Fill `page` from this node's own origin socket, never asking peers. Only a
@@ -2868,7 +2070,7 @@ impl Fill {
             .await?
         } else {
             self.observe_reservation(scope, page, FillAdmissionSite::OriginPlaintext, || {
-                self.reserve_bootstrap(&context.object.cache)
+                self.reserve_origin_plaintext(&context.object.cache)
             })?
         };
         budget.begin_attempt(scope.clock().now(), scope.deadline.0)?;
@@ -2902,10 +2104,9 @@ impl Fill {
         &self,
         page: &PageId,
         origin: crate::origin::OriginPage,
-        ciphertext: flow_control::Charge<AdmissionPolicy>,
+        ciphertext: crate::admission::Charge,
         scope: &RequestScope,
     ) -> Result<PageResult> {
-        use racer_io::ring::IoBuffer;
         if origin.metadata.version != page.version {
             return Err(Error::CorruptRecord);
         }
@@ -2939,7 +2140,7 @@ impl Fill {
         &self,
         page: &PageId,
         response: crate::peer::forwarding::VerifiedResponse,
-        reservation: Option<flow_control::Charge<AdmissionPolicy>>,
+        reservation: Option<crate::admission::Charge>,
         scope: &RequestScope,
     ) -> Result<PageResult> {
         scope.check()?;
@@ -2966,28 +2167,17 @@ impl Fill {
             })
     }
 
-    /// Charge for rehoming selected ciphertext. Pages that must be copied
-    /// (registered or shared) are charged the pooled aligned size class so the
-    /// copy lands in this worker's pool; exclusive pages move in place under a
-    /// charge for their current capacity.
-    fn selected_capacity(&self, ciphertext: &crate::memory::CiphertextPage) -> usize {
-        let capacity = ciphertext.inner.capacity();
-        if !ciphertext.is_registered() && ciphertext.exclusive() {
-            return capacity;
-        }
-        self.dependencies
-            .buffers
-            .aligned_capacity(ciphertext.bytes().len())
-            .map_or(capacity, |aligned| aligned.max(capacity))
-    }
-
-    /// Publish an elected acquisition's ciphertext to the memory cache. A
-    /// host-read sealed fetch skips a registered page: publishing copies it
+    /// Publish a flight's ciphertext to the memory cache. A host-read sealed
+    /// fetch (`defer_registered`) skips a registered page: publishing copies it
     /// out of the RDMA buffer, which would leave the sink's fused pass
     /// nothing to do and read the page twice. Its verdict publishes the
     /// detached copy instead ([`Self::sealed_verdict`]).
-    pub(super) fn publish_acquired_ciphertext(&self, copy: &UnverifiedPage) -> Result<()> {
-        if self.defer_registered_publish
+    pub(super) fn publish_acquired_ciphertext(
+        &self,
+        copy: &UnverifiedPage,
+        defer_registered: bool,
+    ) -> Result<()> {
+        if defer_registered
             && copy.copy.ciphertext.is_registered()
             && copy.copy.ciphertext.retained_copy().is_none()
         {
@@ -3073,7 +2263,7 @@ impl Fill {
         &self,
         page: &PageId,
         copy: crate::memory::CiphertextCopy,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &RequestScope,
         source: DecryptSource,
     ) -> Result<PageResult> {
@@ -3113,20 +2303,7 @@ impl Fill {
 
     /// Only verified results reach this boundary. Publication never re-queries
     /// Bloom history, and optional write admission cannot change read success.
-    pub(crate) async fn observe_verified_scoped(&self, result: &PageResult, scope: &RequestScope) {
-        if scope.check().is_err() {
-            return;
-        }
-        let _ = self
-            .dependencies
-            .candidates
-            .refresh_ownership_scoped(result.plaintext.page(), scope)
-            .await;
-        if scope.check().is_ok() {
-            self.observe_verified(result, scope);
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) fn observe_verified(&self, result: &PageResult, _scope: &RequestScope) {
         let observation = self.retention_observation(
             result.plaintext.page(),
@@ -3142,13 +2319,13 @@ impl Fill {
         observation: crate::retention::Observation,
         scope: &RequestScope,
     ) {
-        if self.passthrough(&result.metadata.version.object.cache)
-            || self
-                .dependencies
-                .writer
-                .retention()
-                .owned_only(result.plaintext.page())
-                .eligible()
+        // Only a memory hit refreshes, and memory never serves a passthrough page.
+        if self
+            .dependencies
+            .writer
+            .retention()
+            .owned_only(result.plaintext.page())
+            .eligible()
         {
             return;
         }
@@ -3163,11 +2340,6 @@ impl Fill {
             if scope.check().is_err() {
                 return Ok::<(), Error>(());
             }
-            let _ = fill
-                .dependencies
-                .candidates
-                .refresh_ownership_scoped(result.plaintext.page(), &scope)
-                .await;
             if scope.check().is_ok() {
                 // Never query/insert Bloom history twice for the same interest.
                 // Only a now-current owned classification can additionally grant
@@ -3203,11 +2375,6 @@ impl Fill {
         if !observation.eligible() || copy.validate_metadata().is_err() {
             return;
         }
-        // Defense in depth: a passthrough cache never writes to disk, even
-        // under a decision latched before its mode changed.
-        if self.passthrough(&copy.metadata.version.object.cache) {
-            return;
-        }
         let id = &copy.ciphertext.envelope().page.clone();
         if self
             .dependencies
@@ -3237,14 +2404,6 @@ impl Fill {
         let owned = retention.owned_only(id).eligible();
         let admission = &self.dependencies.admission;
         let amount = copy.ciphertext.bytes().len();
-        // Optional pages of an over-share cache do not displace other caches'
-        // data once free segments reach the reserve. Owned pages compete
-        // through eviction instead.
-        if !owned && self.dependencies.writer.over_share_under_pressure(cache) {
-            retention.share_rejected();
-            retention.persistence_attempt(false);
-            return;
-        }
         // One sealed page at the published page size. Before a size is
         // adopted, fall back to the largest page, which only over-reserves.
         let sealed_page = self
@@ -3297,10 +2456,6 @@ impl Fill {
                 // writes the aligned body in place, or the full padded record
                 // for the copy fallback, so the floor covers either path.
                 let one_page = page_charge.saturating_add(amount);
-                // Idle aligned buffers retain Ciphertext charges after completed
-                // writes. Release that backing before headroom rejection or any
-                // destructive queued-copy reclaim; this is one bounded pool.
-                self.dependencies.writer.slabs().reclaim_idle();
                 if !owned && !self.optional_staging_headroom(amount, one_page) {
                     return Err(Error::Overloaded);
                 }
@@ -3344,17 +2499,17 @@ impl Fill {
         optional_headroom(limit, admission.used(class), amount, one_page)
     }
 
-    /// At most one bounded queued-optional scan and one retry. Submitted copies
-    /// remain fenced. Optional writes never evict another queued write to get
-    /// their own dirty/staging reservation; they simply skip persistence.
+    /// Reserve a write's dirty or staging charge. Owned writes may first
+    /// reclaim idle cached ciphertext; no write ever evicts a queued write to
+    /// get its own reservation, it simply skips persistence.
     fn reserve_owned_persistence(
         &self,
         page: &PageId,
         class: ResourceClass,
         amount: usize,
         owned: bool,
-        reserve: impl Fn() -> Result<flow_control::Charge<AdmissionPolicy>>,
-    ) -> Result<flow_control::Charge<AdmissionPolicy>> {
+        reserve: impl Fn() -> Result<crate::admission::Charge>,
+    ) -> Result<crate::admission::Charge> {
         // Owned writeback may reclaim idle ciphertext, but never live readers.
         // Releasing readers must make their cached allocations usable for the
         // next disk staging reservation, not only a later mandatory acquisition.
@@ -3390,32 +2545,15 @@ impl Fill {
                 reserve()
             }
         };
-        let result = reserve_idle();
-        if !owned || !matches!(result, Err(Error::Overloaded)) {
-            return result;
-        }
-        let Some((cache, deficit)) =
-            self.dependencies
-                .admission
-                .reclamation(&page.version.object.cache, class, amount)
-        else {
-            return result;
-        };
-        let (dirty, staging) = match class {
-            ResourceClass::DirtyCiphertext => (deficit, 0),
-            ResourceClass::Ciphertext => (0, deficit),
-            _ => return result,
-        };
-        self.dependencies
-            .writer
-            .reclaim_optional_for_owned(page, cache.as_ref(), dirty, staging);
+        // A queued write is never discarded for a new one: a page that finds
+        // no room is not persisted.
         reserve_idle()
     }
 
     pub(super) async fn publish(
         &self,
         result: PageResult,
-        dirty: Option<flow_control::Charge<AdmissionPolicy>>,
+        dirty: Option<crate::admission::Charge>,
         scope: &RequestScope,
     ) -> Result<()> {
         result.validate_metadata()?;
@@ -3472,11 +2610,6 @@ fn response_copy(
         PeerResponse::Page {
             metadata,
             ciphertext,
-        }
-        | PeerResponse::Selected {
-            metadata,
-            ciphertext,
-            ..
         } => {
             let copy = crate::memory::CiphertextCopy {
                 metadata: metadata.clone(),
@@ -3492,6 +2625,14 @@ fn response_copy(
 /// any page size other than the cluster's `size` is corrupt: its plaintext
 /// covers different object bytes than this node's ranges slice at, even though
 /// its tag authenticates.
+/// The verified page a plaintext acquisition returns.
+fn plaintext(page: AcquiredPage) -> Result<PageResult> {
+    match page {
+        AcquiredPage::Plaintext(page) => Ok(page),
+        AcquiredPage::Ciphertext(_) => Err(Error::CorruptRecord),
+    }
+}
+
 pub(super) fn validate_copy(
     copy: &crate::memory::CiphertextCopy,
     page: &PageId,

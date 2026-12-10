@@ -54,6 +54,11 @@ func workspaceVersionsAt(root, cratePath, crateName string) (map[string]string, 
 
 	seen := map[string]bool{}
 
+	// Local dependencies on members of another crate root, such as a protocol
+	// crate shared by two workspaces. Their direct dependencies ship in this
+	// root too, at this root's locked versions.
+	var shared []string
+
 	for _, member := range append([]string{"."}, workspace.Workspace.Members...) {
 		if member == "" || !filepath.IsLocal(member) || strings.ContainsAny(member, "*?[\\") {
 			return nil, fmt.Errorf("workspace member %q must be an explicit local directory", member)
@@ -113,8 +118,21 @@ func workspaceVersionsAt(root, cratePath, crateName string) (map[string]string, 
 		for _, dep := range direct {
 			if dep.localPath != "" {
 				local := filepath.Clean(filepath.Join(member, dep.localPath))
-				if filepath.IsAbs(dep.localPath) || !declared[local] {
+				if filepath.IsAbs(dep.localPath) {
 					return nil, fmt.Errorf("%s: local dependency %q must be a declared workspace member", path, dep.localPath)
+				}
+
+				if !declared[local] {
+					ok, err := memberOfOtherRoot(root, cratePath, filepath.Join(cratePath, local))
+					if err != nil {
+						return nil, err
+					}
+
+					if !ok {
+						return nil, fmt.Errorf("%s: local dependency %q must be a declared workspace member", path, dep.localPath)
+					}
+
+					shared = append(shared, local)
 				}
 			}
 		}
@@ -133,5 +151,84 @@ func workspaceVersionsAt(root, cratePath, crateName string) (map[string]string, 
 		}
 	}
 
+	for _, local := range shared {
+		if seen[local] {
+			continue
+		}
+
+		seen[local] = true
+		path := filepath.Join(base, local, "Cargo.toml")
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("reading shared crate %s: %w", path, err)
+		}
+
+		var manifest struct {
+			Package struct{ Name string }
+		}
+		if err := toml.Unmarshal(data, &manifest); err != nil || manifest.Package.Name == "" {
+			return nil, fmt.Errorf("parsing shared crate %s: missing package name", path)
+		}
+
+		direct, err := directDependencies(string(data))
+		if err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", path, err)
+		}
+
+		for _, dep := range direct {
+			if dep.localPath != "" {
+				return nil, fmt.Errorf("%s: shared crate local dependency %q is not supported", path, dep.localPath)
+			}
+		}
+
+		locked, err := lockedPackageVersions(string(lock), manifest.Package.Name, direct)
+		if err != nil {
+			return nil, fmt.Errorf("resolving %s in root Cargo.lock: %w", path, err)
+		}
+
+		for dependency, version := range locked {
+			if previous := versions[dependency]; previous != "" && previous != version {
+				return nil, fmt.Errorf("crate %s has conflicting direct versions %s and %s", dependency, previous, version)
+			}
+
+			versions[dependency] = version
+		}
+	}
+
 	return versions, nil
+}
+
+// memberOfOtherRoot reports whether the repository path target is a declared
+// workspace member of a crate root other than self.
+func memberOfOtherRoot(root, self, target string) (bool, error) {
+	for _, r := range crateRoots {
+		if r.path == self {
+			continue
+		}
+
+		manifest, err := os.ReadFile(filepath.Join(root, r.path, "Cargo.toml"))
+		if os.IsNotExist(err) {
+			continue
+		}
+
+		if err != nil {
+			return false, err
+		}
+
+		var workspace struct {
+			Workspace struct{ Members []string }
+		}
+		if err := toml.Unmarshal(manifest, &workspace); err != nil {
+			return false, fmt.Errorf("parsing %s Cargo.toml: %w", r.path, err)
+		}
+
+		for _, member := range workspace.Workspace.Members {
+			if filepath.IsLocal(member) && filepath.Join(r.path, member) == filepath.Clean(target) {
+				return true, nil
+			}
+		}
+	}
+
+	return false, nil
 }

@@ -6,18 +6,12 @@
 //!
 //! [`Metrics`] offers cache-line-isolated writer shards and relaxed observations;
 //! [`Ring`] retains bounded records; [`SampleBudget`] serializes sampling admission.
-//! [`health`] shares lifecycle observations, and [`server`] serves diagnostics on
-//! a caller-polled reactor rather than creating an executor or background thread.
+//! [`health`] shares lifecycle observations and fixed probe responses.
 
 use std::{
     sync::{Arc, Mutex, TryLockError},
     time::{Duration, Instant},
 };
-
-pub mod server;
-
-#[cfg(test)]
-mod workflow_tests;
 
 pub use metrics::{Lease, LocalLease, Metric, Metrics};
 
@@ -1130,7 +1124,6 @@ pub mod metrics {
 
 /// Shared lifecycle observations and fixed probe responses without resource policy.
 pub mod health {
-    use crate::telemetry::primitives::server::Response;
     use std::{
         sync::{Arc, Mutex},
         time::Instant,
@@ -1270,11 +1263,11 @@ pub mod health {
         }
 
         /// Select successful text or unavailable output without allocating.
-        pub fn response(&self, usable: bool) -> (Response, &'static str) {
+        pub fn response(&self, usable: bool) -> (bool, &'static str) {
             if usable {
-                (Response::Text, self.success)
+                (true, self.success)
             } else {
-                (Response::Unavailable, self.failure)
+                (false, self.failure)
             }
         }
     }
@@ -1411,16 +1404,12 @@ pub mod health {
             assert!(!health.0.lock().unwrap().resources);
         }
 
-        /// Probe selection returns exact caller-owned text and response kinds.
+        /// Probe selection returns exact caller-owned text and usability.
         #[test]
-        fn probes_preserve_caller_bodies_and_response_kind() {
+        fn probes_preserve_caller_bodies_and_usability() {
             let probe = Probe::new("healthy\n", "unavailable\n");
-            let (response, body) = probe.response(true);
-            assert!(matches!(response, Response::Text));
-            assert_eq!(body, "healthy\n");
-            let (response, body) = probe.response(false);
-            assert!(matches!(response, Response::Unavailable));
-            assert_eq!(body, "unavailable\n");
+            assert_eq!(probe.response(true), (true, "healthy\n"));
+            assert_eq!(probe.response(false), (false, "unavailable\n"));
             assert_eq!(Probe::new("", "").response(true).1, "");
         }
     }

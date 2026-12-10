@@ -50,9 +50,10 @@ another fetch.
   for S3. vLLM and
   containerd have their own integrations.
 - **Encrypted and verified data.** Pages are encrypted and authenticated with
-  a per-cache key between nodes and on disk. Nodes sign their requests. The
-  SDK holds back the last byte of each range until Racer confirms the whole
-  range arrived intact. Data streams to the app as it arrives, so an app
+  a per-cache key between nodes and on disk. Nodes sign their requests. Racer
+  sends the app only bytes it has authenticated, and states the length of the
+  range first, so a cut-off read always ends in an error. Data streams to the
+  app as it arrives, so an app
   that needs all-or-nothing input should wait for the read to complete
   before using it. Racer rejects a corrupt or tampered cached page and
   fetches a good copy from another node or the origin, so an app never
@@ -130,9 +131,10 @@ binary. It:
 Some dataplane pods also hold **control seats**, elected through Kubernetes
 Leases. One seat is the **primary**. It builds the member list and cache catalog
 and commits their versions and encryption keys to Kubernetes. The seats serve
-that committed state, enroll dataplane pods, and run the object-sidecar webhook.
-Every node discovers seats through the Leases and connects to them directly.
-There is no separate controller Deployment or controller image.
+that committed state and enroll dataplane pods. Every node discovers seats
+through the Leases and connects to them directly. There is no separate
+controller Deployment or controller image. The unbounded operator serves the
+object-sidecar webhook.
 
 Apps and origins use the Go SDK (`pkg/racersdk`). It provides a `Client` for
 reads and `ServeOrigin` for origins.
@@ -240,16 +242,27 @@ The read path is:
 
 1. The app calls `Get` on the cache's client socket.
 2. The local dataplane checks memory, then local disk.
-3. On a miss, it asks the page's owners in rank order. Nodes connect only to a
-   limited set of neighbors, so a request may pass through a few other nodes on
-   the way.
+3. On a miss, it asks the page's owners in rank order over direct links. Every
+   pool is a full mesh, so there are no relays: when the link to an owner is
+   down, the reader moves on to the next owner or the origin.
 4. If no owner has the page, an owner calls its local origin, encrypts the
-   page, and makes it available to readers.
-5. The page streams back to the app. The SDK holds back the last byte until
-   Racer confirms the whole range arrived intact.
+   page, and makes it available to readers. A cache in passthrough-local mode
+   instead lets any node call its own origin directly.
+5. The page streams back to the app as a plain HTTP body of known length,
+   after Racer has authenticated it.
 
 If many readers on one node want the same page at the same time, the dataplane
-combines their requests and share the result.
+combines their requests into one shared page flight. One caller drives it. If
+that caller's credentials, cancellation, or deadline fail the flight, every
+waiter sees the failure; a waiter with its own live scope and budget retries.
+There is no leader election or handover, and a finished flight is not kept for
+late joiners.
+
+Each worker keeps one health table for its peers: one circuit per peer, an
+adaptive concurrency limit, and silence state. Node peer limits are split
+evenly across workers. A peer that fails is retried by one probe at a time after
+its backoff; a verified success closes the circuit and an authenticated
+`Overloaded` answer closes it without raising the limit.
 
 ### What Stays on Disk
 
@@ -259,14 +272,12 @@ chance of one-off reads pushing out useful data. This policy is called
 **second-sight**. Eligibility does not guarantee retention: admission limits,
 available capacity, and eviction still apply.
 
-When caches compete for space, each gets a share of the node's capacity in
-proportion to its `spec.priority`. Under pressure, eviction prefers data from
-caches above their share, within bounded scans. Among pages in the same state,
-hotter pages and pages this node owns stay longer. A cache can use idle space
-beyond its share.
+When caches compete for memory, each gets a share in proportion to its
+`spec.priority`. Disk space is shared without priorities: the least recently
+read segments are evicted first.
 
-The default storage is slab files under `/var/lib/racer/slabs`, with
-raw block devices as an alternative. Checkpoints let a node
+Storage is slab files under `/var/lib/racer/slabs`, or spread over several
+mounted disks. Checkpoints let a node
 recover cached pages after a restart. The cache is not durable storage; keep
 the source available to refill missing pages.
 
@@ -278,12 +289,18 @@ protections:
 - **Enrollment** -- Each dataplane pod proves its identity to a control seat
   with a projected ServiceAccount token. The seat checks that the pod
   belongs to the Racer DaemonSet, then issues a short-lived certificate
-  (24 hours by default).
+  (24 hours by default) from the cluster CA. The first primary creates that CA
+  and keeps it in the `racer-state` Secret; seats also sign their serving
+  certificates with it, and nodes trust only it.
 - **Encryption** -- Pages are encrypted and authenticated (XAES-256-GCM) with
   a per-cache key, both between nodes and on disk. The elected control plane
   creates and rotates these keys.
-- **Signed requests** -- Every node signs each request it sends or forwards to
-  another node.
+- **Authenticated sessions** -- Two nodes open a session by signing a key
+  exchange with their node certificates. Every request and response on the
+  session then carries a MAC under the session's keys, which binds each response
+  to its request. Requests go directly from the reader to the page's owner;
+  nodes never forward them. A node accepts a request only from a current member,
+  addressed to itself, and only once.
 - **Credentials** -- `Authorization` and `Metadata` are sealed
   when they cross nodes and kept out of disk storage. They do not authorize
   cache hits; access to the cache socket remains a trust boundary.

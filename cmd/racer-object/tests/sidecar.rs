@@ -427,7 +427,7 @@ async fn client_reset_releases_slot() {
 
 #[tokio::test]
 async fn client_reset_mid_body_releases_slot() {
-    // Racer commits a 1 MiB body, sends one partial page, and stalls. A
+    // Racer commits a 1 MiB body, sends part of it, and stalls. A
     // client that resets mid-body must free its slot without waiting out
     // the Racer body timeout or the request deadline.
     let dir = TempDir::new();
@@ -445,20 +445,13 @@ async fn client_reset_mid_body_releases_slot() {
         const SIZE: u64 = 1 << 20;
         let mut out = format!(
             "HTTP/1.1 200 OK\r\nETag: \"v\"\r\nRacer-Expires-At: 1\r\n\
-             Content-Type: application/octet-stream\r\nRacer-Object-Length: {SIZE}\r\n\
-             Racer-Range-Start: 0\r\nRacer-Range-End: {SIZE}\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n",
-            SIZE + 2 * 21
+             Content-Type: application/octet-stream\r\n\
+             Content-Length: {SIZE}\r\nConnection: close\r\n\r\n"
         )
         .into_bytes();
-        // Page frame: kind 1, page 0, offset 0, length SIZE (big-endian).
-        out.push(1);
-        out.extend_from_slice(&0u64.to_be_bytes());
-        out.extend_from_slice(&0u64.to_be_bytes());
-        out.extend_from_slice(&(SIZE as u32).to_be_bytes());
         out.extend_from_slice(&[b'x'; 1000]);
         conn.write_all(&out).await.unwrap();
-        // Stall; the sidecar dropping the subscription closes this socket.
+        // Stall; the sidecar dropping the read closes this socket.
         let mut rest = [0u8; 64];
         while conn.read(&mut rest).await.unwrap_or(0) > 0 {}
     });
@@ -492,18 +485,17 @@ async fn client_reset_mid_body_releases_slot() {
         .expect("slot was not released");
     assert_eq!(r.status, 405);
     assert!(started.elapsed() < Duration::from_secs(5));
-    // The Racer subscription was dropped too.
+    // The Racer read was dropped too.
     tokio::time::timeout(Duration::from_secs(5), racer)
         .await
-        .expect("Racer subscription not dropped")
+        .expect("Racer read not dropped")
         .unwrap();
 }
 
 #[tokio::test]
-async fn client_reset_before_first_frame_releases_slot() {
-    // Racer answers a 1 MiB subscription head and stalls before any frame.
-    // The sidecar has not committed a response yet; a client reset must
-    // still free its slot and drop the Racer subscription.
+async fn client_reset_before_first_body_byte_releases_slot() {
+    // Racer answers a 1 MiB GET head and stalls before any body byte. A
+    // client reset must still free its slot and drop the Racer read.
     let dir = TempDir::new();
     let path = dir.0.join("socket");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -520,14 +512,12 @@ async fn client_reset_before_first_frame_releases_slot() {
         const SIZE: u64 = 1 << 20;
         let out = format!(
             "HTTP/1.1 200 OK\r\nETag: \"v\"\r\nRacer-Expires-At: 1\r\n\
-             Content-Type: application/octet-stream\r\nRacer-Object-Length: {SIZE}\r\n\
-             Racer-Range-Start: 0\r\nRacer-Range-End: {SIZE}\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n",
-            SIZE + 2 * 21
+             Content-Type: application/octet-stream\r\n\
+             Content-Length: {SIZE}\r\nConnection: close\r\n\r\n"
         );
         conn.write_all(out.as_bytes()).await.unwrap();
         let _ = headed_tx.send(());
-        // Stall; the sidecar dropping the subscription closes this socket.
+        // Stall; the sidecar dropping the read closes this socket.
         let mut rest = [0u8; 64];
         while conn.read(&mut rest).await.unwrap_or(0) > 0 {}
     });
@@ -541,7 +531,7 @@ async fn client_reset_before_first_frame_releases_slot() {
         .await
         .expect("Racer never answered")
         .unwrap();
-    // Let the sidecar parse the head and block on the first frame.
+    // Let the sidecar parse the head and block on the body.
     tokio::time::sleep(Duration::from_millis(100)).await;
     c.stream.set_zero_linger().unwrap();
     drop(c);
@@ -551,7 +541,7 @@ async fn client_reset_before_first_frame_releases_slot() {
     assert_eq!(r.status, 405);
     tokio::time::timeout(Duration::from_secs(5), racer)
         .await
-        .expect("Racer subscription not dropped")
+        .expect("Racer read not dropped")
         .unwrap();
 }
 

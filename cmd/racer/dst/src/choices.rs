@@ -8,8 +8,6 @@
 //! # Backends
 //!
 //! - [`Choices::seeded`]: a xoshiro256** generator. CI runs a fixed seed set.
-//! - [`Choices::from_bytes`]: a byte slice, eight little-endian bytes per
-//!   draw. Any byte source, such as a fuzzer, can drive a run this way.
 //! - [`Choices::replay`]: a recorded list of raw draws (see
 //!   [`Choices::recording`]); this is what the shrinker edits and what
 //!   regression seeds check in.
@@ -52,7 +50,6 @@ struct Inner {
 
 enum Backend {
     Seeded([u64; 4]),
-    Bytes { data: Vec<u8>, pos: usize },
     Words { data: Vec<u64>, pos: usize },
 }
 
@@ -61,7 +58,6 @@ impl fmt::Debug for Choices {
         let inner = self.lock();
         let kind = match &inner.backend {
             Backend::Seeded(_) => "seeded",
-            Backend::Bytes { .. } => "bytes",
             Backend::Words { .. } => "replay",
         };
         f.debug_struct("Choices")
@@ -111,14 +107,6 @@ impl Choices {
         Self::with(Backend::Seeded([next(), next(), next(), next()]))
     }
 
-    /// A stream read from fuzzer bytes, eight little-endian bytes per draw.
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self::with(Backend::Bytes {
-            data: bytes.to_vec(),
-            pos: 0,
-        })
-    }
-
     /// Replay previously recorded raw draws.
     pub fn replay(words: &[u64]) -> Self {
         Self::with(Backend::Words {
@@ -157,15 +145,6 @@ impl Choices {
                 s[2] ^= t;
                 s[3] = s[3].rotate_left(45);
                 result
-            }
-            Backend::Bytes { data, pos } => {
-                let mut word = [0u8; 8];
-                let end = (*pos + 8).min(data.len());
-                if *pos < end {
-                    word[..end - *pos].copy_from_slice(&data[*pos..end]);
-                }
-                *pos = end;
-                u64::from_le_bytes(word)
             }
             Backend::Words { data, pos } => {
                 let value = data.get(*pos).copied().unwrap_or(0);
@@ -421,15 +400,6 @@ mod tests {
         let y = b.raw();
         assert_ne!(x, y);
         assert_eq!(a.drawn(), 2);
-    }
-
-    #[test]
-    fn bytes_backend_reads_le_words_then_zeros() {
-        let c = Choices::from_bytes(&[1, 0, 0, 0, 0, 0, 0, 0, 2, 3]);
-        assert_eq!(c.raw(), 1);
-        assert_eq!(c.raw(), 0x0302);
-        assert_eq!(c.raw(), 0);
-        assert_eq!(c.drawn(), 3);
     }
 
     #[test]

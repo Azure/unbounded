@@ -13,7 +13,7 @@ import sys
 
 # racer-authority is not listed: it owns the control-plane server and its IO
 # (racer-io, http1). Its rules module is kept pure by authority/tests/purity.rs.
-PURE = ["racer-core", "racer-flow-core", "topology", "racer-wire"]
+PURE = ["racer-core", "topology", "racer-wire", "racer-object-wire"]
 IO = ["racer-io", "http1", "page-alloc", "flow-control", "rdma-verbs", "racer-gpu", "io-uring"]
 
 

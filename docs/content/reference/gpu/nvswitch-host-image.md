@@ -117,7 +117,6 @@ GPUDirect Storage (cuFile) on local NVMe has two paths:
   module, and cuFile 1.13 (CUDA 12.8) or later in the workload container. The
   image meets the host side and needs no `nvidia-fs`. cuFile uses P2PDMA only
   when asked: set `"use_pci_p2pdma": true` under `properties` in `cufile.json`.
-  Racer asks when the node has no `nvidia-fs*` device.
 - **`nvidia-fs`.** Not installed. It needs `nvidia-fs-dkms` from the CUDA
   repository, which is unsigned like the GPU modules, and the NVMe patches from
   MLNX_OFED or DOCA for local NVMe.

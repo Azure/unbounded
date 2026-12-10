@@ -166,9 +166,9 @@ impl From<crate::enrollment::Error> for Error {
     }
 }
 
-impl From<racer_io::scoped::fs::secure::AccessError> for Error {
-    fn from(error: racer_io::scoped::fs::secure::AccessError) -> Self {
-        use racer_io::scoped::fs::secure::AccessError;
+impl From<racer_io::fs::secure::AccessError> for Error {
+    fn from(error: racer_io::fs::secure::AccessError) -> Self {
+        use racer_io::fs::secure::AccessError;
         match error {
             AccessError::MissingMetadata => Self::Io,
             AccessError::PermissionDenied => Self::Unauthorized,
@@ -299,9 +299,9 @@ impl From<racer_io::fs::ReplacementError> for Error {
     }
 }
 
-impl From<racer_io::scoped::fs::operations::ReplacementError<Error>> for Error {
-    fn from(error: racer_io::scoped::fs::operations::ReplacementError<Error>) -> Self {
-        use racer_io::scoped::fs::operations::ReplacementError;
+impl From<racer_io::fs::ReplacementError<Error>> for Error {
+    fn from(error: racer_io::fs::ReplacementError<Error>) -> Self {
+        use racer_io::fs::ReplacementError;
         match error {
             ReplacementError::BeforeRename(cause) => cause,
             ReplacementError::RenameUncertain(cause) => Self::RenameUncertain(cause.into()),
@@ -362,7 +362,7 @@ mod tests {
     fn control_foundation_errors_preserve_boundary_meanings() {
         use crate::enrollment::Error as Enrollment;
         use racer_crypto::identity::BundleError;
-        use racer_io::scoped::fs::secure::AccessError;
+        use racer_io::fs::secure::AccessError;
         for (source, expected) in [
             (Enrollment::Unauthorized, Error::Unauthorized),
             (Enrollment::CorruptRecord, Error::CorruptRecord),
@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn replacement_outcomes_preserve_publication_phase() {
-        use racer_io::scoped::fs::operations::ReplacementError;
+        use racer_io::fs::ReplacementError;
         assert_eq!(
             Error::from(ReplacementError::BeforeRename(Error::Os(libc::ENOSPC))),
             Error::Os(libc::ENOSPC)

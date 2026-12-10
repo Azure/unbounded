@@ -1,16 +1,13 @@
-//! Validate subscriptions and HEAD metadata while preserving opaque fields.
+//! Validate object reads and HEAD metadata while preserving opaque fields.
 //!
 //! Wire values follow pkg/racersdk: canonical lowercase keys, quoted strong pins,
 //! signed-63-bit decimal ranges, and byte-preserving opaque context.
-use crate::admission::AdmissionPolicy;
 use crate::error::Error;
 use crate::error::Operation;
 use crate::error::Result;
 use crate::http::ConnectionLease;
 use crate::http::Delivery;
 use crate::http::HttpIo;
-use crate::http::OwnedBuffer;
-use crate::http::ReaderLease;
 use crate::model::ByteRange;
 #[cfg(test)]
 use crate::model::CacheKey;
@@ -18,7 +15,6 @@ use crate::model::CacheKey;
 use crate::model::MAX_FIELD_BYTES;
 use crate::model::ObjectId;
 use crate::model::ObjectMetadata;
-use crate::model::PageNumber;
 use crate::model::PageSlice;
 use crate::model::ResolvedRange;
 use crate::read::ReadPayload;
@@ -34,10 +30,9 @@ use http1::Header;
 use http1::MessageHead;
 #[cfg(test)]
 use http1::StartLine;
-use racer_io::ring::IoBuffer;
 use racer_wire::control::CacheId;
-use std::collections::BTreeMap;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Context;
@@ -48,6 +43,43 @@ pub mod direct;
 pub mod listener;
 pub mod origin_directory;
 mod prefetch;
+
+/// One in-flight hangup watch for a client connection. The caller owns the
+/// child scope and decides how a completed poll affects its request.
+pub(super) struct DisconnectWatch<'a> {
+    watcher: Option<Operation<'a, u32>>,
+}
+
+impl<'a> DisconnectWatch<'a> {
+    pub(super) fn new(
+        io: &'a HttpIo,
+        connection: &ConnectionLease,
+        scope: &'a RequestScope,
+    ) -> Self {
+        Self {
+            watcher: Some(io.disconnected(connection, scope)),
+        }
+    }
+
+    /// Poll the watch. A completed result is returned once.
+    pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Option<Result<u32>> {
+        let watcher = self.watcher.as_mut()?;
+        match watcher.as_mut().poll(cx) {
+            Poll::Ready(result) => {
+                self.watcher = None;
+                Some(result)
+            }
+            Poll::Pending => None,
+        }
+    }
+
+    /// Fence the underlying reactor operation before reusing the connection.
+    pub(super) async fn finish(mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.await;
+        }
+    }
+}
 
 pub use direct::DIRECT_WINDOW_PAGES;
 use direct::DetachedDelivery;
@@ -131,7 +163,7 @@ async fn handle_read_result(
     object: &ObjectId,
     read_result: Result<ReadResponse>,
     responses: &Responses,
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
     scope: &RequestScope,
     observation: &mut crate::telemetry::RequestMetrics,
     timeout: Duration,
@@ -181,7 +213,8 @@ async fn handle_read_result(
         .get()
         .saturating_sub(responses.io.reactor().in_flight())
         > 4;
-    let mut watch = watch_room.then(|| responses.io.disconnected(&connection, &watch_scope));
+    let mut watch =
+        watch_room.then(|| DisconnectWatch::new(&responses.io, &connection, &watch_scope));
     let mut poll_disconnect = !watch_room;
     let mut send = if let Some(sink) = sink {
         responses.send_direct(
@@ -195,8 +228,15 @@ async fn handle_read_result(
         )
     } else if kind.direct().is_some() {
         Box::pin(async { Err(Error::Internal) })
-    } else if matches!(kind, ReadKind::Subscription { .. }) {
-        responses.send_subscription(connection, response, scope, observation, timeout)
+    } else if let ReadKind::Get { range, .. } = kind {
+        responses.send_get(
+            connection,
+            response,
+            range.is_some(),
+            scope,
+            observation,
+            timeout,
+        )
     } else {
         responses.send_observed(connection, response, scope, observation)
     };
@@ -206,8 +246,7 @@ async fn handle_read_result(
         if let Poll::Ready(result) = send.as_mut().poll(cx) {
             return Poll::Ready(result);
         }
-        if let Some(Poll::Ready(result)) = watch.as_mut().map(|watch| watch.as_mut().poll(cx)) {
-            watch = None;
+        if let Some(result) = watch.as_mut().and_then(|watch| watch.poll(cx)) {
             match result {
                 Ok(events)
                     if events & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) as u32 == 0 =>
@@ -235,7 +274,7 @@ async fn handle_read_result(
     // Fence the watch before returning a reusable connection or releasing its slot.
     let _ = watch_scope.cancel();
     if let Some(watch) = watch {
-        let _ = watch.await;
+        watch.finish().await;
     }
     match result {
         Ok(connection) => Ok(Some(connection)),
@@ -251,7 +290,7 @@ async fn handle_read_result(
     }
 }
 
-/// Validate admitted reads and deliver HEAD or duplex subscription responses.
+/// Validate admitted reads and deliver HEAD, GET, and direct-read responses.
 pub struct Responses {
     observer: Observer,
 
@@ -271,89 +310,7 @@ pub struct Responses {
     host_crypto: Option<Rc<crate::security::CryptoClient>>,
 }
 
-/// Duplex subscription framing. Delivered leases stay pinned until exact release.
-fn subscription_head(
-    metadata: &ObjectMetadata,
-    range: Option<ResolvedRange>,
-) -> Result<MessageHead> {
-    racer_wire::object::client::subscription_head(metadata, range).map_err(Into::into)
-}
-/// Retain a partial release across polls without an unbounded input queue.
-struct Releases {
-    bytes: [u8; 12],
-
-    used: usize,
-
-    ahead: Option<(OwnedBuffer, std::ops::Range<usize>)>,
-
-    provisional: bool,
-}
-
-impl Releases {
-    /// Consume bounded exact releases, retaining an early final-send acknowledgment.
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-        socket: &Rc<racer_io::ring::Descriptor>,
-        stream: &mut RangeStream,
-        outstanding: &mut BTreeMap<PageNumber, u32>,
-        current: Option<(crate::model::PageSlice, &crate::http::FinalSend)>,
-    ) -> Result<bool> {
-        let mut released = false;
-        // At most 64 releases per turn, even for malicious input.
-        for _ in 0..64 {
-            let count = if let Some((buffer, available)) = self.ahead.as_mut() {
-                let count = (12 - self.used).min(available.len());
-                self.bytes[self.used..self.used + count]
-                    .copy_from_slice(&buffer.bytes()?[available.start..available.start + count]);
-                available.start += count;
-                if available.start == available.end {
-                    self.ahead = None;
-                }
-                count
-            } else {
-                match socket.try_recv(&mut self.bytes[self.used..]) {
-                    Ok(0) => return Err(Error::Io),
-                    Ok(count) => count,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        return Ok(released);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                        cx.waker().wake_by_ref();
-                        return Ok(released);
-                    }
-                    Err(_) => return Err(Error::Io),
-                }
-            };
-            self.used += count;
-            if self.used == 12 {
-                let number = PageNumber(u64::from_be_bytes(self.bytes[..8].try_into().unwrap()));
-                let length = u32::from_be_bytes(self.bytes[8..].try_into().unwrap());
-                if let Some(expected) = outstanding.get(&number) {
-                    if *expected != length {
-                        return Err(Error::InvalidRequest);
-                    }
-                    stream.release_page(number, length)?;
-                    outstanding.remove(&number);
-                    released = true;
-                } else if let Some((slice, state)) = current {
-                    if slice.page != number || slice.length != length || self.provisional {
-                        return Err(Error::InvalidRequest);
-                    }
-                    state.provisional_release()?;
-                    self.provisional = true;
-                } else {
-                    return Err(Error::InvalidRequest);
-                }
-                self.used = 0;
-            }
-        }
-        cx.waker().wake_by_ref();
-        Ok(released)
-    }
-}
-
-/// Write one complete subscription frame while retaining the connection lease.
+/// Write one complete direct-read frame while retaining the connection lease.
 async fn send_frame(
     io: &HttpIo,
     connection: ConnectionLease,
@@ -363,84 +320,51 @@ async fn send_frame(
     Ok(io.write_body_bytes(connection, &bytes, scope).await?.lease)
 }
 
-/// Tag only an error returned by this branch.
-fn boundary_error(
-    error: Error,
-    boundary: &std::cell::Cell<crate::telemetry::ClientBoundary>,
-    site: crate::telemetry::ClientBoundary,
-) -> Error {
-    boundary.set(site);
-    error
-}
-
-/// An admitted payload keeps running through auxiliary capacity or idle errors.
-fn payload_readiness(result: Result<u32>) -> Result<()> {
-    match result {
-        Ok(_) | Err(Error::DeadlineExceeded | Error::Overloaded) => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-/// Tag only an error returned by this branch.
-fn observe_boundary<T>(
-    result: Poll<Result<T>>,
-    boundary: &std::cell::Cell<crate::telemetry::ClientBoundary>,
-    site: crate::telemetry::ClientBoundary,
-) -> Poll<Result<T>> {
-    if matches!(result, Poll::Ready(Err(_))) {
-        boundary.set(site);
-    }
-    result
-}
-
-/// Prefer an acquired slice over auxiliary release-readiness admission.
-fn poll_slice_or_readiness(
-    cx: &mut Context<'_>,
-    slice: impl FnOnce(&mut Context<'_>) -> Poll<Result<Option<ReaderLease>>>,
-    readiness: impl FnOnce(&mut Context<'_>) -> Poll<Result<u32>>,
-) -> Poll<Result<Option<ReaderLease>>> {
-    // A ready page needs no release-readiness submission. Do not let auxiliary
-    // admission discard it. If acquisition needs to wait, readiness still owns
-    // the release wakeup and its errors remain terminal, without a busy retry.
-    if let Poll::Ready(result) = slice(cx) {
-        return Poll::Ready(result);
-    }
-    if let Poll::Ready(result) = readiness(cx) {
-        result?;
-        cx.waker().wake_by_ref();
-    }
-    Poll::Pending
-}
-
 impl Responses {
-    /// Send a validated client subscription, including page and completion frames.
-    /// Unlike `send`, this keeps page leases pinned until exact duplex releases.
-    pub fn send_subscription_unobserved<'a>(
+    /// Send a validated `GET` body with throwaway metrics.
+    pub fn send_get_unobserved<'a>(
         &'a self,
         connection: ConnectionLease,
         response: ReadResponse,
+        partial: bool,
         scope: &'a RequestScope,
         timeout: Duration,
     ) -> Operation<'a, ConnectionLease> {
         Box::pin(async move {
             let metrics = crate::telemetry::Metrics::default();
             let mut observation = metrics.request()?;
-            self.send_subscription(connection, response, scope, &mut observation, timeout)
-                .await
+            self.send_get(
+                connection,
+                response,
+                partial,
+                scope,
+                &mut observation,
+                timeout,
+            )
+            .await
         })
     }
 
-    /// Deliver a subscription with request metrics and progress-based deadlines.
-    pub(crate) fn send_subscription<'a>(
+    /// Deliver a `GET` body with request metrics and progress-based deadlines.
+    /// Each page is released once the socket accepted all of its bytes, so the
+    /// stream's read-ahead window bounds the plaintext held for this request.
+    /// Every slice is verified plaintext; a failure after the head closes the
+    /// connection short of `Content-Length`.
+    pub(crate) fn send_get<'a>(
         &'a self,
         mut connection: ConnectionLease,
         mut response: ReadResponse,
+        partial: bool,
         scope: &'a RequestScope,
         observation: &'a mut crate::telemetry::RequestMetrics,
         timeout: Duration,
     ) -> Operation<'a, ConnectionLease> {
         Box::pin(async move {
-            let head = subscription_head(&response.metadata, response.payload.range())?;
+            let head = racer_wire::object::client::get_head(
+                &response.metadata,
+                response.payload.range(),
+                partial,
+            )?;
             let expected = response.payload.range().map_or(0, |r| r.len());
             let mut first = if let ReadPayload::Stream(stream) = &mut response.payload {
                 match stream.next_slice().await {
@@ -470,17 +394,7 @@ impl Responses {
             };
             connection.poison();
             connection = self.io.send_head(connection, head, scope).await?.connection;
-            let socket = connection.socket();
-            let reservation = connection.slot().cloned();
-            let mut releases = Releases {
-                bytes: [0; 12],
-                used: 0,
-                ahead: connection.take_read_ahead(),
-                provisional: false,
-            };
-            let mut outstanding = BTreeMap::new();
             let mut sent = 0;
-            let mut pages = 0;
             if let ReadPayload::Stream(stream) = &mut response.payload {
                 let range = stream.range();
                 stream.enable_progress(timeout);
@@ -490,58 +404,14 @@ impl Responses {
                     let reader = if let Some(reader) = first.take() {
                         reader
                     } else {
-                        // Pending acquisition lives in the stream. Drop only the
-                        // borrowing future so duplex release_page can update credits
-                        // without discarding the stream's pending wake.
-                        let mut ready = None;
                         let boundary =
                             std::cell::Cell::new(crate::telemetry::ClientBoundary::Stream);
                         std::future::poll_fn(|cx| {
                             if let Err(error) = progress_scope.check() {
-                                return Poll::Ready(Err(boundary_error(
-                                    error,
-                                    &boundary,
-                                    crate::telemetry::ClientBoundary::Scope,
-                                )));
+                                boundary.set(crate::telemetry::ClientBoundary::Scope);
+                                return Poll::Ready(Err(error));
                             }
-                            if let Err(error) =
-                                releases.poll(cx, &socket, stream, &mut outstanding, None)
-                            {
-                                return Poll::Ready(Err(boundary_error(
-                                    error,
-                                    &boundary,
-                                    crate::telemetry::ClientBoundary::ReleaseProcessing,
-                                )));
-                            }
-                            poll_slice_or_readiness(
-                                cx,
-                                |cx| {
-                                    observe_boundary(
-                                        stream.next_slice().as_mut().poll(cx),
-                                        &boundary,
-                                        crate::telemetry::ClientBoundary::Stream,
-                                    )
-                                },
-                                |cx| {
-                                    if ready.is_none() {
-                                        ready = Some(self.io.reactor().readiness_with_lease(
-                                            socket.clone(),
-                                            libc::POLLIN as u32,
-                                            reservation.clone(),
-                                            &progress_scope,
-                                        ));
-                                    }
-                                    let result = observe_boundary(
-                                        ready.as_mut().unwrap().as_mut().poll(cx),
-                                        &boundary,
-                                        crate::telemetry::ClientBoundary::ReleaseReadiness,
-                                    );
-                                    if result.is_ready() {
-                                        ready = None;
-                                    }
-                                    result
-                                },
-                            )
+                            stream.next_slice().as_mut().poll(cx)
                         })
                         .await
                         .inspect_err(|&error| {
@@ -567,97 +437,26 @@ impl Responses {
                         || reader.bytes_sent() != 0
                         || slice.length == 0
                         || u64::from(slice.length) > expected - sent
-                        || outstanding.contains_key(&slice.page)
                     {
                         return Err(Error::BadGateway);
                     }
-                    let offset = slice
-                        .page
-                        .0
-                        .checked_mul(range.page_size().get())
-                        .and_then(|n| n.checked_add(u64::from(slice.offset)))
-                        .ok_or(Error::BadGateway)?;
-                    // Acquisition continues even while the page frame or payload
-                    // is blocked on this socket.
-                    let final_send = crate::http::FinalSend::default();
-                    let mut write = Box::pin(async {
-                        let connection = send_frame(
-                            &self.io,
-                            connection,
-                            frame(1, slice.page.0, offset, slice.length),
-                            &progress_scope,
-                        )
-                        .await?;
+                    // Acquisition continues while the payload is blocked on
+                    // this socket.
+                    let mut write =
                         self.delivery
-                            .finish_subscription(reader, connection, &progress_scope, &final_send)
-                            .await
-                    });
-                    let mut ready: Option<Operation<'_, u32>> = None;
-                    let result = std::future::poll_fn(|cx| {
-                        // A peer can see the final bytes before we observe their
-                        // CQE. Retain one exact provisional release, without
-                        // releasing credit or any I/O owner before full completion.
+                            .finish_progressing(reader, connection, &progress_scope);
+                    connection = std::future::poll_fn(|cx| {
                         if let Poll::Ready(result) = write.as_mut().poll(cx) {
                             return Poll::Ready(result);
-                        }
-                        if let Err(error) = releases.poll(
-                            cx,
-                            &socket,
-                            stream,
-                            &mut outstanding,
-                            Some((slice, &final_send)),
-                        ) {
-                            return Poll::Ready(Err(error));
-                        }
-                        // No release can replenish credit until a previous page
-                        // has completed. Avoid consuming a reactor slot solely
-                        // to watch input when there is nothing releasable.
-                        if ready.is_none() && !outstanding.is_empty() {
-                            let reactor = self.io.reactor().clone();
-                            let socket = socket.clone();
-                            let reservation = reservation.clone();
-                            let mut receive_scope = scope.clone();
-                            receive_scope.deadline.0 = receive_scope.clock().now() + timeout;
-                            ready = Some(Box::pin(async move {
-                                reactor
-                                    .readiness_with_lease(
-                                        socket,
-                                        libc::POLLIN as u32,
-                                        reservation,
-                                        &receive_scope,
-                                    )
-                                    .await
-                            }));
-                        }
-                        if let Some(wait) = ready.as_mut()
-                            && let Poll::Ready(result) = wait.as_mut().poll(cx)
-                        {
-                            ready = None;
-                            // Payload delivery owns its progress-based stall
-                            // deadline. An idle release direction must not turn
-                            // that into an absolute page-duration limit.
-                            payload_readiness(result)?;
-                            cx.waker().wake_by_ref();
                         }
                         stream.poll_prefetch(cx);
                         Poll::Pending
                     })
                     .await?;
-                    connection = result;
-                    if std::mem::take(&mut releases.provisional) {
-                        stream.release_page(slice.page, slice.length)?;
-                    } else {
-                        outstanding.insert(slice.page, slice.length);
-                    }
+                    stream.release_page(slice.page, slice.length)?;
                     sent += u64::from(slice.length);
-                    pages += 1;
                 }
             }
-            let mut final_scope = scope.clone();
-            final_scope.deadline.0 = final_scope.clock().now() + timeout;
-            connection =
-                send_frame(&self.io, connection, frame(2, pages, sent, 0), &final_scope).await?;
-            // Completion closes the subscription without waiting for final releases.
             observation.success();
             Ok(connection)
         })
@@ -750,8 +549,9 @@ impl Responses {
             return Err(Error::InvalidRequest);
         }
         let mut first = if let ReadPayload::Stream(stream) = &mut response.payload {
-            // A GPU sink that decrypts asks for sealed pages, so the CPU
-            // decrypts only pages it holds as plaintext anyway.
+            // A host sink that decrypts into a mapped file asks for sealed
+            // pages, so the CPU decrypts only pages it holds as plaintext
+            // anyway.
             if let Some(target) = sink.sealed_target() {
                 stream.set_sealed(target)?;
             }
@@ -1001,9 +801,9 @@ impl Responses {
         drop(write);
         if let Some(mut report) = report {
             // Release a registered RDMA buffer the decrypt already copied
-            // out, before the owner persists. The owner drops a copy the GPU
-            // rejected, as it would after a failed CPU decrypt, and may
-            // persist one it accepted.
+            // out, before the owner persists. The owner drops a copy the
+            // decrypt rejected, as it would after a failed CPU decrypt, and
+            // may persist one it accepted.
             report.prefer_retained();
             match result {
                 Ok(()) => stream.report_sealed(report, true),
@@ -1148,12 +948,16 @@ impl Responses {
             return Err(Error::BadGateway);
         }
         match kind {
-            ReadKind::Subscription { range, .. } => {
-                let expected = expected_subscription_range(*range, response)?;
+            ReadKind::Get { range, .. } => {
+                let expected = expected_range(*range, response)?;
                 if response.payload.range() != expected {
                     return Err(Error::BadGateway);
                 }
-                subscription_head(&response.metadata, response.payload.range())?;
+                racer_wire::object::client::get_head(
+                    &response.metadata,
+                    response.payload.range(),
+                    range.is_some(),
+                )?;
                 return Ok(());
             }
             ReadKind::HostRead {
@@ -1162,7 +966,7 @@ impl Responses {
             | ReadKind::GpuRead {
                 range, destination, ..
             } => {
-                let expected = expected_subscription_range(*range, response)?;
+                let expected = expected_range(*range, response)?;
                 if response.payload.range() != expected {
                     return Err(Error::BadGateway);
                 }
@@ -1188,7 +992,7 @@ impl Responses {
         Ok(())
     }
 
-    /// Send HEAD metadata. Object bodies use the duplex subscription sender.
+    /// Send HEAD metadata. Object bodies use `send_get` or `send_direct`.
     pub fn send<'a>(
         &'a self,
         connection: ConnectionLease,
@@ -1236,7 +1040,7 @@ impl Responses {
 /// Resolve the request's expected body shape, treating invalid successes as 502.
 /// The range a response must carry for `range`, resolved at the page size the response's
 /// stream was cut at (the published cluster page size), so only the bytes are compared.
-fn expected_subscription_range(
+fn expected_range(
     range: Option<ByteRange>,
     response: &ReadResponse,
 ) -> Result<Option<ResolvedRange>> {
