@@ -37,11 +37,14 @@ spec:
         - operator: Exists
       # Prioritize scheduling - CNI is critical for pod networking
       priorityClassName: system-node-critical
+      # The operator pins NodeImage to its own release tag. IfNotPresent lets a
+      # remote node restart the CNI from its image cache while it can't reach
+      # the registry.
       initContainers:
         # Install CNI plugins to host
         - name: install-cni-plugins
           image: {{ .NodeImage }}
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/node-agent-init.sh
           volumeMounts:
@@ -54,7 +57,7 @@ spec:
       containers:
         - name: node
           image: {{ .NodeImage }}
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           env:
             - name: LOG_LEVEL
               valueFrom:
