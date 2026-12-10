@@ -870,7 +870,7 @@ type CRIConfig struct {
 
 // ContainerdConfig holds containerd-specific overrides.
 type ContainerdConfig struct {
-	// Version overrides the default containerd version (e.g. "2.1.8").
+	// Version overrides the default containerd version (e.g. "2.3.7").
 	Version string `json:"Version,omitempty"`
 
 	// SandboxImage overrides the CRI sandbox image used by containerd
