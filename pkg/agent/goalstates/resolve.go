@@ -360,25 +360,26 @@ func defaultOCIImageForHostDistro(hostDistro string, nvidiaGPUAvailable bool) st
 }
 
 func detectHostDistro() string {
-	hostDistro, err := hostDistroFromOSRelease(hostOSReleasePath)
+	values, err := HostOSReleaseValues()
 	if err != nil {
 		return ""
 	}
 
-	return hostDistro
+	return hostDistroFromOSReleaseValues(values)
 }
 
-func hostDistroFromOSRelease(path string) (string, error) {
+// HostOSReleaseValues returns the fields from the host's /etc/os-release.
+func HostOSReleaseValues() (map[string]string, error) {
+	return readOSReleaseValues(hostOSReleasePath)
+}
+
+func readOSReleaseValues(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return hostDistroFromOSReleaseData(data), nil
-}
-
-func hostDistroFromOSReleaseData(data []byte) string {
-	return hostDistroFromOSReleaseValues(osReleaseValues(data))
+	return osReleaseValues(data), nil
 }
 
 func osReleaseValues(data []byte) map[string]string {

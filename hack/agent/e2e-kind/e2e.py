@@ -4246,6 +4246,35 @@ def wait_for_node() -> None:
     kubectl(["get", "nodes", "-o", "wide"])
 
 
+def validate_node_host_facts() -> None:
+    """Verify the host OS image and presence of the agent version annotation."""
+
+    release = bounded_ssh("cat /etc/os-release", time.monotonic() + 10, check=True)
+    host_image = parse_os_release(release.stdout).get("PRETTY_NAME")
+    if not host_image:
+        die("host /etc/os-release does not report PRETTY_NAME")
+
+    def check() -> str:
+        try:
+            node = json.loads(capture([
+                KUBECTL, "--request-timeout=5s", "get", "node", AGENT_MACHINE_NAME, "-o", "json",
+            ], timeout=8))
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            return f"could not read Node {AGENT_MACHINE_NAME} for host facts: {exc}"
+
+        annotations = node["metadata"].get("annotations", {})
+        os_annotation = annotations.get("unbounded-cloud.io/host-os-image")
+        if os_annotation != host_image:
+            return f"Node host OS image is {os_annotation!r}, expected host PRETTY_NAME {host_image!r}"
+
+        if not annotations.get("unbounded-cloud.io/agent-version"):
+            return "Node agent version annotation is not set"
+        return ""
+
+    _wait_until(check, 120)
+    log("Node reports the expected host OS image and an agent version")
+
+
 # ---------------------------------------------------------------------------
 # validate-node-config
 # ---------------------------------------------------------------------------
@@ -7928,8 +7957,9 @@ def validate_bootstrap_repair() -> None:
 SUITES: dict[str, list[str]] = {
     "setup": ["configure-kind-kube-proxy", "install-machine-crd", "deploy-unbounded-net-controller",
               "start-machina-controller", "validate-machina-controller", "validate-controllers-healthy"],
-    "lifecycle": ["run-agent", "wait-for-node", "validate-host-root", "validate-host-nspawn-distro", "validate-controllers-healthy",
-                  "validate-node-config", "dump-persisted-agent-config", "validate-kube-proxy", "validate-machine-cr-created",
+    "lifecycle": ["run-agent", "wait-for-node", "validate-node-host-facts", "validate-host-root",
+                  "validate-host-nspawn-distro", "validate-controllers-healthy", "validate-node-config",
+                  "dump-persisted-agent-config", "validate-kube-proxy", "validate-machine-cr-created",
                   "validate-node-reboot-operation", "validate-host-agent-upgrade", "validate-agent-upgrade-operation",
                   "validate-agent-upgrade-rollback", "validate-workload", "validate-host-reboot", "reset-agent",
                   "delete-machine-cr", "ensure-kind-bridge", "reinstall-agent", "wait-for-node", "validate-host-root",
@@ -8123,6 +8153,7 @@ COMMANDS: dict[str, Command] = {
     "run-agent": run_agent,
     "wait-for-node": _without_node_config(wait_for_node),
     "wait-for-node-registered": _without_node_config(wait_for_node_registered),
+    "validate-node-host-facts": _without_node_config(validate_node_host_facts),
     "validate-host-nspawn-distro": _without_node_config(validate_host_nspawn_distro),
     "validate-node-config": validate_node_config,
     "validate-device-refresh-after-host-reboot": _without_node_config(

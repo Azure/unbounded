@@ -432,8 +432,10 @@ such as:
 Those operations must be performed by a separate controller, operator workflow,
 or future lifecycle identity that is explicitly authorized for that purpose.
 
-Today the daemon controller only watches the local `Node` for deletion and reacts
-by reconciling repave. It does not issue the `Node` deletion itself.
+The daemon watches the local `Node` for deletion to reconcile repave. It does
+not issue the deletion itself. [Node host facts reporting](node-host-facts.md)
+patches informational annotations on its own `Node`; a denied patch does not
+block lifecycle operations.
 
 The daemon should not assume that a normal shared informer list/watch over Nodes
 will work with this identity. The Node authorizer does not allow a node identity

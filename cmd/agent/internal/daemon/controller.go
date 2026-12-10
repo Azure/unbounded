@@ -137,6 +137,7 @@ func runController(
 	installation *installstate.Store,
 	handoff *handoffState,
 	machineRefSelectable bool,
+	nodeFacts daemon.NodeFactsOptions,
 	backends ModeBackends,
 ) error {
 	mgr, err := ctrl.NewManager(restCfg, manager.Options{
@@ -205,6 +206,10 @@ func runController(
 		repaveReconciler,
 	); err != nil {
 		return fmt.Errorf("setup daemon controller: %w", err)
+	}
+
+	if err := daemon.SetupNodeFacts(mgr, log, nodeName, nodeFacts); err != nil {
+		return fmt.Errorf("setup Node facts: %w", err)
 	}
 
 	// The registry-auth controller runs beside the daemon controller, in its own
