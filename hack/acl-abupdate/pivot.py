@@ -55,7 +55,7 @@ LABEL_HELP = {"managed": "Include this Node in updates.", "canary": "Prefer this
               "track": "Override the default Nebraska track (e2e in the demo)."}
 
 
-class Cancelled(StepError):
+class Canceled(StepError):
     """The user declined an action."""
 
 
@@ -64,9 +64,9 @@ def confirm(message: str, yes: bool) -> None:
     if yes:
         return
     if not sys.stdin.isatty():
-        raise Cancelled("confirmation required: use --yes to authorize this action in a script")
+        raise Canceled("confirmation required: use --yes to authorize this action in a script")
     if input("Type yes to proceed [no]: ").strip().lower() != "yes":
-        raise Cancelled("Canceled.")
+        raise Canceled("Canceled.")
 
 
 def positive(text: str) -> int:
@@ -136,7 +136,7 @@ def checkpoint(env: e2e.E2E, message: str, yes: bool) -> None:
         if not choice:
             return
         if choice == "q":
-            raise Cancelled("Walk stopped here; inspect the environment with view.")
+            raise Canceled("Walk stopped here; inspect the environment with view.")
         if choice == "v":
             demo.show_view(env)
         elif choice == "o":

@@ -348,12 +348,12 @@ class DemoTest(unittest.TestCase):
         for name, (_, run) in e2e.SCENARIOS.items():
             with self.subTest(scenario=name):
                 ctx = mock.MagicMock()
-                ctx.step.side_effect = [None, None, pivot.Cancelled("pause")]
+                ctx.step.side_effect = [None, None, pivot.Canceled("pause")]
                 ctx.a.name, ctx.b.name, ctx.target = self.a, self.b, "3.0.2"
                 ctx.e2e.record = {"configuration": {}}
                 ctx.wait.return_value = {"nodes": {self.a: {"request": '{"nodeUpdateId":"stage"}', "machineId": "ma"}}}
                 ctx.a.popen_abupdate.return_value.communicate.return_value = ("", None)
-                with self.assertRaisesRegex(pivot.Cancelled, "pause"):
+                with self.assertRaisesRegex(pivot.Canceled, "pause"):
                     run(ctx)
                 self.assertEqual(ctx.step.call_count, 3)
                 ctx.enable.assert_called_once()
