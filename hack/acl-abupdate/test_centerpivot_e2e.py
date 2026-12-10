@@ -253,6 +253,20 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(e2e.update_id("not json"), "")
         self.assertEqual(e2e.update_id("[]"), "")
 
+    def test_rebuilt_uid(self) -> None:
+        def node(labels: dict[str, str], uid: str = "new-uid") -> dict:
+            return {"metadata": {"name": "acl-e2e-1", "uid": uid, "labels": labels}}
+
+        self.assertEqual(e2e.rebuilt_uid(node({e2e.CONFIG_VERSION_LABEL: "rebuilt"}), "acl-e2e-1"), "new-uid")
+        for name, replaced in {
+            "registered with the first configuration": node({}),
+            "with another configuration label": node({e2e.CONFIG_VERSION_LABEL: "other"}),
+            "without a UID": node({e2e.CONFIG_VERSION_LABEL: "rebuilt"}, uid=""),
+            "gone": None,
+        }.items():
+            with self.subTest(name), self.assertRaisesRegex(StepError, "hasn't registered with its rebuild"):
+                e2e.rebuilt_uid(replaced, "acl-e2e-1")
+
     def test_report_grants(self) -> None:
         machine = "ebb9a2bb9365d34e133f8da0664e7366"
 
