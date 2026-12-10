@@ -34,7 +34,9 @@ The rest are modules both use:
    installed.
 4. For the end-to-end test, also `podman`, `kind`, `kubectl`, `go`, `sudo`
    without a password prompt, for kind on root Podman and its bridge, and
-   `fs.inotify.max_user_instances` of at least 512, which kind needs.
+   `fs.inotify.max_user_instances` of at least 512, which kind needs. Building
+   the operator's image downloads Go modules and packages, and Helm is
+   downloaded into `bin/` unless one is there or on `PATH`.
 5. For custom builds, `podman`, `zstd`, mtools, and `sudo` without a password
    prompt.
 
@@ -145,14 +147,33 @@ system store, and centerpivot through the Site's `caConfigMap`.
 
 ### How `up` works
 
+`up` installs centerpivot and machina through Unbounded's operator, as a
+cluster does. `up --direct`, or `test --direct`, installs them straight from
+their manifests instead, as earlier versions of the harness did; the
+environment's record keeps which, for `run`.
+
 1. It builds `unbounded-agent`, `kubectl-unbounded`, machina, and centerpivot
    from this checkout, machina's and centerpivot's images, and Nebraska's image.
-   It renders machina's and centerpivot's manifests.
+   Through the operator, it also builds the operator's image, with its own
+   Containerfile, at version `e2e`, so the operator asks for the images
+   `localhost/machina:e2e` and `localhost/centerpivot:e2e` that `up` builds. It
+   renders the operator's chart with Helm, as `kubectl unbounded install`
+   applies it, but with the image loaded rather than pulled, the API server the
+   VMs reach, and the legacy reaper off. It uses `bin/helm`, a working `helm` on
+   `PATH`, or else downloads the version the Makefile pins into `bin/`, checked
+   against the Makefile's checksum. With `--direct`, it renders machina's and
+   centerpivot's manifests instead.
 2. It fetches the images with `abupdate.py image fetch`.
-3. It creates the kind cluster `acl-e2e`, and loads machina's and centerpivot's
-   images into it.
-4. It installs machina, the CRDs, a bootstrap token, and Site `e2e`, with
-   centerpivot off.
+3. It creates the kind cluster `acl-e2e`, and loads machina's, centerpivot's,
+   and the operator's images into it.
+4. Through the operator, it installs the operator's workload overrides, then
+   the operator, which installs the CRDs, and machina once the Site exists.
+   The overrides have the images `up` loads used rather than pulled, and keep
+   net, the dataplane the operator installs for any Site, from running: kindnet
+   and the bridge carry the pods' traffic, and net's images aren't built. With
+   `--direct`, it installs machina and the CRDs itself. Either way, it adds a
+   bootstrap token, and Site `e2e`, with centerpivot off, and gantry and
+   token-refresher, which the operator would install, off too.
 5. It brings each VM up with `abupdate.py up`, with its own hostname and machine
    ID, so each has its own Nebraska instance ID, and its NIC on the bridge. Each
    VM then trusts the harness's CA.
@@ -166,9 +187,11 @@ system store, and centerpivot through the Site's `caConfigMap`.
    assigning it repaves nothing, and it's marked deployed, so later versions are
    new ones. The managed label then leaves the Machines' own `nodeLabels`, so a
    Machine whose Node is gone counts as managed only through its configuration.
-8. It installs centerpivot from its rendered manifests, as the operator applies
-   them. centerpivot's image is imported into each node's containerd, for the
-   node-info DaemonSet.
+8. It installs centerpivot. Through the operator, it turns centerpivot on for
+   the Site, paused: with no slots, and an app no node checks, so the operator
+   installs it. With `--direct`, it applies its rendered manifests, as the
+   operator applies them. centerpivot's image is imported into each node's
+   containerd, for the node-info DaemonSet.
 9. It checks what centerpivot needs of each node: the host agent configured and
    started `trident-acl-agent`, which watches its Node, and node-info published
    the node's `agent-info`.
@@ -176,7 +199,9 @@ system store, and centerpivot through the Site's `caConfigMap`.
 
 ### How a scenario runs
 
-1. It turns centerpivot off, removes the MachineOperations scenarios made, puts
+1. It pauses centerpivot, through the operator, or turns it off, with
+   `--direct`: turning it off through the operator would uninstall it. It
+   removes the MachineOperations scenarios made, puts
    the Machines back on the configuration's first version, restores both VMs to
    `joined`, paused, and returns their Nodes and Machines to how they were then:
    centerpivot's annotations, its taint, its labels, and the Machine's `state`.
@@ -187,8 +212,10 @@ system store, and centerpivot through the Site's `caConfigMap`.
    at its `IMAGE_VERSION`, on track `e2e`. The group's update timeout is 120
    minutes, longer than the Site's `updateTimeout`, and safe mode is off
    (designs/centerpivot.md, section 5.3).
-3. It sets centerpivot's admission policy to allow the app, and turns
-   centerpivot on in the Site, with these settings:
+3. It turns centerpivot on in the Site for the app, and waits for the operator
+   to allow the app in centerpivot's node admission policy, which it renders
+   from the Sites. With `--direct`, it sets the policy's allowed sources
+   itself. The settings are:
 
    | Setting | Value |
    |---|---|
@@ -206,6 +233,13 @@ system store, and centerpivot through the Site's `caConfigMap`.
    Nebraska's instances.
 
 Nebraska starts empty at each `run`.
+
+Through the operator, which writes the Site's `CenterPivotReady` condition from
+the Machines' states, `rolling`, `silent-agent`, `finalize-hold`, and
+`boot-failure` check it too: `True` with no hold once the nodes have updated,
+`True` naming a node held on its own, and saying a node held with its taint
+keeps its slot, and `False`, with reason `UpdatesHeld`, while a hold stops the
+app. With `--direct`, nothing writes it, so they don't.
 
 ### Scenarios
 

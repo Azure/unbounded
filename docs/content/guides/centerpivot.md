@@ -715,6 +715,8 @@ has every detail.
    and one of `xorriso`, `genisoimage`, `mkisofs`, or `bsdtar`.
 3. `podman`, `kind`, `kubectl`, and `go`; `sudo` without a password prompt, for
    kind on root Podman; and `fs.inotify.max_user_instances` of at least 512.
+   Building the operator's image downloads Go modules and packages, and the
+   harness downloads Helm if it can't find one.
 4. ACL images in an OCI registry: a KVM installer ISO of the base build, and
    COSIs of the base build and a later one. For Azure Container Registry, `az`,
    logged in with permission to pull.
@@ -736,14 +738,18 @@ unset ACL_AB_BASE_COSI ACL_AB_UPDATE_COSI
 hack/acl-abupdate/centerpivot_e2e.py up
 ```
 
-`up` builds the host agent, `kubectl-unbounded`, machina, and centerpivot from
-your checkout, and Nebraska from source. It creates the kind cluster `acl-e2e`
-with Site `e2e`, and boots the VMs `acl-e2e-1` and `acl-e2e-2`. It joins them with
+`up` builds the host agent, `kubectl-unbounded`, machina, centerpivot, and the
+Unbounded operator from your checkout, and Nebraska from source. It creates the
+kind cluster `acl-e2e` and installs the operator, which installs machina, and
+centerpivot once Site `e2e` enables it. It boots the VMs `acl-e2e-1` and
+`acl-e2e-2`, and joins them with
 `centerpivot.unbounded-cloud.io/managed=true`, gives them a MachineConfiguration
-with their labels, installs centerpivot from its manifests, with the CA
+with their labels, turns centerpivot on for the Site, paused, with the CA
 ConfigMap `centerpivot-e2e-ca`, and checks that each node's `trident-acl-agent`
 is configured and its `agent-info` published. It then saves both VMs as the
-snapshot `joined`, which every scenario starts from. Everything lives in
+snapshot `joined`, which every scenario starts from. `up --direct` installs
+centerpivot and machina from their manifests instead, without the operator.
+Everything lives in
 `.vm/centerpivot-e2e`, or the new or empty directory `CP_E2E_STATE_DIR` names.
 
 ### Run a scenario
@@ -797,8 +803,8 @@ kubectl get nodes -w
 
 `status` shows each node's phase, version, taint, and reason, and how to SSH to
 its VM. The commands in [Watch a rollout](#watch-a-rollout) work against the
-cluster too, except `CenterPivotReady`: the harness installs centerpivot
-without the operator, so its Site has no such condition.
+cluster too, including `CenterPivotReady`, which the operator writes on Site
+`e2e`. With `up --direct`, nothing writes it.
 
 Each `run` writes `.vm/centerpivot-e2e/runs/<time>/`: `results.json`, with every
 check, and for each scenario a `timeline.json` of every node's phase every 5

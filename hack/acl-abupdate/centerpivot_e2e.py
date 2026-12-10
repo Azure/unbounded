@@ -23,6 +23,7 @@ import dataclasses
 import datetime
 import getpass
 import hashlib
+import io
 import json
 import os
 import re
@@ -31,8 +32,10 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -77,6 +80,20 @@ APP_NAME = "acl"
 CENTERPIVOT_IMAGE = "localhost/centerpivot:e2e"
 MACHINA_IMAGE = "localhost/machina:e2e"
 MACHINA_BASE = "docker.io/library/ubuntu:noble"
+# The operator, built with version e2e, asks for the images of the components it installs at the
+# registry it's given, tagged with its version: so up's machina and centerpivot images.
+OPERATOR_IMAGE = "localhost/unbounded-operator:e2e"
+IMAGE_REGISTRY = "localhost"
+IMAGE_TAG = "e2e"
+# How up installs centerpivot and machina: through the operator, as a cluster does, or straight from
+# their manifests.
+INSTALL_OPERATOR = "operator"
+INSTALL_DIRECT = "direct"
+# The app of the Site's centerpivot before a scenario names its own: enabled, so the operator
+# installs centerpivot, but with no slots, so no node is checked.
+PAUSED_APP_ID = "00000000-0000-0000-0000-0000000000e2"
+# A label no node has, which keeps net's node DaemonSet off every node.
+NO_NET_LABEL = "e2e.unbounded-cloud.io/net"
 BOOTSTRAP_GROUP = "system:bootstrappers:unbounded-agent-daemons"
 # The agent binary is copied onto each VM, so the URL its Ignition config names is never fetched.
 AGENT_URL = "https://unbounded.invalid/unbounded-agent"
@@ -217,6 +234,54 @@ def allowed_sources(server: str, app_ids: list[str]) -> str:
     return "[" + ", ".join(f"[{json.dumps(a)}, {json.dumps(b)}]" for a, b in pairs) + "]"
 
 
+def allows_source(policy: dict[str, Any] | None, server: str, app_id: str) -> bool:
+    """Whether the node admission policy lets update requests name server and app_id: whether the
+    operator has rendered them into its allowedSources, from a Site that enables centerpivot."""
+    pair = allowed_sources(server, [app_id])[1:-1]
+    variables = ((policy or {}).get("spec") or {}).get("variables") or []
+    return any(v.get("name") == "allowedSources" and pair in v.get("expression", "") for v in variables)
+
+
+def site_condition(site: dict[str, Any] | None, kind: str) -> dict[str, Any]:
+    """The Site's status condition of type kind, or {} without one."""
+    for condition in ((site or {}).get("status") or {}).get("conditions") or []:
+        if condition.get("type") == kind:
+            return condition
+    return {}
+
+
+def component_overrides() -> dict[str, Any]:
+    """The operator's workload overrides for the cluster. The images up builds are loaded into the
+    nodes, not pulled. net, the dataplane the operator installs for any Site, doesn't run: kindnet
+    and the bridge carry the pods' traffic, and net's images aren't built. With no net controller
+    serving, the operator holds back the API registrations that would send requests to it."""
+    def pulled_if_absent(component: str, kind: str, name: str, container: str) -> dict[str, Any]:
+        return {"component": component, "kind": kind, "name": name, "patch": {"spec": {"template": {"spec": {
+            "containers": [{"name": container, "imagePullPolicy": "IfNotPresent"}]}}}}}
+
+    document = {"apiVersion": "overrides.unbounded-cloud.io/v1alpha1", "overrides": [
+        pulled_if_absent("machina", "Deployment", "machina-controller", "machina-controller"),
+        pulled_if_absent("centerpivot", "Deployment", "centerpivot", "centerpivot"),
+        pulled_if_absent("centerpivot", "DaemonSet", "centerpivot-node-info", "node-info"),
+        {"component": "net", "kind": "Deployment", "name": "unbounded-net-controller", "patch": {"spec": {"replicas": 0}}},
+        {"component": "net", "kind": "DaemonSet", "name": "unbounded-net-node",
+         "patch": {"spec": {"template": {"spec": {"nodeSelector": {NO_NET_LABEL: "run"}}}}}},
+    ]}
+    # JSON is YAML, and has none of the forms the operator's strict parsing rejects.
+    return {"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "unbounded-component-overrides", "namespace": NAMESPACE},
+            "data": {"e2e.yaml": json.dumps(document, indent=1)}}
+
+
+def helm_pin(makefile: str) -> tuple[str, str]:
+    """The Helm version the Makefile pins, and the SHA-256 of its linux-amd64 archive."""
+    version = re.search(r"^HELM_VERSION \?= (\S+)$", makefile, re.MULTILINE)
+    sha = re.search(r"linux-amd64\)\s*\n\s*HELM_SHA256 := ([0-9a-f]{64})", makefile)
+    if not version or not sha:
+        raise StepError("the Makefile pins no Helm version, or no linux-amd64 checksum for it")
+    return version.group(1), sha.group(1)
+
+
 def site_manifest(spec: cluster.ClusterSpec, center_pivot: dict[str, Any]) -> dict[str, Any]:
     return {
         "apiVersion": "unbounded-cloud.io/v1alpha3",
@@ -227,7 +292,10 @@ def site_manifest(spec: cluster.ClusterSpec, center_pivot: dict[str, Any]) -> di
             # kindnet gives pods their addresses; the Site only needs a range.
             "podCidrAssignments": [{"cidrBlocks": ["10.244.0.0/16"], "assignmentEnabled": False}],
             "manageCniPlugin": False,
-            "components": {"centerPivot": center_pivot},
+            # The components an operator would install for the Site that the test doesn't need, and
+            # whose images up doesn't build.
+            "components": {"centerPivot": center_pivot, "gantry": {"enabled": False},
+                           "tokenRefresher": {"enabled": False}},
         },
     }
 
@@ -665,10 +733,27 @@ class E2E:
     def api_server(self) -> str:
         return f"https://{self.spec.api_server}"
 
+    @property
+    def operator(self) -> bool:
+        """Whether up installed centerpivot and machina through the operator. An environment from
+        before the harness could has them straight from their manifests."""
+        return self.record.get("install", INSTALL_DIRECT) == INSTALL_OPERATOR
+
+    @property
+    def update_url(self) -> str:
+        """The Omaha endpoint the scenarios' front serves on the bridge, known before it starts."""
+        return f"https://{serve.url_host(self.spec.gateway)}:{FRONT_PORT}{serve.UPDATE_PATH}"
+
+    def paused_site(self) -> dict[str, Any]:
+        """The Site's centerpivot between scenarios, through the operator: on, so the operator keeps
+        it installed, with no slots, and an app no node checks."""
+        return center_pivot(self.update_url, PAUSED_APP_ID, {**SETTINGS, "maxUnavailable": 0})
+
     # Building
 
     def build(self) -> None:
-        """The binaries, from this checkout, and the controllers' images."""
+        """The binaries, from this checkout, and the controllers' images. Through the operator, its
+        image and its chart too; otherwise machina's and centerpivot's manifests."""
         bin_dir = BUILD / "bin"
         bin_dir.mkdir(parents=True, exist_ok=True)
         linux = {**os.environ, "CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": "amd64"}
@@ -685,10 +770,39 @@ class E2E:
             (context / "Containerfile").write_text(f"FROM {base}\nCOPY {name} /unbounded/bin/{name}\n"
                                                    f"ENTRYPOINT [\"/unbounded/bin/{name}\"]\n")
             must(["podman", "build", "-q", "-t", image, str(context)], timeout=600)
-        self.render("machina", {"Namespace": NAMESPACE, "ControllerImage": MACHINA_IMAGE,
-                                "APIServerEndpoint": self.api_server, "ExperimentalContainerIsolation": "false"})
-        self.render("centerpivot", {"Namespace": NAMESPACE, "Image": CENTERPIVOT_IMAGE})
+        if self.operator:
+            self.build_operator()
+        else:
+            self.render("machina", {"Namespace": NAMESPACE, "ControllerImage": MACHINA_IMAGE,
+                                    "APIServerEndpoint": self.api_server, "ExperimentalContainerIsolation": "false"})
+            self.render("centerpivot", {"Namespace": NAMESPACE, "Image": CENTERPIVOT_IMAGE})
         self.nebraska.build()
+
+    def build_operator(self) -> None:
+        """The operator's image, from its own Containerfile, which renders the manifests of the
+        components the operator embeds and builds it as `make` does, with version e2e; and its
+        chart, rendered as `kubectl unbounded install` applies it, but with the image loaded
+        rather than pulled, and the API server the VMs reach."""
+        log("building unbounded-operator's image; the first build downloads its Go modules")
+        must(["podman", "build", "-q", "--build-arg", f"VERSION={IMAGE_TAG}", "-t", OPERATOR_IMAGE,
+              "-f", str(REPO / "images" / "unbounded-operator" / "Containerfile"), str(REPO)], timeout=3600)
+        chart = REPO / "deploy" / "unbounded-operator" / "chart"
+        work = BUILD / "operator-chart"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(parents=True)
+        # As the Makefile does: --set-file passes the endpoint verbatim.
+        (work / "api-server-endpoint").write_text(self.api_server)
+        must([helm(), "template", "unbounded-operator", str(chart), "--namespace", NAMESPACE,
+              "--values", str(chart / "values-static.yaml"), "--skip-schema-validation",
+              "--set-string", f"image.reference={OPERATOR_IMAGE}", "--set-string", "image.pullPolicy=IfNotPresent",
+              "--set-string", f"imageRegistry={IMAGE_REGISTRY}",
+              "--set-file", f"apiServerEndpoint={work / 'api-server-endpoint'}",
+              "--set", "reapLegacyResources=false", "--output-dir", str(work / "out")], timeout=600)
+        output = BUILD / "manifests" / "unbounded-operator"
+        shutil.rmtree(output, ignore_errors=True)
+        output.mkdir(parents=True)
+        for path in sorted((work / "out" / "unbounded-operator" / "templates").glob("*.yaml")):
+            shutil.copy2(path, output / path.name)
 
     def render(self, component: str, values: dict[str, str]) -> None:
         output = BUILD / "manifests" / component
@@ -730,29 +844,61 @@ class E2E:
     # The control plane
 
     def install_control_plane(self) -> None:
-        """Machina, the CRDs, and the bootstrap token's RBAC, as e2e.py installs them, and the Site."""
-        self.kubectl("apply", "-f", str(REPO / "deploy" / "machina" / "crd"))
-        self.kubectl("wait", "--for=condition=Established", "crd", "--all", "--timeout=120s")
-        for name in ("01-namespace.yaml", "03-config.yaml", "02-rbac.yaml", "05-service.yaml", "04-deployment.yaml",
-                     "07-bootstrapper-rbac.yaml"):
-            self.kubectl("apply", "-f", str(self.manifest("machina", name)))
-        self.kubectl("-n", NAMESPACE, "rollout", "status", "deployment/machina-controller", "--timeout=300s")
+        """Machina, the CRDs, and the bootstrap token's RBAC, and the Site, with centerpivot off:
+        through the operator, as a cluster installs them, or as e2e.py installs them."""
+        if self.operator:
+            self.install_operator()
+        else:
+            self.kubectl("apply", "-f", str(REPO / "deploy" / "machina" / "crd"))
+            self.kubectl("wait", "--for=condition=Established", "crd", "--all", "--timeout=120s")
+            for name in ("01-namespace.yaml", "03-config.yaml", "02-rbac.yaml", "05-service.yaml", "04-deployment.yaml",
+                         "07-bootstrapper-rbac.yaml"):
+                self.kubectl("apply", "-f", str(self.manifest("machina", name)))
         expires = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.apply(bootstrap_token_secret(secrets.token_hex(3), secrets.token_hex(8), expires),
                    site_manifest(self.spec, {"enabled": False}))
+        # Through the operator, machina comes with the first Site.
+        self.wait_for_workload("deployment", "machina-controller")
         log("machina, the CRDs, the bootstrap token, and Site e2e are in the cluster")
 
+    def install_operator(self) -> None:
+        """The operator, from the chart build rendered, which installs the CRDs it owns. Its workload
+        overrides are in place before it starts, so its first pass applies them."""
+        self.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}}, component_overrides())
+        for path in sorted((BUILD / "manifests" / "unbounded-operator").glob("*.yaml")):
+            self.kubectl("apply", "-f", str(path))
+        self.kubectl("-n", NAMESPACE, "rollout", "status", "deployment/unbounded-operator", "--timeout=300s")
+        crds = [f"crd/{name}" for name in ("sites.unbounded-cloud.io", "machines.unbounded-cloud.io",
+                                           "machineconfigurations.unbounded-cloud.io",
+                                           "machineconfigurationversions.unbounded-cloud.io",
+                                           "machineoperations.unbounded-cloud.io")]
+        if not poll(300, lambda: self.kubectl("get", *crds, check=False).returncode == 0):
+            raise StepError("the operator didn't install its CRDs")
+        self.kubectl("wait", "--for=condition=Established", *crds, "--timeout=120s")
+        log("the operator is installed, with its CRDs")
+
+    def wait_for_workload(self, kind: str, name: str, timeout: float = 300) -> None:
+        """Wait for a workload in the namespace to exist, as one the operator applies may not yet,
+        and to roll out."""
+        if not poll(timeout, lambda: bool(self.kubectl("-n", NAMESPACE, "get", kind, name, "--ignore-not-found").stdout)):
+            raise StepError(f"{kind} {NAMESPACE}/{name} wasn't created")
+        self.kubectl("-n", NAMESPACE, "rollout", "status", f"{kind}/{name}", f"--timeout={int(timeout)}s")
+
     def install_centerpivot(self, ca: str) -> None:
-        """centerpivot from its rendered manifests, as the operator would apply them, with its
-        image loaded into kind and imported into each VM's containerd, for node-info."""
+        """centerpivot, with its image loaded into kind and imported into each VM's containerd, for
+        node-info: through the operator, by turning it on, paused, for the Site, or from its
+        rendered manifests, as the operator would apply them."""
         must(["podman", "save", "-q", "-o", str(BUILD / "centerpivot-image.tar"), CENTERPIVOT_IMAGE], timeout=600)
         parallel(self.load_centerpivot, self.vms)
         self.apply({"apiVersion": "v1", "kind": "ConfigMap",
                     "metadata": {"name": CA_CONFIGMAP, "namespace": NAMESPACE}, "data": {"ca.crt": ca}})
-        for name in ("01-rbac.yaml", "02-configmap.yaml", "03-deployment.yaml", "04-node-info.yaml", "05-admission.yaml"):
-            self.kubectl("apply", "-f", str(self.manifest("centerpivot", name)))
-        self.kubectl("-n", NAMESPACE, "rollout", "status", "deployment/centerpivot", "--timeout=300s")
-        self.kubectl("-n", NAMESPACE, "rollout", "status", "daemonset/centerpivot-node-info", "--timeout=300s")
+        if self.operator:
+            self.site(self.paused_site())
+        else:
+            for name in ("01-rbac.yaml", "02-configmap.yaml", "03-deployment.yaml", "04-node-info.yaml", "05-admission.yaml"):
+                self.kubectl("apply", "-f", str(self.manifest("centerpivot", name)))
+        self.wait_for_workload("deployment", "centerpivot")
+        self.wait_for_workload("daemonset", "centerpivot-node-info")
         log("centerpivot is installed")
 
     def load_centerpivot(self, vm: VM) -> None:
@@ -822,6 +968,19 @@ class E2E:
                   "value": [{"name": "allowedSources", "expression": allowed_sources(server, app_ids)}]}]
         self.kubectl("patch", "validatingadmissionpolicy", "centerpivot-node-restriction", "--type=json",
                      "-p", json.dumps(patch))
+
+    def wait_for_source(self, server: str, app_id: str, timeout: float = 120) -> None:
+        """Wait for the operator to let update requests name server and app_id."""
+        def allowed() -> bool:
+            return allows_source(self.kubectl_json("get", "validatingadmissionpolicy", "centerpivot-node-restriction",
+                                                   "--ignore-not-found"), server, app_id)
+
+        if not poll(timeout, allowed, 2):
+            raise StepError(f"the operator didn't allow update requests for app {app_id} within {int(timeout)}s")
+
+    def condition(self, kind: str) -> dict[str, Any]:
+        """Site e2e's status condition of type kind, or {} without one."""
+        return site_condition(self.kubectl_json("get", "site", SITE, "--ignore-not-found"), kind)
 
     # The VMs' configuration, and rebuilds
 
@@ -964,14 +1123,17 @@ class E2E:
 
     def collect(self, directory: Path, *, vms: bool = True) -> None:
         log(f"collecting diagnostics in {directory}")
-        self.cluster.diagnostics(directory / "cluster", {
+        extra = {
             "sites.yaml": ["get", "sites", "-o", "yaml"],
             "centerpivot.log": ["-n", NAMESPACE, "logs", "-l", "app.kubernetes.io/name=centerpivot", "--prefix",
                                 "--tail=2000"],
             "node-info.log": ["-n", NAMESPACE, "logs", "-l", "app.kubernetes.io/name=centerpivot-node-info",
                               "--prefix", "--tail=200"],
             "workload.yaml": ["-n", WORKLOAD_NAMESPACE, "get", "deployments,pods,pdb", "-o", "yaml"],
-        })
+        }
+        if self.operator:
+            extra["unbounded-operator.log"] = ["-n", NAMESPACE, "logs", "deployment/unbounded-operator", "--tail=2000"]
+        self.cluster.diagnostics(directory / "cluster", extra)
         if self.nebraska.running():
             (directory / "nebraska.log").write_text(self.nebraska.logs())
         if vms:
@@ -984,6 +1146,30 @@ class E2E:
 
 # ---------------------------------------------------------------------------------------------
 # Commands: up and down
+
+
+def helm() -> str:
+    """A Helm that runs: the one `make install-helm` puts in bin/, or one on PATH, or else the
+    version the Makefile pins, downloaded into bin/ and checked, as `make install-helm` does."""
+    local = REPO / "bin" / "helm"
+    for candidate in (str(local), shutil.which("helm")):
+        if candidate and Path(candidate).is_file() and host_run([candidate, "version", "--short"]).returncode == 0:
+            return candidate
+    version, sha = helm_pin((REPO / "Makefile").read_text())
+    archive = f"helm-v{version}-linux-amd64.tar.gz"
+    log(f"downloading Helm {version} into {local}")
+    with urllib.request.urlopen(f"https://get.helm.sh/{archive}", timeout=120) as response:
+        data = response.read()
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise StepError(f"{archive} doesn't match the Makefile's checksum")
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        member = tar.extractfile("linux-amd64/helm")
+        if member is None:
+            raise StepError(f"{archive} has no linux-amd64/helm")
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_bytes(member.read())
+    local.chmod(0o755)
+    return str(local)
 
 
 def check_prerequisites() -> None:
@@ -1017,15 +1203,17 @@ def made_by_up(state: Path, vms: int) -> list[Path]:
             *(state / f"vm{number}" for number in range(1, vms + 1)), state / STATE_FILE.name]
 
 
-def cmd_up(_: argparse.Namespace) -> None:
+def cmd_up(args: argparse.Namespace) -> None:
     check_prerequisites()
     problem = unclaimed(STATE)
     if problem:
         die(problem)
     STATE.mkdir(parents=True, exist_ok=True)
     spec = cluster.ClusterSpec(user=getpass.getuser(), node_image=KIND_NODE_IMAGE)
+    install = INSTALL_DIRECT if getattr(args, "direct", False) else INSTALL_OPERATOR
     # Written first, so down can remove what a failed up made.
-    e2e = E2E(spec, {"cluster": spec.to_dict(), "created": datetime.datetime.now().isoformat(timespec="seconds")})
+    e2e = E2E(spec, {"cluster": spec.to_dict(), "created": datetime.datetime.now().isoformat(timespec="seconds"),
+                     "install": install})
     e2e.save()
     try:
         up(e2e)
@@ -1033,7 +1221,8 @@ def cmd_up(_: argparse.Namespace) -> None:
         log(f"up failed: {error}")
         e2e.collect(RUNS / f"{stamp()}-up")
         die("`down` removes what up made", 1)
-    log(f"up: {', '.join(vm.name for vm in e2e.vms)} joined, at snapshot {SNAPSHOT}; try `run`")
+    log(f"up: {', '.join(vm.name for vm in e2e.vms)} joined, at snapshot {SNAPSHOT}, centerpivot installed "
+        f"{'through the operator' if e2e.operator else 'from its manifests'}; try `run`")
 
 
 def up(e2e: E2E) -> None:
@@ -1043,6 +1232,8 @@ def up(e2e: E2E) -> None:
     e2e.cluster.create()
     e2e.cluster.load_image(MACHINA_IMAGE)
     e2e.cluster.load_image(CENTERPIVOT_IMAGE)
+    if e2e.operator:
+        e2e.cluster.load_image(OPERATOR_IMAGE)
     e2e.install_control_plane()
     tls = serve.make_tls(TLS_DIR, [f"IP:{e2e.spec.gateway}"], run=host_run, log=log)
     ca = tls.ca_cert.read_text()
@@ -1092,6 +1283,7 @@ def cmd_status(_: argparse.Namespace) -> None:
     e2e = E2E.load()
     update = e2e.record.get("update", {})
     print(f"Update    {update.get('tag', '-')}, {update.get('baseVersion', '?')} to {update.get('version', '?')}")
+    print(f"Install   {'through the operator' if e2e.operator else 'from the manifests (--direct)'}")
     print(f"Nebraska  {'running at ' + e2e.nebraska.url if e2e.nebraska.running() else 'stopped'}")
     if not e2e.cluster.exists():
         print("Cluster   missing")
@@ -1195,9 +1387,11 @@ class Context:
     # Setting up
 
     def reset(self) -> None:
-        """Return the VMs and the cluster to the joined snapshot, with centerpivot off."""
+        """Return the VMs and the cluster to the joined snapshot, with centerpivot paused, or, when
+        up installed it straight from its manifests, off. Turning it off through the operator would
+        uninstall it."""
         e2e = self.e2e
-        e2e.site({"enabled": False})
+        e2e.site(e2e.paused_site() if e2e.operator else {"enabled": False})
         e2e.kubectl("delete", "namespace", WORKLOAD_NAMESPACE, "--ignore-not-found", "--wait=false")
         e2e.kubectl("delete", "machineoperations", "-l", f"{E2E_LABEL}=true", "--ignore-not-found")
         # A rebuild leaves its node assigned a later version of the configuration, which the
@@ -1238,8 +1432,13 @@ class Context:
         problem = budget_problem(values)
         if problem:
             raise StepError(problem)
-        self.e2e.allow_sources(self.front.update_url, [self.app.id])
+        if not self.e2e.operator:
+            self.e2e.allow_sources(self.front.update_url, [self.app.id])
         self.e2e.site(center_pivot(self.front.update_url, self.app.id, values))
+        if self.e2e.operator:
+            # The operator renders the Site's app into the node admission policy, which otherwise
+            # refuses the first update request.
+            self.e2e.wait_for_source(self.front.update_url, self.app.id)
         log(f"centerpivot is on for app {self.app.id}")
 
     # Waiting
@@ -1319,6 +1518,25 @@ class Context:
         self.expect(found == ids, f"Nebraska has one instance for each of {', '.join(vm.name for vm in vms)}, "
                     "the ID agent-info shows", f"it has {sorted(found)}, agent-info shows {sorted(ids)}")
 
+    def check_ready(self, status: str, reason: str, check: str, *, mentions: str = "", excludes: str = "",
+                    timeout: float = 120) -> None:
+        """Check Site e2e's CenterPivotReady condition, which the operator writes from the Machines'
+        states, once it shows status and reason, and its message names mentions and not excludes.
+        Without the operator, nothing writes it, so there's nothing to check."""
+        if not self.e2e.operator:
+            return
+        condition: dict[str, Any] = {}
+
+        def shown() -> bool:
+            nonlocal condition
+            condition = self.e2e.condition("CenterPivotReady")
+            message = condition.get("message", "")
+            return (condition.get("status") == status and condition.get("reason") == reason and mentions in message
+                    and not (excludes and excludes in message))
+
+        self.expect(poll(timeout, shown, 5), check,
+                    json.dumps({key: condition.get(key) for key in ("status", "reason", "message")}))
+
     def write(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         if self.monitor:
@@ -1392,6 +1610,7 @@ def rolling(ctx: Context) -> None:
                    f"{vm.name} staged, drained, finalized, restarted, and recovered",
                    f"phases {seen}, requests {sorted(operations)}")
     ctx.check_one_instance_each([ctx.a, ctx.b])
+    ctx.check_ready("True", "Reconciled", "CenterPivotReady is True, with no node held", excludes="held")
 
 
 @scenario("silent-agent", "A node whose agent doesn't answer is held on its own, and the other node updates")
@@ -1420,6 +1639,8 @@ def silent_agent(ctx: Context) -> None:
                "not in progress", nebraska.status_name(instance.get("status")))
     ctx.check_updated(ctx.b)
     ctx.check_one_instance_each([ctx.a, ctx.b])
+    ctx.check_ready("True", "Reconciled", f"CenterPivotReady names {ctx.a.name}'s hold, which stops only it",
+                    mentions=f"Machine {ctx.a.name} isn't updated while it's held")
 
 
 @scenario("blocked-drain", "A drain a PodDisruptionBudget blocks past its deadline fails the attempt, "
@@ -1477,6 +1698,8 @@ def finalize_hold(ctx: Context) -> None:
         # The other node is due, so a free slot would be given within this.
         time.sleep(SCHEDULE_SECONDS)
         blocked = ctx.e2e.blocked()
+        ctx.check_ready("True", "Reconciled", f"CenterPivotReady says {ctx.a.name}, held with its taint, keeps the slot",
+                        mentions="keeps its taint, and its Site's update slot")
         # Cleared as a person would, once the agent works again.
         ctx.a.ssh(f"sudo systemctl unmask --runtime {TRIDENT_AGENT} && sudo systemctl start {TRIDENT_AGENT}")
         ctx.e2e.kubectl("annotate", "machine", ctx.a.name, f"{STATE_ANNOTATION}-")
@@ -1505,6 +1728,7 @@ def finalize_hold(ctx: Context) -> None:
     ctx.check_updated(ctx.a)
     ctx.check_updated(ctx.b)
     ctx.check_one_instance_each([ctx.a, ctx.b])
+    ctx.check_ready("True", "Reconciled", "CenterPivotReady names no hold once it's cleared", excludes="held")
 
 
 @scenario("boot-failure", "A node that can't boot the new version falls back and is held, which stops its app")
@@ -1544,6 +1768,8 @@ def boot_failure(ctx: Context) -> None:
         ctx.expect(instance.get("status") == nebraska.STATUS_ERROR, f"Nebraska has {ctx.a.name}'s update as failed",
                    nebraska.status_name(instance.get("status")))
     ctx.check_one_instance_each([ctx.a])
+    ctx.check_ready("False", "UpdatesHeld", "CenterPivotReady is False: the hold stops the app",
+                    mentions=f"while Machine {ctx.a.name} is held")
 
 
 @scenario("rebuild", "A Machine whose Node is gone uses a slot, and a node rebuilt while it stages starts its "
@@ -1698,12 +1924,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="centerpivot_e2e.py", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    commands.add_parser("up", help="build, start, and join everything").set_defaults(func=cmd_up)
+    direct = "install centerpivot and machina from their manifests, not through the operator"
+    up_command = commands.add_parser("up", help="build, start, and join everything")
+    up_command.add_argument("--direct", action="store_true", help=direct)
+    up_command.set_defaults(func=cmd_up)
     run = commands.add_parser("run", help="run scenarios, all by default")
     run.add_argument("scenarios", nargs="*", metavar="SCENARIO", help=f"one of {', '.join(SCENARIOS)}")
     run.set_defaults(func=cmd_run)
     test = commands.add_parser("test", help="up, run every scenario, and down")
     test.add_argument("--keep", action="store_true", help="leave the environment up afterward")
+    test.add_argument("--direct", action="store_true", help=direct)
     test.set_defaults(func=cmd_test)
     commands.add_parser("status", help="show the VMs and nodes").set_defaults(func=cmd_status)
     commands.add_parser("scenarios", help="list the scenarios").set_defaults(func=cmd_scenarios)

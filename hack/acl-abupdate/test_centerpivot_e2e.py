@@ -101,6 +101,75 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(center_pivot["apps"], [{"name": "acl", "appID": "app-1", "defaultTrack": "e2e"}])
         self.assertEqual(center_pivot["caConfigMap"], e2e.CA_CONFIGMAP)
         self.assertEqual(center_pivot["drainDeadline"], "4m")
+        # The operator would install these for the Site, and up builds neither image.
+        self.assertEqual(site["spec"]["components"]["gantry"], {"enabled": False})
+        self.assertEqual(site["spec"]["components"]["tokenRefresher"], {"enabled": False})
+
+    def test_paused_site(self) -> None:
+        env = e2e.E2E(e2e.cluster.ClusterSpec(user="tester"), {"install": e2e.INSTALL_OPERATOR})
+        paused = env.paused_site()
+        self.assertTrue(paused["enabled"], "the operator keeps centerpivot installed")
+        self.assertEqual(paused["maxUnavailable"], 0, "no node gets a slot")
+        self.assertEqual(paused["apps"][0]["appID"], e2e.PAUSED_APP_ID)
+        self.assertEqual(paused["nebraskaURL"], f"https://192.168.114.1:{e2e.FRONT_PORT}/v1/update")
+        self.assertEqual(e2e.budget_problem(paused), "")
+
+    def test_install_mode(self) -> None:
+        spec = e2e.cluster.ClusterSpec(user="tester")
+        self.assertTrue(e2e.E2E(spec, {"install": e2e.INSTALL_OPERATOR}).operator)
+        self.assertFalse(e2e.E2E(spec, {"install": e2e.INSTALL_DIRECT}).operator)
+        self.assertFalse(e2e.E2E(spec, {}).operator, "an environment from before the operator install had its manifests")
+
+    def test_allows_source(self) -> None:
+        server = "https://192.168.114.1:8443/v1/update"
+
+        def policy(expression: str) -> dict:
+            return {"spec": {"variables": [{"name": "allowedSources", "expression": expression}]}}
+
+        # As the operator renders it, for every app of every Site that enables centerpivot.
+        rendered = policy(e2e.allowed_sources(server, ["app-1", "app-2"]))
+        self.assertTrue(e2e.allows_source(rendered, server, "app-2"))
+        self.assertFalse(e2e.allows_source(rendered, server, "app-3"))
+        self.assertFalse(e2e.allows_source(rendered, "https://other/v1/update", "app-1"), "another Nebraska")
+        self.assertFalse(e2e.allows_source(policy("[]"), server, "app-1"))
+        self.assertFalse(e2e.allows_source(None, server, "app-1"), "the policy isn't there yet")
+
+    def test_site_condition(self) -> None:
+        site = {"status": {"conditions": [{"type": "MachinaReady", "status": "True"},
+                                          {"type": "CenterPivotReady", "status": "False", "reason": "UpdatesHeld"}]}}
+        self.assertEqual(e2e.site_condition(site, "CenterPivotReady")["reason"], "UpdatesHeld")
+        self.assertEqual(e2e.site_condition(site, "GantryReady"), {})
+        self.assertEqual(e2e.site_condition({}, "CenterPivotReady"), {})
+        self.assertEqual(e2e.site_condition(None, "CenterPivotReady"), {})
+
+    def test_component_overrides(self) -> None:
+        config_map = e2e.component_overrides()
+        self.assertEqual(config_map["metadata"], {"name": "unbounded-component-overrides", "namespace": e2e.NAMESPACE})
+        document = json.loads(config_map["data"]["e2e.yaml"])
+        self.assertEqual(document["apiVersion"], "overrides.unbounded-cloud.io/v1alpha1")
+        entries = {(o["component"], o["kind"], o["name"]): o["patch"] for o in document["overrides"]}
+        # The images up builds are loaded into the nodes, not pulled.
+        for component, kind, name, container in (("machina", "Deployment", "machina-controller", "machina-controller"),
+                                                  ("centerpivot", "Deployment", "centerpivot", "centerpivot"),
+                                                  ("centerpivot", "DaemonSet", "centerpivot-node-info", "node-info")):
+            self.assertEqual(entries[(component, kind, name)]["spec"]["template"]["spec"]["containers"],
+                             [{"name": container, "imagePullPolicy": "IfNotPresent"}], name)
+        # net runs nowhere.
+        self.assertEqual(entries[("net", "Deployment", "unbounded-net-controller")], {"spec": {"replicas": 0}})
+        self.assertEqual(entries[("net", "DaemonSet", "unbounded-net-node")]["spec"]["template"]["spec"]["nodeSelector"],
+                         {e2e.NO_NET_LABEL: "run"})
+        self.assertEqual(len(entries), 5)
+
+    def test_helm_pin(self) -> None:
+        # The pin the Makefile's install-helm downloads, read from the Makefile itself.
+        version, sha = e2e.helm_pin((e2e.REPO / "Makefile").read_text())
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+        self.assertRegex(sha, r"^[0-9a-f]{64}$")
+        makefile = ("HELM_VERSION ?= 3.1.2\nifeq ($(HELM_OS)-$(HELM_ARCH),linux-arm64)\n\tHELM_SHA256 := " + "b" * 64 +
+                    "\nelse ifeq ($(HELM_OS)-$(HELM_ARCH),linux-amd64)\n\tHELM_SHA256 := " + "a" * 64 + "\nendif\n")
+        self.assertEqual(e2e.helm_pin(makefile), ("3.1.2", "a" * 64))
+        with self.assertRaises(StepError):
+            e2e.helm_pin("HELM_VERSION ?= 3.1.2\n")
 
     def test_bootstrap_token(self) -> None:
         secret = e2e.bootstrap_token_secret("abcdef", "0123456789abcdef", "2026-12-01T00:00:00Z")
@@ -316,6 +385,10 @@ class CommandTest(unittest.TestCase):
                          ["rolling", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild",
                           "next-grant"])
         self.assertEqual(parser.parse_args(["run", "rebuild"]).scenarios, ["rebuild"])
+        # Through the operator, unless --direct.
+        self.assertFalse(parser.parse_args(["up"]).direct)
+        self.assertTrue(parser.parse_args(["up", "--direct"]).direct)
+        self.assertTrue(parser.parse_args(["test", "--direct", "--keep"]).direct)
 
     def test_vm(self) -> None:
         vm = e2e.VM(2, e2e.cluster.ClusterSpec(user="tester"))
