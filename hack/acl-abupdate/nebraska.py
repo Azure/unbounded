@@ -180,9 +180,10 @@ class Nebraska:
         self._podman("build", "-t", IMAGE, "-f", str(context / "Containerfile"), str(context), timeout=1800,
                      stream=True)
 
-    def start(self) -> None:
-        """Start the pod afresh: an empty database, and Nebraska on 127.0.0.1:port."""
-        self.stop()
+    def start(self, *, replace: bool = True) -> None:
+        """Start an empty database and Nebraska. Without replace, refuse an existing pod."""
+        if replace:
+            self.stop()
         self._podman("pod", "create", "--name", self.name, "-p", f"127.0.0.1:{self.port}:{SERVER_PORT}")
         self._podman("run", "-d", "--pod", self.name, "--name", self.db_container,
                      "-e", f"POSTGRES_PASSWORD={DB_PASSWORD}", "-e", "POSTGRES_DB=nebraska", POSTGRES_IMAGE,

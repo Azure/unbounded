@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
+import datetime
+import fcntl
 import json
 import subprocess
 import sys
@@ -137,10 +140,10 @@ class SiteTest(unittest.TestCase):
     def test_site_condition(self) -> None:
         site = {"status": {"conditions": [{"type": "MachinaReady", "status": "True"},
                                           {"type": "CenterPivotReady", "status": "False", "reason": "UpdatesHeld"}]}}
-        self.assertEqual(e2e.site_condition(site, "CenterPivotReady")["reason"], "UpdatesHeld")
-        self.assertEqual(e2e.site_condition(site, "GantryReady"), {})
-        self.assertEqual(e2e.site_condition({}, "CenterPivotReady"), {})
-        self.assertEqual(e2e.site_condition(None, "CenterPivotReady"), {})
+        self.assertEqual(e2e.cluster.condition(site, "CenterPivotReady")["reason"], "UpdatesHeld")
+        self.assertEqual(e2e.cluster.condition(site, "GantryReady"), {})
+        self.assertEqual(e2e.cluster.condition({}, "CenterPivotReady"), {})
+        self.assertEqual(e2e.cluster.condition(None, "CenterPivotReady"), {})
 
     def test_component_overrides(self) -> None:
         config_map = e2e.component_overrides()
@@ -257,6 +260,10 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(held["workloads"], 1, "held, it keeps its slot until they recover")
         idle = e2e.node_view(None, machine(None))
         self.assertEqual((idle["phase"], idle["exists"], idle["ready"], idle["version"]), ("Idle", False, False, ""))
+        # Shown as clearing a hold sees it: a grant written at all is one.
+        empty = e2e.node_view(None, machine({"phase": "Held", "endGrant": {}}))
+        self.assertTrue(empty["endGrant"])
+        self.assertFalse(e2e.settled_hold(empty))
         self.assertEqual(e2e.state_of({"metadata": {"annotations": {e2e.STATE_ANNOTATION: "{"}}})["phase"], "Unreadable")
 
     def test_updated(self) -> None:
@@ -502,6 +509,160 @@ class StateDirTest(unittest.TestCase):
         self.assertEqual(exited.exception.code, 0)
         up.assert_called_once()
         down.assert_called_once()
+
+    def serving(self) -> contextlib.AbstractContextManager[None]:
+        """A demo's serve, holding the lock on its record, as it does while it runs."""
+        build = self.state / "build"
+        build.mkdir(exist_ok=True)
+        patcher = unittest.mock.patch.object(e2e, "BUILD", build)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        stack = contextlib.ExitStack()
+        record = stack.enter_context((build / e2e.FRONT_RECORD).open("a+"))
+        fcntl.flock(record, fcntl.LOCK_EX)
+        record.write('{"port": 1}')
+        record.flush()
+        return stack
+
+    def environment(self) -> unittest.mock.MagicMock:
+        environment = unittest.mock.MagicMock()
+        environment.record = {"nodes": {}}
+        environment.vms = []
+        environment.cluster.delete.return_value = []
+        return environment
+
+    def test_a_run_leaves_a_demo_alone(self) -> None:
+        environment = self.environment()
+        with unittest.mock.patch.object(e2e.E2E, "load", return_value=environment):
+            with self.serving(), self.assertRaisesRegex(StepError, "serve is running"):
+                e2e.run_scenarios(["rolling"])
+            # Nothing changed: Nebraska's database would have been replaced first.
+            environment.cluster.ensure.assert_not_called()
+            environment.nebraska.start.assert_not_called()
+            self.assertFalse(e2e.front_running(), "a serve that stopped doesn't count")
+            with e2e.exclusive(), self.assertRaisesRegex(StepError, "using the environment"):
+                e2e.run_scenarios(["rolling"])
+            environment.nebraska.start.assert_not_called()
+
+    def test_a_run_looks_for_a_serve_with_the_environment_held(self) -> None:
+        # Otherwise a serve could start between the look and the run.
+        def running() -> bool:
+            with self.assertRaisesRegex(StepError, "using the environment"), e2e.exclusive():
+                pass
+            return False
+
+        environment = self.environment()
+        with unittest.mock.patch.object(e2e.E2E, "load", return_value=environment), \
+                unittest.mock.patch.object(e2e, "front_running", side_effect=running) as front, \
+                unittest.mock.patch.object(e2e, "run_held", return_value=0):
+            self.assertEqual(e2e.run_scenarios(["rolling"]), 0)
+        front.assert_called_once()
+
+    def test_one_run_or_demo_action_at_a_time(self) -> None:
+        with e2e.exclusive():
+            with self.assertRaisesRegex(StepError, "using the environment"), e2e.exclusive():
+                pass
+        with e2e.exclusive():
+            pass
+        with unittest.mock.patch.object(e2e, "STATE", self.state / "missing"), \
+                self.assertRaisesRegex(StepError, "no environment"), e2e.exclusive():
+            pass
+
+    def test_down_leaves_a_demo_alone(self) -> None:
+        (self.state / "e2e.json").write_text(json.dumps({"cluster": e2e.cluster.ClusterSpec(user="tester").to_dict()}))
+        environment = self.environment()
+        with unittest.mock.patch.object(e2e, "E2E", return_value=environment):
+            with self.serving(), self.assertRaisesRegex(StepError, "serve is running"):
+                e2e.cmd_down(argparse.Namespace())
+            # As while the demo's up builds the environment, after it records it.
+            with e2e.exclusive(), self.assertRaisesRegex(StepError, "using the environment"):
+                e2e.cmd_down(argparse.Namespace())
+        environment.cluster.delete.assert_not_called()
+        self.assertTrue((self.state / "e2e.json").is_file())
+
+    def test_down_without_a_directory(self) -> None:
+        with unittest.mock.patch.object(e2e, "STATE", self.state / "missing"):
+            e2e.cmd_down(argparse.Namespace())
+
+    def test_up_holds_the_environment_until_it_finishes(self) -> None:
+        def building(environment: e2e.E2E) -> None:
+            self.assertTrue((self.state / "e2e.json").is_file(), "the record comes first")
+            with self.assertRaisesRegex(StepError, "using the environment"):
+                e2e.cmd_down(argparse.Namespace())
+
+        with unittest.mock.patch.object(e2e, "check_prerequisites"), unittest.mock.patch.object(e2e, "up", side_effect=building) as up:
+            e2e.cmd_up(argparse.Namespace())
+            up.assert_called_once()
+            self.assertTrue((self.state / "e2e.json").is_file(), "down removed nothing")
+            # And up waits its turn.
+            (self.state / "e2e.json").unlink()
+            with e2e.exclusive(), self.assertRaisesRegex(StepError, "using the environment"):
+                e2e.cmd_up(argparse.Namespace())
+            up.assert_called_once()
+
+
+class ResetTest(unittest.TestCase):
+    """Each scenario, and each walk of the demo, starts from the joined snapshot."""
+
+    def context(self, install: str) -> tuple[e2e.Context, unittest.mock.MagicMock]:
+        spec = e2e.cluster.ClusterSpec(user="tester")
+        record = {"install": install, "update": {"version": "3.0.2", "baseVersion": "3.0.1"},
+                  "configuration": {"version": 1, "nodeLabels": {e2e.MANAGED_LABEL: "true", e2e.APP_LABEL: "acl"}},
+                  "nodes": {f"acl-e2e-{n}": {"uid": f"uid-{n}", "annotations": {}} for n in (1, 2)}}
+        env = e2e.E2E(spec, record)
+        env.cluster = unittest.mock.MagicMock()
+        env.cluster.node.side_effect = lambda name: {"metadata": {"name": name}}
+        env.kubectl = unittest.mock.MagicMock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        env.site = unittest.mock.MagicMock()
+        env.assign_configuration = unittest.mock.MagicMock()
+        env.ensure_node = unittest.mock.MagicMock()
+        for patcher in (unittest.mock.patch.object(e2e.VM, "abupdate"),):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return e2e.Context(env, unittest.mock.MagicMock(omaha=[]), "rolling", Path("unused")), env
+
+    def test_a_reset_returns_the_labels_a_person_changed(self) -> None:
+        ctx, env = self.context(e2e.INSTALL_OPERATOR)
+        ctx.reset()
+        patches = [call.args for call in env.kubectl.call_args_list if call.args[:2] == ("patch", "node")]
+        self.assertEqual([args[2] for args in patches], ["acl-e2e-1", "acl-e2e-2"])
+        labels = json.loads(patches[0][-1])["metadata"]["labels"]
+        # As joined: managed and app; a canary, a pause, or a track someone set go, as does a rebuild's label.
+        self.assertEqual(labels, {e2e.MANAGED_LABEL: "true", e2e.APP_LABEL: "acl", e2e.CANARY_LABEL: None,
+                                  e2e.PAUSED_LABEL: None, e2e.TRACK_LABEL: None, e2e.CONFIG_VERSION_LABEL: None})
+        env.site.assert_called_once_with(env.paused_site())
+
+    def test_a_reset_turns_a_direct_install_off(self) -> None:
+        ctx, env = self.context(e2e.INSTALL_DIRECT)
+        ctx.reset()
+        env.site.assert_called_once_with({"enabled": False})
+
+    def test_joined_labels(self) -> None:
+        self.assertEqual(e2e.joined_labels({}), {e2e.MANAGED_LABEL: "true", e2e.CANARY_LABEL: None,
+                                                 e2e.PAUSED_LABEL: None, e2e.APP_LABEL: None, e2e.TRACK_LABEL: None})
+        record = {"configuration": {"nodeLabels": {e2e.MANAGED_LABEL: "true", e2e.TRACK_LABEL: "canary",
+                                                   "unbounded-cloud.io/site": "e2e"}}}
+        labels = e2e.joined_labels(record)
+        self.assertEqual(labels[e2e.TRACK_LABEL], "canary")
+        self.assertNotIn("unbounded-cloud.io/site", labels, "only the labels a scenario or the demo changes")
+
+
+class TimelineHelpersTest(unittest.TestCase):
+    def test_settled_hold(self) -> None:
+        held = {"phase": "Held", "grant": False, "confirm": False, "endGrant": False, "workloads": 0}
+        self.assertTrue(e2e.settled_hold(held))
+        for change in ({"phase": "Idle"}, {"endGrant": True}, {"grant": True}, {"confirm": True}, {"workloads": 1}):
+            self.assertFalse(e2e.settled_hold({**held, **change}), change)
+
+    def test_happened_since(self) -> None:
+        since = datetime.datetime(2026, 12, 10, 1, 0, tzinfo=datetime.timezone.utc)
+        self.assertTrue(e2e.happened_since({"eventTime": "2026-12-10T01:14:02.123456Z"}, since))
+        self.assertTrue(e2e.happened_since({"eventTime": None, "lastTimestamp": "2026-12-10T01:00:00Z"}, since))
+        self.assertFalse(e2e.happened_since({"lastTimestamp": "2026-12-10T00:59:59Z"}, since), "an earlier scenario's")
+        self.assertTrue(e2e.happened_since({"eventTime": "2026-12-10T00:50:00.000000Z",
+                                            "series": {"count": 2, "lastObservedTime": "2026-12-10T01:02:00.000000Z"}},
+                                           since), "a repeat of an earlier one")
+        self.assertFalse(e2e.happened_since({}, since))
 
 
 class NebraskaPayloadTest(unittest.TestCase):
