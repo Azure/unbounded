@@ -440,7 +440,6 @@ The machina controller drives the following phases:
 
 | Label | Applied to | Description |
 |-------|-----------|-------------|
-| `unbounded-cloud.io/machine` | Node | Maps the Node back to its Machine CR. Set during provisioning. |
 | `unbounded-cloud.io/site` | Machine | Scopes a metalman instance to a subset of Machines. |
 | `unbounded-cloud.io/default-bootstrap-token` | Secret | Marks a Secret as the default bootstrap token for auto-discovery. |
 

@@ -82,6 +82,10 @@ The machine name is automatically prefixed with the site name. For example,
 `mysite-worker-01`. When `--name` is omitted, it is derived from the host
 (e.g. host `10.0.0.5` becomes `mysite-10-0-0-5`).
 
+machina finds the Node by the Machine name unless `spec.kubernetes.nodeRef` is
+set, while the kubelet registers the Node under the host's hostname. If the
+two differ, the Machine stays in **Joining** even though the Node is Ready.
+
 Optional flags:
 
 | Flag | Description |
@@ -182,7 +186,7 @@ Machines move through phases: **Pending** &rarr; **Provisioning** &rarr; **Joini
 |---|---|
 | **Pending** | SSH unreachable; retries every 30 s. |
 | **Provisioning** | SSH session active, install script running on target. |
-| **Joining** | Script succeeded; waiting for the Node to register with label `unbounded-cloud.io/machine=<name>` (polls every 30 s). |
+| **Joining** | Script succeeded; waiting for a Node named `spec.kubernetes.nodeRef.name`, or the Machine name when `nodeRef` is unset (polls every 30 s). |
 | **Ready** | Node exists and is tracked (re-checked every 5 min; reverts to Joining if the Node disappears). |
 | **Failed** | SSH or script error; retries every 60 s with no limit. |
 | **Rebooting** | Machine is undergoing a reboot operation (used by the metalman bare-metal controller). |

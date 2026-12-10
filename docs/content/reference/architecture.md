@@ -28,9 +28,9 @@ namespace. Built on controller-runtime.
 - Watches `Machine` and `Node` resources.
 - Provisions remote hosts over SSH: TCP probe, SSH connect (direct or via
   bastion), copy and execute an install script.
-- Detects the corresponding Node by the label
-  `unbounded-cloud.io/machine=<name>` and transitions the Machine phase to
-  Ready.
+- Detects the corresponding Node by name, using `spec.kubernetes.nodeRef.name`
+  or, when that is unset, the Machine name, and transitions the Machine phase
+  to Ready.
 
 **Startup resolution:** resolves API server address from
 `KUBERNETES_SERVICE_HOST`, cluster CA from the `kube-root-ca.crt` ConfigMap,
