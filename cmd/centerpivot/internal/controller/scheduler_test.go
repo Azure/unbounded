@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
+	netv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 )
@@ -110,6 +111,16 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 	idleUnlabeled := testMachine(t, "gone", &State{Phase: PhaseIdle, Site: "edge", LastCheck: start})
 	delete(idleUnlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
 
+	// Its registration labels name the Site by the deprecated key, which the
+	// host agent still reads, and its last update was in another Site.
+	deprecatedUnlabeled := configuredMachine(t, "gone", "acl-nodes")
+	delete(deprecatedUnlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
+
+	elsewhere, err := (State{Phase: PhaseIdle, Site: "core", LastCheck: start}).Marshal()
+	require.NoError(t, err)
+
+	deprecatedUnlabeled.Annotations = map[string]string{names.StateAnnotation: elsewhere}
+
 	for name, unavailable := range map[string][]client.Object{
 		"updating":  {testNode(t, "busy", "edge", running), testMachine(t, "busy", &State{Phase: PhaseRestarting})},
 		"cordoned":  {cordoned, testMachine(t, "cordoned", nil)},
@@ -132,6 +143,11 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 			}),
 		},
 		"no Node, without a site label, last updated in the Site": {idleUnlabeled},
+		"no Node, without a site label, its configuration naming the Site by the deprecated key": {
+			deprecatedUnlabeled, configurationVersion("acl-nodes", 2, map[string]string{
+				names.ManagedLabel: "true", netv1alpha1.SiteLabelKey: "edge",
+			}),
+		},
 		"no Node, managed by its MachineConfiguration": {
 			configuredMachine(t, "gone", "acl-nodes"), configurationVersion("acl-nodes", 2, map[string]string{names.ManagedLabel: "true"}),
 		},
@@ -393,6 +409,50 @@ func TestScheduleStartsNothingFromANebraskaWithAGrantToEnd(t *testing.T) {
 		testNode(t, "elsewhere", "core", running), testMachine(t, "elsewhere", nil))
 
 	assert.Equal(t, []string{"elsewhere"}, checking(t, c, "due", "elsewhere"))
+}
+
+func TestSiteOf(t *testing.T) {
+	t.Parallel()
+
+	node := func(labels map[string]string) *corev1.Node {
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "acl-1", Labels: labels}}
+	}
+	machine := func(labels map[string]string) *unboundedv1alpha3.Machine {
+		return &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "acl-1", Labels: labels}}
+	}
+	site := unboundedv1alpha3.MachineSiteLabelKey
+	deprecated := netv1alpha1.SiteLabelKey
+
+	tests := []struct {
+		name    string
+		node    *corev1.Node
+		machine *unboundedv1alpha3.Machine
+		state   State
+		want    string
+	}{
+		{name: "the Node's label", node: node(map[string]string{site: "edge"}), machine: machine(map[string]string{site: "core"}), want: "edge"},
+		{name: "the Node's deprecated label", node: node(map[string]string{deprecated: " edge "}), machine: machine(nil), want: "edge"},
+		{name: "the site label before the deprecated one", node: node(map[string]string{site: "edge", deprecated: "core"}), machine: machine(nil), want: "edge"},
+		{name: "the Machine's label", node: node(nil), machine: machine(map[string]string{site: "edge"}), want: "edge"},
+		{name: "the Machine's label while the Node is gone", machine: machine(map[string]string{site: "edge"}), want: "edge"},
+		{
+			name: "the Site whose slot an update took", node: node(map[string]string{site: "core"}), machine: machine(nil),
+			state: State{Phase: PhaseDraining, Site: "edge"}, want: "edge",
+		},
+		{name: "no label, after an update in a Site", node: node(nil), machine: machine(nil), state: State{Phase: PhaseIdle, Site: "edge"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			state := tt.state
+			if state.Phase == "" {
+				state.Phase = PhaseIdle
+			}
+
+			assert.Equal(t, tt.want, siteOf(tt.node, tt.machine, state))
+		})
+	}
 }
 
 // TestScheduleLeavesOutANodeNoLabelPutsInASite checks that a Node whose labels,

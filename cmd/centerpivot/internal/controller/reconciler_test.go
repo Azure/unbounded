@@ -1379,6 +1379,30 @@ func TestALateRestartEndsTheGrantTheAgentsReportTook(t *testing.T) {
 	}
 }
 
+// TestANodeHeldAfterItsRestartHasNoLateReport checks that a node held once it
+// runs the new version, as when its moved workloads don't recover, isn't
+// treated as one that might restart into it later: its confirmation, left to
+// end, deals with any grant the agent's report took.
+func TestANodeHeldAfterItsRestartHasNoLateReport(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseRecovering)
+
+	// The check after the restart goes unanswered until the recovery deadline.
+	h.nebraska.err = assert.AnError
+	h.wait(DefaultRecoveryDeadline + time.Second)
+
+	state := h.reconcile()
+	require.Equal(t, PhaseHeld, state.Phase)
+	assert.Nil(t, state.LateReport)
+	require.NotNil(t, state.EndGrant, "the confirmation is left to end")
+	assert.Equal(t, newer, state.EndGrant.Version)
+
+	h.reconcile()
+	assert.NotContains(t, h.events(), "LateUpdateEnded")
+}
+
 // TestACheckWhoseResultIsLostIsRepeated checks that a check sent in a pass
 // whose result wasn't written is sent again unchanged, as a repeat Nebraska
 // answers with the same grant, and keeps the time recorded before the first.

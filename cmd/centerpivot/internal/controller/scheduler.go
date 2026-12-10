@@ -325,7 +325,7 @@ func (s *Scheduler) machineSite(ctx context.Context, node *corev1.Node, machine 
 		return "", err
 	}
 
-	return cmp.Or(labels[unboundedv1alpha3.MachineSiteLabelKey], state.Site), nil
+	return cmp.Or(siteLabel(labels), state.Site), nil
 }
 
 // managed reports whether centerpivot updates the node: as its Node's label

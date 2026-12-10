@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
+	netv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/identity"
@@ -687,10 +688,11 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	return s, pollInterval, nil
 }
 
-// committed returns a node held once its commit status is final, without its
-// LateReport: no later commit status follows, and the agent reports the
-// update's end before its commit status, so the report that ends the update's
-// grant also ends any grant the agent's report took.
+// committed returns a node held once its commit status is final, or once it
+// runs the new version, without its LateReport: no later commit status
+// follows, and the agent reports the update's end before its commit status,
+// so the report that ends the update's grant, or the check that confirms its
+// end, also deals with any grant the agent's report took.
 func committed(held State) State {
 	held.LateReport = nil
 
@@ -720,7 +722,8 @@ func (r *Reconciler) recovering(ctx context.Context, p *pass) (State, time.Durat
 	case notRecovered:
 		s.Workloads = nil
 
-		return s.heldApp(p.now, "the workloads moved off the node didn't recover in time"), 0, nil
+		// The node runs the version, so no late report follows.
+		return committed(s.heldApp(p.now, "the workloads moved off the node didn't recover in time")), 0, nil
 	case settling:
 		if s.Confirm != nil {
 			wait = min(wait, pollInterval)
@@ -1231,11 +1234,26 @@ func siteOf(node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) 
 		return state.Site
 	}
 
-	if node != nil && node.Labels[unboundedv1alpha3.MachineSiteLabelKey] != "" {
-		return node.Labels[unboundedv1alpha3.MachineSiteLabelKey]
+	if node != nil {
+		if site := siteLabel(node.Labels); site != "" {
+			return site
+		}
 	}
 
-	return machine.Labels[unboundedv1alpha3.MachineSiteLabelKey]
+	return siteLabel(machine.Labels)
+}
+
+// siteLabel returns the Site labels name, as the host agent reads them: the
+// site label, or else its deprecated unbounded-net key, which a node may still
+// be registered with.
+func siteLabel(labels map[string]string) string {
+	for _, key := range []string{unboundedv1alpha3.MachineSiteLabelKey, netv1alpha1.SiteLabelKey} {
+		if site := strings.TrimSpace(labels[key]); site != "" {
+			return site
+		}
+	}
+
+	return ""
 }
 
 func ready(node *corev1.Node) bool {

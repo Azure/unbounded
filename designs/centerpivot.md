@@ -170,7 +170,10 @@ node shutdown (section 4.6) there.
    own. It counts against the Site its own label names, or, without one, as
    for Machines kubectl-unbounded's earlier versions bootstrapped, the Site
    those labels name, or else the one its last update took a slot in. A Node
-   whose labels, and its Machine's, name no Site is in none. Every node labeled managed counts toward the Site's managed nodes, and
+   whose labels, and its Machine's, name no Site is in none. Wherever the
+   service reads a Site from labels, it reads it as the host agent does: from
+   `unbounded-cloud.io/site`, or else the deprecated
+   `net.unbounded-cloud.io/site`. Every node labeled managed counts toward the Site's managed nodes, and
    so toward a percentage, and uses a slot while unavailable, even while it
    can't be checked yet, as before node-info publishes its `agent-info`. An operation a selector rollout holds until its turn doesn't
    count, since it doesn't run until the rollout releases it.
@@ -183,7 +186,8 @@ node shutdown (section 4.6) there.
    cordoned is, and `maxUnavailable` bounds every such node. If the same
    failure holds node after node, each Site stops with its slots used, rather
    than drain all its nodes one after another. A held node without its taint
-   uses no slot once its moved workloads have recovered.
+   uses no slot once its moved workloads have recovered and the settle time
+   has passed.
 4. A node whose last update left a grant to end gets no slot until it's ended
    (section 4.7), and no node gets one to update from the same Nebraska
    meanwhile. Only grants in Sites that enable the service count: a Site
@@ -233,7 +237,8 @@ They are in one annotation on the Node, `centerpivot.unbounded-cloud.io/agent-in
    running OS, and is left out if the agent couldn't read one. The service
    checks nothing for a node without it, such as one whose image predates
    `IMAGE_VERSION` (section 5.2).
-3. It is written when the node starts, and again when the values change.
+3. It is written when the node-info DaemonSet starts on the node, and again
+   whenever the values change, which it looks for every minute.
 
 Until Trident provides these (section 5.1), the DaemonSet writes the same
 annotation. Unbounded's host agent binds the host's `/etc/machine-id`
@@ -480,9 +485,13 @@ still doesn't, and reconciles several nodes at once, so one that's slow to
 answer doesn't hold up other nodes' deadlines.
 
 Each ended grant is recorded in Nebraska as a failed update of that node
-(section 5.3). For a grant the agent's report took, that's a failed update of
-the next version, and in safe mode Nebraska counts it as that version's first
-attempt, which lifts safe mode's one-at-a-time limit for it (section 5.1).
+(section 5.3). In safe mode, Nebraska counts every node whose grant of a
+group's current version has ended, finished or failed, as an attempt at it,
+and lifts safe mode's one-at-a-time limit for the version after the first
+(section 5.1). So a grant the service ends, even for a drain that missed its
+deadline, lifts that limit. For a grant the agent's report took, that's a
+failed update of the next version, which lifts the limit for that version
+before any node has tried it.
 
 ### 4.8 Timing
 
@@ -517,7 +526,7 @@ that happens only if the service itself stopped for a while.
 | `stage` reports `OperationFailed` or `AgentInternalError` | Back to Idle; counts an attempt. | The node, after 3 attempts |
 | `stage` reports `InvalidRequest` | Repeats the grant's own check. If the channel moved, so the grant is now for another version, stages that, keeping the grant's time. Otherwise holds the node: the request is wrong. | The node |
 | `finalize` reports `OperationFailed` | Removes the taint, back to Idle; counts an attempt. | The node, after 3 attempts |
-| `finalize` reports `AgentInternalError` or `InvalidRequest` | Holds the node and keeps the taint. After `AgentInternalError`, the node may be set to start from the new copy at its next restart. | The node |
+| `finalize` reports any other failure, such as `AgentInternalError` or `InvalidRequest` | Holds the node and keeps the taint. After `AgentInternalError`, the node may be set to start from the new copy at its next restart. | The node |
 | `finalize` reports `NotStaged` | The agent lost what it staged. Removes the taint, back to Idle; counts an attempt. Staging again within the grant would let pods back onto the drained node and drain it twice, and the grant's time covers one stage and one drain. | The node, after 3 attempts |
 | `finalize` reports `AlreadyAtTarget` | The node already runs V, so no restart follows: it removes the taint, and waits for the workloads, as after a restart. Nothing reports the update to Nebraska, so it ends the grant. | |
 | `finalize` reports `Success`, then a failure, with no commit | The agent reports the finalize a success before it restarts the node, and replaces that when the restart fails. Holds the node and keeps the taint: it may start from the new copy at its next restart, and nothing says the version is bad. | The node |
@@ -703,8 +712,8 @@ whether the first version needs it.
    - Until then: the service confirms each update's end with a check of its
      own, ends a grant the report took, and reports an end Nebraska missed
      (section 4.4). Nebraska records each grant ended this way as a failed
-     update of the next version, and safe mode counts it as that version's
-     first attempt (section 4.7).
+     update of the next version, and safe mode counts it as an attempt at
+     that version before any node has tried it (section 4.7).
    - The first version needs it: yes, where groups use floors or safe mode.
 
 ### 5.2 ACL images
