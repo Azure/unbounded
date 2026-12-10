@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
+	netv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 )
@@ -101,6 +102,25 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 	unlabeled := testMachine(t, "gone", &State{Phase: PhaseDraining, Site: "edge"})
 	delete(unlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
 
+	// Without an update under way, such a Machine counts against the Site
+	// the labels kubelet will register its Node with name, or else the Site
+	// its last update took a slot in.
+	configuredUnlabeled := configuredMachine(t, "gone", "acl-nodes")
+	delete(configuredUnlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
+
+	idleUnlabeled := testMachine(t, "gone", &State{Phase: PhaseIdle, Site: "edge", LastCheck: start})
+	delete(idleUnlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
+
+	// Its registration labels name the Site by the deprecated key, which the
+	// host agent still reads, and its last update was in another Site.
+	deprecatedUnlabeled := configuredMachine(t, "gone", "acl-nodes")
+	delete(deprecatedUnlabeled.Labels, unboundedv1alpha3.MachineSiteLabelKey)
+
+	elsewhere, err := (State{Phase: PhaseIdle, Site: "core", LastCheck: start}).Marshal()
+	require.NoError(t, err)
+
+	deprecatedUnlabeled.Annotations = map[string]string{names.StateAnnotation: elsewhere}
+
 	for name, unavailable := range map[string][]client.Object{
 		"updating":  {testNode(t, "busy", "edge", running), testMachine(t, "busy", &State{Phase: PhaseRestarting})},
 		"cordoned":  {cordoned, testMachine(t, "cordoned", nil)},
@@ -117,6 +137,17 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 		},
 		"no Node, mid-update":                       {testMachine(t, "gone", &State{Phase: PhaseDraining})},
 		"no Node, mid-update, without a site label": {unlabeled},
+		"no Node, without a site label, its configuration naming the Site": {
+			configuredUnlabeled, configurationVersion("acl-nodes", 2, map[string]string{
+				names.ManagedLabel: "true", unboundedv1alpha3.MachineSiteLabelKey: "edge",
+			}),
+		},
+		"no Node, without a site label, last updated in the Site": {idleUnlabeled},
+		"no Node, without a site label, its configuration naming the Site by the deprecated key": {
+			deprecatedUnlabeled, configurationVersion("acl-nodes", 2, map[string]string{
+				names.ManagedLabel: "true", netv1alpha1.SiteLabelKey: "edge",
+			}),
+		},
 		"no Node, managed by its MachineConfiguration": {
 			configuredMachine(t, "gone", "acl-nodes"), configurationVersion("acl-nodes", 2, map[string]string{names.ManagedLabel: "true"}),
 		},
@@ -380,6 +411,88 @@ func TestScheduleStartsNothingFromANebraskaWithAGrantToEnd(t *testing.T) {
 	assert.Equal(t, []string{"elsewhere"}, checking(t, c, "due", "elsewhere"))
 }
 
+func TestSiteOf(t *testing.T) {
+	t.Parallel()
+
+	node := func(labels map[string]string) *corev1.Node {
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "acl-1", Labels: labels}}
+	}
+	machine := func(labels map[string]string) *unboundedv1alpha3.Machine {
+		return &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "acl-1", Labels: labels}}
+	}
+	site := unboundedv1alpha3.MachineSiteLabelKey
+	deprecated := netv1alpha1.SiteLabelKey
+
+	tests := []struct {
+		name    string
+		node    *corev1.Node
+		machine *unboundedv1alpha3.Machine
+		state   State
+		want    string
+	}{
+		{name: "the Node's label", node: node(map[string]string{site: "edge"}), machine: machine(map[string]string{site: "core"}), want: "edge"},
+		{name: "the Node's deprecated label", node: node(map[string]string{deprecated: " edge "}), machine: machine(nil), want: "edge"},
+		{name: "the site label before the deprecated one", node: node(map[string]string{site: "edge", deprecated: "core"}), machine: machine(nil), want: "edge"},
+		{name: "the Machine's label", node: node(nil), machine: machine(map[string]string{site: "edge"}), want: "edge"},
+		{name: "the Machine's label while the Node is gone", machine: machine(map[string]string{site: "edge"}), want: "edge"},
+		{
+			name: "the Site whose slot an update took", node: node(map[string]string{site: "core"}), machine: machine(nil),
+			state: State{Phase: PhaseDraining, Site: "edge"}, want: "edge",
+		},
+		{name: "no label, after an update in a Site", node: node(nil), machine: machine(nil), state: State{Phase: PhaseIdle, Site: "edge"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			state := tt.state
+			if state.Phase == "" {
+				state.Phase = PhaseIdle
+			}
+
+			assert.Equal(t, tt.want, siteOf(tt.node, tt.machine, state))
+		})
+	}
+}
+
+// TestScheduleLeavesOutANodeNoLabelPutsInASite checks that a Node whose labels,
+// and its Machine's, name no Site gets no slot, even where its last update
+// took one: it has left the Site.
+func TestScheduleLeavesOutANodeNoLabelPutsInASite(t *testing.T) {
+	t.Parallel()
+
+	unassigned := testMachine(t, "unassigned", &State{Phase: PhaseIdle, Site: "edge", LastCheck: start.Add(-2 * time.Hour)})
+	delete(unassigned.Labels, unboundedv1alpha3.MachineSiteLabelKey)
+
+	c := schedule(t, testSite("edge", ptr.To(intstr.FromInt32(2))),
+		testNode(t, "unassigned", "", running), unassigned,
+		testNode(t, "due", "edge", running), testMachine(t, "due", nil))
+
+	assert.Equal(t, []string{"due"}, checking(t, c, "unassigned", "due"))
+}
+
+// TestScheduleIgnoresGrantsToEndInASiteTurnedOff checks that a grant left to
+// end in a Site that no longer enables the service, which nothing ends, doesn't
+// keep other Sites from updating from the same Nebraska.
+func TestScheduleIgnoresGrantsToEndInASiteTurnedOff(t *testing.T) {
+	t.Parallel()
+
+	core := testSite("core", nil)
+	core.Spec.Components.CenterPivot.Enabled = ptr.To(false)
+
+	ending := testMachine(t, "ending", &State{
+		Phase: PhaseIdle, Site: "core", LastCheck: start,
+		EndGrant: &Grant{Server: "https://nebraska.example.com/v1/update", AppID: aclApp},
+	})
+	ending.Labels[unboundedv1alpha3.MachineSiteLabelKey] = "core"
+
+	c := schedule(t, testSite("edge", nil), core,
+		testNode(t, "ending", "core", running), ending,
+		testNode(t, "due", "edge", running), testMachine(t, "due", nil))
+
+	assert.Equal(t, []string{"due"}, checking(t, c, "due"))
+}
+
 func TestScheduleGivesNoSlotsWithSettingsThatDontFit(t *testing.T) {
 	t.Parallel()
 
@@ -422,31 +535,40 @@ func TestScheduleCountsAStateFromBeforeItsWriteAsUnavailable(t *testing.T) {
 	assert.Empty(t, checking(t, c, "written", "due"), "the written Machine uses the only slot")
 }
 
-func TestWritesForgetsAWriteTheCacheHasSeen(t *testing.T) {
+// TestWritesRemembersEachVersionAWriteReplaced checks that a Machine read at a
+// resourceVersion a write replaced is stale until the write is forgotten,
+// even after a later version was read, as by a pass that read the Machine
+// before another pass saw the write, and after a second write.
+func TestWritesRemembersEachVersionAWriteReplaced(t *testing.T) {
 	t.Parallel()
 
 	now := start
 	writes := &Writes{Now: func() time.Time { return now }}
-	machine := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "acl-1", ResourceVersion: "7"}}
+	at := func(resourceVersion string) *unboundedv1alpha3.Machine {
+		return &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "acl-1", ResourceVersion: resourceVersion}}
+	}
 
-	assert.False(t, writes.Stale(machine), "nothing written")
-
-	writes.wrote("acl-1", "7")
-	assert.True(t, writes.Stale(machine))
-
-	machine.ResourceVersion = "8"
-	assert.False(t, writes.Stale(machine), "the cache has seen the write")
-
-	machine.ResourceVersion = "7"
-	assert.False(t, writes.Stale(machine), "forgotten")
+	assert.False(t, writes.Stale(at("7")), "nothing written")
 
 	writes.wrote("acl-1", "7")
+	assert.True(t, writes.Stale(at("7")))
+	assert.False(t, writes.Stale(at("8")), "the cache has seen the write")
+	assert.True(t, writes.Stale(at("7")), "a pass that read the Machine before then")
+
+	writes.wrote("acl-1", "8")
+	assert.True(t, writes.Stale(at("7")), "after a second write")
+	assert.True(t, writes.Stale(at("8")))
+	assert.False(t, writes.Stale(at("9")))
+	assert.False(t, writes.Stale(&unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "acl-2", ResourceVersion: "7"}}))
 
 	now = now.Add(staleFor)
 
-	assert.False(t, writes.Stale(machine), "a cache that far behind isn't waited for")
+	assert.False(t, writes.Stale(at("7")), "a cache that far behind isn't waited for")
 
-	assert.False(t, (*Writes)(nil).Stale(machine))
+	writes.wrote("acl-2", "3")
+	assert.NotContains(t, writes.written, "acl-1", "forgotten")
+
+	assert.False(t, (*Writes)(nil).Stale(at("7")))
 }
 
 func machineOperation(machine string) *unboundedv1alpha3.MachineOperation {

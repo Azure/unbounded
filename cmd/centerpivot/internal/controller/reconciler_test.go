@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -373,25 +374,73 @@ func TestConfirmingTheUpdatesEnd(t *testing.T) {
 
 	const next = "202607.13.0"
 
-	t.Run("the agent's report took the next grant", func(t *testing.T) {
+	for name, result := range map[string]omaha.Result{
+		"the agent's report took the next grant": {Kind: omaha.Granted, Version: next},
+		// Nebraska granted it, then failed to describe its package.
+		"the answer may hold the next grant without offering it": {Kind: omaha.Unusable, Status: "error-internal"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.runTo(PhaseRecovering)
+
+			// The channel moved during the update, or the node reached a floor.
+			h.nebraska.result = result
+
+			state := h.reconcile()
+			assert.Equal(t, PhaseRecovering, state.Phase, "the workloads still recover")
+			assert.Nil(t, state.Grant)
+			assert.Nil(t, state.Confirm)
+			require.NotNil(t, state.EndGrant, "the grant nothing would finish is ended")
+			assert.Equal(t, newer, state.EndGrant.Version)
+
+			assert.Nil(t, h.reconcile().EndGrant)
+			require.Len(t, h.nebraska.failures, 1)
+			assert.Equal(t, h.nebraska.checks[1], h.nebraska.failures[0], "the report repeats the check")
+		})
+	}
+
+	t.Run("a rollout policy's refusal shows Nebraska recorded the end", func(t *testing.T) {
 		t.Parallel()
 
 		h := newHarness(t)
 		h.runTo(PhaseRecovering)
 
-		// The channel moved during the update, or the node reached a floor.
-		h.nebraska.result = omaha.Result{Kind: omaha.Granted, Version: next}
+		// Nebraska applies the policy only to a node with no update granted
+		// or in progress. Trying again would take the next grant once the
+		// limit lifts.
+		h.nebraska.result = omaha.Result{Kind: omaha.Refused, Status: "error-maxConcurrentUpdatesLimitReached"}
 
 		state := h.reconcile()
-		assert.Equal(t, PhaseRecovering, state.Phase, "the workloads still recover")
 		assert.Nil(t, state.Grant)
 		assert.Nil(t, state.Confirm)
-		require.NotNil(t, state.EndGrant, "the grant nothing would finish is ended")
-		assert.Equal(t, newer, state.EndGrant.Version)
+		assert.Nil(t, state.EndGrant)
 
-		assert.Nil(t, h.reconcile().EndGrant)
-		require.Len(t, h.nebraska.failures, 1)
-		assert.Equal(t, h.nebraska.checks[1], h.nebraska.failures[0], "the report repeats the check")
+		h.reconcile()
+		assert.Len(t, h.nebraska.checks, 2, "the confirmation isn't sent again")
+		assert.Empty(t, h.nebraska.failures)
+	})
+
+	t.Run("a refusal before Nebraska looks at the node is tried again", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseRecovering)
+		h.nebraska.result = omaha.Result{Kind: omaha.Refused, Status: "error-instanceRegistrationFailed"}
+
+		state := h.reconcile()
+		assert.NotNil(t, state.Grant)
+		require.NotNil(t, state.Confirm, "the refusal shows nothing about the node")
+
+		// The agent's report didn't reach Nebraska either.
+		h.nebraska.result = omaha.Result{Kind: omaha.InProgress}
+
+		state = h.reconcile()
+		assert.Nil(t, state.Grant)
+		assert.Nil(t, state.Confirm)
+		assert.Nil(t, state.EndGrant)
+		assert.Len(t, h.nebraska.successes, 1, "the update is reported finished")
 	})
 
 	t.Run("the agent's report didn't reach Nebraska", func(t *testing.T) {
@@ -426,25 +475,32 @@ func TestConfirmingTheUpdatesEnd(t *testing.T) {
 		assert.Len(t, h.nebraska.successes, 2)
 	})
 
-	t.Run("Nebraska doesn't answer until the node is done recovering", func(t *testing.T) {
-		t.Parallel()
+	for name, fail := range map[string]func(*fakeNebraska){
+		"Nebraska doesn't answer": func(n *fakeNebraska) { n.err = assert.AnError },
+		"Nebraska refuses before looking at the node": func(n *fakeNebraska) {
+			n.result = omaha.Result{Kind: omaha.Refused, Status: "error-unknownApplicationOrGroup"}
+		},
+	} {
+		t.Run(name+" until the node is done recovering", func(t *testing.T) {
+			t.Parallel()
 
-		h := newHarness(t)
-		h.runTo(PhaseRecovering)
-		h.nebraska.err = assert.AnError
+			h := newHarness(t)
+			h.runTo(PhaseRecovering)
+			fail(h.nebraska)
 
-		state := h.reconcile()
-		assert.NotNil(t, state.Confirm, "tried again at the next pass")
+			state := h.reconcile()
+			assert.NotNil(t, state.Confirm, "tried again at the next pass")
 
-		h.drainer.recovered = true
-		require.Equal(t, PhaseRecovering, h.reconcile().Phase)
-		h.wait(DefaultSettleTime)
+			h.drainer.recovered = true
+			require.Equal(t, PhaseRecovering, h.reconcile().Phase)
+			h.wait(DefaultSettleTime)
 
-		state = h.reconcile()
-		assert.Equal(t, PhaseIdle, state.Phase)
-		require.NotNil(t, state.EndGrant, "a check that may have taken a grant is ended")
-		assert.Equal(t, newer, state.EndGrant.Version)
-	})
+			state = h.reconcile()
+			assert.Equal(t, PhaseIdle, state.Phase)
+			require.NotNil(t, state.EndGrant, "a check that may have taken a grant is ended")
+			assert.Equal(t, newer, state.EndGrant.Version)
+		})
+	}
 }
 
 func TestCheckingGivesTheSlotBack(t *testing.T) {
@@ -527,6 +583,20 @@ func TestCheckingGivesTheSlotBack(t *testing.T) {
 		assert.Nil(t, h.reconcile().EndGrant)
 		require.Len(t, h.nebraska.failures, 1)
 		assert.Equal(t, h.nebraska.checks[0], h.nebraska.failures[0], "the report repeats the check")
+	})
+
+	t.Run("an answer that may hold a grant without offering it ends it", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		// Nebraska granted the update, then failed to describe its package.
+		h.nebraska.result = omaha.Result{Kind: omaha.Unusable, Status: "error-internal"}
+		h.recordCheck()
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseIdle, state.Phase)
+		assert.Contains(t, state.Reason, "error-internal")
+		require.NotNil(t, state.EndGrant, "even the check's first send may have taken it")
 	})
 }
 
@@ -809,8 +879,9 @@ func TestEndingAGrantIsTriedUntilNebraskaAcknowledgesIt(t *testing.T) {
 }
 
 // TestAGrantThatCantBeEndedIsLetGo checks that a grant Nebraska never
-// acknowledges ending, as on a server that's gone, is let go once Nebraska
-// counts it as timed out, so it doesn't keep the node from updating for good.
+// acknowledges ending, as on a server that's gone, is let go once it's older
+// than the Site's updateTimeout, so it doesn't keep the node from updating for
+// good.
 func TestAGrantThatCantBeEndedIsLetGo(t *testing.T) {
 	t.Parallel()
 
@@ -1126,9 +1197,11 @@ func TestTheMachineKeepsAFinalizerWhileItsStateRecordsAGrant(t *testing.T) {
 	assert.False(t, finalized(h))
 }
 
-// TestKarpenterLeavesANodeAloneWhileItUpdates checks that a node updating
-// carries Karpenter's do-not-disrupt, since a drained node is empty, which
-// consolidation looks for, and that the service removes only one it set.
+// TestKarpenterLeavesANodeAloneWhileItUpdates checks that a node carries
+// Karpenter's do-not-disrupt while it updates, since a drained node is empty,
+// which consolidation looks for, and after, while it uses its slot or is held,
+// since deleting its Machine would take the hold with it; and that the service
+// removes only one it set.
 func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 	t.Parallel()
 
@@ -1137,6 +1210,87 @@ func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 
 		return value, ok
 	}
+
+	for name, tt := range map[string]struct {
+		phase   Phase
+		fail    func(*harness)
+		tainted bool
+	}{
+		"a node held with its taint": {
+			phase: PhaseFinalizing, fail: func(h *harness) { h.agentAnswers(Keys.Status, contract.CodeAgentInternalError) }, tainted: true,
+		},
+		"a node holding its app, without its taint": {
+			phase: PhaseRestarting, fail: func(h *harness) { h.agentRestartsInto(running, contract.CodeTargetBootFailed) },
+		},
+	} {
+		t.Run(name+" keeps it until the hold is cleared", func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.runTo(tt.phase)
+			tt.fail(h)
+			require.Equal(t, PhaseHeld, h.reconcile().Phase)
+			require.Equal(t, tt.tainted, h.tainted())
+
+			_, ok := blocked(h)
+			assert.True(t, ok, "once held")
+
+			// Nebraska acknowledges the grant's end, and the workloads the
+			// drain moved recover.
+			h.drainer.recovered = true
+			require.Nil(t, h.reconcile().EndGrant)
+			h.wait(DefaultSettleTime)
+			require.Empty(t, h.reconcile().Workloads)
+
+			_, ok = blocked(h)
+			assert.True(t, ok, "while it's held")
+
+			machine := machineOf(t, h.client, "acl-1")
+			delete(machine.Annotations, names.StateAnnotation)
+			require.NoError(t, h.client.Update(t.Context(), machine))
+			require.Equal(t, PhaseIdle, h.reconcile().Phase)
+
+			_, ok = blocked(h)
+			assert.False(t, ok, "once a person clears the hold")
+			assert.NotContains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+		})
+	}
+
+	t.Run("kept while a stopped update's workloads recover", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseDraining)
+		h.wait(h.settings().DrainDeadline + time.Second)
+
+		state := h.reconcile()
+		require.Equal(t, PhaseIdle, state.Phase)
+		require.NotEmpty(t, state.Workloads)
+
+		_, ok := blocked(h)
+		assert.True(t, ok, "it still uses its slot")
+
+		h.drainer.recovered = true
+		h.reconcile()
+		h.wait(DefaultSettleTime)
+		require.Empty(t, h.reconcile().Workloads)
+
+		_, ok = blocked(h)
+		assert.False(t, ok)
+	})
+
+	t.Run("set again where something else removed it", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseStaging)
+		h.updateNode(func(node *corev1.Node) { delete(node.Annotations, names.KarpenterDoNotDisrupt) })
+		h.reconcile()
+
+		value, ok := blocked(h)
+		assert.True(t, ok)
+		assert.Equal(t, "true", value)
+	})
 
 	t.Run("set while it updates", func(t *testing.T) {
 		t.Parallel()
@@ -1175,6 +1329,80 @@ func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 	})
 }
 
+// TestALateRestartEndsTheGrantTheAgentsReportTook checks that a node held
+// after its finalize was requested, which restarts into the new version
+// anyway, has the grant its agent's report of the update's end may take ended,
+// once, with an event rather than a check, while it stays held.
+func TestALateRestartEndsTheGrantTheAgentsReportTook(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		phase Phase
+		hold  func(*harness)
+	}{
+		"held at the restart deadline": {
+			phase: PhaseRestarting, hold: func(h *harness) { h.wait(h.settings().RestartDeadline + time.Second) },
+		},
+		"held before the finalize was seen to finish": {
+			phase: PhaseFinalizing, hold: func(h *harness) { h.wait(h.settings().StatusDeadline) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.runTo(tt.phase)
+			finalize := h.request()
+
+			tt.hold(h)
+			require.Equal(t, PhaseHeld, h.reconcile().Phase)
+			require.Nil(t, h.reconcile().EndGrant, "the update's grant is ended")
+			require.Len(t, h.nebraska.failures, 1)
+
+			// The node restarts into the new version anyway, and the agent's
+			// report of the update's end may take a grant of the next.
+			h.wait(time.Hour)
+			h.agentRestartsAfter(finalize, newer, contract.CodeSuccess)
+
+			state := h.reconcile()
+			assert.Equal(t, PhaseHeld, state.Phase, "the hold stays until a person clears it")
+			require.NotNil(t, state.EndGrant)
+			assert.Equal(t, newer, state.EndGrant.Version, "as the node at the version it runs")
+			assert.True(t, state.EndGrant.At.Equal(h.clock.Now()), "with the Site's whole update timeout to be acknowledged")
+
+			assert.Nil(t, h.reconcile().EndGrant)
+			h.reconcile()
+			require.Len(t, h.nebraska.failures, 2, "once")
+			assert.Equal(t, newer, h.nebraska.failures[1].Version)
+			assert.Len(t, h.nebraska.checks, 1, "no update check, which could take another grant")
+		})
+	}
+}
+
+// TestANodeHeldAfterItsRestartHasNoLateReport checks that a node held once it
+// runs the new version, as when its moved workloads don't recover, isn't
+// treated as one that might restart into it later: its confirmation, left to
+// end, deals with any grant the agent's report took.
+func TestANodeHeldAfterItsRestartHasNoLateReport(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseRecovering)
+
+	// The check after the restart goes unanswered until the recovery deadline.
+	h.nebraska.err = assert.AnError
+	h.wait(DefaultRecoveryDeadline + time.Second)
+
+	state := h.reconcile()
+	require.Equal(t, PhaseHeld, state.Phase)
+	assert.Nil(t, state.LateReport)
+	require.NotNil(t, state.EndGrant, "the confirmation is left to end")
+	assert.Equal(t, newer, state.EndGrant.Version)
+
+	h.reconcile()
+	assert.NotContains(t, h.events(), "LateUpdateEnded")
+}
+
 // TestACheckWhoseResultIsLostIsRepeated checks that a check sent in a pass
 // whose result wasn't written is sent again unchanged, as a repeat Nebraska
 // answers with the same grant, and keeps the time recorded before the first.
@@ -1185,13 +1413,7 @@ func TestACheckWhoseResultIsLostIsRepeated(t *testing.T) {
 	h.recordCheck()
 	h.wait(time.Minute)
 
-	h.patchErr = func(obj client.Object) error {
-		if _, ok := obj.(*unboundedv1alpha3.Machine); ok {
-			return apierrors.NewConflict(schema.GroupResource{Group: "unbounded-cloud.io", Resource: "machines"}, obj.GetName(), errors.New("changed"))
-		}
-
-		return nil
-	}
+	h.patchErr = machineConflict
 	require.Error(t, h.tryReconcile())
 	assert.Equal(t, PhaseChecking, stateOf(t, h.client, "acl-1").Phase)
 
@@ -1204,6 +1426,86 @@ func TestACheckWhoseResultIsLostIsRepeated(t *testing.T) {
 	assert.Equal(t, start, state.Grant.At, "the time recorded before the first check")
 	require.Len(t, h.nebraska.checks, 2)
 	assert.Equal(t, h.nebraska.checks[0], h.nebraska.checks[1])
+}
+
+// machineConflict fails every Machine patch with a conflict, as when another
+// writer changed it first.
+func machineConflict(obj client.Object) error {
+	if _, ok := obj.(*unboundedv1alpha3.Machine); ok {
+		return apierrors.NewConflict(schema.GroupResource{Group: "unbounded-cloud.io", Resource: "machines"}, obj.GetName(), errors.New("changed"))
+	}
+
+	return nil
+}
+
+// restart replaces the reconciler with a new one, as after a leader change,
+// which remembers nothing of the last one's.
+func (h *harness) restart() {
+	h.r = &Reconciler{
+		Client: h.r.Client, Reader: h.r.Reader, Namespace: h.r.Namespace,
+		Nebraska: h.r.Nebraska, Drainer: h.r.Drainer, Clock: h.r.Clock, Recorder: h.r.Recorder,
+		Wake: h.r.Wake, Writes: &Writes{},
+	}
+}
+
+// TestACheckSentAgainKeepsAGrantASendBeforeMayHaveTaken checks that a check
+// that may have been sent before, by a pass whose result wasn't written, or by
+// an earlier leader, leaves its grant to end unless Nebraska's answer shows it
+// has none open for the node: the earlier send may have taken one.
+func TestACheckSentAgainKeepsAGrantASendBeforeMayHaveTaken(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		result omaha.Result
+		err    error
+		ended  bool
+	}{
+		"never sent":                      {err: fmt.Errorf("send request: %w: connection refused", omaha.ErrNotSent), ended: true},
+		"answered by something not Omaha": {err: fmt.Errorf("HTTP 404: %w", omaha.ErrNotOmaha), ended: true},
+		"refused before Nebraska looked":  {result: omaha.Result{Kind: omaha.Refused, Status: "error-instanceRegistrationFailed"}, ended: true},
+		"refused by the rollout policy":   {result: omaha.Result{Kind: omaha.Refused, Status: "error-maxConcurrentUpdatesLimitReached"}},
+		"no update":                       {result: omaha.Result{Kind: omaha.NoUpdate}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.recordCheck()
+
+			// Nebraska grants the first send, but its result isn't written.
+			h.patchErr = machineConflict
+			require.Error(t, h.tryReconcile())
+			h.patchErr = nil
+
+			h.nebraska.result, h.nebraska.err = tt.result, tt.err
+
+			state := h.reconcile()
+			assert.Equal(t, PhaseIdle, state.Phase)
+			require.Len(t, h.nebraska.checks, 2)
+
+			if !tt.ended {
+				assert.Nil(t, state.EndGrant, "Nebraska has no grant open for the node")
+
+				return
+			}
+
+			require.NotNil(t, state.EndGrant, "the first send's grant is ended")
+			assert.Equal(t, start, state.EndGrant.At)
+		})
+	}
+
+	t.Run("a check an earlier leader recorded", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.recordCheck()
+		h.restart()
+		h.nebraska.err = fmt.Errorf("send request: %w: connection refused", omaha.ErrNotSent)
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseIdle, state.Phase)
+		assert.NotNil(t, state.EndGrant, "the earlier leader may have sent it")
+	})
 }
 
 // TestARequestTheNodeRefusesIsHeldAtItsDeadline checks that a Node patch that
@@ -1390,6 +1692,48 @@ func TestAStoppedUpdateGivesItsSlotBackWhenItsWorkloadsDontRecover(t *testing.T)
 	assert.Equal(t, PhaseIdle, state.Phase, "the update didn't finish, so its version isn't held")
 	assert.Empty(t, state.HeldApp)
 	assert.False(t, state.UsesSlot())
+	assert.Contains(t, h.events(), "giving its update slot back")
+}
+
+// TestANodeHeldWithItsTaintKeepsItsSlotWhenItsWorkloadsDontRecover checks
+// that the Event for workloads that didn't recover doesn't say a node held
+// with its taint gave its slot back: it keeps it until the hold is cleared.
+func TestANodeHeldWithItsTaintKeepsItsSlotWhenItsWorkloadsDontRecover(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.runTo(PhaseFinalizing)
+	h.agentAnswers(Keys.Status, contract.CodeAgentInternalError)
+	require.Equal(t, PhaseHeld, h.reconcile().Phase)
+
+	h.wait(DefaultRecoveryDeadline + time.Second)
+
+	state := h.reconcile()
+	assert.Empty(t, state.Workloads)
+	assert.True(t, state.UsesSlot())
+
+	events := h.events()
+	assert.Contains(t, events, "it keeps its update slot while it keeps its taint")
+	assert.NotContains(t, events, "giving its update slot back")
+}
+
+// events returns the Events recorded so far, one per line.
+func (h *harness) events() string {
+	h.t.Helper()
+
+	recorder, ok := h.r.Recorder.(*events.FakeRecorder)
+	require.True(h.t, ok)
+
+	var got []string
+
+	for {
+		select {
+		case event := <-recorder.Events:
+			got = append(got, event)
+		default:
+			return strings.Join(got, "\n")
+		}
+	}
 }
 
 func TestADipAfterTheWorkloadsRecoverIsntTheUpdates(t *testing.T) {
@@ -1551,6 +1895,23 @@ func TestACheckNeedsTheSitesCA(t *testing.T) {
 		assert.Equal(t, PhaseStaging, h.reconcile().Phase)
 	})
 
+	t.Run("a CA gone before the check's first send", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.useCA(map[string]string{"ca.crt": testCA(t)})
+		h.recordCheck()
+
+		require.NoError(t, h.client.Delete(t.Context(), &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: h.r.Namespace, Name: "nebraska-ca"},
+		}))
+
+		state := h.reconcile()
+		assert.Equal(t, PhaseIdle, state.Phase)
+		assert.Nil(t, state.EndGrant, "the check was never sent, so there's no grant to end")
+		assert.Empty(t, h.nebraska.checks)
+	})
+
 	t.Run("a CA gone once the check is recorded", func(t *testing.T) {
 		t.Parallel()
 
@@ -1559,6 +1920,10 @@ func TestACheckNeedsTheSitesCA(t *testing.T) {
 		h.recordCheck()
 
 		// The check may have been sent by a pass whose result was lost.
+		h.patchErr = machineConflict
+		require.Error(t, h.tryReconcile())
+		h.patchErr = nil
+
 		require.NoError(t, h.client.Delete(t.Context(), &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{Namespace: h.r.Namespace, Name: "nebraska-ca"},
 		}))

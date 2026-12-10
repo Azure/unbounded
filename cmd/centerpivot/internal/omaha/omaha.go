@@ -107,8 +107,14 @@ const (
 	// downloading and hasn't finished or failed.
 	InProgress
 	// Refused means Nebraska refused the check, for example because a rollout
-	// limit is reached or updates are off; Result.Status says why.
+	// limit is reached or updates are off; Result.Status says why. Nebraska
+	// refuses only before it grants anything, so the check took no grant.
 	Refused
+	// Unusable means Nebraska accepted the check, but its answer offers no
+	// update the node can use, as when it granted one and then failed to
+	// describe its package; Result.Status says why. The check may hold a
+	// grant.
+	Unusable
 )
 
 // Result is Nebraska's answer to an update check.
@@ -116,8 +122,30 @@ type Result struct {
 	Kind Kind
 	// Version is the version granted, when Kind is Granted.
 	Version string
-	// Status is Nebraska's status, when Kind is Refused.
+	// Status is Nebraska's status, when Kind is Refused or Unusable.
 	Status string
+}
+
+// noGrantRefusals are the statuses with which Nebraska refuses a check while
+// applying the group's rollout policy. It applies the policy only once it has
+// found that the node has no update granted or in progress.
+var noGrantRefusals = map[string]bool{
+	"error-updatesDisabled":                  true,
+	"error-maxUpdatesPerPeriodLimitReached":  true,
+	"error-maxConcurrentUpdatesLimitReached": true,
+	"error-maxTimedOutUpdatesLimitReached":   true,
+	"error-couldNotCheckUpdatesStats":        true,
+}
+
+// NoGrantOpen reports whether the answer shows that Nebraska had no update
+// granted to the node, or in progress, when it answered: no update, which
+// Nebraska also answers once it has completed a grant whose version the node
+// reached, or a refusal while applying the group's rollout policy. Both assume
+// Nebraska's own writes succeed: one that fails to complete a grant still
+// answers no update. Any other refusal, as when Nebraska failed to look up the
+// node or its group, shows nothing about what the node had.
+func (r Result) NoGrantOpen() bool {
+	return r.Kind == NoUpdate || (r.Kind == Refused && noGrantRefusals[r.Status])
 }
 
 // Client sends update checks.
@@ -211,9 +239,14 @@ func (c *Client) post(ctx context.Context, server string, body []byte) ([]byte, 
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	// Cut short, it would be read as a body that isn't Omaha.
+	if len(data) > maxResponseBytes {
+		return nil, fmt.Errorf("the response is longer than %d bytes", maxResponseBytes)
 	}
 
 	return data, nil
@@ -341,7 +374,7 @@ func interpret(data []byte, appID string) (Result, error) {
 
 		return Result{Kind: Granted, Version: app.UpdateCheck.Manifest.Version}, nil
 	default:
-		return Result{Kind: Refused, Status: app.UpdateCheck.Status}, nil
+		return Result{Kind: Unusable, Status: app.UpdateCheck.Status}, nil
 	}
 }
 
@@ -371,12 +404,18 @@ func acknowledged(data []byte, appID string) error {
 	return errors.New("the event wasn't acknowledged")
 }
 
-// appOf returns the response's one app, which must be appID. A body that isn't
-// an Omaha response didn't come from Nebraska's Omaha endpoint.
+// appOf returns the response's one app, which must be appID. A body that's
+// plainly something else, such as a web page or JSON, didn't come from
+// Nebraska's Omaha endpoint. One that's empty, or an Omaha response that can't
+// be read, may be Nebraska's answer cut short.
 func appOf(data []byte, appID string) (appResponse, error) {
 	var resp response
 	if err := xml.Unmarshal(data, &resp); err != nil {
-		return appResponse{}, fmt.Errorf("decode the response: %w: %w", ErrNotOmaha, err)
+		if notOmaha(data) {
+			return appResponse{}, fmt.Errorf("decode the response: %w: %w", ErrNotOmaha, err)
+		}
+
+		return appResponse{}, fmt.Errorf("decode the response: %w", err)
 	}
 
 	if len(resp.Apps) != 1 || !strings.EqualFold(resp.Apps[0].AppID, appID) {
@@ -384,6 +423,36 @@ func appOf(data []byte, appID string) (appResponse, error) {
 	}
 
 	return resp.Apps[0], nil
+}
+
+// notOmaha reports whether body is plainly not an Omaha response: it isn't
+// markup at all, or its first element, read as leniently as a web page, isn't
+// a response.
+func notOmaha(body []byte) bool {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return false
+	}
+
+	if body[0] != '<' {
+		return true
+	}
+
+	decoder := xml.NewDecoder(bytes.NewReader(body))
+	decoder.Strict = false
+	decoder.AutoClose = xml.HTMLAutoClose
+	decoder.Entity = xml.HTMLEntity
+
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+
+		if start, ok := token.(xml.StartElement); ok {
+			return start.Name.Local != "response"
+		}
+	}
 }
 
 // Arch returns Nebraska's spelling of a Node's kubernetes.io/arch label, as the

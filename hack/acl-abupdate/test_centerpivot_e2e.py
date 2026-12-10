@@ -253,6 +253,50 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(e2e.update_id("not json"), "")
         self.assertEqual(e2e.update_id("[]"), "")
 
+    def test_rebuilt_uid(self) -> None:
+        def node(labels: dict[str, str], uid: str = "new-uid") -> dict:
+            return {"metadata": {"name": "acl-e2e-1", "uid": uid, "labels": labels}}
+
+        self.assertEqual(e2e.rebuilt_uid(node({e2e.CONFIG_VERSION_LABEL: "rebuilt"}), "acl-e2e-1"), "new-uid")
+        for name, replaced in {
+            "registered with the first configuration": node({}),
+            "with another configuration label": node({e2e.CONFIG_VERSION_LABEL: "other"}),
+            "without a UID": node({e2e.CONFIG_VERSION_LABEL: "rebuilt"}, uid=""),
+            "gone": None,
+        }.items():
+            with self.subTest(name), self.assertRaisesRegex(StepError, "hasn't registered with its rebuild"):
+                e2e.rebuilt_uid(replaced, "acl-e2e-1")
+
+    def test_report_grants(self) -> None:
+        machine = "ebb9a2bb9365d34e133f8da0664e7366"
+
+        def request(machine_id: str, event: bool, check: bool) -> str:
+            parts = '<event eventtype="3" eventresult="2" previousversion="3.1.0"></event>' if event else ""
+            parts += "<updatecheck></updatecheck>" if check else ""
+            return (f'<?xml version="1.0" encoding="UTF-8"?><request protocol="3.0"><app appid="app" version="3.2.0" '
+                    f'track="stable" machineid="{machine_id}">{parts}</app></request>')
+
+        def response(version: str = "") -> str:
+            check = (f'<updatecheck status="ok"><manifest version="{version}"></manifest></updatecheck>' if version
+                     else '<updatecheck status="noupdate"></updatecheck>')
+            return f'<?xml version="1.0" encoding="UTF-8"?><response protocol="3.0"><app appid="app" status="ok">{check}</app></response>'
+
+        exchanges = [
+            # centerpivot's check after the restart: no event.
+            {"request": request(machine, event=False, check=True), "response": response("3.3.0")},
+            # centerpivot's report of a finished update: no check.
+            {"request": request(machine, event=True, check=False), "response": response()},
+            # Another node's report.
+            {"request": request("other", event=True, check=True), "response": response("3.3.0")},
+            # The agent's report, with nothing newer.
+            {"request": request(machine, event=True, check=True), "response": response()},
+            # The agent's report, granted the next version.
+            {"request": request(machine, event=True, check=True), "response": response("3.4.0")},
+            {"request": "cut sh", "response": ""},
+        ]
+        self.assertEqual(e2e.report_grants(exchanges, machine), ["3.4.0"])
+        self.assertEqual(e2e.report_grants([], machine), [])
+
     def test_operations_seen(self) -> None:
         def sample(request: str) -> dict:
             return {"nodes": {"acl-e2e-1": {"request": request}}}

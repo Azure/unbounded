@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
+	netv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/identity"
@@ -87,6 +88,8 @@ type Reconciler struct {
 	Writes *Writes
 	// Workers is how many nodes are reconciled at once; one if zero.
 	Workers int
+
+	unsent unsentChecks
 }
 
 // SetupWithManager runs the reconciler for every Node, and for the Node of
@@ -209,6 +212,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if changed || before.holdsGrant() != controllerutil.ContainsFinalizer(machine, names.GrantFinalizer) {
 		if err := writeState(ctx, r.Client, r.Writes, machine, next); err != nil {
 			return reconcile.Result{}, err
+		}
+
+		if next.Phase == PhaseChecking && next.Grant != nil && before.Grant == nil {
+			r.unsent.recorded(machine.Name, next.Grant.At)
 		}
 	}
 
@@ -334,7 +341,12 @@ func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duratio
 	return s, 0, nil
 }
 
-// sendCheck sends the check the first pass of checking recorded.
+// sendCheck sends the check the first pass of checking recorded. The check's
+// first send can trust its answer: one that took no grant leaves none to end.
+// When the check may have been sent before, as by a pass whose result wasn't
+// written, or by an earlier leader, the grant is left to end unless Nebraska's
+// answer shows it has none open for the node. An answer that may hold a grant
+// without offering it leaves the grant to end either way.
 func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, time.Duration, error) {
 	if p.node == nil {
 		return s.idle(p.now, "the Node doesn't exist"), 0, nil
@@ -342,15 +354,28 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 
 	check := s.Grant.check()
 
-	result, err := r.updateCheck(ctx, p, check)
+	ca, err := r.ca(ctx, p.settings)
+	if err != nil {
+		if r.unsent.sending(p.machine.Name, s.Grant.At) {
+			s.Grant = nil
+		}
+
+		return s.idle(p.now, "Nebraska can't be reached: "+err.Error()), 0, nil
+	}
+
+	first := r.unsent.sending(p.machine.Name, s.Grant.At)
+
+	result, err := r.Nebraska.UpdateCheck(ctx, ca, check)
 	if err != nil {
 		if omaha.NoGrant(err) {
 			// The check never reached Nebraska's Omaha endpoint, as when
-			// the Site names a wrong URL, so it took no grant.
+			// the Site names a wrong URL, so it took no grant now.
 			reason := "the update check didn't reach Nebraska: " + err.Error()
 			r.event(p, corev1.EventTypeWarning, "NebraskaUnreachable", reason)
 
-			s.Grant = nil
+			if first {
+				s.Grant = nil
+			}
 
 			return s.idle(p.now, reason), 0, nil
 		}
@@ -371,15 +396,20 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 		// An update that was interrupted, or that started before a hold
 		// was cleared.
 		return s.idle(p.now, "Nebraska had an update in progress for the node, which is ended"), 0, nil
-	case omaha.Refused:
-		s.Grant = nil
-
-		return s.idle(p.now, "Nebraska refused the update check: "+result.Status), 0, nil
-	default:
-		s.Grant = nil
-
-		return s.idle(p.now, ""), 0, nil
+	case omaha.Unusable:
+		return s.idle(p.now, "Nebraska's answer to the update check offered no update the node can use, "+
+			"though it may have granted one, which is ended: "+result.Status), 0, nil
 	}
+
+	if first || result.NoGrantOpen() {
+		s.Grant = nil
+	}
+
+	if result.Kind == omaha.Refused {
+		return s.idle(p.now, "Nebraska refused the update check: "+result.Status), 0, nil
+	}
+
+	return s.idle(p.now, ""), 0, nil
 }
 
 // grant starts the update Nebraska granted at grantedAt: it asks the agent to
@@ -593,12 +623,15 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	s := p.state
 
-	var missing []string
+	var (
+		missing []string
+		commit  *contract.Status
+	)
 
 	if p.node == nil {
 		missing = append(missing, "the Node")
 	} else {
-		commit := answer(p.node, Keys.CommitStatus, s.Request)
+		commit = answer(p.node, Keys.CommitStatus, s.Request)
 
 		// The agent reports the finalize a success before it restarts the
 		// node, and replaces that with a failure if the restart fails. The
@@ -614,9 +647,11 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 		case commit == nil || !commit.Code.Final():
 			missing = append(missing, "the commit status")
 		case commit.Code == contract.CodeTargetBootFailed:
-			return s.heldApp(p.now, fmt.Sprintf("the node didn't boot %s, and went back to its old version: %s", s.TargetVersion, commit.Message)), 0, nil
+			return committed(s.heldApp(p.now, fmt.Sprintf("the node didn't boot %s, and went back to its old version: %s",
+				s.TargetVersion, commit.Message))), 0, nil
 		case commit.Code != contract.CodeSuccess:
-			return s.heldApp(p.now, fmt.Sprintf("committing %s failed: %s: %s", s.TargetVersion, commit.Code, commit.Message)), 0, nil
+			return committed(s.heldApp(p.now, fmt.Sprintf("committing %s failed: %s: %s",
+				s.TargetVersion, commit.Code, commit.Message))), 0, nil
 		}
 
 		if info, err := agentInfoOf(p.node); err != nil || info.CurrentVersion != s.TargetVersion {
@@ -642,10 +677,26 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	}
 
 	if p.now.Sub(s.Since) > p.settings.RestartDeadline {
-		return s.heldApp(p.now, "the node didn't come back in time, without "+strings.Join(missing, ", ")), 0, nil
+		held := s.heldApp(p.now, "the node didn't come back in time, without "+strings.Join(missing, ", "))
+		if commit != nil && commit.Code.Final() {
+			held = committed(held)
+		}
+
+		return held, 0, nil
 	}
 
 	return s, pollInterval, nil
+}
+
+// committed returns a node held once its commit status is final, or once it
+// runs the new version, without its LateReport: no later commit status
+// follows, and the agent reports the update's end before its commit status,
+// so the report that ends the update's grant, or the check that confirms its
+// end, also deals with any grant the agent's report took.
+func committed(held State) State {
+	held.LateReport = nil
+
+	return held
 }
 
 // recovering confirms how Nebraska recorded the update's end, and waits for
@@ -671,7 +722,8 @@ func (r *Reconciler) recovering(ctx context.Context, p *pass) (State, time.Durat
 	case notRecovered:
 		s.Workloads = nil
 
-		return s.heldApp(p.now, "the workloads moved off the node didn't recover in time"), 0, nil
+		// The node runs the version, so no late report follows.
+		return committed(s.heldApp(p.now, "the workloads moved off the node didn't recover in time")), 0, nil
 	case settling:
 		if s.Confirm != nil {
 			wait = min(wait, pollInterval)
@@ -688,11 +740,13 @@ func (r *Reconciler) recovering(ctx context.Context, p *pass) (State, time.Durat
 }
 
 // confirm sends the check the restart recorded, and acts on Nebraska's
-// answer. With no update, Nebraska recorded the update's end. A grant means
-// the agent's own report of the end took the node's next update, which is
-// ended: the node is checked again when it's due, with a slot. An update still
-// in progress means the agent's report didn't reach Nebraska, so it's reported
-// finished.
+// answer. One that shows no grant open for the node means Nebraska recorded
+// the update's end. A grant means the agent's own report of the end took the
+// node's next update, which is ended: the node is checked again when it's due,
+// with a slot; so is an answer that may hold a grant without offering it. An
+// update still in progress means the agent's report didn't reach Nebraska, so
+// it's reported finished. Any other refusal shows nothing about the node, so
+// the confirmation is tried again.
 func (r *Reconciler) confirm(ctx context.Context, p *pass, s *State) error {
 	confirm := s.Confirm.check()
 
@@ -706,6 +760,12 @@ func (r *Reconciler) confirm(ctx context.Context, p *pass, s *State) error {
 		r.event(p, corev1.EventTypeNormal, "NextGrantEnded", fmt.Sprintf(
 			"the agent's report that the node runs %s took a grant of %s, which is ended; the node is checked again when it's due",
 			s.TargetVersion, result.Version))
+
+		s.EndGrant = s.Confirm
+	case omaha.Unusable:
+		r.event(p, corev1.EventTypeNormal, "NextGrantEnded", fmt.Sprintf(
+			"Nebraska may have granted the node an update after it updated to %s, without offering it (%s), so it's ended; "+
+				"the node is checked again when it's due", s.TargetVersion, result.Status))
 
 		s.EndGrant = s.Confirm
 	case omaha.InProgress:
@@ -725,6 +785,10 @@ func (r *Reconciler) confirm(ctx context.Context, p *pass, s *State) error {
 
 		r.event(p, corev1.EventTypeNormal, "UpdateReported",
 			"Nebraska still had the update in progress, as the agent's report didn't reach it, so it was reported finished")
+	default:
+		if !result.NoGrantOpen() {
+			return fmt.Errorf("confirm the update's end: Nebraska refused the check before looking at the node: %s", result.Status)
+		}
 	}
 
 	s.Grant, s.Confirm = nil, nil
@@ -735,10 +799,12 @@ func (r *Reconciler) confirm(ctx context.Context, p *pass, s *State) error {
 // afterStop keeps the slot of an Idle or Held node whose update stopped after
 // its drain began, until the workloads the drain moved have recovered and the
 // settle time has passed, as after an update that finished. If they don't
-// recover in time, it gives the slot back anyway: the update didn't finish,
-// so nothing says its version is to blame.
+// recover in time, the update didn't finish, so nothing says its version is
+// to blame, and a node that doesn't keep its taint gives the slot back anyway.
 func (r *Reconciler) afterStop(ctx context.Context, p *pass) (State, time.Duration, error) {
 	s := p.state
+	r.lateReport(p, &s)
+
 	if len(s.Workloads) == 0 {
 		return s, 0, nil
 	}
@@ -748,18 +814,48 @@ func (r *Reconciler) afterStop(ctx context.Context, p *pass) (State, time.Durati
 		return s, 0, err
 	}
 
-	switch outcome {
-	case notRecovered:
-		r.event(p, corev1.EventTypeWarning, "WorkloadsNotRecovered",
-			"the workloads moved off the node didn't recover in time; giving its update slot back")
-	case settling:
+	if outcome == settling {
 		return s, wait, nil
 	}
 
 	s.Workloads = nil
 	s.RecoveredAt = time.Time{}
 
+	if outcome == notRecovered {
+		note := "the workloads moved off the node didn't recover in time; giving its update slot back"
+		if s.UsesSlot() {
+			note = "the workloads moved off the node didn't recover in time; it keeps its update slot while it keeps its taint"
+		}
+
+		r.event(p, corev1.EventTypeWarning, "WorkloadsNotRecovered", note)
+	}
+
 	return s, 0, nil
+}
+
+// lateReport ends any grant the agent's report of the update's end took, when
+// a node held after its finalize was requested restarted into the new version
+// anyway: the report carries an update check that can take the node's next
+// grant, which nothing would finish. The failure report that ends it is an
+// event, which can't take another. It's dated now, so it has the Site's whole
+// update timeout to be acknowledged. The hold stays.
+func (r *Reconciler) lateReport(p *pass, s *State) {
+	if s.Phase != PhaseHeld || s.LateReport == nil {
+		return
+	}
+
+	commit := answer(p.node, Keys.CommitStatus, s.Request)
+	if commit == nil || commit.Code != contract.CodeSuccess {
+		return
+	}
+
+	late := *s.LateReport
+	late.At = p.now
+	s.EndGrant, s.LateReport = &late, nil
+
+	r.event(p, corev1.EventTypeNormal, "LateUpdateEnded", fmt.Sprintf(
+		"the node restarted into %s after it was held; any grant the agent's report of the update's end took is ended",
+		s.TargetVersion))
 }
 
 // settleOutcome is where waiting for moved workloads stands.
@@ -875,11 +971,12 @@ func (r *Reconciler) releaseDeleted(ctx context.Context, machine *unboundedv1alp
 
 // endGrant ends the grant the state has left to end, by telling Nebraska its
 // update failed, as the node. One that can't be ended is let go once it's
-// older than the Site's update timeout: Nebraska has counted it as timed out
-// by then, and the node's next check, if it reaches the same server, finds the
-// update still in progress and ends it then. So a grant on a server that's
-// gone, or was never Nebraska, doesn't keep the node, or its Machine, waiting
-// for good.
+// older than the Site's update timeout, a local cutoff: the Site's timeout is
+// no longer than the Nebraska group's, so Nebraska may still count the grant
+// as in progress until its own timeout, and then counts it as timed out. If
+// the node's next check reaches the same server first, it finds the update
+// still in progress and ends it then. So a grant on a server that's gone, or
+// was never Nebraska, doesn't keep the node, or its Machine, waiting for good.
 func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
 	grant := p.state.EndGrant
 	if grant == nil {
@@ -897,7 +994,8 @@ func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
 	if p.now.Sub(grant.At) > p.settings.UpdateTimeout {
 		p.state.EndGrant = nil
 		r.event(p, corev1.EventTypeWarning, "GrantNotEnded", fmt.Sprintf(
-			"the node's Nebraska grant couldn't be ended before Nebraska's update timeout, so it's let go: %v", err))
+			"the node's Nebraska grant couldn't be ended within the Site's updateTimeout, so it's let go; "+
+				"Nebraska counts it as timed out at its own update timeout: %v", err))
 
 		return nil
 	}
@@ -991,9 +1089,9 @@ func (r *Reconciler) ca(ctx context.Context, settings Settings) (string, error) 
 // its update started on: a Node rebuilt since may report the update's commit,
 // but must not be asked to carry out a step its predecessor was drained for.
 // A request is written only with writeRequest, once the pass has checked its
-// deadlines. While an update is under way, the Node also carries Karpenter's
-// do-not-disrupt, unless something else set it, which the service then leaves
-// alone.
+// deadlines. While the node uses a slot or is held, it also carries
+// Karpenter's do-not-disrupt, unless something else set it, which the service
+// then leaves alone.
 func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state State, writeRequest bool) error {
 	if node == nil {
 		return nil
@@ -1025,11 +1123,11 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 	_, karpenters := patched.Annotations[names.KarpenterDoNotDisrupt]
 	_, ours := patched.Annotations[names.DoNotDisruptAnnotation]
 
-	switch {
-	case state.Phase.Updating() && !karpenters:
+	switch keep := state.DoNotDisrupt(); {
+	case keep && !karpenters:
 		patched.Annotations[names.KarpenterDoNotDisrupt] = "true"
 		patched.Annotations[names.DoNotDisruptAnnotation] = "true"
-	case !state.Phase.Updating() && ours:
+	case !keep && ours:
 		delete(patched.Annotations, names.KarpenterDoNotDisrupt)
 		delete(patched.Annotations, names.DoNotDisruptAnnotation)
 	}
@@ -1136,11 +1234,26 @@ func siteOf(node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) 
 		return state.Site
 	}
 
-	if node != nil && node.Labels[unboundedv1alpha3.MachineSiteLabelKey] != "" {
-		return node.Labels[unboundedv1alpha3.MachineSiteLabelKey]
+	if node != nil {
+		if site := siteLabel(node.Labels); site != "" {
+			return site
+		}
 	}
 
-	return machine.Labels[unboundedv1alpha3.MachineSiteLabelKey]
+	return siteLabel(machine.Labels)
+}
+
+// siteLabel returns the Site labels name, as the host agent reads them: the
+// site label, or else its deprecated unbounded-net key, which a node may still
+// be registered with.
+func siteLabel(labels map[string]string) string {
+	for _, key := range []string{unboundedv1alpha3.MachineSiteLabelKey, netv1alpha1.SiteLabelKey} {
+		if site := strings.TrimSpace(labels[key]); site != "" {
+			return site
+		}
+	}
+
+	return ""
 }
 
 func ready(node *corev1.Node) bool {

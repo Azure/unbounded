@@ -36,6 +36,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -211,8 +212,7 @@ def budget_problem(settings: dict[str, Any]) -> str:
 
 def allowed_sources(server: str, app_ids: list[str]) -> str:
     """The node admission policy's allowedSources: the JSON fragments that name the Nebraska URL and
-    each app ID in an update request, as a CEL list of pairs. The operator component sets the same
-    (cmd/centerpivot/operatorcomponent, allowedSource and sourcesExpression)."""
+    each app ID in an update request, as a CEL list of pairs. The operator component sets the same."""
     pairs = [[f'"server":{json.dumps(server)}', f'"appId":{json.dumps(app_id)}'] for app_id in app_ids]
     return "[" + ", ".join(f"[{json.dumps(a)}, {json.dumps(b)}]" for a, b in pairs) + "]"
 
@@ -487,6 +487,40 @@ def phases_seen(samples: list[dict[str, Any]], name: str) -> list[str]:
     return seen
 
 
+def rebuilt_uid(node: dict[str, Any] | None, name: str) -> str:
+    """The UID of the Node a rebuild the harness made registered for name: one with the rebuild's
+    configuration label. Later resets restore the joined snapshot's annotations and taints on it,
+    and still refuse a Node replaced any other way."""
+    metadata = (node or {}).get("metadata") or {}
+    if (metadata.get("labels") or {}).get(CONFIG_VERSION_LABEL) != "rebuilt" or not metadata.get("uid"):
+        raise StepError(f"{name}'s new Node hasn't registered with its rebuild's configuration")
+    return str(metadata["uid"])
+
+
+def report_grants(exchanges: list[dict[str, Any]], machine_id: str) -> list[str]:
+    """The versions Nebraska granted the node, in the front's Omaha exchanges, in answer to the
+    agent's report that an update finished: a request carrying both the completed-after-restart event
+    and an update check, which only the agent sends. centerpivot's checks carry no event, and its
+    reports no check."""
+    granted: list[str] = []
+    for exchange in exchanges:
+        try:
+            request = ElementTree.fromstring(exchange.get("request", "").encode())
+            response = ElementTree.fromstring(exchange.get("response", "").encode())
+        except ElementTree.ParseError:
+            continue
+        app = request.find("app")
+        if app is None or app.get("machineid") != machine_id or app.find("updatecheck") is None:
+            continue
+        if not any(event.get("eventtype") == "3" and event.get("eventresult") == "2" for event in app.findall("event")):
+            continue
+        check = response.find("app/updatecheck")
+        manifest = response.find("app/updatecheck/manifest")
+        if check is not None and check.get("status") == "ok" and manifest is not None:
+            granted.append(manifest.get("version", ""))
+    return granted
+
+
 # ---------------------------------------------------------------------------------------------
 # The VMs
 
@@ -742,7 +776,8 @@ class E2E:
     def after_rebuild(self, vm: VM, before: str) -> None:
         """Once vm runs only its new machine, give it centerpivot's image, and start its node-info
         pod afresh rather than when its image pull's backoff ends. The repave removes the machine it
-        replaced, before, after its new Node is Ready."""
+        replaced, before, after its new Node is Ready. The record then names the new Node, so later
+        scenarios' resets find it."""
         def switched() -> bool:
             found = vm.machines()
             return len(found) == 1 and found[0] != before
@@ -752,23 +787,22 @@ class E2E:
         self.load_centerpivot(vm)
         self.kubectl("-n", NAMESPACE, "delete", "pods", "-l", "app.kubernetes.io/name=centerpivot-node-info",
                      "--field-selector", f"spec.nodeName={vm.name}", "--ignore-not-found")
-        # The intentional repave replaces the Node. Keep the joined annotations and taints for
-        # the next restore, but bind them to the verified replacement, not the deleted UID.
-        node = self.cluster.node(vm.name)
-        if not node or node["metadata"].get("labels", {}).get(CONFIG_VERSION_LABEL) != "rebuilt":
-            raise StepError(f"the replacement Node {vm.name} hasn't registered with its rebuild configuration")
-        self.record["nodes"][vm.name]["uid"] = node["metadata"]["uid"]
+        self.record["nodes"][vm.name]["uid"] = rebuilt_uid(self.cluster.node(vm.name), vm.name)
         self.save()
 
     def ensure_node(self, vm: VM) -> None:
         """Register vm's Node again if it's gone, as after a rebuild that didn't finish: kubelet
-        registers only when it starts, and the snapshot's kubelet already had."""
+        registers only when it starts, and the snapshot's kubelet already had. The record then names
+        the new Node."""
         if self.cluster.node(vm.name) is not None:
             return
         log(f"Node {vm.name} is gone; restarting its kubelet to register it")
         vm.ssh("sudo /opt/unbounded/agent/bin/unbounded-agent exec -- systemctl restart kubelet", timeout=180)
         if not poll(300, lambda: self.cluster.node(vm.name) is not None, 5):
             raise StepError(f"Node {vm.name} didn't register again")
+        node = self.cluster.node(vm.name) or {}
+        self.record["nodes"][vm.name]["uid"] = node.get("metadata", {}).get("uid", "")
+        self.save()
         self.cluster.reset_to(vm.name, self.record["nodes"][vm.name], PREFIX)
 
     def metrics(self) -> list[str]:
@@ -1641,7 +1675,10 @@ def next_grant(ctx: Context) -> None:
     names = str([nebraska.status_name(status) for status in history])
     after = history[history.index(nebraska.STATUS_COMPLETE) + 1:] if nebraska.STATUS_COMPLETE in history else []
     ctx.expect(nebraska.STATUS_UPDATE_GRANTED in after,
-               f"the agent's report that {ctx.a.name} updated took a grant of {later}", names)
+               f"Nebraska granted {ctx.a.name} {later} after its update completed", names)
+    taken = report_grants(ctx.front.omaha[ctx.omaha_start:], view["machineId"])
+    ctx.expect(later in taken, f"the agent's report that {ctx.a.name} updated, with its update check, took that grant",
+               str(taken))
     ctx.expect(after[-1:] == [nebraska.STATUS_ERROR], "centerpivot ended that grant, which Nebraska has as failed", names)
     ended = ctx.e2e.kubectl_json("get", "events", "-A", "--field-selector", "reason=NextGrantEnded")
     ctx.expect(any((event.get("involvedObject") or {}).get("name") == ctx.a.name for event in ended.get("items", [])),

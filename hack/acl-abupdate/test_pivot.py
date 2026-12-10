@@ -337,7 +337,7 @@ class DemoTest(unittest.TestCase):
             self.assertEqual(pivot.main(["walk", "example", "--yes"]), 0)
             reset.assert_called_once()
         node["metadata"]["labels"] = {}
-        with self.assertRaisesRegex(StepError, "replacement Node"):
+        with self.assertRaisesRegex(StepError, "hasn't registered with its rebuild"):
             self.env.after_rebuild(vm, "kube1")
 
     def test_registered_walks_prompt_before_the_actual_injections(self):

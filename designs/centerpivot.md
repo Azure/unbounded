@@ -167,7 +167,13 @@ node shutdown (section 4.6) there.
    Machine has an unfinished MachineOperation, is being deleted, or has no
    Node, as while it's rebuilt. A Machine without its Node counts when the labels kubelet will
    register it with mark it managed: its MachineConfigurationVersion's, or its
-   own. Every node labeled managed counts toward the Site's managed nodes, and
+   own. It counts against the Site its own label names, or, without one, as
+   for Machines kubectl-unbounded's earlier versions bootstrapped, the Site
+   those labels name, or else the one its last update took a slot in. A Node
+   whose labels, and its Machine's, name no Site is in none. Wherever the
+   service reads a Site from labels, it reads it as the host agent does: from
+   `unbounded-cloud.io/site`, or else the deprecated
+   `net.unbounded-cloud.io/site`. Every node labeled managed counts toward the Site's managed nodes, and
    so toward a percentage, and uses a slot while unavailable, even while it
    can't be checked yet, as before node-info publishes its `agent-info`. An operation a selector rollout holds until its turn doesn't
    count, since it doesn't run until the rollout releases it.
@@ -180,10 +186,12 @@ node shutdown (section 4.6) there.
    cordoned is, and `maxUnavailable` bounds every such node. If the same
    failure holds node after node, each Site stops with its slots used, rather
    than drain all its nodes one after another. A held node without its taint
-   uses no slot once its moved workloads have recovered.
+   uses no slot once its moved workloads have recovered and the settle time
+   has passed.
 4. A node whose last update left a grant to end gets no slot until it's ended
    (section 4.7), and no node gets one to update from the same Nebraska
-   meanwhile.
+   meanwhile. Only grants in Sites that enable the service count: a Site
+   turned off doesn't stop the others.
 5. Among the nodes due for a check, nodes labeled canary go first, then the
    node checked longest ago.
 6. Slots are given out as soon as one frees, and every 30 seconds.
@@ -229,7 +237,8 @@ They are in one annotation on the Node, `centerpivot.unbounded-cloud.io/agent-in
    running OS, and is left out if the agent couldn't read one. The service
    checks nothing for a node without it, such as one whose image predates
    `IMAGE_VERSION` (section 5.2).
-3. It is written when the node starts, and again when the values change.
+3. It is written when the node-info DaemonSet starts on the node, and again
+   whenever the values change, which it looks for every minute.
 
 Until Trident provides these (section 5.1), the DaemonSet writes the same
 annotation. Unbounded's host agent binds the host's `/etc/machine-id`
@@ -259,11 +268,20 @@ than reading it once.
    Nebraska records the service's IP address for the node until the agent's
    next check. With no update, or a refusal, it gives the slot back. With
    "update in progress", it ends that update (section 4.7) and gives the slot
-   back. A check that never reached Nebraska's Omaha endpoint took no grant,
-   so it gives the slot back with none to end: the server's name didn't
-   resolve, the connection or TLS failed, or what answered was an HTTP 4xx or
-   not an Omaha response, as at a wrong URL. Any other failure may have
-   reached Nebraska, so it ends whatever grant the check may have taken.
+   back, as it does when Nebraska accepts the check without offering an
+   update, as when it granted one and then failed to describe its package. A
+   check that never reached Nebraska's Omaha endpoint took no grant, so it
+   gives the slot back with none to end: the server's name didn't resolve, the
+   connection or TLS failed, or what answered was an HTTP 4xx, or plainly not
+   an Omaha response, as at a wrong URL. Any other failure may have reached
+   Nebraska, so it ends whatever grant the check may have taken. All of that
+   holds for the check's first send. A check that may have been sent before,
+   by a pass whose result wasn't written or by an earlier leader, may hold a
+   grant the earlier send took, so the service ends it unless Nebraska's
+   answer shows it has no grant open for the node: no update, or a refusal
+   under the group's rollout policy, which Nebraska applies only to a node
+   with no update granted or in progress. Its other refusals, as when it
+   fails to look up the node, come before it looks.
 4. **Stage.** With a grant for version V, it writes a `stage` request at once.
    The agent's own check gets the same grant, and it downloads V into the
    unused copy while the node keeps running.
@@ -283,12 +301,15 @@ than reading it once.
    node's `agent-info` shows V, and the Node is Ready.
 9. **Recover.** It removes its taint, and confirms how Nebraska recorded the
    update's end, with one more check as the node, at V, recorded before it's
-   sent as in step 3. With no update, Nebraska recorded it. With a grant, the
-   agent's report took the node's next update, which nothing would finish, so
-   the service ends it (section 4.7); the node is checked again when it's due.
-   With "update in progress", the agent's report didn't reach Nebraska, so the
-   service reports the update finished itself, with the agent's event but
-   without its check. Then it waits until the Deployments,
+   sent as in step 3. With no update, or a refusal under the rollout policy,
+   Nebraska recorded it. With a grant, or an answer that may hold one without
+   offering it, the agent's report took the node's next update, which nothing
+   would finish, so the service ends it (section 4.7); the node is checked
+   again when it's due. With "update in progress", the agent's report didn't
+   reach Nebraska, so the service reports the update finished itself, with the
+   agent's event but without its check. Any other refusal shows nothing about
+   the node, so the service tries again at each pass. Then it waits until the
+   Deployments,
    StatefulSets, and ReplicaSets whose pods it moved have as many pods
    available as before the drain, or as many as they now want, if that's
    fewer, as after a scale-down. Then it waits a settle time, and gives the
@@ -437,27 +458,40 @@ The service ends a grant when:
    rebuilt or gone;
 4. it holds the node;
 5. its update check finds "update in progress", from an update interrupted
-   earlier, or gets no answer after it may have reached Nebraska;
+   earlier, gets an answer that may hold a grant without offering it, or gets
+   no answer after it may have reached Nebraska; or a check that may have
+   been sent before gets an answer that doesn't show Nebraska has no grant
+   open for the node;
 6. its check after the restart finds that the agent's report of the update's
-   end took the node's next grant (section 4.4), or isn't answered before the
-   node finishes recovering, in case it took one.
+   end took the node's next grant (section 4.4), or isn't answered, or is
+   refused before Nebraska looks at the node, until the node finishes
+   recovering, in case it took one;
+7. a node held after its `finalize` was requested reports a commit later, in
+   case the agent's report of the update's end took the next grant
+   (section 4.9).
 
 A grant Nebraska never acknowledges ending, as on a server that's gone or was
-never Nebraska, is let go once it's older than the Site's `updateTimeout`:
-Nebraska counts it as timed out by then, and the node's next check, if it
-reaches the same server, finds the update still in progress and ends it. So
-it doesn't keep its node, or a deleted Machine (section 4.10), waiting for
-good. While any node has a grant left to end on a Nebraska, no node starts an
-update from it, so an outage doesn't leave a grant to end on every node in
-turn. The service doesn't wait on a Nebraska that didn't answer: it doesn't
-send it requests for a while, longer each time it still doesn't, and
-reconciles several nodes at once, so one that's slow to answer doesn't hold up
-other nodes' deadlines.
+never Nebraska, is let go once it's older than the Site's `updateTimeout`.
+That's a local cutoff: the Site's `updateTimeout` is no longer than the
+group's update timeout, so Nebraska may count the grant as in progress a while
+longer, until it counts it as timed out at its own. If the node's next check
+reaches the same server first, it finds the update still in progress and ends
+it. So a grant that can't be ended doesn't keep its node, or a deleted Machine
+(section 4.10), waiting for good. While any node has a grant left to end on a
+Nebraska, no node starts an update from it, so an outage doesn't leave a grant
+to end on every node in turn. The service doesn't wait on a Nebraska that
+didn't answer: it doesn't send it requests for a while, longer each time it
+still doesn't, and reconciles several nodes at once, so one that's slow to
+answer doesn't hold up other nodes' deadlines.
 
 Each ended grant is recorded in Nebraska as a failed update of that node
-(section 5.3). For a grant the agent's report took, that's a failed update of
-the next version, and in safe mode Nebraska counts it as that version's first
-attempt, which lifts safe mode's one-at-a-time limit for it (section 5.1).
+(section 5.3). In safe mode, Nebraska counts every node whose grant of a
+group's current version has ended, finished or failed, as an attempt at it,
+and lifts safe mode's one-at-a-time limit for the version after the first
+(section 5.1). So a grant the service ends, even for a drain that missed its
+deadline, lifts that limit. For a grant the agent's report took, that's a
+failed update of the next version, which lifts the limit for that version
+before any node has tried it.
 
 ### 4.8 Timing
 
@@ -492,7 +526,7 @@ that happens only if the service itself stopped for a while.
 | `stage` reports `OperationFailed` or `AgentInternalError` | Back to Idle; counts an attempt. | The node, after 3 attempts |
 | `stage` reports `InvalidRequest` | Repeats the grant's own check. If the channel moved, so the grant is now for another version, stages that, keeping the grant's time. Otherwise holds the node: the request is wrong. | The node |
 | `finalize` reports `OperationFailed` | Removes the taint, back to Idle; counts an attempt. | The node, after 3 attempts |
-| `finalize` reports `AgentInternalError` or `InvalidRequest` | Holds the node and keeps the taint. After `AgentInternalError`, the node may be set to start from the new copy at its next restart. | The node |
+| `finalize` reports any other failure, such as `AgentInternalError` or `InvalidRequest` | Holds the node and keeps the taint. After `AgentInternalError`, the node may be set to start from the new copy at its next restart. | The node |
 | `finalize` reports `NotStaged` | The agent lost what it staged. Removes the taint, back to Idle; counts an attempt. Staging again within the grant would let pods back onto the drained node and drain it twice, and the grant's time covers one stage and one drain. | The node, after 3 attempts |
 | `finalize` reports `AlreadyAtTarget` | The node already runs V, so no restart follows: it removes the taint, and waits for the workloads, as after a restart. Nothing reports the update to Nebraska, so it ends the grant. | |
 | `finalize` reports `Success`, then a failure, with no commit | The agent reports the finalize a success before it restarts the node, and replaces that when the restart fails. Holds the node and keeps the taint: it may start from the new copy at its next restart, and nothing says the version is bad. | The node |
@@ -509,6 +543,14 @@ unless the node may be set to start from the new copy, ends its grant, and
 records the reason in the Machine's `state`. After a drain, the node keeps its
 slot until the moved workloads recover, and, while it keeps its taint, until
 the hold is cleared (section 4.2).
+
+A node held after its `finalize` was requested, before its commit status was
+final, may still restart into the new version later: the agent resumes a
+finalize it began when it starts again. Its report of the update's end then
+carries an update check that can take the node's next grant (section 2.2).
+So the state keeps the node's identity at the new version, and once a commit
+status reports `Success`, the service ends that grant, once, with the
+failure event alone, which can't take another. The node stays held.
 
 1. **A hold after the node restarted into the new version stops its app.** No
    node of that app gets a slot, in any Site, since the version may be bad.
@@ -574,10 +616,12 @@ To make a stop visible:
 3. **Other maintenance.** Unbounded has no shared way yet for components that
    restart or replace nodes to claim a node. Until it does, the service skips
    nodes whose Machine has an unfinished MachineOperation that isn't held, or
-   is being rebuilt or deleted. While a node updates, its Node carries
-   Karpenter's `karpenter.sh/do-not-disrupt`, since a drained node is empty,
-   which consolidation looks for; the service sets it with a marker of its
-   own, and removes only one it set.
+   is being rebuilt or deleted. While a node updates, and after, while it
+   still uses its slot or is held, its Node carries Karpenter's
+   `karpenter.sh/do-not-disrupt`: a drained node is empty, which
+   consolidation looks for, and deleting a held node's Machine would take its
+   hold with it, so the next node would update without anyone looking. The
+   service sets it with a marker of its own, and removes only one it set.
    When Unbounded defines such a claim, the service takes it for each update,
    and Unbounded's Karpenter plugin should respect it.
 4. **Deleted Machines.** The grant an update holds, or has left to end, is
@@ -585,15 +629,22 @@ To make a stop visible:
    `centerpivot.unbounded-cloud.io/grant`, keeps the Machine while the state
    records one. A Machine being deleted ends its update at once, as a rebuilt
    Node does, and its finalizer goes when the grant is ended, or once the
-   grant is older than the Site's `updateTimeout`, when Nebraska counts it as
-   timed out anyway, so a deletion is never kept waiting for good. A Machine
-   whose Site no longer enables the service isn't kept.
+   grant is older than the Site's `updateTimeout` (section 4.7), so a deletion
+   is never kept waiting for good. A Machine whose Site no longer enables the
+   service isn't kept. The service doesn't act on a Machine whose Node another
+   Machine also names, a mistake or a forgery, so its grant isn't ended and
+   its finalizer stays until the duplicate is corrected.
 5. **Turning the component off.** Updates past `finalize` finish on the node.
    The service's taint stays on a node it was draining until the component is
-   turned on again or a person removes it, and grants left to end are ended
-   then, so turn it off when no update is under way. A Machine whose update
-   was under way keeps its finalizer meanwhile; one deleted while the
-   component is off waits until a person removes it.
+   turned on again or a person removes it, as does Karpenter's
+   `do-not-disrupt` on a node that used a slot or was held. Grants left to end
+   in a Site turned off are set aside until it's turned on again: nothing ends
+   them, and they don't keep other Sites that use the same Nebraska from
+   updating. So turn it off when no update is under way and no node has a
+   grant left to end, which its `state`'s `endGrant` shows, not only when
+   every node is Idle. A Machine whose update was under way keeps its
+   finalizer meanwhile; one deleted while the component is off waits until a
+   person removes it.
 
 ## 5. Work needed from other teams
 
@@ -661,8 +712,8 @@ whether the first version needs it.
    - Until then: the service confirms each update's end with a check of its
      own, ends a grant the report took, and reports an end Nebraska missed
      (section 4.4). Nebraska records each grant ended this way as a failed
-     update of the next version, and safe mode counts it as that version's
-     first attempt (section 4.7).
+     update of the next version, and safe mode counts it as an attempt at
+     that version before any node has tried it (section 4.7).
    - The first version needs it: yes, where groups use floors or safe mode.
 
 ### 5.2 ACL images
@@ -874,8 +925,8 @@ changed with a workload override, but only together with the agent's.
 | `centerpivot.unbounded-cloud.io/update-request` | Node annotation | the service | Trident's contract |
 | `centerpivot.unbounded-cloud.io/update-status`, `update-commit-status` | Node annotations | the agent | Trident's contract |
 | `centerpivot.unbounded-cloud.io/agent-info` | Node annotation | the agent, or the temporary DaemonSet | Section 4.3 |
-| `karpenter.sh/do-not-disrupt` | Node annotation | the service, while the node updates | Karpenter doesn't choose to disrupt the node (section 4.10). |
-| `centerpivot.unbounded-cloud.io/do-not-disrupt` | Node annotation | the service | It set `karpenter.sh/do-not-disrupt`, so it removes it when the update ends. |
+| `karpenter.sh/do-not-disrupt` | Node annotation | the service, while the node uses a slot or is held | Karpenter doesn't choose to disrupt the node (section 4.10). |
+| `centerpivot.unbounded-cloud.io/do-not-disrupt` | Node annotation | the service | It set `karpenter.sh/do-not-disrupt`, so it removes it when the node gives its slot back and isn't held. |
 | `centerpivot.unbounded-cloud.io/state` | Machine annotation | the service | The node's state (section 4.5) |
 | `centerpivot.unbounded-cloud.io/grant` | Machine finalizer | the service | The state records a Nebraska grant (section 4.10). |
 
@@ -923,7 +974,10 @@ versions bootstrapped. `grant` is the update check that took the grant, which
 the event that ends it repeats. `confirm`, in the same form, is the check after
 the restart that confirms how Nebraska recorded the update's end (section
 4.4). `endGrant` is a grant still to end, and `endingSince` when the service
-began trying. `heldApp` is the app ID a hold stops.
+began trying. `heldApp` is the app ID a hold stops. `lateReport`, in the same
+form as `grant`, is the node at the new version while it's held after its
+`finalize` was requested, in case it restarts into that version later
+(section 4.9).
 
 ### Permissions
 

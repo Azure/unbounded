@@ -238,6 +238,22 @@ func TestNodePolicy(t *testing.T) {
 			before: node(with(names.KarpenterDoNotDisrupt, "true")), after: node(blocked),
 		},
 		{
+			// Something else removed Karpenter's, and left the marker.
+			name:   "set Karpenter's do-not-disrupt again where its marker stayed",
+			before: node(with(names.DoNotDisruptAnnotation, "true")), after: node(blocked),
+			wantAdmitted: true,
+		},
+		{
+			name:   "set Karpenter's do-not-disrupt with a marker that isn't true",
+			before: node(with(names.DoNotDisruptAnnotation, "true")),
+			after:  node(with(names.KarpenterDoNotDisrupt, "true", names.DoNotDisruptAnnotation, "false")),
+		},
+		{
+			name:   "remove a marker left without Karpenter's do-not-disrupt",
+			before: node(with(names.DoNotDisruptAnnotation, "true")), after: node(info),
+			wantAdmitted: true,
+		},
+		{
 			name: "a label", before: node(info), after: node(info),
 			changeMetadata: func(metadata map[string]any) { metadata["labels"] = map[string]any{"kubernetes.io/arch": "arm64"} },
 		},
