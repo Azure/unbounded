@@ -16,9 +16,6 @@ pub const PREFETCH_PATH: &str = "/v1/prefetches";
 /// Longest client-chosen ticket id.
 pub const MAX_ID_BYTES: usize = 128;
 
-/// Longest opaque refs cursor accepted in a query string.
-pub const MAX_CURSOR_BYTES: usize = 256;
-
 /// Whether a request target selects the prefetch route rather than objects.
 pub fn is_prefetch_target(target: &str) -> bool {
     let path = target.split_once('?').map_or(target, |(path, _)| path);
@@ -33,15 +30,12 @@ pub fn is_prefetch_target(target: &str) -> bool {
 pub struct Limits {
     /// Largest accepted `Content-Length` of a PUT.
     pub max_body_bytes: u64,
-    /// Largest accepted `?wait=`.
-    pub max_wait: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             max_body_bytes: 4 * 1024 * 1024,
-            max_wait: Duration::from_secs(60),
         }
     }
 }
@@ -56,10 +50,7 @@ pub enum RefsFilter {
 /// Validated `GET /v1/prefetches/{id}` query.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StatusQuery {
-    pub wait: Option<Duration>,
-    pub coverage: bool,
     pub refs: Option<RefsFilter>,
-    pub cursor: Option<String>,
 }
 
 /// A validated prefetch request head. Deliberately not Debug: it borrows the
@@ -439,7 +430,7 @@ fn canonical_decimal(value: &[u8]) -> Option<u64> {
 }
 
 /// Parse `application/x-www-form-urlencoded` status parameters.
-pub fn parse_query(query: &str, limits: &Limits) -> Result<StatusQuery, PrefetchError> {
+pub fn parse_query(query: &str, _limits: &Limits) -> Result<StatusQuery, PrefetchError> {
     let mut parsed = StatusQuery::default();
     let mut seen = Vec::new();
     if query.is_empty() {
@@ -455,24 +446,6 @@ pub fn parse_query(query: &str, limits: &Limits) -> Result<StatusQuery, Prefetch
             )));
         }
         match name.as_str() {
-            "wait" => {
-                let wait = parse_duration(&value)
-                    .ok_or_else(|| PrefetchError::invalid("invalid wait duration"))?;
-                if wait > limits.max_wait {
-                    return Err(PrefetchError::invalid(format!(
-                        "wait exceeds {}s",
-                        limits.max_wait.as_secs()
-                    )));
-                }
-                parsed.wait = Some(wait);
-            }
-            "coverage" => {
-                parsed.coverage = match value.as_str() {
-                    "1" | "true" => true,
-                    "0" | "false" => false,
-                    _ => return Err(PrefetchError::invalid("invalid coverage")),
-                };
-            }
             "refs" => {
                 parsed.refs = Some(match value.as_str() {
                     "failed" => RefsFilter::Failed,
@@ -480,23 +453,9 @@ pub fn parse_query(query: &str, limits: &Limits) -> Result<StatusQuery, Prefetch
                     _ => return Err(PrefetchError::invalid("refs must be failed or all")),
                 });
             }
-            "cursor" => {
-                if value.is_empty()
-                    || value.len() > MAX_CURSOR_BYTES
-                    || !value
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                {
-                    return Err(PrefetchError::invalid("invalid cursor"));
-                }
-                parsed.cursor = Some(value);
-            }
             _ => return Err(PrefetchError::invalid(format!("unknown parameter {name}"))),
         }
         seen.push(name);
-    }
-    if parsed.cursor.is_some() && parsed.refs.is_none() {
-        return Err(PrefetchError::invalid("cursor requires refs"));
     }
     Ok(parsed)
 }
@@ -790,26 +749,17 @@ mod tests {
     #[test]
     fn query_parameters() {
         let limits = Limits::default();
-        let query = parse_query("wait=0m30s&coverage=1&refs=failed&cursor=abc", &limits).unwrap();
-        assert_eq!(query.wait, Some(Duration::from_secs(30)));
-        assert!(query.coverage);
+        let query = parse_query("refs=failed", &limits).unwrap();
         assert_eq!(query.refs, Some(RefsFilter::Failed));
-        assert_eq!(query.cursor.as_deref(), Some("abc"));
-        let query = parse_query("refs=%61ll&wait=500ms", &limits).unwrap();
+        let query = parse_query("refs=%61ll", &limits).unwrap();
         assert_eq!(query.refs, Some(RefsFilter::All));
-        assert_eq!(query.wait, Some(Duration::from_millis(500)));
         assert_eq!(parse_query("", &limits).unwrap(), StatusQuery::default());
         for bad in [
-            "wait=1s&wait=2s",
-            "unknown=1",
-            "wait=61s",
-            "wait=-1s",
-            "wait=1",
-            "wait=",
-            "coverage=yes",
-            "refs=some",
+            "wait=1s",
+            "coverage=1",
             "cursor=abc",
-            "refs=all&cursor=a%2Fb",
+            "unknown=1",
+            "refs=some",
             "refs=%zz",
         ] {
             assert!(parse_query(bad, &limits).is_err(), "{bad}");

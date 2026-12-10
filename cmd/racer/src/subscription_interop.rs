@@ -71,35 +71,6 @@ fn metadata(context: &OriginContext) -> ObjectMetadata {
     }
 }
 impl origin::Origin for GeneratedOrigin {
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        authority: &'a read::candidates::OriginAuthority,
-        context: &'a OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, origin::MetadataReply> {
-        Box::pin(async move {
-            scope.check()?;
-            authority.validate(&context.object, PageNumber(0))?;
-            let metadata = metadata(context);
-            let page = PageId {
-                version: metadata.version.clone(),
-                number: PageNumber(0),
-            };
-            let page_zero = if metadata.length == 0 {
-                None
-            } else {
-                Some(
-                    self.page_reserved(authority, context, &page, reservation, scope)
-                        .await?,
-                )
-            };
-            Ok(origin::MetadataReply {
-                metadata,
-                page_zero,
-            })
-        })
-    }
     fn metadata<'a>(
         &'a self,
         _: &'a read::candidates::OriginAuthority,
@@ -120,14 +91,14 @@ impl origin::Origin for GeneratedOrigin {
         authority: &'a read::candidates::OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, origin::OriginPage> {
         Box::pin(async move {
             scope.check()?;
             authority.validate(&context.object, page.number)?;
             let metadata = metadata(context);
-            // The fixture publishes the default page size; cut at it explicitly.
+            // Nodes use the fixed page size; cut at it explicitly.
             let size = racer_wire::object::PageSize::DEFAULT;
             let length = metadata.immutable().page_length_in(page, size)? as usize;
             let mut plaintext = self.0.plaintext(reservation, length)?;
@@ -145,21 +116,6 @@ impl origin::Origin for GeneratedOrigin {
 }
 struct NoPeer;
 impl NoPeer {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &racer_wire::control::NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: peer::protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, peer::forwarding::VerifiedResponse> {
-        panic!("single-node fixture must not hedge to a peer")
-    }
     fn request<'a>(
         &'a self,
         _: peer::protocol::PeerRequest,
@@ -193,7 +149,7 @@ struct SubscriptionFixture {
     reactor: Rc<Reactor>,
     writer: Rc<store::StoreWriter>,
     memory: Rc<memory::MemoryCache>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     cache: racer_wire::control::CacheDefinition,
     scope: RequestScope,
 }
@@ -218,15 +174,12 @@ impl SubscriptionFixture {
         use read::fill::Fill;
         use read::fill::FillDependencies;
         use read::flight::Flights;
-        use read::metadata::MetadataDependencies;
-        use read::metadata::MetadataService;
-        use read::range_stream::RangeStreams;
         use security::CredentialCrypto;
         use security::PageCrypto;
         use security::PageCryptoEngine;
         use store::StoreReader;
         use store::StoreWriter;
-        use store::catalog::Index;
+        use store::page_table::PageTable;
 
         let mut limits = interop_limits();
         // Independent of the 512 MiB logical object: at most four plaintext pages.
@@ -273,7 +226,6 @@ impl SubscriptionFixture {
                 }],
                 caches: vec![cache.clone()],
                 pools: racer_wire::control::default_pools(std::slice::from_ref(&cache)),
-                page_size: racer_wire::object::PageSize::DEFAULT,
             })
             .unwrap();
         let directory = std::rc::Rc::new(
@@ -285,7 +237,7 @@ impl SubscriptionFixture {
             )
             .unwrap(),
         );
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             16,
             availability.clone(),
@@ -305,10 +257,11 @@ impl SubscriptionFixture {
             slabs.clone(),
             admission.clone(),
             reactor.clone(),
+            buffers.clone(),
             availability.clone(),
         ));
         // Building the eviction clock binds hold accounting to the segments.
-        let _ = crate::store::catalog::SegmentClock::new(index.clone(), segments.clone(), 1);
+        let _ = crate::store::page_table::SegmentClock::new(index.clone(), segments.clone(), 1);
         let disk = Rc::new(StoreReader::new(
             index.clone(),
             segments,
@@ -331,9 +284,7 @@ impl SubscriptionFixture {
         let peers = peer::Requester::scripted(
             reactor.ctx().clock.clone(),
             Rc::new(NoPeer),
-            NoPeer::direct_hedge_available,
             NoPeer::request,
-            NoPeer::request_direct,
         );
         let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
         let candidates = Rc::new(CandidatePolicy::new(
@@ -359,6 +310,7 @@ impl SubscriptionFixture {
                 availability.clone(),
                 racer_io::Clock::host(),
                 drivers.clone(),
+                reactor.clone(),
             )),
             crypto: Rc::new(PageCrypto::new(
                 keys,
@@ -369,32 +321,16 @@ impl SubscriptionFixture {
             admission: admission.clone(),
             metadata_owner: directory.clone(),
         }));
-        let metadata = Rc::new(MetadataService::new(
-            candidates,
-            origin,
-            credentials.clone(),
-            16,
-            MetadataDependencies {
-                index,
-                owners: directory.clone(),
-                fill: fill.clone(),
-            },
-        ));
         let delivery = Rc::new(Delivery::new(reactor.clone(), Duration::from_secs(10)));
-        let streams = Rc::new(RangeStreams::new(
-            directory.clone(),
-            delivery.clone(),
-            2,
-            drivers.clone(),
-        ));
-        let coordinator = Rc::new(Coordinator::new(
-            snapshots.published.clone(),
-            metadata,
+        let coordinator = Coordinator::assemble(
             fill,
-            streams,
-            credentials,
+            index,
+            snapshots.published.clone(),
             availability,
-        ));
+            delivery.clone(),
+            16,
+            2,
+        );
         let endpoint = directory.install(WorkerId(0), coordinator.clone()).unwrap();
         let io = Rc::new(http::new_io(
             reactor.clone(),
@@ -512,13 +448,8 @@ fn interop_limits() -> Limits {
         outbound_connections: count,
         range_window_pages: count,
         header_bytes: NonZeroUsize::new(16 * 1024).unwrap(),
-        placement_cache_bytes: count,
-        path_cache_bytes: count,
-        active_path_searches: count,
-        cached_paths: count,
         retained_snapshots: count,
         metadata_entries: count,
-        relay_transfers: count,
     }
 }
 

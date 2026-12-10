@@ -242,6 +242,73 @@ dependencies = ["shared", "skew"]
 	}
 }
 
+func TestCollectorAcceptsCrateSharedWithAnotherRoot(t *testing.T) {
+	root := t.TempDir()
+	cargoHome := t.TempDir()
+	testutil.WriteTree(t, root, map[string]string{
+		"cmd/racer/Cargo.toml": "[workspace]\nmembers = [\".\", \"wire\"]\n[dependencies]\nwire = { path = \"wire\" }\n",
+		"cmd/racer/Cargo.lock": `version = 4
+[[package]]
+name = "codec"
+version = "1.0.0"
+[[package]]
+name = "racer"
+version = "0.1.0"
+dependencies = ["wire"]
+[[package]]
+name = "wire"
+version = "0.1.0"
+dependencies = ["codec"]
+`,
+		"cmd/racer/wire/Cargo.toml":   "[package]\nname = \"wire\"\n[dependencies]\ncodec = \"1\"\n",
+		"cmd/racer-object/Cargo.toml": "[package]\nname = \"racer-object\"\n[workspace]\n[dependencies]\nwire = { path = \"../racer/wire\" }\n",
+		"cmd/racer-object/Cargo.lock": `version = 4
+[[package]]
+name = "codec"
+version = "1.1.0"
+[[package]]
+name = "racer-object"
+version = "0.1.0"
+dependencies = ["wire"]
+[[package]]
+name = "wire"
+version = "0.1.0"
+dependencies = ["codec"]
+`,
+	})
+
+	for _, crate := range []string{"codec-1.0.0", "codec-1.1.0"} {
+		testutil.WriteTree(t, cargoHome, map[string]string{
+			"registry/src/index/" + crate + "/Cargo.toml.orig": "[package]\nlicense = \"MIT\"\n",
+			"registry/src/index/" + crate + "/LICENSE":         testutil.MITLicense("Copyright (c) 2026 Example"),
+		})
+	}
+
+	c := New(cargoHome)
+	if err := c.Precheck(root); err != nil {
+		t.Fatalf("Precheck: %v", err)
+	}
+
+	entries, err := c.Collect(root)
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+
+	// The shared crate's dependency ships at each root's locked version.
+	if len(entries) != 2 || entries[0].Dependency != "codec" || entries[1].Dependency != "codec" {
+		t.Fatalf("entries = %#v", entries)
+	}
+
+	// A local dependency that no root declares is still rejected.
+	testutil.WriteTree(t, root, map[string]string{
+		"cmd/racer-object/Cargo.toml": "[package]\nname = \"racer-object\"\n[workspace]\n[dependencies]\nwire = { path = \"../racer/other\" }\n",
+	})
+
+	if _, err := c.Collect(root); err == nil || !strings.Contains(err.Error(), "must be a declared workspace member") {
+		t.Fatalf("Collect error = %v; want undeclared local dependency", err)
+	}
+}
+
 func TestCollectorRejectsIncompleteSecondCrateRoot(t *testing.T) {
 	root := t.TempDir()
 	testutil.WriteTree(t, root, map[string]string{"cmd/racer-object/Cargo.toml": "[package]\nname = \"racer-object\"\n"})

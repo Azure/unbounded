@@ -9,11 +9,14 @@ description = "Bounded paired-thread RDMA verbs ownership and simulated fabric"
 [features]
 default = []
 native = []
-simulation = []
+dst = []
 
 [dependencies]
 futures = "0.3"
 libc = "0.2"
 page-alloc = { path = "../alloc" }
 racer-io = { path = "../io" }
+
+[dev-dependencies]
+racer-io = { path = "../io", features = ["dst"] }
 

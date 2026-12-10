@@ -1,4 +1,4 @@
-//! Signed `RdmaLink` setup request and response heads; link policy stays outside.
+//! `RdmaLink` setup request and response proofs; link policy stays outside.
 //!
 //! The request carries the initiator's setup bytes. The response carries the
 //! responder's setup bytes and a binding to the exact initiator setup. Both
@@ -13,10 +13,10 @@ pub const TARGET: &str = "/racer/v1/rdma/link";
 /// Value of `racer-kind` on both request and response.
 pub const KIND: &str = "rdma-link-v1";
 
-/// Signed field holding the sender's setup bytes.
+/// Field holding the sender's setup bytes.
 pub const SETUP_FIELD: &str = "racer-rdma-setup";
 
-/// Signed response field holding SHA-256 of the initiator's setup bytes.
+/// Response field holding SHA-256 of the initiator's setup bytes.
 pub const BINDING_FIELD: &str = "racer-rdma-setup-binding";
 
 /// Upper bound on decoded setup bytes.
@@ -66,11 +66,11 @@ impl RdmaLink {
         Ok(h)
     }
 
-    /// Sign this message for `to`.
-    pub fn sign(&self, signatures: &Signatures, to: &NodeId) -> Result<SignedHead> {
+    /// Stamp this message for `to`.
+    pub fn authenticate(&self, signatures: &Signatures, to: &NodeId) -> Result<AuthenticatedHead> {
         let mut h = self.head()?;
         push(&mut h, "racer-receiver", &to.0);
-        signatures.sign(h)
+        signatures.authenticate(h)
     }
 
     /// Parse unverified fields; parsing alone grants no authority.
@@ -98,19 +98,19 @@ impl RdmaLink {
     pub fn verify(
         signatures: &Signatures,
         from: Option<&NodeId>,
-        signed: SignedHead,
+        authenticated: AuthenticatedHead,
         response: bool,
     ) -> Result<(VerifiedHead, Self)> {
-        let link = Self::parse(&signed.head)?;
+        let link = Self::parse(&authenticated.head)?;
         if link.response() != response {
             return Err(Error::Unauthorized);
         }
-        agrees(&signed.head, &link.head()?, false)?;
+        agrees(&authenticated.head, &link.head()?, false)?;
         if let Some(from) = from
-            && node_field(&signed.head, "racer-signer")? != *from
+            && node_field(&authenticated.head, "racer-signer")? != *from
         {
             return Err(Error::Unauthorized);
         }
-        Ok((signatures.verify_proof(signed)?, link))
+        Ok((signatures.verify_proof(authenticated)?, link))
     }
 }

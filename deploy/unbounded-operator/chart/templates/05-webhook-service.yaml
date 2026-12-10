@@ -1,0 +1,18 @@
+# Routes admission reviews to every ready operator replica. The racer
+# component's MutatingWebhookConfiguration names this Service, and the operator
+# issues its serving certificate for it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: unbounded-operator-webhook
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "unbounded-operator.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: unbounded-operator
+  ports:
+    - name: webhook
+      port: 443
+      targetPort: webhook
+      protocol: TCP

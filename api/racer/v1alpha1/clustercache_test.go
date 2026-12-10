@@ -68,6 +68,24 @@ func TestClusterCacheOriginJSONAndDeepCopy(t *testing.T) {
 	require.Equal(t, "00000000-0000-4000-8000-000000000001", cache.Spec.Origin.Azure.Credential.Default.ClientID)
 }
 
+func TestWorkloadIdentityWithoutTenantOmitsTenantID(t *testing.T) {
+	cache := &ClusterCache{
+		ObjectMeta: metav1.ObjectMeta{Name: "cache"},
+		Spec: ClusterCacheSpec{Origin: &ObjectOrigin{
+			Azure: &AzureOrigin{
+				ContainerURL: "https://account.blob.core.windows.net/models",
+				Credential: &AzureCredential{WorkloadIdentity: &AzureWorkloadIdentityCredential{
+					ClientID: "00000000-0000-4000-8000-000000000001",
+				}},
+			},
+		}},
+	}
+
+	data, err := json.Marshal(cache)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "tenantID")
+}
+
 func TestClusterCachePriorityJSONDeepCopyAndDefault(t *testing.T) {
 	require.Equal(t, DefaultPriority, ClusterCacheSpec{}.EffectivePriority())
 

@@ -128,7 +128,7 @@ impl Factory {
         &self,
         worker: WorkerId,
         runtime: WorkerRuntime,
-    ) -> Result<Box<dyn racer::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn racer::lifecycle::Service>> {
         let rig = Rc::new(Rig::assemble(
             P,
             false,
@@ -155,19 +155,16 @@ impl Factory {
         &self,
         _: WorkerId,
         runtime: CryptoRuntime,
-    ) -> Result<Box<dyn racer::lifecycle::Service<RequestScope>>> {
+    ) -> Result<Box<dyn racer::lifecycle::Service>> {
         Ok(Box::new(PageCryptoEngine::new(runtime)))
     }
 }
-impl racer::lifecycle::Factory<RequestScope> for Factory {
-    fn build_lane(&self, lane: usize) -> Result<Box<dyn racer::lifecycle::Service<RequestScope>>> {
+impl racer::lifecycle::Factory for Factory {
+    fn build_lane(&self, lane: usize) -> Result<Box<dyn racer::lifecycle::Service>> {
         self.resources
             .build_lane(lane, |worker, runtime| self.build(worker, runtime))
     }
-    fn build_helper(
-        &self,
-        lane: usize,
-    ) -> Result<Box<dyn racer::lifecycle::Service<RequestScope>>> {
+    fn build_helper(&self, lane: usize) -> Result<Box<dyn racer::lifecycle::Service>> {
         self.resources
             .build_helper(lane, |worker, runtime| self.build_crypto(worker, runtime))
     }
@@ -210,9 +207,10 @@ impl Service {
                                 rig.responses.validate(&kind, &response)?;
                                 let sent = rig
                                     .responses
-                                    .send_subscription_unobserved(
+                                    .send_get_unobserved(
                                         received.connection,
                                         response,
+                                        kind.range().is_some(),
                                         &scope,
                                         TIMEOUT,
                                     )
@@ -289,7 +287,7 @@ impl Service {
         Ok(())
     }
 }
-impl racer::lifecycle::Service<RequestScope> for Service {
+impl racer::lifecycle::Service for Service {
     fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async { Ok(()) })
     }
@@ -317,9 +315,6 @@ impl racer::lifecycle::Service<RequestScope> for Service {
             }
         }))
     }
-    fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
-        self.drain(scope)
-    }
 }
 
 fn inspect(commands: &mpsc::SyncSender<Command>, evict: bool) -> Stats {
@@ -345,7 +340,7 @@ fn get(client: &mut BufReader<UnixStream>, key: usize, verify: bool) -> std::io:
     use std::io::BufRead;
     write!(
         client.get_mut(),
-        "POST /v1/objects/{key:064x} HTTP/1.1\r\nHost: racer\r\nContent-Length: 0\r\nRacer-Page-Credits: 1\r\nRacer-Byte-Credits: 16777216\r\nAuthorization: fixture-credential\r\nRacer-Metadata: fixture-metadata\r\nIf-Match: \"v1\"\r\nRange: bytes=0-16777215\r\nConnection: close\r\n\r\n"
+        "GET /v1/objects/{key:064x} HTTP/1.1\r\nHost: racer\r\nRacer-Read-Ahead: 1\r\nAuthorization: fixture-credential\r\nRacer-Metadata: fixture-metadata\r\nIf-Match: \"v1\"\r\nRange: bytes=0-16777215\r\nConnection: close\r\n\r\n"
     )?;
     let mut head = String::new();
     loop {
@@ -364,21 +359,11 @@ fn get(client: &mut BufReader<UnixStream>, key: usize, verify: bool) -> std::io:
     let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
     let fields = fields(&head);
     let wire_length: usize = fields["content-length"].parse().unwrap();
-    let length = if status == 200 {
-        assert_eq!(wire_length, P as usize + 42);
+    let length = if status == 206 {
+        assert_eq!(wire_length, P as usize);
         assert_eq!(fields["etag"], "\"v1\"");
-        assert_eq!(fields["racer-object-length"], P.to_string());
-        assert_eq!(fields["racer-range-start"], "0");
-        assert_eq!(fields["racer-range-end"], P.to_string());
+        assert_eq!(fields["content-range"], format!("bytes 0-{}/{P}", P - 1));
         assert_eq!(fields["connection"], "close");
-        let mut frame = [0; 21];
-        client.read_exact(&mut frame)?;
-        assert_eq!(frame[0], 1);
-        assert_eq!(&frame[1..17], &[0; 16]);
-        assert_eq!(
-            u32::from_be_bytes(frame[17..].try_into().unwrap()),
-            P as u32
-        );
         P as usize
     } else {
         assert_eq!(wire_length, 0);
@@ -389,7 +374,7 @@ fn get(client: &mut BufReader<UnixStream>, key: usize, verify: bool) -> std::io:
     while offset < length {
         let n = scratch.len().min(length - offset);
         client.read_exact(&mut scratch[..n])?;
-        if status == 200 {
+        if status == 206 {
             if verify {
                 for (i, value) in scratch[..n].iter().enumerate() {
                     assert_eq!(*value, byte(1, (offset + i) as u64));
@@ -401,13 +386,7 @@ fn get(client: &mut BufReader<UnixStream>, key: usize, verify: bool) -> std::io:
         }
         offset += n;
     }
-    if status == 200 {
-        let mut complete = [0; 21];
-        client.read_exact(&mut complete)?;
-        assert_eq!(complete[0], 2);
-        assert_eq!(u64::from_be_bytes(complete[1..9].try_into().unwrap()), 1);
-        assert_eq!(u64::from_be_bytes(complete[9..17].try_into().unwrap()), P);
-        assert_eq!(&complete[17..], &[0; 4]);
+    if status == 206 {
         assert_eq!(client.read(&mut scratch[..1])?, 0);
     }
     Ok(status)
@@ -448,19 +427,22 @@ fn automatic_and_capped_plans_preserve_shared_and_explicit_paired_crypto() {
         quota: None,
         nics: vec![],
     };
-    for (cap, io, crypto) in [(usize::MAX, 8, 4), (8, 5, 3), (2, 1, 1)] {
+    // The shared job, Azure token, and diagnostics threads take three threads
+    // of each cap.
+    let auxiliary = racer::config::AUXILIARY_THREADS;
+    for (cap, io, crypto) in [(usize::MAX, 8, 4), (11, 5, 3), (5, 1, 1)] {
         config.max_threads = cap;
         let plan = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();
         let owned = owned_plan(&plan);
         assert_eq!(owned.pairs.len(), io);
         assert_eq!(owned.crypto_groups().len(), crypto);
-        assert_eq!(owned.max_threads, cap.saturating_add(1));
+        assert_eq!(owned.max_threads, (cap - auxiliary).saturating_add(1));
         assert!(io + crypto < owned.max_threads);
         assert_eq!(owned.crypto_groups(), plan.crypto_groups());
     }
-    config.max_threads = 1;
+    config.max_threads = 4;
     assert!(AffinityPlan::from_topology(&config, topology.clone(), &[]).is_err());
-    config.max_threads = 2;
+    config.max_threads = 5;
     // Fixtures can explicitly assign a different crypto CPU to
     // every I/O shard; shared execution is determined by CPU identity only.
     let mut paired = AffinityPlan::from_topology(&config, topology.clone(), &[]).unwrap();
@@ -517,10 +499,10 @@ fn shared_directory_routes_cold_and_offline_reads_to_both_owners() {
         slab_bytes: 256 * MIB,
     });
     let mut group = WorkerGroup::new(plan, racer_io::WorkerCtx::host());
-    group.start(factory, &scope()).unwrap();
+    let mut running = group.spawn(factory, &scope()).unwrap();
     for (owner, key) in keys.iter().enumerate() {
         let mut client = connect(&commands[1 - owner]);
-        assert_eq!(get(&mut client, *key, true).unwrap(), 200);
+        assert_eq!(get(&mut client, *key, true).unwrap(), 206);
     }
     let initial = inspect_all(&commands, true);
     for stats in &initial {
@@ -536,7 +518,7 @@ fn shared_directory_routes_cold_and_offline_reads_to_both_owners() {
     inspect_all(&commands, false);
     for (owner, key) in keys.iter().enumerate() {
         let mut client = connect(&commands[1 - owner]);
-        assert_eq!(get(&mut client, *key, true).unwrap(), 200);
+        assert_eq!(get(&mut client, *key, true).unwrap(), 206);
     }
     for (owner, stats) in inspect_all(&commands, false).iter().enumerate() {
         assert_eq!(
@@ -546,9 +528,7 @@ fn shared_directory_routes_cold_and_offline_reads_to_both_owners() {
         assert_eq!(stats.requests, 2);
         assert!(stats.failures.is_empty());
     }
-    group.drain(&scope()).unwrap();
-    group.shutdown(&scope()).unwrap();
-    group.join().unwrap();
+    running.stop().unwrap();
 }
 
 #[test]
@@ -619,9 +599,9 @@ fn warm_page_allocations() {
         slab_bytes: 256 * MIB,
     });
     let mut group = WorkerGroup::new(plan, racer_io::WorkerCtx::host());
-    group.start(factory, &scope()).unwrap();
+    let mut running = group.spawn(factory, &scope()).unwrap();
     for key in &keys {
-        assert_eq!(get(&mut connect(&commands[0]), *key, true).unwrap(), 200);
+        assert_eq!(get(&mut connect(&commands[0]), *key, true).unwrap(), 206);
         inspect_all(&commands, false);
     }
     commands[0].send(Command::Offline).unwrap();
@@ -629,9 +609,9 @@ fn warm_page_allocations() {
     let origin = inspect(&commands[0], false).origin_calls;
     // One unmeasured warm sweep per mode settles lazily grown structures.
     for key in &keys {
-        assert_eq!(get(&mut connect(&commands[0]), *key, false).unwrap(), 200);
+        assert_eq!(get(&mut connect(&commands[0]), *key, false).unwrap(), 206);
         inspect(&commands[0], true);
-        assert_eq!(get(&mut connect(&commands[0]), *key, false).unwrap(), 200);
+        assert_eq!(get(&mut connect(&commands[0]), *key, false).unwrap(), 206);
         inspect(&commands[0], false);
     }
     let window = |evict: bool, read: bool| {
@@ -643,7 +623,7 @@ fn warm_page_allocations() {
                 }
                 let before = counting_alloc::snapshot();
                 if read {
-                    assert_eq!(get(&mut connect(&commands[0]), *key, false).unwrap(), 200);
+                    assert_eq!(get(&mut connect(&commands[0]), *key, false).unwrap(), 206);
                 }
                 inspect(&commands[0], false);
                 let after = counting_alloc::snapshot();
@@ -674,9 +654,7 @@ fn warm_page_allocations() {
         disk.0 - fence.0,
         disk.1 - fence.1,
     );
-    group.drain(&scope()).unwrap();
-    group.shutdown(&scope()).unwrap();
-    group.join().unwrap();
+    running.stop().unwrap();
 }
 
 fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurrency: usize) {
@@ -715,7 +693,7 @@ fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurre
         slab_bytes: slab_bytes(workers),
     });
     let mut group = WorkerGroup::new(plan, racer_io::WorkerCtx::host());
-    group.start(factory, &scope()).unwrap();
+    let mut running = group.spawn(factory, &scope()).unwrap();
     println!(
         "case={mode} concurrency={concurrency} io_shards={workers} crypto_threads={crypto_threads} worker_threads={} driver_threads=1 plaintext_MiB_per_worker=256 ciphertext_MiB_per_worker=512 dirty_MiB_per_worker=128 page_MiB=16",
         workers + crypto_threads
@@ -724,7 +702,7 @@ fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurre
     let warm_count = if mode == "disk" { REQUESTS } else { workers };
     for (index, key) in keys.iter().take(warm_count).enumerate() {
         let mut warm = connect(&commands[(index + 1) % workers]);
-        assert_eq!(get(&mut warm, *key, true).unwrap(), 200);
+        assert_eq!(get(&mut warm, *key, true).unwrap(), 206);
         inspect_all(&commands, false);
     }
     let initial = inspect_all(&commands, mode == "disk");
@@ -779,7 +757,7 @@ fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurre
             for handle in handles {
                 for (status, latency) in handle.join().unwrap() {
                     match status {
-                        Ok(200) => samples.push(latency),
+                        Ok(206) => samples.push(latency),
                         Ok(status) => *failures.entry(format!("HTTP-{status}")).or_default() += 1,
                         Err(error) => {
                             *failures.entry(format!("{:?}", error.kind())).or_default() += 1
@@ -828,9 +806,7 @@ fn run_case(root: &std::path::Path, default: &AffinityPlan, mode: &str, concurre
         elapsed.as_secs_f64(),
         persisted_time.as_secs_f64()
     );
-    group.drain(&scope()).unwrap();
-    group.shutdown(&scope()).unwrap();
-    group.join().unwrap();
+    running.stop().unwrap();
 }
 
 // Exclusively owned RAM disk. All mountpoints and device nodes are in target/.

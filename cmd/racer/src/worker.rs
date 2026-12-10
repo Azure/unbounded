@@ -27,6 +27,7 @@ use crate::lifecycle::Group;
 use crate::lifecycle::Helper;
 use crate::lifecycle::Lane;
 use crate::lifecycle::Plan;
+pub use crate::lifecycle::Running;
 use crate::lifecycle::Service;
 use crate::lifecycle::drive_local_with;
 use crate::model::RequestId;
@@ -129,9 +130,10 @@ impl AffinityPlan {
     }
     /// Plan from discovered constraints and accepted rails. NIC/NUMA compatibility
     /// never changes membership or page-to-rail selection; unavailable hardware
-    /// preserves HTTP fallback. No extra control/diagnostic threads are created.
-    /// With RDMA enabled, one thread of `max_threads` is kept for the RDMA
-    /// owner, which runs outside the worker group.
+    /// preserves HTTP fallback. Threads outside the worker group are kept
+    /// from `max_threads`: the shared job thread (checkpoint encoding), the
+    /// Azure token refresher, the blocking diagnostics server, and, with RDMA
+    /// enabled, the RDMA owner.
     pub fn from_topology(
         config: &Config,
         topology: EffectiveTopology,
@@ -139,7 +141,7 @@ impl AffinityPlan {
     ) -> Result<Self> {
         let max_threads = config
             .max_threads
-            .checked_sub(usize::from(config.enable_rdma))
+            .checked_sub(crate::config::AUXILIARY_THREADS + usize::from(config.enable_rdma))
             .ok_or(Error::InvalidConfiguration)?;
         let cpus = topology.cpus.clone();
         let mut plan = Self::place_configured(config, max_threads, topology, rails)?;
@@ -280,7 +282,7 @@ impl AffinityPlan {
 /// ```
 pub struct WorkerRuntime {
     pub reactor: Rc<Reactor>,
-    pub admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    pub admission: Rc<crate::admission::Quotas>,
     pub crypto: Rc<CryptoClient>,
 }
 /// Send endpoint is moved before construction on the crypto thread. No I/O
@@ -293,13 +295,13 @@ pub use crate::security::CryptoRuntime;
 /// use racer::{error::Result, runtime::RequestScope};
 /// use racer::lifecycle::{Factory, Service};
 /// struct LocalFactory(Rc<()>);
-/// impl Factory<RequestScope> for LocalFactory {
-///     fn build_lane(&self, _: usize) -> Result<Box<dyn Service<RequestScope>>> { todo!() }
+/// impl Factory for LocalFactory {
+///     fn build_lane(&self, _: usize) -> Result<Box<dyn Service>> { todo!() }
 /// }
 /// ```
 pub struct WorkerGroup {
     plan: AffinityPlan,
-    runtime: Group<RequestScope>,
+    runtime: Group,
     generation: u64,
     ctx: racer_io::WorkerCtx,
     observe_signal: bool,
@@ -327,25 +329,12 @@ trait FaultRecipe: Sync {
             outbound_connections: n(128),
             range_window_pages: n(2),
             header_bytes: n(32768),
-            placement_cache_bytes: n(128 * crate::topology::RANKING_BYTES),
-            path_cache_bytes: n(8 * 1024 * 1024),
-            active_path_searches: n(8),
-            cached_paths: n(128),
             retained_snapshots: n(2),
             metadata_entries: n(1024),
-            relay_transfers: n(16),
         }
     }
-    fn build(
-        &self,
-        worker: WorkerId,
-        runtime: WorkerRuntime,
-    ) -> Result<Box<dyn Service<RequestScope>>>;
-    fn build_crypto(
-        &self,
-        worker: WorkerId,
-        runtime: CryptoRuntime,
-    ) -> Result<Box<dyn Service<RequestScope>>>;
+    fn build(&self, worker: WorkerId, runtime: WorkerRuntime) -> Result<Box<dyn Service>>;
+    fn build_crypto(&self, worker: WorkerId, runtime: CryptoRuntime) -> Result<Box<dyn Service>>;
 }
 
 impl WorkerGroup {
@@ -366,18 +355,7 @@ impl WorkerGroup {
     pub fn stop_reason(&self) -> Option<crate::lifecycle::StopReason> {
         self.runtime.stop_reason()
     }
-    /// Driver-controlled adapter over the same scoped execution used by `run`.
-    /// The coordinator becomes the first I/O worker, not an extra helper thread.
-    /// The external driver still requires one slot in the whole-process budget.
-    pub fn start(
-        &mut self,
-        factory: Arc<dyn Factory<RequestScope> + Send>,
-        scope: &RequestScope,
-    ) -> Result<()> {
-        self.prepare(false)?;
-        self.runtime.start(factory, scope)
-    }
-    pub fn run(&mut self, factory: &dyn Factory<RequestScope>) -> Result<()> {
+    pub fn run(&mut self, factory: &dyn Factory) -> Result<()> {
         self.run_with_startup(factory, Some(LIFECYCLE_TIMEOUT))
     }
     /// Like `run`, with an explicit budget for service startup only; `None`
@@ -388,30 +366,32 @@ impl WorkerGroup {
     /// I/O and control turns; teardown keeps the fixed lifecycle budget.
     pub fn run_with_startup(
         &mut self,
-        factory: &dyn Factory<RequestScope>,
+        factory: &dyn Factory,
         startup: Option<Duration>,
     ) -> Result<()> {
         let scope = match startup {
             Some(budget) => startup_scope(budget, &self.ctx.clock)?,
             None => RequestScope::untimed(RequestId([0; 16]), self.ctx.clock.clone())?,
         };
-        self.prepare(true)?;
+        self.prepare()?;
         self.runtime.run(factory, &scope)
     }
-    pub fn run_with_scope(
+    /// Run the group on a new thread and return once every service started.
+    /// The calling thread counts against the plan's thread budget.
+    pub fn spawn(
         &mut self,
-        factory: &dyn Factory<RequestScope>,
+        factory: Arc<dyn Factory + Send>,
         scope: &RequestScope,
-    ) -> Result<()> {
-        self.prepare(true)?;
-        self.runtime.run_with_scope(factory, scope)
+    ) -> Result<Running> {
+        self.prepare()?;
+        self.runtime.spawn(factory, scope)
     }
     #[cfg(test)]
     fn start_recipe(
         &mut self,
         factory: Arc<dyn FaultRecipe + Send>,
         scope: &RequestScope,
-    ) -> Result<()> {
+    ) -> Result<Running> {
         self.start_with_allocator(factory, scope, security::try_pair)
     }
 
@@ -421,29 +401,13 @@ impl WorkerGroup {
         factory: Arc<dyn FaultRecipe + Send>,
         scope: &RequestScope,
         allocate: impl FnMut(WorkerId, u64, NonZeroUsize) -> Result<(IoCryptoPort, CryptoPort)>,
-    ) -> Result<()> {
-        self.prepare(false)?;
+    ) -> Result<Running> {
+        self.prepare()?;
         let resources = self.allocate(&*factory, allocate)?;
         self.runtime
-            .start(Arc::new(Adapter { factory, resources }), scope)
+            .spawn(Arc::new(Adapter { factory, resources }), scope)
     }
-    /// Stop I/O admission first. Drive both roles during I/O drain, then close
-    /// crypto submissions and reap all completions. Deadline expiry requests
-    /// cancellation but does not release resources before completion fences.
-    pub fn drain(&mut self, scope: &RequestScope) -> Result<()> {
-        self.runtime.drain(scope)
-    }
-    /// After drain, shut down both services and fence kernel/NIC references.
-    /// Never terminate crypto with an outstanding job or unconsumed completion.
-    pub fn shutdown(&mut self, scope: &RequestScope) -> Result<()> {
-        self.runtime.shutdown(scope)
-    }
-    /// Join every I/O and unique crypto OS thread, including partial startup.
-    /// Cannot succeed while a service can still access its retained resources.
-    pub fn join(&mut self) -> Result<()> {
-        self.runtime.join()
-    }
-    /// Ordered start, budgeted drive, drain, shutdown, and join (also on failure).
+    /// Ordered start, budgeted drive, drain, and fence (also on failure).
     #[cfg(test)]
     fn run_recipe(&mut self, factory: &dyn FaultRecipe) -> Result<()> {
         let scope = lifecycle_scope(&self.ctx.clock)?;
@@ -461,8 +425,8 @@ impl WorkerGroup {
         self.run_inner(factory, scope, true)
     }
 
-    fn prepare(&mut self, caller_is_worker: bool) -> Result<()> {
-        if self.runtime.stats().coordinators != 0 || self.plan.pairs.is_empty() {
+    fn prepare(&mut self) -> Result<()> {
+        if self.plan.pairs.is_empty() {
             return Err(Error::InvalidConfiguration);
         }
         let mut workers = HashSet::new();
@@ -489,7 +453,7 @@ impl WorkerGroup {
         if self.observe_signal {
             self.runtime.observe_stop_signal();
         }
-        self.runtime.validate(caller_is_worker)?;
+        self.runtime.validate()?;
         self.generation = self
             .generation
             .checked_add(1)
@@ -531,7 +495,7 @@ impl WorkerGroup {
         check_scope: bool,
         allocate: impl FnMut(WorkerId, u64, NonZeroUsize) -> Result<(IoCryptoPort, CryptoPort)>,
     ) -> Result<()> {
-        self.prepare(true)?;
+        self.prepare()?;
         let resources = self.allocate(factory, allocate)?;
         let adapter = Adapter { factory, resources };
         if check_scope {
@@ -539,12 +503,6 @@ impl WorkerGroup {
         } else {
             self.runtime.run(&adapter, scope)
         }
-    }
-}
-
-impl Drop for WorkerGroup {
-    fn drop(&mut self) {
-        let _ = self.join();
     }
 }
 
@@ -558,7 +516,7 @@ fn driver_waker(runtime: Option<&WorkerRuntime>) -> Result<Waker> {
 fn drive_local<'a>(
     operation: Operation<'a, ()>,
     runtime: &'a WorkerRuntime,
-    reporter: Option<&'a FailureReporter<Error>>,
+    reporter: Option<&'a FailureReporter>,
 ) -> Operation<'a, ()> {
     drive_local_with(operation, reporter, move |waker| {
         runtime.crypto.register_driver(waker);
@@ -570,7 +528,7 @@ fn drive_local<'a>(
 /// handle (cross-thread and phase-change wakes), and its timers.
 struct ReactorPark(Rc<Reactor>);
 
-impl crate::lifecycle::Park<Error> for ReactorPark {
+impl crate::lifecycle::Park for ReactorPark {
     fn wait_timeout(&self, maximum: Duration) -> Duration {
         self.0.next_deadline().map_or(maximum, |at| {
             maximum.min(at.saturating_duration_since(self.0.ctx().clock.now()))
@@ -618,7 +576,7 @@ fn poll_runtime(runtime: &WorkerRuntime) -> Result<()> {
 fn fence_runtime<'a>(
     runtime: &'a WorkerRuntime,
     scope: &'a RequestScope,
-    reporter: Option<&'a FailureReporter<Error>>,
+    reporter: Option<&'a FailureReporter>,
 ) -> Operation<'a, ()> {
     // Service drain has ended: detach any delivery waiters it left behind, while
     // still retaining every accepted job until the engine returns its completion.
@@ -782,8 +740,8 @@ impl Resources {
     pub fn build_lane(
         &self,
         lane: usize,
-        build: impl FnOnce(WorkerId, WorkerRuntime) -> Result<Box<dyn Service<RequestScope>>>,
-    ) -> Result<Box<dyn Service<RequestScope>>> {
+        build: impl FnOnce(WorkerId, WorkerRuntime) -> Result<Box<dyn Service>>,
+    ) -> Result<Box<dyn Service>> {
         let port = self
             .ports
             .get(lane)
@@ -821,8 +779,8 @@ impl Resources {
     pub fn build_helper(
         &self,
         lane: usize,
-        build: impl FnOnce(WorkerId, CryptoRuntime) -> Result<Box<dyn Service<RequestScope>>>,
-    ) -> Result<Box<dyn Service<RequestScope>>> {
+        build: impl FnOnce(WorkerId, CryptoRuntime) -> Result<Box<dyn Service>>,
+    ) -> Result<Box<dyn Service>> {
         let port = self
             .ports
             .get(lane)
@@ -847,7 +805,7 @@ struct Adapter<F> {
     resources: Resources,
 }
 #[cfg(test)]
-impl<F> Factory<RequestScope> for Adapter<F>
+impl<F> Factory for Adapter<F>
 where
     F: Deref + Sync,
     F::Target: FaultRecipe,
@@ -855,11 +813,11 @@ where
     fn abandon_lane(&self, lane: usize) -> Result<()> {
         self.resources.abandon_lane(lane)
     }
-    fn build_lane(&self, lane: usize) -> Result<Box<dyn Service<RequestScope>>> {
+    fn build_lane(&self, lane: usize) -> Result<Box<dyn Service>> {
         self.resources
             .build_lane(lane, |worker, runtime| self.factory.build(worker, runtime))
     }
-    fn build_helper(&self, lane: usize) -> Result<Box<dyn Service<RequestScope>>> {
+    fn build_helper(&self, lane: usize) -> Result<Box<dyn Service>> {
         self.resources.build_helper(lane, |worker, runtime| {
             self.factory.build_crypto(worker, runtime)
         })
@@ -870,11 +828,11 @@ where
 }
 struct IoService {
     runtime: WorkerRuntime,
-    built: Result<Box<dyn Service<RequestScope>>>,
-    reporter: Option<FailureReporter<Error>>,
+    built: Result<Box<dyn Service>>,
+    reporter: Option<FailureReporter>,
 }
-impl Service<RequestScope> for IoService {
-    fn set_failure_reporter(&mut self, reporter: FailureReporter<Error>) {
+impl Service for IoService {
+    fn set_failure_reporter(&mut self, reporter: FailureReporter) {
         if let Ok(service) = &mut self.built {
             service.set_failure_reporter(reporter.clone());
         }
@@ -914,7 +872,7 @@ impl Service<RequestScope> for IoService {
             service.wait_timeout(maximum).min(maximum)
         })
     }
-    fn parker(&self) -> Box<dyn crate::lifecycle::Park<Error>> {
+    fn parker(&self) -> Box<dyn crate::lifecycle::Park> {
         Box::new(ReactorPark(self.runtime.reactor.clone()))
     }
     fn stop_admission(&mut self) -> Result<()> {
@@ -952,16 +910,6 @@ impl Service<RequestScope> for IoService {
                 })
             }
             Err(_) => runtime,
-        }
-    }
-    fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
-        match &mut self.built {
-            Ok(service) => drive_local(
-                service.shutdown(scope),
-                &self.runtime,
-                self.reporter.as_ref(),
-            ),
-            Err(_) => Box::pin(async { Ok(()) }),
         }
     }
 }
@@ -1138,7 +1086,7 @@ mod tests {
             polled: Rc<Cell<bool>>,
             observed: Rc<Cell<usize>>,
         }
-        impl Service<RequestScope> for Waiting {
+        impl Service for Waiting {
             fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async { Ok(()) })
             }
@@ -1155,9 +1103,6 @@ mod tests {
                 }
             }
             fn drain<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
-                Box::pin(async { Ok(()) })
-            }
-            fn shutdown<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async { Ok(()) })
             }
         }
@@ -1228,11 +1173,11 @@ mod tests {
         drop(helper);
 
         struct DirectFactory(Resources);
-        impl Factory<RequestScope> for DirectFactory {
-            fn build_lane(&self, lane: usize) -> Result<Box<dyn Service<RequestScope>>> {
+        impl Factory for DirectFactory {
+            fn build_lane(&self, lane: usize) -> Result<Box<dyn Service>> {
                 self.0.build_lane(lane, |_, _| Ok(Box::new(Local)))
             }
-            fn build_helper(&self, lane: usize) -> Result<Box<dyn Service<RequestScope>>> {
+            fn build_helper(&self, lane: usize) -> Result<Box<dyn Service>> {
                 self.0.build_helper(lane, |_, runtime| {
                     Ok(Box::new(crate::security::PageCryptoEngine::new(runtime)))
                 })
@@ -1245,7 +1190,7 @@ mod tests {
             }
         }
         struct Local;
-        impl Service<RequestScope> for Local {
+        impl Service for Local {
             fn start<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async move { scope.check() })
             }
@@ -1255,19 +1200,13 @@ mod tests {
             fn drain<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async { Ok(()) })
             }
-            fn shutdown<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
-                Box::pin(async { Ok(()) })
-            }
         }
         let mut group = WorkerGroup::new(colocated_plan(3, 1), env.ctx.clone());
         let factory = Arc::new(DirectFactory(
             Resources::new(limits, vec![WorkerId(0)], 10, env.ctx.clone()).unwrap(),
         ));
         let scope = lifecycle_scope(&env.ctx.clock).unwrap();
-        group.start(factory, &scope).unwrap();
-        group.drain(&scope).unwrap();
-        group.shutdown(&scope).unwrap();
-        group.join().unwrap();
+        group.spawn(factory, &scope).unwrap().stop().unwrap();
     }
     mod affinity {
         //! Racer NIC-local role assignment using runtime-discovered topology.
@@ -1328,6 +1267,18 @@ mod tests {
                 config.enable_rdma = false;
                 let plan = AffinityPlan::from_topology(&config, topology(72, None), &[]).unwrap();
                 assert!(plan.owner_cpu.is_none());
+            }
+
+            #[test]
+            fn thread_plan_reserves_job_azure_token_and_rdma_threads() {
+                let mut config = crate::test_support::cluster::config(false);
+                config.max_threads = 10;
+                config.enable_rdma = false;
+                let plan = AffinityPlan::from_topology(&config, topology(16, None), &[]).unwrap();
+                assert_eq!(plan.max_threads, 10 - crate::config::AUXILIARY_THREADS);
+                config.enable_rdma = true;
+                let plan = AffinityPlan::from_topology(&config, topology(16, None), &[]).unwrap();
+                assert_eq!(plan.max_threads, 10 - crate::config::AUXILIARY_THREADS - 1);
             }
 
             #[test]
@@ -1423,7 +1374,7 @@ mod tests {
                     .unwrap();
                     config.io_workers = Some(20);
                     config.crypto_helpers = Some(helpers);
-                    config.max_threads = 20 + helpers;
+                    config.max_threads = 23 + helpers;
                     let plan = AffinityPlan::from_topology(&config, hardware.clone(), &[]).unwrap();
                     assert_eq!(plan.pairs.len(), 20);
                     assert_eq!(plan.crypto_groups().len(), helpers);
@@ -1924,7 +1875,7 @@ mod tests {
             submitted: AtomicUsize,
             release: AtomicBool,
             io_draining: AtomicUsize,
-            shutdown: AtomicUsize,
+            fences: AtomicUsize,
             completed: AtomicUsize,
         }
         impl Observed {
@@ -1936,7 +1887,7 @@ mod tests {
             }
         }
 
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Failure {
             None,
             BuildCrypto,
@@ -1946,7 +1897,6 @@ mod tests {
             StartIo,
             PollCrypto,
             DrainCrypto,
-            ShutdownCrypto,
         }
 
         struct Factory {
@@ -1980,11 +1930,7 @@ mod tests {
                 limits.queue_entries = NonZeroUsize::new(4).unwrap();
                 limits
             }
-            fn build(
-                &self,
-                worker: WorkerId,
-                runtime: WorkerRuntime,
-            ) -> Result<Box<dyn Service<RequestScope>>> {
+            fn build(&self, worker: WorkerId, runtime: WorkerRuntime) -> Result<Box<dyn Service>> {
                 assert_eq!(
                     current_cpus().unwrap(),
                     std::collections::BTreeSet::from([self.cpu])
@@ -2007,7 +1953,7 @@ mod tests {
                 &self,
                 worker: WorkerId,
                 runtime: CryptoRuntime,
-            ) -> Result<Box<dyn Service<RequestScope>>> {
+            ) -> Result<Box<dyn Service>> {
                 let cpu = if worker.0 == 1 {
                     self.second_crypto_cpu
                 } else {
@@ -2021,8 +1967,7 @@ mod tests {
                 if worker.0 == 1 && self.failure == Failure::BuildCrypto {
                     return Err(Error::Unauthorized);
                 }
-                let engine: Box<dyn Service<RequestScope>> =
-                    Box::new(PageCryptoEngine::new(runtime));
+                let engine: Box<dyn Service> = Box::new(PageCryptoEngine::new(runtime));
                 Ok(Box::new(Engine {
                     worker,
                     engine: Some(engine),
@@ -2079,7 +2024,7 @@ mod tests {
             }
         }
 
-        impl Service<RequestScope> for Io {
+        impl Service for Io {
             fn start<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async move {
                     self.observed.event(self.worker, "io-start");
@@ -2156,21 +2101,23 @@ mod tests {
                     Ok(())
                 })
             }
-            fn shutdown<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
-                Box::pin(async move {
-                    assert_eq!(self.runtime.crypto.outstanding(), 0);
-                    assert_eq!(self.runtime.admission.used(ResourceClass::Plaintext), 0);
-                    assert_eq!(self.runtime.admission.used(ResourceClass::Ciphertext), 0);
-                    self.observed.event(self.worker, "io-shutdown");
-                    Ok(())
-                })
+        }
+
+        impl Drop for Io {
+            /// Record whether the fence left any job or charge behind.
+            fn drop(&mut self) {
+                let clean = self.runtime.crypto.outstanding() == 0
+                    && self.runtime.admission.used(ResourceClass::Plaintext) == 0
+                    && self.runtime.admission.used(ResourceClass::Ciphertext) == 0;
+                self.observed
+                    .event(self.worker, if clean { "io-drop" } else { "io-leak" });
             }
         }
 
         struct Engine {
             worker: WorkerId,
             // Observe the concrete native/page service from outside, including destruction.
-            engine: Option<Box<dyn Service<RequestScope>>>,
+            engine: Option<Box<dyn Service>>,
             observed: Arc<Observed>,
             failure: Failure,
             local: Rc<thread::ThreadId>,
@@ -2187,7 +2134,7 @@ mod tests {
                 self.observed.event(self.worker, "crypto-drop");
             }
         }
-        impl Service<RequestScope> for Engine {
+        impl Service for Engine {
             fn register_driver(&self, waker: &Waker) {
                 self.engine.as_ref().unwrap().register_driver(waker);
             }
@@ -2269,10 +2216,10 @@ mod tests {
                     }
                 })
             }
-            fn shutdown<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
+            fn fence<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async move {
-                    self.observed.event(self.worker, "crypto-shutdown");
-                    self.observed.shutdown.fetch_add(1, Ordering::SeqCst);
+                    self.observed.event(self.worker, "crypto-fence");
+                    self.observed.fences.fetch_add(1, Ordering::SeqCst);
                     // The sibling shard may be on another helper thread.
                     std::future::poll_fn(|cx| {
                         let expected = if self.failure == Failure::BuildCrypto {
@@ -2280,7 +2227,7 @@ mod tests {
                         } else {
                             2
                         };
-                        if self.observed.shutdown.load(Ordering::SeqCst) == expected {
+                        if self.observed.fences.load(Ordering::SeqCst) == expected {
                             Poll::Ready(())
                         } else {
                             cx.waker().wake_by_ref();
@@ -2288,12 +2235,7 @@ mod tests {
                         }
                     })
                     .await;
-                    self.engine.as_mut().unwrap().shutdown(scope).await?;
-                    if self.worker.0 == 1 && self.failure == Failure::ShutdownCrypto {
-                        Err(Error::Io)
-                    } else {
-                        Ok(())
-                    }
+                    self.engine.as_mut().unwrap().fence(scope).await
                 })
             }
         }
@@ -2309,20 +2251,13 @@ mod tests {
             let observed = factory.observed.clone();
             let mut group = WorkerGroup::new(plan, env.ctx.clone());
             let scope = scope();
-            group.start_recipe(Arc::new(factory), &scope).unwrap();
-            assert_eq!(
-                group.runtime.stats().coordinators,
-                1,
-                "one coordinator owns the scoped workers"
-            );
-            assert_eq!(group.runtime.stats().total, 3);
-            assert_eq!(group.runtime.stats().ready, 3);
+            let mut running = group.start_recipe(Arc::new(factory), &scope).unwrap();
+            assert_eq!(running.stats().total, 3);
+            assert_eq!(running.stats().ready, 3);
             assert_eq!(observed.submitted.load(Ordering::SeqCst), 8);
-            group.drain(&scope).unwrap();
-            assert_eq!(group.runtime.stats().drained, 3);
-            group.shutdown(&scope).unwrap();
-            group.join().unwrap();
-            assert_eq!(group.runtime.stats().done, 3);
+            running.stop().unwrap();
+            assert_eq!(running.stats().drained, 3);
+            assert_eq!(running.stats().done, 3);
             let events = observed.events.lock().unwrap();
             let thread_for = |worker, name| {
                 events
@@ -2346,8 +2281,10 @@ mod tests {
                 };
                 assert!(position("crypto-start") < position("io-build"));
                 assert!(position("io-drain") < position("crypto-drain"));
-                assert!(position("crypto-drain") < position("crypto-shutdown"));
-                assert!(position("crypto-shutdown") < position("crypto-drop"));
+                assert!(position("crypto-drain") < position("crypto-fence"));
+                assert!(position("crypto-fence") < position("crypto-drop"));
+                assert!(position("io-drain") < position("io-drop"));
+                assert!(!events.iter().any(|(_, event, _)| *event == "io-leak"));
             }
             // While both shards remain active, every steady-state pass grants each a
             // single page and reverses its starting order on the next pass, even with
@@ -2385,7 +2322,9 @@ mod tests {
             assert_eq!(factory.observed.submitted.load(Ordering::SeqCst), 8);
             let (plan, factory) = fixture(3, Failure::None, false);
             assert_eq!(
-                WorkerGroup::new(plan, env.ctx.clone()).start_recipe(Arc::new(factory), &scope),
+                WorkerGroup::new(plan, env.ctx.clone())
+                    .start_recipe(Arc::new(factory), &scope)
+                    .map(drop),
                 Err(Error::InvalidConfiguration)
             );
         }
@@ -2418,7 +2357,7 @@ mod tests {
                     let result = if borrowed {
                         group.run_recipe_with_scope(&factory, &scope)
                     } else {
-                        group.start_recipe(Arc::new(factory), &scope)
+                        group.start_recipe(Arc::new(factory), &scope).map(drop)
                     };
                     assert_eq!(result, Err(expected));
                     assert_eq!(group.runtime.stats().done, 3);
@@ -2432,7 +2371,7 @@ mod tests {
                             events
                                 .iter()
                                 .any(|(worker, event, _)| *worker == id
-                                    && *event == "crypto-shutdown")
+                                    && *event == "crypto-fence")
                         );
                         assert!(
                             events
@@ -2445,29 +2384,25 @@ mod tests {
         }
 
         #[test]
-        fn shared_crypto_errors_do_not_skip_sibling_drain_or_shutdown() {
+        fn shared_crypto_errors_do_not_skip_sibling_drain_or_fence() {
             let env = racer_io::Env::host();
-            for failure in [
-                Failure::PollCrypto,
-                Failure::DrainCrypto,
-                Failure::ShutdownCrypto,
-            ] {
+            for failure in [Failure::PollCrypto, Failure::DrainCrypto] {
                 let (plan, factory) = fixture(4, failure, false);
                 let observed = factory.observed.clone();
                 let mut group = WorkerGroup::new(plan, env.ctx.clone());
                 let scope = scope();
-                let started = group.start_recipe(Arc::new(factory), &scope);
-                if failure == Failure::PollCrypto {
+                match group.start_recipe(Arc::new(factory), &scope) {
+                    Ok(mut running) => {
+                        assert_eq!(running.stop(), Err(Error::Io));
+                        assert_eq!(running.stats().done, 3);
+                    }
                     // The poll error may race the parent's readiness observation.
-                    assert!(started == Ok(()) || started == Err(Error::Io));
-                } else {
-                    started.unwrap();
+                    Err(error) => {
+                        assert_eq!(failure, Failure::PollCrypto);
+                        assert_eq!(error, Error::Io);
+                    }
                 }
-                let _ = group.drain(&scope);
-                let _ = group.shutdown(&scope);
-                assert_eq!(group.join(), Err(Error::Io));
-                assert_eq!(group.runtime.stats().done, 3);
-                assert_eq!(observed.shutdown.load(Ordering::SeqCst), 2);
+                assert_eq!(observed.fences.load(Ordering::SeqCst), 2);
             }
         }
 
@@ -2480,11 +2415,9 @@ mod tests {
             observed.release.store(true, Ordering::SeqCst);
             let mut group = WorkerGroup::new(plan, env.ctx.clone());
             let scope = scope();
-            group.start_recipe(Arc::new(factory), &scope).unwrap();
+            let mut running = group.start_recipe(Arc::new(factory), &scope).unwrap();
             assert_eq!(observed.completed.load(Ordering::SeqCst), 2);
-            group.drain(&scope).unwrap();
-            group.shutdown(&scope).unwrap();
-            group.join().unwrap();
+            running.stop().unwrap();
         }
 
         #[test]
@@ -2493,14 +2426,13 @@ mod tests {
             let (plan, factory) = fixture(4, Failure::None, true);
             let mut group = WorkerGroup::new(plan, env.ctx.clone());
             let scope = scope();
-            group.start_recipe(Arc::new(factory), &scope).unwrap();
+            let mut running = group.start_recipe(Arc::new(factory), &scope).unwrap();
             scope.cancel().unwrap();
-            // A canceled drain wait may return immediately, but join must still run the
-            // real crypto engines and fence every abandoned accepted job.
-            let drained = group.drain(&scope);
-            assert!(drained == Err(Error::Canceled) || drained == Ok(()));
-            group.join().unwrap();
-            assert_eq!(group.runtime.stats().done, 3);
+            // Canceling the startup scope after startup does not stop the
+            // group, and stopping still runs the real crypto engines and
+            // fences every abandoned accepted job.
+            running.stop().unwrap();
+            assert_eq!(running.stats().done, 3);
         }
 
         #[test]
@@ -2536,7 +2468,7 @@ mod tests {
                 })
             };
             assert_eq!(
-                group.start_recipe(Arc::new(factory), &scope),
+                group.start_recipe(Arc::new(factory), &scope).map(drop),
                 Err(Error::DeadlineExceeded)
             );
             expire.join().unwrap();
@@ -2572,11 +2504,12 @@ mod tests {
                 let result = if borrowed {
                     group.run_with_allocator(&factory, &scope, false, allocate)
                 } else {
-                    group.start_with_allocator(Arc::new(factory), &scope, allocate)
+                    group
+                        .start_with_allocator(Arc::new(factory), &scope, allocate)
+                        .map(drop)
                 };
                 assert_eq!(result, Err(Error::Overloaded));
                 assert_eq!(group.runtime.stats().done, 0);
-                assert_eq!(group.runtime.stats().coordinators, 0);
                 assert_eq!(current_cpus().unwrap(), allowed);
                 let events = observed.events.lock().unwrap();
                 assert!(events.is_empty());
@@ -2596,12 +2529,9 @@ mod tests {
             let observed = factory.observed.clone();
             let mut group = WorkerGroup::new(plan, env.ctx.clone());
             let scope = scope();
-            group.start_recipe(Arc::new(factory), &scope).unwrap();
-            assert_eq!(group.runtime.stats().coordinators, 1);
-            assert_eq!(group.runtime.stats().ready, 4);
-            group.drain(&scope).unwrap();
-            group.shutdown(&scope).unwrap();
-            group.join().unwrap();
+            let mut running = group.start_recipe(Arc::new(factory), &scope).unwrap();
+            assert_eq!(running.stats().ready, 4);
+            running.stop().unwrap();
             let events = observed.events.lock().unwrap();
             let crypto = events
                 .iter()
@@ -2619,7 +2549,7 @@ mod tests {
         fn factory_and_crypto_runtime_have_cross_thread_bounds() {
             fn sync<T: Sync + ?Sized>() {}
             fn send<T: Send + 'static>() {}
-            sync::<dyn crate::lifecycle::Factory<RequestScope>>();
+            sync::<dyn crate::lifecycle::Factory>();
             send::<CryptoRuntime>();
         }
 
@@ -2637,7 +2567,7 @@ mod tests {
             factory: TestFactory,
             local: Rc<()>,
             driver: Option<Waker>,
-            reporter: Option<FailureReporter<Error>>,
+            reporter: Option<FailureReporter>,
         }
         struct TestCrypto {
             factory: TestFactory,
@@ -2649,11 +2579,7 @@ mod tests {
             }
         }
         impl FaultRecipe for TestFactory {
-            fn build(
-                &self,
-                _: WorkerId,
-                _: WorkerRuntime,
-            ) -> Result<Box<dyn Service<RequestScope>>> {
+            fn build(&self, _: WorkerId, _: WorkerRuntime) -> Result<Box<dyn Service>> {
                 assert_eq!(
                     current_cpus().unwrap(),
                     std::collections::BTreeSet::from([self.cpu])
@@ -2673,7 +2599,7 @@ mod tests {
                 &self,
                 _: WorkerId,
                 runtime: CryptoRuntime,
-            ) -> Result<Box<dyn Service<RequestScope>>> {
+            ) -> Result<Box<dyn Service>> {
                 assert_eq!(
                     current_cpus().unwrap(),
                     std::collections::BTreeSet::from([self.cpu])
@@ -2688,8 +2614,8 @@ mod tests {
                 }))
             }
         }
-        impl Service<RequestScope> for TestIo {
-            fn set_failure_reporter(&mut self, reporter: FailureReporter<Error>) {
+        impl Service for TestIo {
+            fn set_failure_reporter(&mut self, reporter: FailureReporter) {
                 self.reporter = Some(reporter);
             }
             fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
@@ -2743,14 +2669,14 @@ mod tests {
                     Poll::Ready(Ok(()))
                 }))
             }
-            fn shutdown<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
+            fn fence<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async move {
-                    self.factory.event("io-shutdown");
+                    self.factory.event("io-fence");
                     Ok(())
                 })
             }
         }
-        impl Service<RequestScope> for TestCrypto {
+        impl Service for TestCrypto {
             fn register_driver(&self, waker: &Waker) {
                 self._port.register_driver(waker);
             }
@@ -2777,9 +2703,9 @@ mod tests {
                     Ok(())
                 })
             }
-            fn shutdown<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
+            fn fence<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
                 Box::pin(async move {
-                    self.factory.event("crypto-shutdown");
+                    self.factory.event("crypto-fence");
                     Ok(())
                 })
             }
@@ -2807,7 +2733,7 @@ mod tests {
             let (mut group, _) = fixture(&env, 3);
             group.plan.pairs[0].io.numa_node = Some(0);
             group.plan.pairs[0].crypto.numa_node = Some(1);
-            assert_eq!(group.prepare(false), Err(Error::InvalidConfiguration));
+            assert_eq!(group.prepare(), Err(Error::InvalidConfiguration));
             assert_eq!(group.generation, 0);
         }
 
@@ -2824,7 +2750,7 @@ mod tests {
                     _ => second.crypto.numa_node = Some(1),
                 }
                 group.plan.pairs.push(second);
-                assert_eq!(group.prepare(false), Err(Error::InvalidConfiguration));
+                assert_eq!(group.prepare(), Err(Error::InvalidConfiguration));
                 assert_eq!(group.generation, 0);
             }
         }
@@ -2844,7 +2770,7 @@ mod tests {
                 let mut second = group.plan.pairs[0].clone();
                 second.worker = WorkerId(1);
                 group.plan.pairs.push(second);
-                group.prepare(false).unwrap();
+                group.prepare().unwrap();
                 assert_eq!(
                     runtime_plan(&group.plan).lanes.len() + runtime_plan(&group.plan).helpers.len(),
                     3
@@ -2858,17 +2784,14 @@ mod tests {
             let (mut group, factory) = fixture(&env, 3);
             let events = factory.events.clone();
             let scope = lifecycle_scope(&env.ctx.clock).unwrap();
-            group.start_recipe(Arc::new(factory), &scope).unwrap();
-            group.drain(&scope).unwrap();
-            group.shutdown(&scope).unwrap();
-            group.join().unwrap();
+            let mut running = group.start_recipe(Arc::new(factory), &scope).unwrap();
+            running.stop().unwrap();
             let events = events.lock().unwrap();
             let position = |event| events.iter().position(|found| *found == event).unwrap();
             assert!(position("crypto-start") < position("io-build"));
             assert!(position("io-stop") < position("io-drain"));
             assert!(position("io-drain") < position("crypto-drain"));
-            assert!(position("crypto-drain") < position("crypto-shutdown"));
-            assert!(events.contains(&"io-shutdown"));
+            assert!(position("io-fence") < position("crypto-fence"));
             assert_eq!(group.runtime.stats().done, 2);
             // Completed workers cannot retain cancellation slots in the caller's scope.
             assert_eq!(scope.cancellation.waiters(), 0);
@@ -2880,7 +2803,7 @@ mod tests {
             let scope = lifecycle_scope(&env.ctx.clock).unwrap();
             let (mut group, factory) = fixture(&env, 2);
             assert_eq!(
-                group.start_recipe(Arc::new(factory), &scope),
+                group.start_recipe(Arc::new(factory), &scope).map(drop),
                 Err(Error::InvalidConfiguration)
             );
             for fail_crypto in [false, true] {
@@ -2892,8 +2815,10 @@ mod tests {
                 } else {
                     Error::InvalidRequest
                 };
-                assert_eq!(group.start_recipe(Arc::new(factory), &scope), Err(expected));
-                assert_eq!(group.runtime.stats().coordinators, 0);
+                assert_eq!(
+                    group.start_recipe(Arc::new(factory), &scope).map(drop),
+                    Err(expected)
+                );
                 assert_eq!(group.runtime.stats().done, 2);
             }
         }
@@ -2919,7 +2844,7 @@ mod tests {
             );
             assert_eq!(current_cpus().unwrap(), before);
             assert_eq!(group.runtime.stats().done, 2);
-            assert!(factory.events.lock().unwrap().contains(&"crypto-shutdown"));
+            assert!(factory.events.lock().unwrap().contains(&"crypto-fence"));
         }
 
         #[test]
@@ -2945,7 +2870,7 @@ mod tests {
                 // a short one fails startup. Both fully join every service.
                 assert_eq!(result, expected);
                 assert_eq!(group.runtime.stats().done, 2);
-                assert!(factory.events.lock().unwrap().contains(&"crypto-shutdown"));
+                assert!(factory.events.lock().unwrap().contains(&"crypto-fence"));
             }
         }
 
@@ -3009,13 +2934,13 @@ mod tests {
             struct BackendService {
                 sibling_started: Arc<AtomicBool>,
                 lane: usize,
-                reporter: Option<FailureReporter<Error>>,
+                reporter: Option<FailureReporter>,
                 sibling_drained: Arc<AtomicBool>,
                 fences: Arc<AtomicUsize>,
                 wake: Arc<std::sync::Mutex<Option<Waker>>>,
             }
-            impl Factory<RequestScope> for BackendFactory {
-                fn build_lane(&self, lane: usize) -> Result<Box<dyn Service<RequestScope>>> {
+            impl Factory for BackendFactory {
+                fn build_lane(&self, lane: usize) -> Result<Box<dyn Service>> {
                     self.resources.build_lane(lane, |_, _| {
                         Ok(Box::new(BackendService {
                             sibling_started: self.sibling_started.clone(),
@@ -3027,14 +2952,14 @@ mod tests {
                         }))
                     })
                 }
-                fn build_helper(&self, lane: usize) -> Result<Box<dyn Service<RequestScope>>> {
+                fn build_helper(&self, lane: usize) -> Result<Box<dyn Service>> {
                     self.resources.build_helper(lane, |_, runtime| {
                         Ok(Box::new(crate::security::PageCryptoEngine::new(runtime)))
                     })
                 }
             }
-            impl Service<RequestScope> for BackendService {
-                fn set_failure_reporter(&mut self, reporter: FailureReporter<Error>) {
+            impl Service for BackendService {
+                fn set_failure_reporter(&mut self, reporter: FailureReporter) {
                     self.reporter = Some(reporter);
                 }
                 fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
@@ -3085,9 +3010,6 @@ mod tests {
                         Ok(())
                     })
                 }
-                fn shutdown<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
-                    Box::pin(async { Ok(()) })
-                }
             }
             {
                 let cpu = *current_cpus().unwrap().first().unwrap();
@@ -3122,13 +3044,13 @@ mod tests {
                     RequestScope::host(RequestId([0; 16]), Instant::now() + Duration::from_secs(3))
                         .unwrap();
                 let started = Instant::now();
-                assert_eq!(group.start(factory.clone(), &scope), Err(Error::Io));
+                assert_eq!(group.spawn(factory.clone(), &scope).err(), Some(Error::Io));
                 assert!(
                     started.elapsed() < Duration::from_secs(1),
                     "backend failure must not wait for the startup deadline"
                 );
                 assert_eq!(group.stats().done, 3);
-                assert_eq!(factory.fences.load(Ordering::SeqCst), 4);
+                assert_eq!(factory.fences.load(Ordering::SeqCst), 2);
             }
         }
 
@@ -3152,15 +3074,15 @@ mod tests {
                 owner: thread::ThreadId,
                 release: Arc<AtomicBool>,
                 fences: Arc<AtomicUsize>,
-                reporter: Option<FailureReporter<Error>>,
+                reporter: Option<FailureReporter>,
                 closes: Arc<AtomicUsize>,
                 drivers: Arc<AtomicUsize>,
                 drops: Arc<AtomicUsize>,
                 pending_fence: bool,
                 wake: Arc<std::sync::Mutex<Option<Waker>>>,
             }
-            impl Factory<RequestScope> for PendingFactory {
-                fn build_lane(&self, lane: usize) -> Result<Box<dyn Service<RequestScope>>> {
+            impl Factory for PendingFactory {
+                fn build_lane(&self, lane: usize) -> Result<Box<dyn Service>> {
                     self.resources.build_lane(lane, |_, _| {
                         Ok(Box::new(PendingDrain {
                             owner: thread::current().id(),
@@ -3175,7 +3097,7 @@ mod tests {
                         }))
                     })
                 }
-                fn build_helper(&self, lane: usize) -> Result<Box<dyn Service<RequestScope>>> {
+                fn build_helper(&self, lane: usize) -> Result<Box<dyn Service>> {
                     self.resources.build_helper(lane, |_, runtime| {
                         Ok(Box::new(crate::security::PageCryptoEngine::new(runtime)))
                     })
@@ -3188,8 +3110,8 @@ mod tests {
                     self.drops.fetch_add(1, Ordering::SeqCst);
                 }
             }
-            impl Service<RequestScope> for PendingDrain {
-                fn set_failure_reporter(&mut self, reporter: FailureReporter<Error>) {
+            impl Service for PendingDrain {
+                fn set_failure_reporter(&mut self, reporter: FailureReporter) {
                     self.reporter = Some(reporter);
                 }
                 fn start<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
@@ -3255,9 +3177,6 @@ mod tests {
                         Err(Error::Io)
                     }
                 }
-                fn shutdown<'a>(&'a mut self, _: &'a RequestScope) -> Operation<'a, ()> {
-                    Box::pin(async { Ok(()) })
-                }
             }
             for pending_fence in [false, true] {
                 let cpu = *current_cpus().unwrap().first().unwrap();
@@ -3292,26 +3211,41 @@ mod tests {
                 let scope =
                     RequestScope::host(RequestId([0; 16]), Instant::now() + Duration::from_secs(3))
                         .unwrap();
-                group.start(factory.clone(), &scope).unwrap();
+                let mut running = group.spawn(factory.clone(), &scope).unwrap();
                 // Startup completion can precede the first serving-loop turn.
-                // Observe driver registration before requesting drain rather
-                // than racing that transition from another thread.
+                // Observe driver registration before requesting the stop
+                // rather than racing that transition from another thread.
                 while factory.drivers.load(Ordering::SeqCst) == 0 {
                     assert!(Instant::now() < scope.deadline.0, "driver startup watchdog");
                     thread::yield_now();
                 }
                 let started = Instant::now();
-                let result = group.drain(&scope);
-                let elapsed = started.elapsed();
-                let before = group.stats();
-                let fences_before = factory.fences.load(Ordering::SeqCst);
-                let drops_before = factory.drops.load(Ordering::SeqCst);
-                // Release before assertions so a failed regression cannot hang Drop.
-                factory.release.store(true, Ordering::SeqCst);
-                if let Some(waker) = factory.wake.lock().unwrap().take() {
-                    waker.wake();
-                }
-                let joined = group.join();
+                let (result, elapsed, before, fences_before, drops_before, joined) =
+                    thread::scope(|threads| {
+                        let stopping = threads.spawn(|| running.stop());
+                        while group.failure().is_none() {
+                            assert!(Instant::now() < scope.deadline.0, "failure watchdog");
+                            thread::yield_now();
+                        }
+                        let elapsed = started.elapsed();
+                        let before = group.stats();
+                        let fences_before = factory.fences.load(Ordering::SeqCst);
+                        let drops_before = factory.drops.load(Ordering::SeqCst);
+                        // Release before assertions so a failed regression cannot hang.
+                        factory.release.store(true, Ordering::SeqCst);
+                        if let Some(waker) = factory.wake.lock().unwrap().take() {
+                            waker.wake();
+                        }
+                        let joined = stopping.join().unwrap();
+                        (
+                            group.failure().map_or(Ok(()), Err),
+                            elapsed,
+                            before,
+                            fences_before,
+                            drops_before,
+                            joined,
+                        )
+                    });
                 assert_eq!(result, Err(Error::Io));
                 assert!(elapsed < Duration::from_secs(1));
                 assert_eq!(before.drained, 0);
@@ -3319,7 +3253,7 @@ mod tests {
                 assert_eq!(fences_before, 0);
                 assert_eq!(drops_before, 0);
                 assert_eq!(joined, Err(Error::Io));
-                assert_eq!(factory.fences.load(Ordering::SeqCst), 2);
+                assert_eq!(factory.fences.load(Ordering::SeqCst), 1);
                 assert_eq!(group.stats().done, 2);
                 assert_eq!(factory.drops.load(Ordering::SeqCst), 1);
                 assert!(factory.closes.load(Ordering::SeqCst) > 0);
@@ -3347,8 +3281,7 @@ mod tests {
                     Err(Error::Overloaded)
                 },
             );
-            assert_eq!(result, Err(Error::Overloaded));
-            assert_eq!(group.runtime.stats().coordinators, 0);
+            assert_eq!(result.map(drop), Err(Error::Overloaded));
             assert_eq!(group.runtime.stats().done, 0);
             let events = events.lock().unwrap();
             assert!(events.is_empty());
@@ -3383,7 +3316,6 @@ mod tests {
             assert_eq!(result, Err(Error::Overloaded));
             assert_eq!(current_cpus().unwrap(), before);
             assert_eq!(scoped.runtime.stats().done, 0);
-            assert_eq!(scoped.runtime.stats().coordinators, 0);
             let events = factory.events.lock().unwrap();
             assert!(events.is_empty());
         }

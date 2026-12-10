@@ -1,7 +1,7 @@
 //! Pooled HTTPS exchanges through kernel TLS and userspace TLS.
 use flow_control::{Charge, Policy, Quotas, Rejection};
 use http1::connection::{self, Context as HttpContext, Endpoint as EndpointPolicy, PoolConfig};
-use http1::tls::{TlsClient, TlsMode, rustls};
+use http1::tls::{TlsClient, rustls};
 use http1::{Codec, Header, MessageHead, StartLine};
 use racer_io::cancel::Cancellation;
 use racer_io::ring::IoBuffer;
@@ -19,6 +19,14 @@ use std::{
 };
 
 const PAGE: usize = 16 << 20;
+
+/// Test-only record-layer selection; production has no mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TlsMode {
+    Auto,
+    Kernel,
+    Userspace,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Error {
@@ -104,6 +112,10 @@ impl Scope for RequestScope {
     fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
         Some(self.cancellation.token())
     }
+
+    fn expires_at(&self) -> Option<Instant> {
+        Some(self.deadline)
+    }
 }
 fn scope() -> RequestScope {
     RequestScope {
@@ -132,8 +144,10 @@ impl PartialOrd for Endpoint {
 }
 impl Ord for Endpoint {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.address, self.tls.as_ref().map(TlsClient::mode))
-            .cmp(&(other.address, other.tls.as_ref().map(TlsClient::mode)))
+        (self.address, self.tls.as_ref().map(TlsClient::test_kernel)).cmp(&(
+            other.address,
+            other.tls.as_ref().map(TlsClient::test_kernel),
+        ))
     }
 }
 impl EndpointPolicy<Error> for Endpoint {
@@ -406,9 +420,15 @@ fn fetch(fixture: &Fixture, endpoint: &Endpoint, count: usize, verify: bool) -> 
 
 fn tls_endpoint(identity: &Identity, address: SocketAddr, mode: TlsMode) -> Endpoint {
     let config = http1::tls::client_config(identity.roots.clone());
+    let tls = TlsClient::new(config, "localhost").unwrap();
+    let tls = match mode {
+        TlsMode::Auto => tls,
+        TlsMode::Kernel => tls.with_test_kernel(true),
+        TlsMode::Userspace => tls.with_test_kernel(false),
+    };
     Endpoint {
         address,
-        tls: Some(TlsClient::new(config, "localhost").unwrap().with_mode(mode)),
+        tls: Some(tls),
     }
 }
 
@@ -518,38 +538,32 @@ fn wrong_server_name_fails_handshake() {
     server.join().unwrap();
 }
 
-/// Auto mode reconnects with userspace TLS when the kernel rejects the
-/// negotiated keys, and later connections to that endpoint skip kernel TLS.
+/// A kernel key-install failure cannot reuse the half-switched socket and
+/// does not reconnect: the connection fails.
 #[cfg(feature = "test-util")]
 #[test]
-fn auto_falls_back_to_userspace_when_key_install_fails() {
+fn key_install_failure_fails_without_reconnect() {
     if !kernel_tls_available() {
         return;
     }
     let identity = identity(&["localhost"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let (server, accepted) = serve(listener, Some(&identity), false, 3);
+    let (server, accepted) = serve(listener, Some(&identity), false, 1);
     let fixture = fixture();
     let endpoint = tls_endpoint(&identity, address, TlsMode::Auto);
     http1::tls::fail_next_key_installs(1);
-    let kernel = fetch(&fixture, &endpoint, 1, true).unwrap();
-    assert!(!kernel, "fallback connection uses userspace TLS");
-    assert_eq!(accepted.load(Ordering::SeqCst), 2, "one fresh reconnect");
-    // A new connection for the same endpoint goes straight to userspace.
-    fixture.pool.close();
-    drop(fixture);
-    let fixture = self::fixture();
-    http1::tls::fail_next_key_installs(1);
-    assert!(!fetch(&fixture, &endpoint, 1, true).unwrap());
-    assert_eq!(
-        accepted.load(Ordering::SeqCst),
-        3,
-        "no reconnect once learned"
-    );
-    fixture.pool.close();
-    drop(fixture);
+    let scope = scope();
+    let result = drive(&fixture.reactor, fixture.pool.checkout(&endpoint, &scope));
+    assert!(matches!(
+        result.err(),
+        Some(Error::Runtime(racer_io::Error::Unavailable))
+    ));
+    assert_eq!(accepted.load(Ordering::SeqCst), 1, "no fresh reconnect");
     http1::tls::fail_next_key_installs(0);
+    drive(&fixture.reactor, fixture.reactor.drain()).unwrap();
+    assert_released(&fixture, &endpoint);
+    drop(fixture);
     server.join().unwrap();
 }
 
@@ -667,67 +681,6 @@ fn abandoned_tls_handshake_releases_connection() {
         assert!(server.join().unwrap(), "client socket closed ({mode:?})");
         assert_eq!(fixture.admission.used(Resource::Context), 0);
     }
-}
-
-/// Canceling a checkout while the userspace reconnect after a failed kernel
-/// key install is stalled releases both sockets and the slot.
-#[cfg(feature = "test-util")]
-#[test]
-fn canceled_fallback_reconnect_releases_connection() {
-    if !kernel_tls_available() {
-        return;
-    }
-    let identity = identity(&["localhost"]);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(identity.chain.clone(), identity.key.clone_key())
-            .unwrap(),
-    );
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let counter = accepted.clone();
-    let server = std::thread::spawn(move || {
-        // First connection: complete the handshake so the client reaches key
-        // installation, then wait for it to drop the socket.
-        let (mut tcp, _) = listener.accept().unwrap();
-        counter.fetch_add(1, Ordering::SeqCst);
-        let mut session = rustls::ServerConnection::new(config).unwrap();
-        while session.is_handshaking() {
-            session.complete_io(&mut tcp).unwrap();
-        }
-        while session.wants_write() {
-            session.write_tls(&mut tcp).unwrap();
-        }
-        let first = stall_until_closed(tcp);
-        // Second connection: the userspace reconnect, stalled.
-        let (tcp, _) = listener.accept().unwrap();
-        counter.fetch_add(1, Ordering::SeqCst);
-        (first, stall_until_closed(tcp))
-    });
-    let fixture = fixture();
-    let endpoint = tls_endpoint(&identity, address, TlsMode::Auto);
-    let scope = scope();
-    http1::tls::fail_next_key_installs(1);
-    let result = {
-        let checkout = fixture.pool.checkout(&endpoint, &scope);
-        let mut checkout = std::pin::pin!(checkout);
-        drive_until(&fixture.reactor, &mut checkout, || {
-            accepted.load(Ordering::SeqCst) == 2
-        });
-        scope.cancellation.cancel().unwrap();
-        drive(&fixture.reactor, checkout)
-    };
-    http1::tls::fail_next_key_installs(0);
-    assert!(matches!(
-        result.err(),
-        Some(Error::Runtime(racer_io::Error::Canceled))
-    ));
-    drive(&fixture.reactor, fixture.reactor.drain()).unwrap();
-    assert_released(&fixture, &endpoint);
-    assert_eq!(server.join().unwrap(), (true, true), "both sockets closed");
-    assert_eq!(fixture.admission.used(Resource::Context), 0);
 }
 
 /// A budget that admits the handshake but not the userspace TLS buffers rejects the
@@ -1109,39 +1062,24 @@ fn connect_once(fixture: &Fixture, endpoint: &Endpoint) -> bool {
     kernel
 }
 
-/// A permanent ULP failure (module absent) stops kernel TLS attempts for that
-/// endpoint only; a policy failure (EPERM) is retried on every connection.
+/// A ULP failure falls back to userspace for that connection; the next
+/// connection probes its own socket again.
 #[test]
-fn kernel_unavailable_is_remembered_per_endpoint_and_not_for_eperm() {
+fn ulp_failure_falls_back_for_that_connection_only() {
+    if !kernel_tls_available() {
+        return;
+    }
     let identity = identity(&["localhost"]);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let (server, accepted) = serve(listener, Some(&identity), false, 5);
+    let (server, accepted) = serve(listener, Some(&identity), false, 2);
     let fixture = fixture();
-
-    let eperm = tls_endpoint(&identity, address, TlsMode::Auto);
-    http1::tls::fail_next_ulp_attaches(2, libc::EPERM);
-    assert!(!connect_once(&fixture, &eperm));
-    assert!(!connect_once(&fixture, &eperm));
-    assert_eq!(
-        http1::tls::pending_ulp_failures(),
-        0,
-        "EPERM is retried on the next connection"
-    );
-
-    let absent = tls_endpoint(&identity, address, TlsMode::Auto);
-    http1::tls::fail_next_ulp_attaches(2, libc::ENOENT);
-    assert!(!connect_once(&fixture, &absent));
-    assert!(!connect_once(&fixture, &absent));
-    assert_eq!(
-        http1::tls::pending_ulp_failures(),
-        1,
-        "the endpoint skips kernel TLS after ENOENT"
-    );
-
-    // A different endpoint still tries kernel TLS.
-    let other = tls_endpoint(&identity, address, TlsMode::Auto);
-    assert!(!connect_once(&fixture, &other));
+    let endpoint = tls_endpoint(&identity, address, TlsMode::Auto);
+    http1::tls::fail_next_ulp_attaches(1, libc::ENOENT);
+    assert!(!connect_once(&fixture, &endpoint));
+    assert_eq!(http1::tls::pending_ulp_failures(), 0);
+    http1::tls::fail_next_ulp_attaches(1, libc::ENOENT);
+    assert!(!connect_once(&fixture, &endpoint));
     assert_eq!(http1::tls::pending_ulp_failures(), 0);
     http1::tls::fail_next_ulp_attaches(0, 0);
 
@@ -1149,7 +1087,7 @@ fn kernel_unavailable_is_remembered_per_endpoint_and_not_for_eperm() {
     fixture.pool.close();
     drop(fixture);
     server.join().unwrap();
-    assert_eq!(accepted.load(Ordering::SeqCst), 5);
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
 }
 
 /// A TLS 1.3 KeyUpdate from the server mid-response is handled by userspace

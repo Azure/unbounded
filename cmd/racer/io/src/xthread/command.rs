@@ -1,5 +1,5 @@
 //! Bounded owned command handoffs. Cancellation is notification, never a completion fence.
-/// Explicit local execution of accepted mailbox commands.
+/// Mailbox commands run as tasks on a local executor.
 pub mod executor;
 
 use crate::{CancelWait, Error, Result, Scope};
@@ -10,10 +10,11 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, Waker},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
 /// Completed work and its retained application budget.
 pub struct Completion<V, B> {
@@ -30,9 +31,13 @@ pub struct Completion<V, B> {
 pub struct Mailbox<W, V, B, S: Scope> {
     capacity: usize,
 
-    state: Mutex<State<W, V, B, S>>,
+    installed: AtomicBool,
 
     credits: Arc<Credits>,
+
+    queue: mpsc::UnboundedSender<Command<W, V, B, S>>,
+
+    receiver: Mutex<mpsc::UnboundedReceiver<Command<W, V, B, S>>>,
 }
 
 /// The driver must retain the permit until actual completion, even on cancel.
@@ -76,6 +81,9 @@ pub struct Reply<V, B> {
 
     abandoned: AtomicBool,
 
+    /// The executing task, woken when delivery is abandoned.
+    producer: AtomicWaker,
+
     state: Mutex<ReplyState<V, B>>,
 }
 
@@ -94,46 +102,43 @@ pub struct StaleCompletion;
 impl<W, V, B, S: Scope> Mailbox<W, V, B, S> {
     /// Create an uninstalled mailbox with a positive accepted-work capacity.
     pub fn new(capacity: usize) -> Result<Self> {
-        if capacity == 0 {
+        if capacity == 0 || capacity > Semaphore::MAX_PERMITS {
             return Err(Error::InvalidConfiguration);
         }
+        let (queue, receiver) = mpsc::unbounded_channel();
         Ok(Self {
             capacity,
-            state: Mutex::new(State {
-                admission: Admission::Uninstalled,
-                queue: VecDeque::new(),
-            }),
+            installed: AtomicBool::new(false),
             credits: Arc::new(Credits {
-                outstanding: AtomicUsize::new(0),
+                semaphore: Arc::new(Semaphore::new(capacity)),
                 waker: AtomicWaker::new(),
             }),
+            queue,
+            receiver: Mutex::new(receiver),
         })
     }
 
     /// Enable admission once; a closed mailbox cannot be reinstalled.
     pub fn install(&self) -> Result<()> {
-        let mut state = lock(&self.state);
-        if state.admission != Admission::Uninstalled {
+        if self.credits.semaphore.is_closed() || self.installed.swap(true, Ordering::AcqRel) {
             return Err(Error::InvalidConfiguration);
         }
-        state.admission = Admission::Open;
         Ok(())
     }
 
     /// Permanently close admission without discarding queued or executing work.
     pub fn stop_admission(&self) {
-        lock(&self.state).admission = Admission::Closed;
+        self.credits.semaphore.close();
     }
 
     /// Count capacity retained by accepted commands and unread receipts.
     pub fn outstanding(&self) -> usize {
-        self.credits.outstanding.load(Ordering::Acquire)
+        self.capacity - self.credits.semaphore.available_permits()
     }
 
     /// Close admission and detach only when all retained capacity has returned.
     pub fn uninstall(&self) -> Result<()> {
-        let mut state = lock(&self.state);
-        state.admission = Admission::Closed;
+        self.stop_admission();
         if self.outstanding() != 0 {
             return Err(Error::Unavailable);
         }
@@ -150,51 +155,40 @@ impl<W, V, B, S: Scope> Mailbox<W, V, B, S> {
         budget: Option<B>,
     ) -> Result<Receipt<W, V, B, S>, S::Error> {
         scope.check()?;
-        let cancellation = scope.cancel_wait();
-        // Clone all caller policy before reserving credit or taking a lock.
-        let command_scope = scope.clone();
-        let receipt_scope = scope.clone();
-        let queued_scope = Arc::new(scope.clone());
-        let mut state = lock(&self.state);
-        if state.admission != Admission::Open {
-            drop(state);
+        if !self.installed.load(Ordering::Acquire) {
             return Err(Error::Unavailable.into());
         }
-        if self.outstanding() >= self.capacity {
-            drop(state);
-            return Err(Error::Overloaded.into());
-        }
-        if state.queue.try_reserve(1).is_err() {
-            drop(state);
-            return Err(Error::Overloaded.into());
-        }
-        self.credits.outstanding.fetch_add(1, Ordering::AcqRel);
+        let credit = match self.credits.semaphore.clone().try_acquire_owned() {
+            Ok(credit) => credit,
+            Err(TryAcquireError::NoPermits) => return Err(Error::Overloaded.into()),
+            Err(TryAcquireError::Closed) => return Err(Error::Unavailable.into()),
+        };
         let permit = Arc::new(Permit {
             credits: self.credits.clone(),
-            released: AtomicBool::new(false),
+            credit: Mutex::new(Some(credit)),
         });
         let reply = Arc::new(Reply::new(generation));
         let producer = Arc::new(Producer {
             reply: reply.clone(),
             credit: permit.clone(),
         });
-        state.queue.push_back((
-            queued_scope,
-            Command {
-                generation,
-                work,
-                scope: command_scope,
-                budget,
-                reply: reply.clone(),
-                permit: producer,
-            },
-        ));
-        drop(state);
+        let command = Command {
+            generation,
+            work,
+            scope: scope.clone(),
+            budget,
+            reply: reply.clone(),
+            permit: producer,
+        };
+        // The receiver lives as long as this mailbox, so the send cannot fail.
+        if self.queue.send(command).is_err() {
+            return Err(Error::Unavailable.into());
+        }
         self.credits.waker.wake();
         Ok(Receipt {
             reply,
-            scope: receipt_scope,
-            cancellation,
+            scope: scope.clone(),
+            cancellation: scope.cancel_wait(),
             permit,
             work: std::marker::PhantomData,
         })
@@ -207,50 +201,19 @@ impl<W, V, B, S: Scope> Mailbox<W, V, B, S> {
 
     /// Transfer the oldest queued command to its execution owner without waiting.
     pub fn pop(&self) -> Option<Command<W, V, B, S>> {
-        let entry = lock(&self.state).queue.pop_front();
-        entry.map(|(_, command)| command)
+        lock(&self.receiver).try_recv().ok()
     }
 
     /// Whether accepted work remains queued rather than executing.
     pub fn has_queued(&self) -> bool {
-        !lock(&self.state).queue.is_empty()
-    }
-
-    /// Mark queued replies abandoned without releasing commands or their capacity.
-    /// Delivery may end immediately, but completion-only polling still waits for
-    /// actual completion (reported as `Canceled`) or producer loss (`Unavailable`).
-    pub fn abandon_queued(&self) {
-        let replies: Vec<_> = lock(&self.state)
-            .queue
-            .iter()
-            .map(|(_, command)| {
-                command.reply.abandoned.store(true, Ordering::Release);
-                command.reply.clone()
-            })
-            .collect();
-        for reply in replies {
-            let waker = lock(&reply.state).waker.take();
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        }
-    }
-
-    /// Compute a minimum over a scope snapshot, invoking caller policy outside locks.
-    pub fn queued_min<T: Ord>(&self, key: impl Fn(&S) -> T) -> Option<T> {
-        let scopes: Vec<_> = lock(&self.state)
-            .queue
-            .iter()
-            .map(|(scope, _)| scope.clone())
-            .collect();
-        scopes.iter().map(|scope| key(scope)).min()
+        !lock(&self.receiver).is_empty()
     }
 
     /// Remove unstarted commands for caller-defined failure completion or process
     /// loss. Drop outside the lock: permits release against the same mailbox.
     pub fn take_queued(&self) -> VecDeque<Command<W, V, B, S>> {
-        let queue = std::mem::take(&mut lock(&self.state).queue);
-        queue.into_iter().map(|(_, command)| command).collect()
+        let mut receiver = lock(&self.receiver);
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect()
     }
 }
 
@@ -295,7 +258,7 @@ impl<W, V, B, S: Scope> Future for Receipt<W, V, B, S> {
 impl<W, V, B, S: Scope> Drop for Receipt<W, V, B, S> {
     /// Abandon delivery and discard unread output without fencing producer work.
     fn drop(&mut self) {
-        self.reply.abandoned.store(true, Ordering::Release);
+        self.reply.abandon();
         let completion = lock(&self.reply.state).completion.take();
         drop(completion);
         self.permit.credits.waker.wake();
@@ -308,6 +271,7 @@ impl<V, B> Reply<V, B> {
         Self {
             generation,
             abandoned: AtomicBool::new(false),
+            producer: AtomicWaker::new(),
             state: Mutex::new(ReplyState {
                 completion: None,
                 waker: None,
@@ -319,6 +283,21 @@ impl<V, B> Reply<V, B> {
     /// Whether the consumer abandoned delivery, without canceling accepted work.
     pub fn is_abandoned(&self) -> bool {
         self.abandoned.load(Ordering::Acquire)
+    }
+
+    /// Register the executing task to be woken when delivery is abandoned.
+    pub fn register_producer(&self, waker: &Waker) {
+        self.producer.register(waker);
+    }
+
+    /// Abandon delivery and wake both the receipt waiter and the producer.
+    fn abandon(&self) {
+        self.abandoned.store(true, Ordering::Release);
+        let waker = lock(&self.state).waker.take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        self.producer.wake();
     }
 
     /// Finish this generation once, discarding abandoned results outside the lock.
@@ -385,27 +364,6 @@ impl<V, B> Drop for Producer<V, B> {
     }
 }
 
-/// Independently snapshottable scope paired with its uniquely owned command.
-type Queued<W, V, B, S> = (Arc<S>, Command<W, V, B, S>);
-
-/// Admission lifecycle and unstarted work, protected by one queue lock.
-struct State<W, V, B, S: Scope> {
-    admission: Admission,
-
-    queue: VecDeque<Queued<W, V, B, S>>,
-}
-
-/// Admission only moves forward; closing never permits installation again.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Admission {
-    /// No driver has installed this mailbox yet.
-    Uninstalled,
-    /// The installed driver accepts work within the shared capacity limit.
-    Open,
-    /// Admission stopped permanently, independently of retained work and receipts.
-    Closed,
-}
-
 /// Mutually exclusive lifecycle outcomes; producer loss is not successful fencing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplyStatus {
@@ -430,7 +388,7 @@ struct ReplyState<V, B> {
 
 /// Capacity accounting that does not keep the mailbox itself alive.
 struct Credits {
-    outstanding: AtomicUsize,
+    semaphore: Arc<Semaphore>,
 
     waker: AtomicWaker,
 }
@@ -440,14 +398,15 @@ struct Credits {
 struct Permit {
     credits: Arc<Credits>,
 
-    released: AtomicBool,
+    credit: Mutex<Option<OwnedSemaphorePermit>>,
 }
 
 impl Permit {
     /// Release capacity at most once, notifying the mailbox driver afterward.
     fn release(&self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            self.credits.outstanding.fetch_sub(1, Ordering::AcqRel);
+        let credit = lock(&self.credit).take();
+        if credit.is_some() {
+            drop(credit);
             self.credits.waker.wake();
         }
     }
@@ -613,7 +572,7 @@ mod tests {
         impl std::task::Wake for Reenter {
             /// Inspect queued ownership and the reply during notification.
             fn wake(self: Arc<Self>) {
-                assert!(self.mailbox.state.try_lock().is_ok());
+                assert!(self.mailbox.receiver.try_lock().is_ok());
                 assert!(self.reply.state.try_lock().is_ok());
                 assert_eq!(self.mailbox.outstanding(), 1);
                 self.wakes.fetch_add(1, Ordering::Relaxed);
@@ -627,7 +586,7 @@ mod tests {
         let waker = Waker::from(counter.clone());
         let mut cx = Context::from_waker(&waker);
         assert!(Pin::new(&mut receipt).poll(&mut cx).is_pending());
-        mailbox.abandon_queued();
+        receipt.reply.abandon();
         assert_eq!(counter.wakes.load(Ordering::Relaxed), 1);
         assert!(matches!(
             Pin::new(&mut receipt).poll(&mut cx),
@@ -665,14 +624,14 @@ mod tests {
     fn abandonment_during_waker_registration_returns_cancellation() {
         use std::task::{RawWaker, RawWakerVTable};
         thread_local! {
-            static MAILBOX: std::cell::RefCell<Option<Arc<TestMailbox>>> = const { std::cell::RefCell::new(None) };
+            static REPLY: std::cell::RefCell<Option<Arc<Reply<usize, Tracked>>>> = const { std::cell::RefCell::new(None) };
         }
 
         /// Inject abandonment between the initial check and reply registration.
         unsafe fn clone_raw(_: *const ()) -> RawWaker {
-            MAILBOX.with(|slot| {
-                if let Some(mailbox) = slot.borrow_mut().take() {
-                    mailbox.abandon_queued();
+            REPLY.with(|slot| {
+                if let Some(reply) = slot.borrow_mut().take() {
+                    reply.abandon();
                 }
             });
             RawWaker::new(std::ptr::null(), &VTABLE)
@@ -686,7 +645,7 @@ mod tests {
         let mut receipt = mailbox.submit(7, String::new(), &scope, None).unwrap();
         // Isolate reply registration from the separate scope-cancellation waker.
         receipt.cancellation = None;
-        MAILBOX.with(|slot| *slot.borrow_mut() = Some(mailbox.clone()));
+        REPLY.with(|slot| *slot.borrow_mut() = Some(receipt.reply.clone()));
         // SAFETY: callbacks own no pointer and only access thread-local test state.
         let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
         assert!(matches!(
@@ -711,7 +670,7 @@ mod tests {
                 let mut receipt = mailbox
                     .submit(7, (), &scope, Some(Tracked(budgets.clone())))
                     .unwrap();
-                mailbox.abandon_queued();
+                receipt.reply.abandon();
                 let count = Arc::new(WakeCounter::default());
                 let waker = Waker::from(count.clone());
                 let mut cx = Context::from_waker(&waker);
@@ -791,7 +750,7 @@ mod tests {
         let receipt = mailbox
             .submit(7, String::new(), &scope, Some(Tracked(dropped.clone())))
             .unwrap();
-        mailbox.abandon_queued();
+        receipt.reply.abandon();
         let count = Arc::new(WakeCounter::default());
         let waker = Waker::from(count.clone());
         let mut cx = Context::from_waker(&waker);
@@ -997,9 +956,8 @@ mod tests {
         assert_eq!(mailbox.install(), Err(Error::InvalidConfiguration));
         let mut receipt = mailbox.submit(2, String::new(), &scope, None).unwrap();
         assert!(mailbox.has_queued());
-        assert_eq!(mailbox.queued_min(|_| 5), Some(5));
         mailbox.stop_admission();
-        mailbox.abandon_queued();
+        receipt.reply.abandon();
         assert_eq!(mailbox.uninstall(), Err(Error::Unavailable));
         assert!(matches!(
             mailbox.submit(3, String::new(), &scope, None),

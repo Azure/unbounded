@@ -8,25 +8,12 @@ use crate::affinity::EffectiveTopology;
 use crate::http::Codec;
 #[cfg(test)]
 use crate::lifecycle::Service;
-use crate::model::ExpiresAt;
-use crate::model::MetadataSelector;
-use crate::model::ObjectMetadata;
 use crate::model::*;
 use crate::peer::protocol;
-use crate::peer::protocol as connection;
-use crate::peer::protocol::FetchMode;
-use crate::peer::protocol::Operation as PeerOperation;
-use crate::peer::protocol::PeerRequest;
-use crate::peer::protocol::PeerResponse;
-use crate::peer::protocol::decode_envelope;
-use crate::peer::protocol::encode_envelope;
 use crate::runtime::Reactor;
 use crate::security;
 use crate::security::CryptoClient;
-use crate::test_support::security::network;
-use crate::test_support::security::node;
 use crate::test_support::wake_test_worker;
-use crate::topology::RouteBudget;
 use http1::Header;
 use http1::MessageHead;
 use http1::StartLine;
@@ -218,14 +205,13 @@ impl EnrollmentHandler {
         let not_before = std::time::SystemTime::now()
             - Duration::from_secs(self.age.load(Ordering::Acquire) as u64);
         self.issued.fetch_add(1, Ordering::Release);
-        let mut response = crate::test_support::enrollment::issue_at(
+        let response = crate::test_support::enrollment::issue_at(
             &request,
             &self.ca,
             &self.ca_key,
             &node.0,
             not_before,
         );
-        response.block_devices = Some("nvme-cache".into());
         (200, wire::encode_enrollment_response(&response).unwrap())
     }
 }
@@ -384,8 +370,7 @@ impl ControlFixture {
             &scope(&racer_io::Clock::host(), timeout).unwrap(),
             &env.ctx,
         )
-        .unwrap()
-        .0;
+        .unwrap();
         (config, node)
     }
 
@@ -505,14 +490,14 @@ fn control_tls() -> (
     roots.add(ca.der().clone()).unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .allow_unauthenticated()
     .build()
     .unwrap();
     let tls = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -617,7 +602,7 @@ fn control_fixture_survives_request_abandoned_mid_body() {
     }
     let client = Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -749,8 +734,6 @@ fn worker_sizing_reports_specific_resource_floor() {
         "client_connections",
         "outbound_connections",
         "registered_bytes",
-        "relay_transfers",
-        "placement_cache_bytes",
     ] {
         let mut limits = base.clone();
         let value = match dimension {
@@ -762,11 +745,10 @@ fn worker_sizing_reports_specific_resource_floor() {
             "client_connections" => &mut limits.client_connections,
             "outbound_connections" => &mut limits.outbound_connections,
             "registered_bytes" => &mut limits.registered_bytes,
-            "placement_cache_bytes" => &mut limits.placement_cache_bytes,
-            _ => &mut limits.relay_transfers,
+            _ => unreachable!(),
         };
         *value = NonZeroUsize::new(1).unwrap();
-        let workers = if dimension == "relay_transfers" { 2 } else { 1 };
+        let workers = 1;
         let rdma = dimension == "registered_bytes";
         // One client connection leaves no control slot.
         let cause = if dimension == "client_connections" {
@@ -785,32 +767,6 @@ fn worker_sizing_reports_specific_resource_floor() {
     }
 }
 
-#[test]
-fn topology_budget_partition_preserves_bytes_and_per_worker_search_limit() {
-    let mut config = Config::from_lookup(|name| {
-        Ok(match name {
-            "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
-            "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
-            "RACER_ENABLE_RDMA" => Some("false".into()),
-            _ => None,
-        })
-    })
-    .unwrap();
-    config.scale_limits(2).unwrap();
-    let mut limits = config.limits;
-    limits.placement_cache_bytes = NonZeroUsize::new(2049).unwrap();
-    limits.path_cache_bytes = NonZeroUsize::new(8193).unwrap();
-    let partition = partition_limits(&limits, 2, false).unwrap();
-    assert_eq!(partition.placement_cache_bytes.get(), 1024);
-    assert_eq!(partition.path_cache_bytes.get(), 4096);
-    assert_eq!(partition.active_path_searches, limits.active_path_searches);
-    limits.placement_cache_bytes = NonZeroUsize::new(2047).unwrap();
-    assert_eq!(
-        partition_limits_with_cause(&limits, 2, false).err(),
-        Some(("placement_cache_bytes", Error::InvalidConfiguration))
-    );
-}
-
 fn queue_limited_plan(planned: usize, supported: usize) -> (Limits, AffinityPlan) {
     let mut config = Config::from_lookup(|name| {
         Ok(match name {
@@ -821,9 +777,8 @@ fn queue_limited_plan(planned: usize, supported: usize) -> (Limits, AffinityPlan
         })
     })
     .unwrap();
-    config.scale_limits(planned).unwrap();
-    config.limits.queue_entries =
-        NonZeroUsize::new((supported * (crate::telemetry::CONTROL_SLOTS + 2)).max(1)).unwrap();
+    config.limits = crate::sizing::scale(&config.limits, planned).unwrap();
+    config.limits.queue_entries = NonZeroUsize::new((supported * 2).max(1)).unwrap();
     let plan = AffinityPlan {
         max_threads: planned * 2,
         pairs: (0..planned)
@@ -859,7 +814,7 @@ fn worker_sizing_rejects_below_half_and_reports_limiting_resource() {
                 Some(("queue_entries", Error::InvalidConfiguration))
             );
             assert!(matches!(
-                size_workers_policy(&limits, &mut plan, false, false, false),
+                size_workers_policy(&limits, &mut plan, false, false),
                 Err(Error::InvalidConfiguration)
             ));
             assert_eq!(plan.pairs.len(), planned);
@@ -888,14 +843,12 @@ fn worker_sizing_rejects_below_half_and_reports_limiting_resource() {
 fn worker_floors_match_partition_checks() {
     let workers = 4;
     let (mut node, _) = queue_limited_plan(workers, workers);
-    let floors = worker_floors(&node, workers as u64, false);
+    let floors = worker_floors(&node, workers as u64);
     let size = |value: u64| NonZeroUsize::new(value as usize).unwrap();
     node.plaintext_bytes = size(floors.plaintext_bytes);
     node.ciphertext_bytes = size(floors.ciphertext_bytes);
     node.dirty_bytes = size(floors.dirty_bytes);
     node.request_context_bytes = size(floors.request_context_bytes);
-    node.placement_cache_bytes = size(floors.placement_cache_bytes);
-    node.path_cache_bytes = size(floors.path_cache_bytes);
     node.registered_bytes = size(floors.registered_bytes);
     node.client_connections = size(floors.client_connections);
     node.peer_connections = size(floors.peer_connections);
@@ -922,11 +875,6 @@ fn worker_floors_match_partition_checks() {
             l.request_context_bytes = size(floors.request_context_bytes - 1);
             l
         }),
-        ("placement_cache_bytes", {
-            let mut l = node.clone();
-            l.placement_cache_bytes = size(floors.placement_cache_bytes - 1);
-            l
-        }),
         ("registered_bytes", {
             let mut l = node.clone();
             l.registered_bytes = size(floors.registered_bytes - 1);
@@ -950,21 +898,6 @@ fn worker_floors_match_partition_checks() {
             Some(dimension)
         );
     }
-    // Profiling raises the request-context floor to what sizing requires.
-    let profiling = worker_floors(&node, workers as u64, true);
-    assert!(profiling.request_context_bytes > floors.request_context_bytes);
-    let mut plan = queue_limited_plan(workers, workers).1;
-    node.queue_entries = NonZeroUsize::new(
-        workers
-            * (crate::telemetry::CONTROL_SLOTS
-                + crate::telemetry::primitives::server::BINARY_CONTROL_SLOTS
-                + 2),
-    )
-    .unwrap();
-    node.request_context_bytes = size(profiling.request_context_bytes);
-    size_workers_policy(&node, &mut plan, false, true, true).unwrap();
-    node.request_context_bytes = size(profiling.request_context_bytes - 1);
-    assert!(size_workers_policy(&node, &mut plan, false, true, true).is_err());
 }
 
 /// Fitting defaults to a small node keeps every planned worker funded.
@@ -980,27 +913,18 @@ fn fitted_defaults_keep_every_planned_worker() {
         })
     })
     .unwrap();
-    let unset = config.scaled_limits;
-    config.scale_limits(workers).unwrap();
-    let floors = worker_floors(&config.limits, workers as u64, false);
+    config.limits = crate::sizing::scale(&config.limits, workers).unwrap();
+    let floors = worker_floors(&config.limits, workers as u64);
     let cap = crate::sizing::MemoryCap {
         bytes: Some(1024 * 1024 * 1024),
         source: crate::sizing::CapSource::Cgroup,
     };
-    let fitted = crate::sizing::fit(
-        &mut config.limits,
-        &unset,
-        workers,
-        false,
-        &floors,
-        cap,
-        4096,
-    )
-    .unwrap();
+    let fitted =
+        crate::sizing::fit(&mut config.limits, workers, false, &floors, cap, 4096).unwrap();
     assert!(fitted.memory.is_some() && fitted.descriptors.is_some());
     assert!(crate::fd_limit::required(&config.limits, workers) <= 4096);
     let mut plan = queue_limited_plan(workers, workers).1;
-    size_workers_policy(&config.limits, &mut plan, false, false, false).unwrap();
+    size_workers_policy(&config.limits, &mut plan, false, false).unwrap();
     assert_eq!(plan.pairs.len(), workers);
 }
 
@@ -1009,12 +933,9 @@ fn worker_sizing_reduces_at_or_above_half() {
     for planned in [1usize, 3, 4, 5] {
         for supported in planned.div_ceil(2)..=planned {
             let (node, mut plan) = queue_limited_plan(planned, supported);
-            let limits = size_workers_policy(&node, &mut plan, false, false, false).unwrap();
+            let limits = size_workers_policy(&node, &mut plan, false, false).unwrap();
             assert_eq!(plan.pairs.len(), supported);
-            assert_eq!(
-                limits.queue_entries.get(),
-                crate::telemetry::CONTROL_SLOTS + 2
-            );
+            assert_eq!(limits.queue_entries.get(), 2);
             assert!(limits.queue_entries.get() * supported <= node.queue_entries.get());
         }
     }
@@ -1052,9 +973,10 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
     )
     .unwrap();
     assert_eq!(plan.pairs.len(), 5);
-    config.scale_limits(plan.pairs.len()).unwrap();
+    config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
+    config.limits.queue_entries = NonZeroUsize::new(6).unwrap();
     let mut underfunded = config.limits.clone();
-    underfunded.queue_entries = NonZeroUsize::new(16).unwrap();
+    underfunded.queue_entries = NonZeroUsize::new(4).unwrap();
     for workers in 3..=5 {
         assert_eq!(
             partition_limits_with_cause(&underfunded, workers, false).err(),
@@ -1074,9 +996,9 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
     }
     let limits = size_workers(&config.limits, &mut plan, false).unwrap();
     assert_eq!(plan.pairs.len(), 3);
-    assert_eq!(limits.queue_entries.get(), 8);
+    assert_eq!(limits.queue_entries.get(), 2);
 
-    let minimum = crate::telemetry::CONTROL_SLOTS + 2;
+    let minimum = 2;
     for entries in 2..=minimum + 1 {
         let mut node = config.limits.clone();
         node.queue_entries = NonZeroUsize::new(entries).unwrap();
@@ -1107,16 +1029,6 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
         let reactor = Rc::new(Reactor::new(admission.clone(), &env));
         reactor.init().unwrap();
         let baseline = admission.used(ResourceClass::RequestContext);
-        let diagnostics =
-            crate::telemetry::DiagnosticIo::attach(reactor.clone(), admission.clone()).unwrap();
-        assert_eq!(
-            admission.used(ResourceClass::ControlProgress),
-            crate::telemetry::CONTROL_SLOTS
-        );
-        assert_eq!(
-            admission.used(ResourceClass::RequestContext),
-            baseline + crate::telemetry::RESERVED_BYTES
-        );
         let ordinary = admission
             .reserve(None, ResourceClass::ControlProgress, 2)
             .unwrap();
@@ -1125,7 +1037,7 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
         let scope = scope(&racer_io::Clock::host(), Duration::from_secs(30)).unwrap();
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let mut pending = Vec::new();
-        for _ in 0..entries - crate::telemetry::CONTROL_SLOTS {
+        for _ in 0..entries {
             let mut wait = reactor.readiness(reader.clone(), libc::POLLIN as u32, &scope);
             assert!(wait.as_mut().poll(&mut cx).is_pending());
             pending.push(wait);
@@ -1137,7 +1049,7 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
         ));
         drop((excess, pending));
         drive_peer(&reactor, reactor.drain()).unwrap();
-        drop((ordinary, diagnostics));
+        drop(ordinary);
         assert_eq!(admission.used(ResourceClass::ControlProgress), 0);
         assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
         drop(reactor);
@@ -1146,15 +1058,20 @@ fn worker_sizing_funds_diagnostics_and_ordinary_progress() {
 }
 
 #[test]
-fn worker_sizing_rejects_four_queue_entries_with_two_threads() {
+fn worker_sizing_rejects_underfunded_queue_entries() {
     use crate::affinity::CpuLocation;
     let config = Config::from_lookup(|name| {
         Ok(match name {
             "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
             "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
             "RACER_ENABLE_RDMA" => Some("false".into()),
-            "RACER_QUEUE_ENTRIES" => Some("4".into()),
-            "RACER_MAX_THREADS" => Some("2".into()),
+            "RACER_QUEUE_ENTRIES" => Some("2".into()),
+            "RACER_MAX_THREADS" => Some("7".into()),
+            "RACER_PLAINTEXT_BYTES" => Some("4294967296".into()),
+            "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
+            "RACER_DIRTY_BYTES" => Some("1073741824".into()),
+            "RACER_REQUEST_CONTEXT_BYTES" => Some("536870912".into()),
+            "RACER_CLIENT_CONNECTIONS" => Some("1024".into()),
             _ => None,
         })
     })
@@ -1176,9 +1093,9 @@ fn worker_sizing_rejects_four_queue_entries_with_two_threads() {
         &[],
     )
     .unwrap();
-    assert_eq!(plan.pairs.len(), 1);
+    assert!(plan.pairs.len() > 1);
     assert_eq!(
-        partition_limits_with_cause(&config.limits, 1, false).err(),
+        partition_limits_with_cause(&config.limits, plan.pairs.len(), false).err(),
         Some(("queue_entries", Error::InvalidConfiguration))
     );
     assert!(matches!(
@@ -1202,7 +1119,8 @@ fn worker_sizing_funds_derived_connection_pools() {
         })
     })
     .unwrap();
-    config.scale_limits(5).unwrap();
+    config.limits = crate::sizing::scale(&config.limits, 5).unwrap();
+    config.limits.client_connections = NonZeroUsize::new(36).unwrap();
     let make_plan = || {
         AffinityPlan::from_topology(
             &config,
@@ -1301,11 +1219,6 @@ fn assembled_worker_exports_live_quota_gauges() {
     use crate::admission::ResourceClass;
     let env = racer_io::Env::host();
     let worker = wake_test_worker(&env);
-    let relay = worker
-        .runtime
-        .admission
-        .reserve(None, ResourceClass::Relay, 1)
-        .unwrap();
     let ciphertext = worker
         .runtime
         .admission
@@ -1317,18 +1230,13 @@ fn assembled_worker_exports_live_quota_gauges() {
         .metrics
         .write_prometheus(&mut output)
         .unwrap();
-    assert!(output.contains("racer_worker_relay_used{worker=\"0\"} 1\n"));
     assert!(output.contains("racer_worker_ciphertext_used_bytes{worker=\"0\"} 17\n"));
-    for (name, class) in [
-        ("relay_limit", ResourceClass::Relay),
-        ("ciphertext_limit_bytes", ResourceClass::Ciphertext),
-    ] {
-        assert!(output.contains(&format!(
-            "racer_worker_{name}{{worker=\"0\"}} {}\n",
-            worker.runtime.admission.limit(class)
-        )));
-    }
-    drop((relay, ciphertext));
+    let (name, class) = ("ciphertext_limit_bytes", ResourceClass::Ciphertext);
+    assert!(output.contains(&format!(
+        "racer_worker_{name}{{worker=\"0\"}} {}\n",
+        worker.runtime.admission.limit(class)
+    )));
+    drop(ciphertext);
 }
 
 #[test]
@@ -1338,7 +1246,6 @@ fn disk_usage_worker_samples_recovery_and_reset() {
     let worker = wake_test_worker(&env);
     let geometry = futures::executor::block_on(worker.prepare_storage()).unwrap();
     let mut image = futures::executor::block_on(worker.store.checkpoint.snapshot_shard()).unwrap();
-    worker.store.checkpoint.finish_snapshot();
     image.segments[0].state = page_alloc::SegmentState::Sealed;
     image.segments[0].used_bytes = geometry.alignment().unwrap().length() as u64;
     let used = image.segments[0].used_bytes;
@@ -1379,11 +1286,11 @@ fn application_budget_poll_preserves_cooperative_and_completion_wakes() {
     let waker = std::task::Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
     let (send, receive) = futures::channel::oneshot::channel::<()>();
-    worker.peer_task = Some(Box::pin(async move {
+    worker.tasks.peer = Some(Box::pin(async move {
         receive.await.map_err(|_| Error::Unavailable)
     }));
     let mut yielded = false;
-    worker.diagnostic_task = Some(Box::pin(std::future::poll_fn(move |cx| {
+    worker.tasks.writer = Some(Box::pin(std::future::poll_fn(move |cx| {
         if yielded {
             Poll::Ready(Ok(()))
         } else {
@@ -1407,139 +1314,8 @@ fn application_budget_poll_preserves_cooperative_and_completion_wakes() {
         "registered completion wakes driver across threads"
     );
     worker.poll_budgeted(&mut cx, 1).unwrap();
-    assert!(worker.peer_task.is_none());
-    assert!(worker.diagnostic_task.is_none());
-}
-
-#[test]
-fn placement_maintenance_retries_pressure_without_spinning_or_log_floods() {
-    use crate::topology::Maintenance;
-    let env = racer_io::Env::host();
-    let mut worker = wake_test_worker(&env);
-    let count = Arc::new(crate::test_support::WakeCounter::default());
-    let waker = std::task::Waker::from(count.clone());
-    let mut cx = Context::from_waker(&waker);
-    let now = racer_io::Clock::host().now();
-    worker.observe_placement_maintenance(Maintenance::Idle, now, &mut cx);
-    assert_eq!(count.count(), 0);
-    worker.observe_placement_maintenance(Maintenance::Progress, now, &mut cx);
-    assert_eq!(count.count(), 1);
-    worker.observe_placement_maintenance(Maintenance::Blocked, now, &mut cx);
-    assert_eq!(worker.placement_retry, now + Duration::from_millis(100));
-    assert_eq!(worker.placement_warning, Some(now));
-    worker.observe_placement_maintenance(
-        Maintenance::Blocked,
-        now + Duration::from_secs(1),
-        &mut cx,
-    );
-    assert_eq!(worker.placement_warning, Some(now));
-    assert_eq!(count.count(), 1);
-    let later = now + Duration::from_secs(60);
-    worker.observe_placement_maintenance(Maintenance::Blocked, later, &mut cx);
-    assert_eq!(worker.placement_warning, Some(later));
-}
-
-#[test]
-fn metadata_wait_uses_worker_clock_and_keeps_due_backlog_runnable() {
-    let clock = racer_io::SimClock::new(913);
-    let worker = {
-        let sim_env = clock.ctx(0);
-        let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
-        let sim_ctx = sim_env.clone();
-        let mut worker = wake_test_worker(&env);
-        // Settle the independently due ownership timer before isolating metadata
-        // deadlines. Construct every worker timer in the same simulated clock.
-        worker
-            .ownership_maintenance
-            .poll(sim_ctx.clock.now(), false, None, || {
-                Ok(crate::topology::Maintenance::Idle)
-            });
-        worker
-    };
-    let maximum = Duration::from_millis(1);
-    let now = worker.ctx().clock.now();
-    // Require the hook to use the worker's context, not sample host time.
-    assert_eq!(worker.wait_timeout(maximum), maximum);
-    let probes: Vec<_> = (0..65)
-        .map(|_| crate::read::metadata::tests::deadline_probe(&worker.metadata, now + maximum * 2))
-        .collect();
-    assert_eq!(worker.wait_timeout(maximum), maximum);
-    clock.advance(maximum + maximum / 2);
-    assert_eq!(worker.wait_timeout(maximum), maximum / 2);
-    assert_eq!(worker.wait_timeout(Duration::ZERO), Duration::ZERO);
-    clock.advance(maximum / 2);
-    assert_eq!(worker.wait_timeout(maximum), Duration::ZERO);
-    assert_eq!(worker.metadata.poll_deadlines(now + maximum * 2, 64), 64);
-    assert_eq!(worker.wait_timeout(maximum), Duration::ZERO);
-    clock.advance(maximum);
-    assert_eq!(worker.wait_timeout(maximum), Duration::ZERO);
-    assert_eq!(worker.metadata.poll_deadlines(now + maximum * 3, 1), 1);
-    assert_eq!(worker.wait_timeout(maximum), maximum);
-    drop(probes);
-}
-
-#[test]
-fn application_metadata_deadline_hook_is_budgeted_and_precedes_peer_polling() {
-    use futures::Stream;
-    use futures::stream::FuturesUnordered;
-    let env = racer_io::Env::host();
-    let mut worker = wake_test_worker(&env);
-    worker.started = true;
-    worker.stopping = true;
-    assert_eq!(
-        Rc::strong_count(&worker.metadata),
-        2,
-        "worker and coordinator retain the same metadata service"
-    );
-    let count = Arc::new(crate::test_support::WakeCounter::default());
-    let waker = std::task::Waker::from(count.clone());
-    let mut cx = Context::from_waker(&waker);
-    let mut children = FuturesUnordered::new();
-    for _ in 0..65 {
-        children.push(crate::read::metadata::tests::deadline_probe(
-            &worker.metadata,
-            Instant::now(),
-        ));
-    }
-    assert!(
-        std::pin::Pin::new(&mut children)
-            .poll_next(&mut cx)
-            .is_pending()
-    );
-    let completed = Rc::new(std::cell::Cell::new(0));
-    let observed = completed.clone();
-    worker.peer_task = Some(Box::pin(std::future::poll_fn(move |cx| {
-        while let Poll::Ready(Some(result)) = std::pin::Pin::new(&mut children).poll_next(cx) {
-            assert_eq!(result, Err(Error::DeadlineExceeded));
-            observed.set(observed.get() + 1);
-        }
-        Poll::Pending
-    })));
-    worker.poll_budgeted(&mut cx, 0).unwrap();
-    assert_eq!(completed.get(), 0);
-    assert_eq!(
-        worker.wait_timeout(Duration::from_millis(1)),
-        Duration::ZERO
-    );
-    worker.poll_budgeted(&mut cx, usize::MAX).unwrap();
-    assert_eq!(
-        completed.get(),
-        64,
-        "deadline hook clamps before polling peers"
-    );
-    assert_eq!(
-        worker.wait_timeout(Duration::from_millis(1)),
-        Duration::ZERO
-    );
-    worker.poll_budgeted(&mut cx, 1).unwrap();
-    assert_eq!(completed.get(), 65);
-    assert_eq!(
-        worker.wait_timeout(Duration::from_millis(1)),
-        Duration::from_millis(1)
-    );
-    let settled = count.count();
-    worker.poll_budgeted(&mut cx, 64).unwrap();
-    assert_eq!(count.count(), settled);
+    assert!(worker.tasks.peer.is_none());
+    assert!(worker.tasks.writer.is_none());
 }
 
 #[test]
@@ -1592,9 +1368,9 @@ fn composes_http_and_optional_rdma_without_operational_side_effects() {
         );
         assert_eq!(
             Rc::strong_count(&crypto),
-            5,
-            "runtime, page facade, forwarding, and host-read delivery share one local crypto \
-             client; RDMA holds none"
+            4,
+            "runtime, page facade, and host-read delivery share one local crypto client; \
+             forwarding and RDMA hold none"
         );
         let second_admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
             config.limits.clone(),
@@ -1763,6 +1539,18 @@ fn removal_visibility_changes_without_worker_or_checkpoint_barriers() {
 }
 
 #[test]
+fn idle_worker_wakes_for_next_health_observation() {
+    let env = racer_io::Env::host();
+    let config = crate::test_support::cluster::config(false);
+    let node = Arc::new(NodeState::on(env.ctx.clone()));
+    let (mut worker, _, _) = local_worker(&env, &config, &node, 0);
+    worker.next_health = env.ctx.now() + Duration::from_millis(100);
+    assert!(worker.wait_timeout(Duration::MAX) <= Duration::from_millis(100));
+    worker.next_health = env.ctx.now();
+    assert_eq!(worker.wait_timeout(Duration::MAX), Duration::ZERO);
+}
+
+#[test]
 fn snapshot_refresh_purges_cache_entering_passthrough() {
     use racer_wire::control as wire;
     let env = racer_io::Env::host();
@@ -1878,8 +1666,7 @@ fn snapshot_refresh_retries_canceled_publication_and_applies_skipped_removal() {
         .unwrap();
     worker.refresh_snapshot(&current_scope).unwrap();
     assert_eq!(worker.caches, vec![original.clone()]);
-    assert!(worker.peer_task.is_none());
-    assert!(worker.diagnostic_task.is_none());
+    assert!(worker.tasks.peer.is_none());
     assert!(worker.prepared_listeners.borrow().is_none());
     let (_, _, roots) = crate::test_support::security::issued();
     worker
@@ -1942,7 +1729,7 @@ fn snapshot_refresh_retries_canceled_publication_and_applies_skipped_removal() {
     worker.refresh_snapshot(&canceled).unwrap();
     assert!(worker.memory.ciphertext(&page_id).unwrap().is_none());
     assert!(index.snapshot_metadata().is_empty());
-    assert!(worker.peer_task.is_none());
+    assert!(worker.tasks.peer.is_none());
     assert!(worker.prepared_listeners.borrow().is_none());
 }
 
@@ -1953,10 +1740,6 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
     let (config, node) = fixture.bootstrap_node(&env, 2, Duration::from_secs(15));
     let (mut first, rt0, mut crypto0) = local_worker(&env, &config, &node, 0);
     let (mut second, rt1, mut crypto1) = local_worker(&env, &config, &node, 1);
-    first
-        .telemetry
-        .attach_io(rt0.reactor.clone(), rt0.admission.clone())
-        .unwrap();
     for app in [&mut first, &mut second] {
         let _ = futures::executor::block_on(app.store.writer.open()).unwrap();
         app.caches = vec![definition()];
@@ -2021,7 +1804,7 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
     );
     assert!(first.memory.get(late0.plaintext.page()).unwrap().is_some());
     // Avoid a real control poll here: drive the exact stage/acceptance handoff.
-    first.control_task = Some(Box::pin(std::future::pending()));
+    first.tasks.control.task = Some(Box::pin(std::future::pending()));
     for _ in 0..8 {
         first.poll_cache_preparation(&mut cx).unwrap();
         second.poll_cache_preparation(&mut cx).unwrap();
@@ -2076,7 +1859,7 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
             Err(Error::MissingKey)
         ));
     }
-    assert!(second.peer_task.is_none() && second.diagnostic_task.is_none());
+    assert!(second.tasks.peer.is_none());
     // UID reuse is staged normally and consumes no cumulative tombstones.
     assert!(matches!(
         adapter.stage(&[definition()]),
@@ -2087,12 +1870,9 @@ fn two_worker_removal_preserves_late_driver_and_blocks_late_memory_and_disk_fill
         (&mut second, &rt1, &mut crypto1),
     ] {
         app.stop_admission().unwrap();
-        if let Some(s) = &app.diagnostic_scope {
-            s.cancel().unwrap();
-        }
-        app.peer_task.take();
-        app.diagnostic_task.take();
-        app.control_task.take();
+        app.tasks.peer.take();
+        app.diagnostics.take();
+        app.tasks.control.task.take();
         drive(runtime, engine, runtime.reactor.drain()).unwrap();
     }
 }
@@ -2122,15 +1902,19 @@ fn two_workers_start_from_real_control_and_checkpoint_one_complete_cut() {
                 ready.wait();
                 assert!(node.observations.health.ready(&env));
                 assert_eq!(app.telemetry.metrics.count(Event::MemoryHit), 3);
-                assert_eq!(app.peer_task.is_some(), id == 0);
+                assert_eq!(app.tasks.peer.is_some(), id == 0);
                 ready.wait();
                 stop_worker(&mut app, &runtime, &mut engine);
             });
         }
     });
-    let images = crate::store::checkpoint::read_candidates(&env, &config.slab_directory).unwrap();
-    assert_eq!(images.len(), 1);
-    assert_eq!(images[0].1.shards.len(), 2);
+    for worker in [WorkerId(0), WorkerId(1)] {
+        let directory = super::recovery::checkpoint_directory(&config.slab_directory, worker);
+        let images = crate::store::checkpoint::read_candidates(&env, &directory).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].1.shards.len(), 1);
+        assert_eq!(images[0].1.shards[0].worker, worker);
+    }
     assert_eq!(fixture.enrollments.load(Ordering::Acquire), 2);
 }
 
@@ -2172,7 +1956,6 @@ fn startup_finishes_local_snapshot_installation_while_next_long_poll_is_held() {
                 finished.wait();
                 let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
                 drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
-                drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
                 result
             }));
         }
@@ -2211,7 +1994,7 @@ fn cache_removal_installs_while_renewal_and_next_publication_poll_are_held() {
         worker.start(&scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap()),
     )
     .unwrap();
-    worker.control_task.take();
+    worker.tasks.control.task.take();
     let control = worker.control.clone().unwrap();
     assert!(
         control
@@ -2318,7 +2101,7 @@ fn cache_removal_during_retry_after(env: &racer_io::Env, delay_renewal_entry: bo
         worker.start(&scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap()),
     )
     .unwrap();
-    worker.control_task.take();
+    worker.tasks.control.task.take();
     let control = worker.control.clone().unwrap();
     assert!(
         control
@@ -2444,8 +2227,8 @@ fn same_node_renewal_backs_off_expires_closed_and_recovers() {
             clock.advance(next.saturating_duration_since(env.ctx.now()));
         }
         let request_scope = scope(&env.ctx.clock, Duration::from_secs(40)).unwrap();
-        assert!(worker.control_task.is_none());
-        worker.control_task = Some(Box::pin(async move {
+        assert!(worker.tasks.control.task.is_none());
+        worker.tasks.control.task = Some(Box::pin(async move {
             let result = control.progress(&request_scope).await;
             completed.set(true);
             result.map(|_| ())
@@ -2456,7 +2239,7 @@ fn same_node_renewal_backs_off_expires_closed_and_recovers() {
             Box::pin(std::future::poll_fn(|cx| {
                 worker.poll_control(cx)?;
                 if done.get() {
-                    worker.control_task.take();
+                    worker.tasks.control.task.take();
                     Poll::Ready(Ok(()))
                 } else {
                     Poll::Pending
@@ -2717,8 +2500,7 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
         &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
         &env.ctx,
     )
-    .unwrap()
-    .0;
+    .unwrap();
     let (mut worker, runtime, mut engine) = local_worker(&env, &config, &node, 0);
     Rc::get_mut(&mut worker.clients)
         .unwrap()
@@ -2808,9 +2590,8 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
             .peer_endpoint,
         "127.0.0.1:7555"
     );
-    assert!(worker.peer_task.is_some() && worker.diagnostic_task.is_some());
+    assert!(worker.tasks.peer.is_some() && worker.diagnostics.is_some());
     assert!(worker.listener_scope.as_ref().unwrap().check().is_ok());
-    assert!(worker.diagnostic_scope.as_ref().unwrap().check().is_ok());
     assert_eq!(
         worker
             .store
@@ -2868,7 +2649,6 @@ fn removal_publication_finishes_locally_after_controller_disappears() {
     let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
     drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
 }
 
 #[test]
@@ -2893,7 +2673,6 @@ fn startup_retries_tls_internal_error_before_enrollment_and_worker_snapshot() {
     assert!(!fixture.poll_certificates.lock().unwrap().is_empty());
     let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
     drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
 }
 
 #[test]
@@ -2957,8 +2736,7 @@ fn startup_reauthenticates_retained_identity_and_fails_closed() {
             &env.ctx,
         )
     };
-    let (old, selector) = start().unwrap();
-    assert_eq!(selector.as_deref(), Some("nvme-cache"));
+    let old = start().unwrap();
     let committed = std::fs::read(config.identity_directory.join("identity.json")).unwrap();
     let new = NodeId("99999999-9999-4999-8999-999999999999".into());
     *fixture.binding.lock().unwrap() = new.clone();
@@ -2971,10 +2749,10 @@ fn startup_reauthenticates_retained_identity_and_fails_closed() {
     assert!(config.identity_directory.join("pending.json").exists());
     assert_eq!(fixture.polls.load(Ordering::Acquire), 0);
     fixture.bootstrap_status.store(200, Ordering::Release);
-    assert_eq!(start().unwrap().0, new);
+    assert_eq!(start().unwrap(), new);
     assert_ne!(old, new);
     assert!(!config.identity_directory.join("pending.json").exists());
-    assert_eq!(start().unwrap().0, new);
+    assert_eq!(start().unwrap(), new);
     assert_eq!(fixture.enrollments.load(Ordering::Acquire), 3);
 }
 
@@ -3016,8 +2794,8 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             env.ctx.clone(),
         );
         app.prepare_workers(None).unwrap();
-        group
-            .start(
+        let mut running = group
+            .spawn(
                 app.clone(),
                 &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
             )
@@ -3038,7 +2816,7 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             );
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(group.join(), Err(Error::NodeIdentityChanged));
+        assert_eq!(running.stop(), Err(Error::NodeIdentityChanged));
         assert!(!node.observations.health.ready(&env));
         // The old shared signing epoch was never rebound, even after committing
         // the replacement to disk. Both workers completed their checkpoint cut.
@@ -3051,9 +2829,12 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             old_keys.signing_identity().unwrap().node(),
             &app.config.node
         );
-        let images =
-            crate::store::checkpoint::read_candidates(&env, &app.config.slab_directory).unwrap();
-        assert_eq!(images[0].1.shards.len(), 2);
+        for worker in [WorkerId(0), WorkerId(1)] {
+            let directory =
+                super::recovery::checkpoint_directory(&app.config.slab_directory, worker);
+            let images = crate::store::checkpoint::read_candidates(&env, &directory).unwrap();
+            assert_eq!(images[0].1.shards.len(), 1);
+        }
         fixture.poll_status.store(200, Ordering::Release);
         fixture.certificate_age.store(1, Ordering::Release);
         let fresh =
@@ -3068,8 +2849,7 @@ fn node_replacement_drains_all_workers_and_restart_converges() {
             &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
             &env.ctx,
         )
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(config.node, new);
         let (mut worker, runtime, mut engine) = local_worker(&env, &config, &fresh, 0);
         drive(
@@ -3131,8 +2911,8 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
     };
     let mut group = WorkerGroup::new(plan, env.ctx.clone());
     app.prepare_workers(None).unwrap();
-    group
-        .start(
+    let mut running = group
+        .spawn(
             app.clone(),
             &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
         )
@@ -3183,21 +2963,24 @@ fn two_worker_real_control_key_lease_drain_and_checkpoint_cut() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(keys.active(&cache, KeyPurpose::Page).is_err());
-    let shutdown = scope(&racer_io::Clock::host(), Duration::from_secs(10)).unwrap();
-    group.drain(&shutdown).unwrap();
-    group.shutdown(&shutdown).unwrap();
-    group.join().unwrap();
-    let bytes = std::fs::read(fixture.directory.join("slabs/checkpoint.0")).unwrap();
-    let image = checkpoint::decode(&bytes).unwrap();
-    let mut workers: Vec<_> = image.shards.iter().map(|shard| shard.worker.0).collect();
-    workers.sort_unstable();
-    assert_eq!(workers, vec![0, 1]);
+    running.stop().unwrap();
+    for worker in [0, 1] {
+        let bytes = std::fs::read(
+            fixture
+                .directory
+                .join(format!("slabs/worker-{worker}/checkpoint.0")),
+        )
+        .unwrap();
+        let image = checkpoint::decode(&bytes).unwrap();
+        let workers: Vec<_> = image.shards.iter().map(|shard| shard.worker.0).collect();
+        assert_eq!(workers, vec![worker]);
+    }
     assert!(!node.observations.health.ready(&env));
 }
 fn stop_worker(
     worker: &mut WorkerApplication,
     runtime: &WorkerRuntime,
-    engine: &mut dyn crate::lifecycle::Service<RequestScope>,
+    engine: &mut dyn crate::lifecycle::Service,
 ) {
     drive(
         runtime,
@@ -3206,12 +2989,6 @@ fn stop_worker(
     )
     .unwrap();
     drive(runtime, engine, runtime.reactor.drain()).unwrap();
-    drive(
-        runtime,
-        engine,
-        worker.shutdown(&scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap()),
-    )
-    .unwrap();
 }
 
 #[test]
@@ -3278,15 +3055,13 @@ fn oversized_populated_shutdown_cut_thaws_and_finishes_drain_without_publication
             .is_empty()
     );
     let _ = futures::executor::block_on(worker.store.checkpoint.snapshot_shard()).unwrap();
-    worker.store.checkpoint.finish_snapshot();
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&deadline)).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
 }
 
 fn drive<T>(
     runtime: &WorkerRuntime,
-    engine: &mut dyn crate::lifecycle::Service<RequestScope>,
+    engine: &mut dyn crate::lifecycle::Service,
     future: Operation<'_, T>,
 ) -> Result<T> {
     drive_advancing(runtime, engine, future, None)
@@ -3296,7 +3071,7 @@ fn drive<T>(
 /// turn so virtual timers awaited by the future fire.
 fn drive_advancing<T>(
     runtime: &WorkerRuntime,
-    engine: &mut dyn crate::lifecycle::Service<RequestScope>,
+    engine: &mut dyn crate::lifecycle::Service,
     future: Operation<'_, T>,
     clock: Option<&racer_io::SimClock>,
 ) -> Result<T> {
@@ -3341,7 +3116,7 @@ fn blocked_publication_is_superseded_while_projection_rotates() {
     // Drive control without polling worker preparation. The real rendezvous must
     // keep publications pending until the worker prepares their resources.
     // This test drives key delivery explicitly below rather than the worker task.
-    worker.keyring_task.take();
+    worker.tasks.keyring.task.take();
     *fixture.publication.lock().unwrap() = Some(publication(&config, 2, vec![definition()]));
     drive(
         &runtime,
@@ -3424,8 +3199,7 @@ fn network_keyring_bootstrap_rotation_recovery_and_failure_retention() {
         &scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap(),
         &env.ctx,
     )
-    .unwrap()
-    .0;
+    .unwrap();
     assert_eq!(
         *fixture.keyring_tokens.lock().unwrap(),
         vec!["fixture.token"]
@@ -3438,7 +3212,7 @@ fn network_keyring_bootstrap_rotation_recovery_and_failure_retention() {
         worker.start(&scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap()),
     )
     .unwrap();
-    worker.keyring_task.take();
+    worker.tasks.keyring.task.take();
     let control = worker.control.clone().unwrap();
     let cache = fixture.bundle.lock().unwrap().cache_keys[0]
         .key
@@ -3619,9 +3393,7 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     let node =
         Arc::new(NodeState::new(vec![WorkerId(0)], 64, racer_io::WorkerCtx::host()).unwrap());
     let startup = scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap();
-    config.node = bootstrap(&config, &node, &config.limits, &startup, &env.ctx)
-        .unwrap()
-        .0;
+    config.node = bootstrap(&config, &node, &config.limits, &startup, &env.ctx).unwrap();
     assert_eq!(fixture.enrollments.load(Ordering::Acquire), 1);
     let (mut worker, runtime, mut engine) = local_worker(&env, &config, &node, 0);
     let startup = scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap();
@@ -3731,8 +3503,12 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
         vec![shard],
     ))
     .unwrap();
-    worker.store.checkpoint.finish_snapshot();
-    assert!(fixture.directory.join("slabs/checkpoint.0").is_file());
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.0")
+            .is_file()
+    );
     let shard = futures::executor::block_on(worker.store.checkpoint.snapshot_shard()).unwrap();
     futures::executor::block_on(worker.store.checkpoint.publish(
         &env,
@@ -3740,8 +3516,12 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
         vec![shard],
     ))
     .unwrap();
-    worker.store.checkpoint.finish_snapshot();
-    assert!(fixture.directory.join("slabs/checkpoint.1").is_file());
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.1")
+            .is_file()
+    );
     worker
         .keys
         .install(wire::KeyringBundle {
@@ -3763,12 +3543,15 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
             .unwrap();
     }
     assert!(
-        fixture.directory.join("slabs/checkpoint.0").is_file(),
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.0")
+            .is_file(),
         "historical checkpoints remain disposable cache"
     );
     assert_eq!(runtime.crypto.outstanding(), 1);
-    assert!(worker.peer_task.is_some());
-    assert!(worker.diagnostic_task.is_some());
+    assert!(worker.tasks.peer.is_some());
+    assert!(worker.diagnostics.is_some());
     crate::test_support::security::assert_page_key(
         &lease,
         &crate::test_support::test_vector([19; 32]),
@@ -3804,11 +3587,21 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
                 64,
             )
             .unwrap();
-        assert!(worker.peer_task.is_some());
-        assert!(worker.diagnostic_task.is_some());
+        assert!(worker.tasks.peer.is_some());
+        assert!(worker.diagnostics.is_some());
     }
-    assert!(fixture.directory.join("slabs/checkpoint.0").exists());
-    assert!(fixture.directory.join("slabs/checkpoint.1").exists());
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.0")
+            .exists()
+    );
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.1")
+            .exists()
+    );
     assert!(worker.keys.active(&cache, KeyPurpose::Page).is_err());
     let late = self::page(&worker);
     assert!(worker.memory.publish(late.clone()).is_err());
@@ -3838,38 +3631,14 @@ fn real_control_bootstrap_recovery_publication_readiness_and_shutdown() {
     drive(&runtime, &mut engine, worker.drain(&shutdown)).unwrap();
     assert!(!node.observations.health.ready(&env));
     drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&shutdown)).unwrap();
     assert_eq!(runtime.reactor.in_flight(), 0);
     assert_eq!(runtime.crypto.outstanding(), 0);
-    assert!(fixture.directory.join("slabs/checkpoint.0").is_file());
-}
-
-#[test]
-fn profiling_enabled_without_capture_stops_and_drains_without_timer() {
-    let env = racer_io::Env::host();
-    let mut fixture = ControlFixture::new();
-    let (mut config, node) = fixture.bootstrap_node(&env, 1, Duration::from_secs(15));
-    config.pprof_enabled = true;
-    let (mut worker, runtime, mut engine) = local_worker(&env, &config, &node, 0);
-    let startup = scope(&racer_io::Clock::host(), Duration::from_secs(15)).unwrap();
-    drive(&runtime, &mut engine, worker.start(&startup)).unwrap();
-    let controller = node.profiling.get().unwrap();
-    assert!(controller.poll_stopped());
-    let deadline = scope(&racer_io::Clock::host(), Duration::from_secs(5)).unwrap();
-    // No helper means this fence completes in one poll, without a kernel timer.
-    let mut fence = Box::pin(worker.stop_profiling(&deadline));
-    assert_eq!(
-        fence
-            .as_mut()
-            .poll(&mut Context::from_waker(futures::task::noop_waker_ref())),
-        Poll::Ready(Ok(()))
+    assert!(
+        fixture
+            .directory
+            .join("slabs/worker-0/checkpoint.0")
+            .is_file()
     );
-    drop(fence);
-    assert!(controller.start(Duration::from_secs(1)).is_err());
-    drive(&runtime, &mut engine, worker.drain(&deadline)).unwrap();
-    drive(&runtime, &mut engine, runtime.reactor.drain()).unwrap();
-    drive(&runtime, &mut engine, worker.shutdown(&deadline)).unwrap();
-    assert_eq!(runtime.reactor.in_flight(), 0);
 }
 
 fn tcp_nodelay(fd: &impl std::os::fd::AsRawFd) -> i32 {
@@ -4147,39 +3916,57 @@ fn assembly_applies_configured_client_request_timeout() {
             std::thread::yield_now();
         }
         assert_eq!(app.clients.active_connections(), 0);
+        // The close can also trail the connection count on a loaded host.
         let mut byte = [0];
-        assert_eq!(std::io::Read::read(&mut client, &mut byte).unwrap(), 0);
+        let read = loop {
+            match std::io::Read::read(&mut client, &mut byte) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    runtime.reactor.poll_budgeted(64).unwrap();
+                    std::thread::yield_now();
+                }
+                result => break result.unwrap(),
+            }
+        };
+        assert_eq!(read, 0);
     }
 }
 
 #[test]
-fn worker_requesters_share_configured_admission_and_production_metrics() {
+fn worker_requesters_split_configured_admission_and_record_production_metrics() {
     use crate::telemetry::Event;
     use crate::telemetry::Gauge;
     let env = racer_io::Env::host();
     let mut config = crate::test_support::cluster::config(false);
     config.peer_admission = crate::peer::Config {
         total: 2,
-        per_peer: 1,
+        per_peer: 2,
         ..Default::default()
     };
     let node = Arc::new(
-        NodeState::with_peer_admission(
+        NodeState::build(
             vec![WorkerId(0), WorkerId(1)],
             16,
-            config.peer_admission,
+            NodeSetup {
+                peer_admission: config.peer_admission,
+                ..Default::default()
+            },
             racer_io::WorkerCtx::host(),
         )
         .unwrap(),
     );
     let (first, _, _) = local_worker(&env, &config, &node, 0);
     let (second, _, _) = local_worker(&env, &config, &node, 1);
-    let a = first.peer_requester.admission();
-    let b = second.peer_requester.admission();
+    let a = first.peer_requester.link_health();
+    let b = second.peer_requester.link_health();
     let peer = NodeId("test-peer".into());
+    // Each worker admits its own share: one exchange per peer and in total.
     let permit = a.acquire(&peer).unwrap();
-    assert!(matches!(b.acquire(&peer), Err(Error::Overloaded)));
-    assert_eq!(node.metrics[1].1.count(Event::PeerAdmissionAccepted), 1);
+    assert!(matches!(a.acquire(&peer), Err(Error::Overloaded)));
+    let other = b.acquire(&peer).unwrap();
+    assert_eq!(node.metrics[1].1.count(Event::PeerAdmissionAccepted), 2);
     assert_eq!(node.metrics[1].1.count(Event::PeerAdmissionRejected), 1);
     assert_eq!(
         node.metrics[0].1.writer_count(Event::PeerAdmissionAccepted),
@@ -4187,23 +3974,21 @@ fn worker_requesters_share_configured_admission_and_production_metrics() {
     );
     assert_eq!(
         node.metrics[1].1.writer_count(Event::PeerAdmissionAccepted),
-        0
+        1
     );
     assert_eq!(
         node.metrics[0].1.writer_count(Event::PeerAdmissionRejected),
-        0
-    );
-    assert_eq!(
-        node.metrics[1].1.writer_count(Event::PeerAdmissionRejected),
         1
     );
-    assert_eq!(node.metrics[1].1.gauge(Gauge::PeerExchanges), 1);
+    assert_eq!(node.metrics[1].1.gauge(Gauge::PeerExchanges), 2);
     assert_eq!(node.metrics[1].1.gauge(Gauge::PeerAdmissionLimit), 2);
     permit.observe(crate::peer::Outcome::PeerFailure);
     assert_eq!(node.metrics[0].1.writer_count(Event::PeerLinkFailure), 1);
     assert_eq!(node.metrics[1].1.writer_count(Event::PeerLinkFailure), 0);
-    assert!(!b.available(&peer));
-    drop(permit);
+    // Workers keep separate peer health.
+    assert!(!a.available(&peer).unwrap());
+    assert!(b.available(&peer).unwrap());
+    drop((permit, other));
     assert_eq!(node.metrics[1].1.gauge(Gauge::PeerExchanges), 0);
 }
 
@@ -4213,7 +3998,7 @@ fn disabled_rdma_turn_does_not_refresh_inventory() {
     let config = crate::test_support::cluster::config(false);
     let node = Arc::new(NodeState::on(env.ctx.clone()));
     let (mut app, _, _) = local_worker(&env, &config, &node, 0);
-    let generation = app.inventory_generation;
+    let generation = app.rdma.inventory_generation;
     node.inventory.update(vec![]).unwrap();
     node.inventory.restore(b"[]").unwrap();
     assert_ne!(generation, node.inventory.generation());
@@ -4221,47 +4006,7 @@ fn disabled_rdma_turn_does_not_refresh_inventory() {
     app.refresh_inventory().unwrap();
     app.poll_native(&mut Context::from_waker(futures::task::noop_waker_ref()))
         .unwrap();
-    assert_eq!(app.inventory_generation, generation);
-}
-
-#[test]
-fn workers_share_configured_page_hedge_slots_and_bytes() {
-    let clock = racer_io::SimClock::new(907);
-    let env = racer_io::Env::new(racer_io::Driver::Uring, clock.ctx(0));
-    let mut config = crate::test_support::cluster::config(false);
-    config.page_hedge.slots = 1;
-    let node = Arc::new(NodeState::on(env.ctx.clone()));
-    let (first, _, _) = local_worker(&env, &config, &node, 0);
-    let owner = first.coordinator.hedge_owner().unwrap();
-    let (mut second, _, _) = local_worker(&env, &config, &node, 1);
-    let permit = owner.acquire(crate::model::PAGE_BYTES as usize).unwrap();
-    let wake = Arc::new(crate::test_support::WakeCounter::default());
-    let waker = std::task::Waker::from(wake.clone());
-    let mut cx = Context::from_waker(&waker);
-    assert!(permit.delay(&mut cx).is_pending());
-    clock.advance(config.page_hedge.delay);
-    // No listener/checkpoint startup in this composition-only fixture. Alarms
-    // must still wake before unrelated unstarted services report unavailable.
-    assert_eq!(second.poll_services(&mut cx, 1), Err(Error::Unavailable));
-    assert!(wake.count() > 0);
-    assert!(permit.delay(&mut cx).is_ready());
-    assert!(matches!(
-        second
-            .coordinator
-            .hedge_owner()
-            .unwrap()
-            .acquire(crate::model::PAGE_BYTES as usize),
-        Err(Error::Overloaded)
-    ));
-    drop(permit);
-    assert!(
-        second
-            .coordinator
-            .hedge_owner()
-            .unwrap()
-            .acquire(crate::model::PAGE_BYTES as usize)
-            .is_ok()
-    );
+    assert_eq!(app.rdma.inventory_generation, generation);
 }
 
 #[test]
@@ -4372,228 +4117,10 @@ fn application(env: &racer_io::Env) -> (WorkerApplication, WorkerRuntime, PageCr
     config.limits.header_bytes = NonZeroUsize::new(32 * 1024).unwrap();
     config.limits.range_window_pages = NonZeroUsize::new(1).unwrap();
     // Use the exact worker progress floor rather than the generous fixture budget.
-    config.limits.request_context_bytes = NonZeroUsize::new(
-        crate::telemetry::RESERVED_BYTES + protocol::MIN_REQUEST_CONTEXT_BYTES + 4 * 32 * 1024,
-    )
-    .unwrap();
+    config.limits.request_context_bytes =
+        NonZeroUsize::new(protocol::MIN_REQUEST_CONTEXT_BYTES + 4 * 32 * 1024).unwrap();
     partition_limits(&config.limits, 1, false).unwrap();
     local_worker(env, &config, &Arc::new(NodeState::on(env.ctx.clone())), 0)
-}
-
-#[test]
-fn assembled_peer_io_carries_maximum_client_context_over_eight_signed_links() {
-    let env = racer_io::Env::host();
-    let (app, runtime, _engine) = application(&env);
-    let io = app.peers.transport_io();
-    let admission = &runtime.admission;
-    let reactor = &runtime.reactor;
-    reactor.init().unwrap();
-    let baseline = admission.used(ResourceClass::RequestContext);
-    let signers = network(&env, protocol::MAX_HOPS + 1);
-    let forwarding: Vec<_> = signers.iter().map(|s| Forwarding::new(s.clone())).collect();
-    let codec = protocol::SecurityCodec::new(admission.clone(), BufferPool::new(admission.clone()));
-    let crypto = CredentialCrypto::new(
-        Rc::new(crate::test_support::security::keys(&env)),
-        admission.clone(),
-        racer_io::WorkerCtx::host().rng,
-    );
-    let scope = scope(&racer_io::Clock::host(), Duration::from_secs(30)).unwrap();
-    let cache = CacheId(crate::test_support::security::CACHE.into());
-    let metadata = vec![b'm'; 8192];
-    let authorization = vec![b'a'; 8192];
-    let etag = format!("\"{}\"", "v".repeat(8190));
-    let head = MessageHead {
-        start: StartLine::Request {
-            method: "HEAD".into(),
-            target: format!("/v1/objects/{}", "ab".repeat(32)),
-        },
-        headers: vec![
-            Header {
-                name: "Host".into(),
-                value: b"racer".to_vec(),
-            },
-            Header {
-                name: "If-Match".into(),
-                value: etag.as_bytes().to_vec(),
-            },
-            Header {
-                name: "Racer-Metadata".into(),
-                value: metadata.clone(),
-            },
-            Header {
-                name: "Authorization".into(),
-                value: authorization.clone(),
-            },
-        ],
-    };
-    let client_codec = Codec::new(32 * 1024);
-    let raw = client_codec.encode_head(&head).unwrap();
-    let parsed = RequestParser::new(32 * 1024)
-        .parse(&cache, client_codec.decode_head(&raw).unwrap().unwrap().0)
-        .unwrap();
-    let pin = parsed.kind.pin().unwrap().clone();
-    let object = parsed.origin.object.clone();
-    let attempt = AttemptId([2; 16]);
-    let origin = crypto.seal(&parsed.origin, attempt, &scope).unwrap();
-    assert_eq!(
-        origin.authorization.as_ref().unwrap().ciphertext.len(),
-        8208
-    );
-    let ciphertext = origin.authorization.as_ref().unwrap().ciphertext.clone();
-    let request = PeerRequest {
-        operation: PeerOperation::Metadata {
-            object: object.clone(),
-            selector: MetadataSelector::Pinned(pin.clone()),
-            mode: FetchMode::Acquire,
-        },
-        origin,
-        route: RouteBudget {
-            membership: MembershipVersion(1),
-            request: scope.request,
-            attempt,
-            destination: node(protocol::MAX_HOPS),
-            visited: vec![node(0)],
-            remaining_links: protocol::MAX_HOPS as u8,
-            remaining_attempts: 1,
-            deadline: scope.deadline,
-        },
-    };
-    let (mut request, binding) = forwarding[0].sign_request_to(request, &node(1)).unwrap();
-    assert!(
-        encode_envelope(&request.authentication, false, 0)
-            .unwrap()
-            .unique("racer-original")
-            .unwrap()
-            .unwrap()
-            .len()
-            > 32 * 1024
-    );
-    let mut bindings = vec![binding];
-    let mut sockets = Vec::new();
-    let mut destination = None;
-    for index in 1..=protocol::MAX_HOPS {
-        let (left, right) = UnixStream::pair().unwrap();
-        let left = crate::http::from_accepted(left.into(), admission).unwrap();
-        let right = crate::http::from_accepted(right.into(), admission).unwrap();
-        let next = node(index);
-        let (left, right) = drive_peer(reactor, async {
-            futures::try_join!(
-                connection::connect(io, left, signers[index - 1].clone(), &next, &scope),
-                connection::accept(io, right, signers[index].clone(), &scope)
-            )
-        })
-        .unwrap();
-        let head = encode_envelope(&request.authentication, false, 0).unwrap();
-        let (sent, received) = drive_peer(reactor, async {
-            futures::try_join!(
-                io.send_head(left, head, &scope),
-                io.receive_head(right, &scope)
-            )
-        })
-        .unwrap();
-        let (auth, length) = decode_envelope(
-            received.value,
-            false,
-            crate::peer::protocol::chains(&received.connection).unwrap(),
-        )
-        .unwrap();
-        sockets.push((sent.connection, received.connection));
-        assert_eq!(length, 0);
-        assert_eq!(auth.hops.len(), index - 1);
-        let decoded = codec.request(auth, &scope).unwrap();
-        assert_eq!(
-            decoded
-                .request
-                .origin
-                .authorization
-                .as_ref()
-                .unwrap()
-                .ciphertext,
-            ciphertext
-        );
-        let verified = forwarding[index].verify_request(decoded).unwrap();
-        bindings.push(verified.binding().clone());
-        drop(request);
-        if index == protocol::MAX_HOPS {
-            destination = Some(verified);
-            break;
-        }
-        let mut route = verified.request().route.clone();
-        route.visited.push(node(index));
-        route.remaining_links -= 1;
-        request = forwarding[index]
-            .append_request(verified, &node(index + 1), route)
-            .unwrap();
-    }
-    let destination = destination.unwrap();
-    let mut response = forwarding[protocol::MAX_HOPS]
-        .sign_response(
-            destination.binding(),
-            PeerResponse::Metadata(ObjectMetadata {
-                content_type: None,
-                version: ObjectVersion { object, etag: pin },
-                length: 42,
-                expires_at: ExpiresAt::test_time(std::time::SystemTime::now()),
-            }),
-        )
-        .unwrap();
-    let opened = crypto
-        .open_charged(
-            destination.into_signed().request.origin,
-            scope.request,
-            attempt,
-        )
-        .unwrap();
-    assert_eq!(opened.metadata.as_ref().unwrap().as_header(), metadata);
-    assert_eq!(
-        opened.authorization.as_ref().unwrap().expose_for_origin(),
-        authorization
-    );
-    drop(opened);
-    for index in (1..=protocol::MAX_HOPS).rev() {
-        let (left, right) = sockets.pop().unwrap();
-        let head = encode_envelope(&response.authentication, true, 0).unwrap();
-        let (sent, received) = drive_peer(reactor, async {
-            futures::try_join!(
-                io.send_head(right, head, &scope),
-                io.receive_head(left, &scope)
-            )
-        })
-        .unwrap();
-        let (auth, _) = decode_envelope(
-            received.value,
-            true,
-            crate::peer::protocol::chains(&received.connection).unwrap(),
-        )
-        .unwrap();
-        let verified = forwarding[index - 1]
-            .verify_response(
-                codec.response(auth, vec![], &scope).unwrap(),
-                &bindings[index - 1],
-            )
-            .unwrap();
-        assert_eq!(
-            verified.signed().authentication.hops.len(),
-            protocol::MAX_HOPS - index
-        );
-        let PeerResponse::Metadata(result) = verified.response() else {
-            panic!("expected metadata")
-        };
-        assert_eq!(result.version.etag.as_str(), etag);
-        let mut left = received.connection;
-        let mut right = sent.connection;
-        left.finish_exchange().unwrap();
-        right.finish_exchange().unwrap();
-        if index > 1 {
-            response = forwarding[index - 1]
-                .append_response(verified, &node(index - 2))
-                .unwrap();
-        }
-    }
-    drive_peer(reactor, reactor.drain()).unwrap();
-    io.reclaim_buffer();
-    assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
-    assert_eq!(admission.used(ResourceClass::Connection), 0);
 }
 
 #[test]
@@ -4601,7 +4128,7 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
     use crate::affinity::CpuLocation;
     use crate::affinity::EffectiveTopology;
     let mut config = crate::test_support::cluster::config(false);
-    config.max_threads = 4;
+    config.max_threads = 7;
     config.limits.range_window_pages = NonZeroUsize::new(1).unwrap();
     config.limits.connections_per_neighbor = NonZeroUsize::new(1).unwrap();
     // Fund control progress on all three planned shards so only context bytes
@@ -4609,7 +4136,7 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
     config.limits.client_connections = NonZeroUsize::new(36).unwrap();
     let ordinary_floor = protocol::MIN_REQUEST_CONTEXT_BYTES
         + 4 * config.limits.header_bytes.get().max(MAX_FIELD_BYTES);
-    let floor = crate::telemetry::RESERVED_BYTES + ordinary_floor;
+    let floor = ordinary_floor;
     for budget in [128 * 1024, floor - 1, floor, 2 * floor - 1, 2 * floor] {
         config.limits.request_context_bytes = NonZeroUsize::new(budget).unwrap();
         assert_eq!(
@@ -4647,18 +4174,11 @@ fn peer_worker_partition_rejects_underfunding_and_reduces_worker_count() {
             assert_eq!(plan.pairs.len(), (budget / floor).min(2));
             assert!(limits.request_context_bytes.get() >= floor);
             let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits));
-            let diagnostics = admission
-                .reserve(
-                    None,
-                    ResourceClass::RequestContext,
-                    crate::telemetry::RESERVED_BYTES,
-                )
-                .unwrap();
             let ordinary = admission
                 .reserve(None, ResourceClass::RequestContext, ordinary_floor)
                 .unwrap();
             assert_eq!(admission.used(ResourceClass::RequestContext), floor);
-            drop((diagnostics, ordinary));
+            drop(ordinary);
             assert_eq!(admission.used(ResourceClass::RequestContext), 0);
         }
     }
@@ -5268,7 +4788,7 @@ fn shared_pressure_constrains_pools_and_releases_retained_buffers() {
     );
     let pool = worker.buffer_pool_stats();
     assert!(pool.bytes >= length);
-    assert!(!pool.constrained && !worker.staging_pool_stats().constrained);
+    assert!(!pool.constrained);
     let now = racer_io::Clock::host().now();
     // Normal is the initial level: polling changes nothing.
     worker.poll_pressure(now);
@@ -5276,10 +4796,9 @@ fn shared_pressure_constrains_pools_and_releases_retained_buffers() {
 
     shared.store(PressureLevel::Elevated);
     worker.poll_pressure(now);
-    let (pool, staging) = (worker.buffer_pool_stats(), worker.staging_pool_stats());
-    assert!(pool.constrained && staging.constrained);
+    let pool = worker.buffer_pool_stats();
+    assert!(pool.constrained);
     assert_eq!(pool.bytes, 0);
-    assert_eq!(staging.bytes, 0);
     assert_eq!(admission.used(ResourceClass::Ciphertext), 0);
     // Repeated polls at the same level are idempotent.
     worker.poll_pressure(now);
@@ -5290,11 +4809,10 @@ fn shared_pressure_constrains_pools_and_releases_retained_buffers() {
     assert_eq!(worker.pressure.responder.level(), PressureLevel::Critical);
     // Critical cache reclaim on an empty cache is a no-op, not an error.
     worker.reclaim_cache_under_pressure();
-    assert!(worker.staging_pool_stats().constrained);
+    assert!(worker.buffer_pool_stats().constrained);
 
     shared.store(PressureLevel::Normal);
     worker.poll_pressure(now);
-    assert!(!worker.staging_pool_stats().constrained);
     assert!(!worker.buffer_pool_stats().constrained);
     assert_eq!(
         worker
@@ -5329,7 +4847,7 @@ fn disabled_pressure_ignores_shared_level_but_still_reports_resident_memory() {
         .metrics
         .write_prometheus(&mut output)
         .unwrap();
-    assert!(output.contains("racer_worker_staging_pool_bytes{worker=\"0\"}"));
+    assert!(output.contains("racer_worker_buffer_pool_bytes{worker=\"0\"}"));
     if cfg!(target_os = "linux") {
         assert!(output.contains("# TYPE racer_process_resident_bytes gauge\n"));
     }
@@ -5495,11 +5013,6 @@ fn snapshot_refresh_applies_priority_live_and_reweighs_memory() {
             .unwrap();
         worker.refresh_snapshot(&current_scope).unwrap();
         assert_eq!(admission.active_weight(), u64::from(priority));
-        // Disk retention shares the same live table.
-        assert_eq!(
-            worker.store.writer.retention().weights().weight(&cache.id),
-            u64::from(priority)
-        );
     }
 }
 
@@ -5543,6 +5056,43 @@ fn prune_stale_slab_files_removes_only_extra_worker_files() {
     // A missing directory is not an error.
     super::prune_stale_slab_files(&directory.join("missing"), &[WorkerId(0)]);
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Releases before per-worker checkpoints kept both slots in the slab root.
+/// Startup removes those files and leaves per-worker images alone.
+#[test]
+fn prune_legacy_checkpoint_files_removes_only_root_slots() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!(
+            "prune-legacy-checkpoints-test-{}",
+            std::process::id()
+        ));
+    let _ = std::fs::remove_dir_all(&root);
+    let real = root.join("real");
+    std::fs::create_dir_all(real.join("worker-0")).unwrap();
+    for name in crate::store::checkpoint::CHECKPOINT_NAMES {
+        std::fs::write(real.join(name), b"old").unwrap();
+        std::fs::write(real.join("worker-0").join(name), b"current").unwrap();
+    }
+    std::os::unix::fs::symlink(&real, root.join("linked")).unwrap();
+
+    // A symlinked slab directory is not followed.
+    super::prune_legacy_checkpoint_files(&root.join("linked"));
+    for name in crate::store::checkpoint::CHECKPOINT_NAMES {
+        assert!(real.join(name).exists());
+    }
+
+    super::prune_legacy_checkpoint_files(&real);
+    for name in crate::store::checkpoint::CHECKPOINT_NAMES {
+        assert!(!real.join(name).exists());
+        assert!(real.join("worker-0").join(name).exists());
+    }
+
+    // Missing directories and files are not errors.
+    super::prune_legacy_checkpoint_files(&real);
+    super::prune_legacy_checkpoint_files(&root.join("missing"));
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// A stale slab file still locked by another instance is kept.

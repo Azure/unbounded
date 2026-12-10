@@ -272,13 +272,30 @@ with native `overlayfs`, verify the new adapter is ready, restore
 its own replacement container through its socket while that adapter is stopped;
 pre-pulling the replacement image alone does not remove this dependency.
 The configurator waits for `/artifact-streaming/readyz` on the listener selected
-by `overlaybdConfig.gantryEndpoint` and for the host-visible snapshotter socket,
-loads the `nbd` module, and verifies device capacity. A custom socket filename
+by `overlaybdConfig.gantryEndpoint` and for the snapshotter to accept connections
+on its host-visible socket, loads the `nbd` module, and verifies device
+capacity. A socket file alone is not enough: a killed snapshotter leaves it
+behind. A custom socket filename
 must remain directly under the shared `/run/gantry-overlaybd` directory. It
 then snapshots the current containerd configuration under
 `/var/lib/gantry/snapshotter-config`, enables `/etc/containerd/conf.d/*.toml`
-through structured TOML, and writes a last-wins drop-in that registers
-`proxy_plugins.gantry-overlaybd` and selects it for CRI image unpacking.
+through structured TOML, and writes a last-wins drop-in there that only imports
+`/run/gantry-overlaybd/containerd.d/*.toml`. The activation, which registers
+`proxy_plugins.gantry-overlaybd` and selects it for CRI image unpacking, is
+written to that directory. Every boot empties `/run`, and containerd skips an
+import pattern that matches nothing. After a reboot, or a restart of an nspawn or
+container node stack, containerd therefore starts with its previous snapshotter,
+which lets the adapter pod start, and the configurator writes the activation
+again and restarts containerd. A persistent activation would instead route every
+new sandbox, including the adapter's own, through a snapshotter that is not
+running, and no pod could start on the node. Restore removes the activation
+first, even when a conflict keeps the persistent files. While containerd
+selects it, the configurator checks every two seconds that the snapshotter
+accepts connections. After three failed checks in a row, such as when the
+snapshotter process was killed, it removes the activation and restarts
+containerd, retrying until that succeeds, so the kubelet can create the
+snapshotter's replacement container with containerd's previous snapshotter. It
+then selects `gantry-overlaybd` again once the replacement serves.
 Containerd restarts when effective configuration changes or when a previous
 activation failed. A pending-activation marker survives apply or restore failures;
 retries clear it only after a successful restart and service health check.
@@ -420,7 +437,7 @@ reader and snapshotter.
 | Kernel backend | `nbd`, ext4, and EROFS when selected by the image | Node image |
 | Snapshotter selection | CRI selects `gantry-overlaybd`; AKS's native `overlaybd` registration remains intact | Gantry |
 | containerd | Reads `/etc/containerd/certs.d`; Unbounded-managed nodes default to 2.3.7 | Unbounded / AKS |
-| Host config written | import for `/etc/containerd/conf.d/*.toml`, `proxy_plugins.gantry-overlaybd`, and the CRI snapshotter selection | Gantry |
+| Host config written | import for `/etc/containerd/conf.d/*.toml`, a drop-in there that imports `/run/gantry-overlaybd/containerd.d/*.toml`, and, in that directory, `proxy_plugins.gantry-overlaybd` and the CRI snapshotter selection | Gantry |
 
 Every other containerd setting is preserved, and rollback restores the original
 main config and any pre-existing drop-in exactly.

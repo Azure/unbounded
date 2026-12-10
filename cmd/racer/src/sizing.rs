@@ -1,14 +1,14 @@
 //! Fit defaulted budgets to the node's memory and file descriptor limits.
 //!
-//! Per-worker defaults are multiplied by the planned I/O worker count
-//! ([`crate::config::Config::scale_limits`]). That total can exceed what the
-//! node or its cgroup holds, so [`fit`] lowers the byte budgets the
-//! environment left unset until they fit a memory cap, and the connection
-//! ceilings it left unset until their descriptors fit `RLIMIT_NOFILE`. Neither
+//! Per-worker budgets are multiplied by the planned I/O worker count
+//! ([`scale`]). That total can exceed what the node or its cgroup holds, so
+//! [`fit`] lowers the byte budgets until they fit a memory cap, and the
+//! connection ceilings until their descriptors fit `RLIMIT_NOFILE`. Neither
 //! goes below the per-worker floors worker sizing requires, and neither ever
-//! raises a budget or touches an explicitly configured one.
+//! raises a budget.
 
-use crate::config::{Limits, ScaledLimits};
+use crate::config::DEFAULT_REGISTERED_BYTES_CAP;
+use crate::config::Limits;
 use crate::error::{Error, Result};
 use std::fs;
 use std::num::NonZeroUsize;
@@ -147,8 +147,6 @@ pub struct Floors {
     pub ciphertext_bytes: u64,
     pub dirty_bytes: u64,
     pub request_context_bytes: u64,
-    pub placement_cache_bytes: u64,
-    pub path_cache_bytes: u64,
     pub registered_bytes: u64,
     pub client_connections: u64,
     pub peer_connections: u64,
@@ -173,24 +171,53 @@ pub fn host_bytes(limits: &Limits, rdma: bool) -> u64 {
         n(limits.ciphertext_bytes),
         n(limits.dirty_bytes),
         n(limits.request_context_bytes),
-        n(limits.placement_cache_bytes),
-        n(limits.path_cache_bytes),
         if rdma { n(limits.registered_bytes) } else { 0 },
     ]
     .into_iter()
     .fold(0, u64::saturating_add)
 }
 
+/// Multiply per-worker budgets by `workers` into node-wide totals. The
+/// registered pool is one node-wide allocation, capped at
+/// [`DEFAULT_REGISTERED_BYTES_CAP`].
+///
+/// # Errors
+/// [`Error::InvalidConfiguration`] when `workers` is zero or a product overflows.
+pub fn scale(per_worker: &Limits, workers: usize) -> Result<Limits> {
+    let workers = NonZeroUsize::new(workers).ok_or(Error::InvalidConfiguration)?;
+    let mut limits = per_worker.clone();
+    for value in [
+        &mut limits.plaintext_bytes,
+        &mut limits.ciphertext_bytes,
+        &mut limits.dirty_bytes,
+        &mut limits.request_context_bytes,
+        &mut limits.flights,
+        &mut limits.queue_entries,
+        &mut limits.client_connections,
+        &mut limits.peer_connections,
+        &mut limits.outbound_connections,
+        &mut limits.metadata_entries,
+        &mut limits.registered_bytes,
+    ] {
+        *value = value
+            .checked_mul(workers)
+            .ok_or(Error::InvalidConfiguration)?;
+    }
+    let cap = usize::try_from(DEFAULT_REGISTERED_BYTES_CAP).unwrap_or(usize::MAX);
+    if limits.registered_bytes.get() > cap {
+        limits.registered_bytes = NonZeroUsize::new(cap).ok_or(Error::InvalidConfiguration)?;
+    }
+    Ok(limits)
+}
+
 /// Fit node-wide `limits` (already scaled for `workers`) to the memory cap and
-/// the hard descriptor limit. `unset` names the dimensions the environment
-/// left unset, recorded before scaling.
+/// the hard descriptor limit.
 ///
 /// # Errors
 /// [`Error::InvalidConfiguration`] after logging when the descriptors needed
 /// at the connection floors still exceed `nofile_hard`.
 pub fn fit(
     limits: &mut Limits,
-    unset: &ScaledLimits,
     workers: usize,
     rdma: bool,
     floors: &Floors,
@@ -199,7 +226,7 @@ pub fn fit(
 ) -> Result<Fitted> {
     let memory = cap
         .bytes
-        .and_then(|cap| cap_memory(limits, unset, rdma, cap, floors));
+        .and_then(|cap| cap_memory(limits, rdma, cap, floors));
     if let Some((before, after)) = memory {
         let bytes = cap.bytes.unwrap_or_default();
         eprintln!(
@@ -213,7 +240,7 @@ pub fn fit(
         );
     }
     let descriptors =
-        crate::fd_limit::fit(limits, unset, workers, nofile_hard, floors).map_err(|message| {
+        crate::fd_limit::fit(limits, workers, nofile_hard, floors).map_err(|message| {
             eprintln!("racer: stage=fd-limit error={message}");
             Error::InvalidConfiguration
         })?;
@@ -229,61 +256,29 @@ pub fn fit(
     })
 }
 
-/// Lower the unset host byte budgets proportionally until the total fits
-/// `cap`, holding each at its floor once it reaches it. Returns the totals
-/// before and after, or `None` when the defaults already fit or nothing is
-/// unset. When the floors alone exceed the cap, every unset budget ends at
-/// its floor and the total stays above the cap.
-fn cap_memory(
-    limits: &mut Limits,
-    unset: &ScaledLimits,
-    rdma: bool,
-    cap: u64,
-    floors: &Floors,
-) -> Option<(u64, u64)> {
+/// Lower the host byte budgets proportionally until the total fits `cap`,
+/// holding each at its floor once it reaches it. Returns the totals before
+/// and after, or `None` when the budgets already fit. When the floors alone
+/// exceed the cap, every budget ends at its floor and the total stays above
+/// the cap.
+fn cap_memory(limits: &mut Limits, rdma: bool, cap: u64, floors: &Floors) -> Option<(u64, u64)> {
     let before = host_bytes(limits, rdma);
     if before <= cap {
         return None;
     }
     let mut budgets = [
+        (true, &mut limits.plaintext_bytes, floors.plaintext_bytes),
+        (true, &mut limits.ciphertext_bytes, floors.ciphertext_bytes),
+        (true, &mut limits.dirty_bytes, floors.dirty_bytes),
         (
-            unset.plaintext_bytes,
-            &mut limits.plaintext_bytes,
-            floors.plaintext_bytes,
-        ),
-        (
-            unset.ciphertext_bytes,
-            &mut limits.ciphertext_bytes,
-            floors.ciphertext_bytes,
-        ),
-        (
-            unset.dirty_bytes,
-            &mut limits.dirty_bytes,
-            floors.dirty_bytes,
-        ),
-        (
-            unset.request_context_bytes,
+            true,
             &mut limits.request_context_bytes,
             floors.request_context_bytes,
         ),
-        (
-            unset.placement_cache_bytes,
-            &mut limits.placement_cache_bytes,
-            floors.placement_cache_bytes,
-        ),
-        (
-            unset.path_cache_bytes,
-            &mut limits.path_cache_bytes,
-            floors.path_cache_bytes,
-        ),
-        (
-            unset.registered_bytes && rdma,
-            &mut limits.registered_bytes,
-            floors.registered_bytes,
-        ),
+        (rdma, &mut limits.registered_bytes, floors.registered_bytes),
     ]
     .into_iter()
-    .filter(|(unset, _, _)| *unset)
+    .filter(|(active, _, _)| *active)
     .map(|(_, value, floor)| {
         let value_bytes = value.get() as u64;
         (value, value_bytes, floor.clamp(1, value_bytes))
@@ -309,7 +304,7 @@ fn cap_memory(
         let ratio = (target.saturating_sub(held), free.max(1));
         let mut changed = false;
         for (index, (_, value, floor)) in budgets.iter().enumerate() {
-            if !pinned[index] && scale(*value, ratio) < *floor {
+            if !pinned[index] && scale_ratio(*value, ratio) < *floor {
                 pinned[index] = true;
                 changed = true;
             }
@@ -322,7 +317,7 @@ fn cap_memory(
         let fitted = if pinned[index] {
             *floor
         } else {
-            scale(*value, ratio).clamp(*floor, *value)
+            scale_ratio(*value, ratio).clamp(*floor, *value)
         };
         **budget = NonZeroUsize::new(usize::try_from(fitted).unwrap_or(usize::MAX))
             .unwrap_or(NonZeroUsize::MIN);
@@ -331,7 +326,7 @@ fn cap_memory(
 }
 
 /// `value * numerator / denominator` without overflow.
-fn scale(value: u64, (numerator, denominator): (u64, u64)) -> u64 {
+fn scale_ratio(value: u64, (numerator, denominator): (u64, u64)) -> u64 {
     u64::try_from(u128::from(value) * u128::from(numerator) / u128::from(denominator))
         .unwrap_or(u64::MAX)
 }
@@ -350,8 +345,6 @@ pub struct Summary {
     pub ciphertext_bytes: usize,
     pub dirty_bytes: usize,
     pub request_context_bytes: usize,
-    pub placement_cache_bytes: usize,
-    pub path_cache_bytes: usize,
     /// None when RDMA is disabled and no pool is registered.
     pub registered_bytes: Option<usize>,
     /// Sum of the host byte budgets above, compared with the memory cap.
@@ -385,8 +378,6 @@ impl Summary {
             ciphertext_bytes: limits.ciphertext_bytes.get(),
             dirty_bytes: limits.dirty_bytes.get(),
             request_context_bytes: limits.request_context_bytes.get(),
-            placement_cache_bytes: limits.placement_cache_bytes.get(),
-            path_cache_bytes: limits.path_cache_bytes.get(),
             registered_bytes: rdma.then_some(limits.registered_bytes.get()),
             host_budget_bytes: host_bytes(limits, rdma),
             client_connections: limits.client_connections.get(),
@@ -428,39 +419,9 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
 
-    fn all_unset() -> ScaledLimits {
-        ScaledLimits {
-            plaintext_bytes: true,
-            ciphertext_bytes: true,
-            dirty_bytes: true,
-            registered_bytes: true,
-            request_context_bytes: true,
-            client_connections: true,
-            peer_connections: true,
-            outbound_connections: true,
-            placement_cache_bytes: true,
-            path_cache_bytes: true,
-            ..ScaledLimits::default()
-        }
-    }
-
-    /// Defaults scaled to `workers`, as `Config::scale_limits` produces them.
+    /// Defaults scaled to `workers`.
     fn scaled(workers: usize) -> Limits {
-        let d = Limits::default();
-        let n = |v: NonZeroUsize| NonZeroUsize::new(v.get() * workers).unwrap();
-        Limits {
-            plaintext_bytes: n(d.plaintext_bytes),
-            ciphertext_bytes: n(d.ciphertext_bytes),
-            dirty_bytes: n(d.dirty_bytes),
-            registered_bytes: n(d.registered_bytes),
-            request_context_bytes: n(d.request_context_bytes),
-            client_connections: n(d.client_connections),
-            peer_connections: n(d.peer_connections),
-            outbound_connections: n(d.outbound_connections),
-            placement_cache_bytes: n(d.placement_cache_bytes),
-            path_cache_bytes: n(d.path_cache_bytes),
-            ..d
-        }
+        scale(&Limits::default(), workers).unwrap()
     }
 
     fn floors(workers: u64) -> Floors {
@@ -469,8 +430,6 @@ mod tests {
             ciphertext_bytes: 40 * MIB * workers,
             dirty_bytes: 8 * MIB * workers,
             request_context_bytes: 4 * MIB * workers,
-            placement_cache_bytes: MIB * workers,
-            path_cache_bytes: workers,
             registered_bytes: 18 * MIB,
             client_connections: 12 * workers,
             peer_connections: workers,
@@ -572,16 +531,7 @@ mod tests {
     fn defaults_that_fit_are_unchanged() {
         let mut limits = scaled(4);
         let before = limits.clone();
-        let fitted = fit(
-            &mut limits,
-            &all_unset(),
-            4,
-            false,
-            &floors(4),
-            cap(64 * GIB),
-            u64::MAX,
-        )
-        .unwrap();
+        let fitted = fit(&mut limits, 4, false, &floors(4), cap(64 * GIB), u64::MAX).unwrap();
         assert_eq!(fitted, Fitted::default());
         assert_eq!(limits, before);
         // An unknown cap never lowers anything.
@@ -589,16 +539,7 @@ mod tests {
             bytes: None,
             source: CapSource::Unknown,
         };
-        fit(
-            &mut limits,
-            &all_unset(),
-            4,
-            true,
-            &floors(4),
-            unknown,
-            u64::MAX,
-        )
-        .unwrap();
+        fit(&mut limits, 4, true, &floors(4), unknown, u64::MAX).unwrap();
         assert_eq!(limits, before);
     }
 
@@ -608,11 +549,10 @@ mod tests {
         let mut limits = scaled(workers);
         let default = limits.clone();
         let total = host_bytes(&limits, false);
-        assert_eq!(total, 4 * (128 + 128 + 160 + 32 + 16 + 8) * MIB);
+        assert_eq!(total, 4 * (128 + 128 + 160 + 32) * MIB);
         let target = total / 2;
         let fitted = fit(
             &mut limits,
-            &all_unset(),
             workers,
             false,
             &floors(4),
@@ -632,10 +572,6 @@ mod tests {
             default.plaintext_bytes.get() / 2
         );
         assert_eq!(limits.dirty_bytes.get(), default.dirty_bytes.get() / 2);
-        assert_eq!(
-            limits.path_cache_bytes.get(),
-            default.path_cache_bytes.get() / 2
-        );
         assert_eq!(limits.registered_bytes, default.registered_bytes);
         assert_eq!(limits.client_connections, default.client_connections);
     }
@@ -648,7 +584,6 @@ mod tests {
         // Tight enough that plaintext and ciphertext reach their floors.
         let fitted = fit(
             &mut limits,
-            &all_unset(),
             workers,
             false,
             &floors,
@@ -666,35 +601,21 @@ mod tests {
         assert!(limits.dirty_bytes.get() as u64 > floors.dirty_bytes);
         // A cap below every floor leaves each unset budget at its floor.
         let mut limits = scaled(workers);
-        let fitted = fit(
-            &mut limits,
-            &all_unset(),
-            workers,
-            false,
-            &floors,
-            cap(0),
-            u64::MAX,
-        )
-        .unwrap();
+        let fitted = fit(&mut limits, workers, false, &floors, cap(0), u64::MAX).unwrap();
         let sum = floors.plaintext_bytes
             + floors.ciphertext_bytes
             + floors.dirty_bytes
-            + floors.request_context_bytes
-            + floors.placement_cache_bytes
-            + floors.path_cache_bytes;
+            + floors.request_context_bytes;
         assert_eq!(fitted.memory.unwrap().1, sum);
     }
 
     #[test]
-    fn explicit_budgets_are_kept_and_count_against_the_cap() {
+    fn every_budget_counts_against_the_cap() {
         let workers = 2;
         let mut limits = scaled(workers);
-        let mut unset = all_unset();
-        unset.dirty_bytes = false;
         limits.dirty_bytes = NonZeroUsize::new(GIB as usize).unwrap();
         let fitted = fit(
             &mut limits,
-            &unset,
             workers,
             false,
             &floors(2),
@@ -703,23 +624,8 @@ mod tests {
         )
         .unwrap();
         assert!(fitted.memory.is_some());
-        assert_eq!(limits.dirty_bytes.get() as u64, GIB);
+        assert!(limits.dirty_bytes.get() as u64 <= GIB);
         assert!(host_bytes(&limits, false) <= GIB + 200 * MIB);
-        // Nothing unset: nothing to lower, even over the cap.
-        let mut limits = scaled(workers);
-        let before = limits.clone();
-        let fitted = fit(
-            &mut limits,
-            &ScaledLimits::default(),
-            workers,
-            true,
-            &floors(2),
-            cap(MIB),
-            u64::MAX,
-        )
-        .unwrap();
-        assert_eq!(fitted.memory, None);
-        assert_eq!(limits, before);
     }
 
     #[test]
@@ -730,7 +636,6 @@ mod tests {
         assert_eq!(total, host_bytes(&limits, false) + 8 * 384 * MIB);
         fit(
             &mut limits,
-            &all_unset(),
             workers,
             true,
             &floors(8),
@@ -739,21 +644,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(limits.registered_bytes.get() as u64, 8 * 384 * MIB / 2);
-        // An explicit pool is kept.
-        let mut limits = scaled(workers);
-        let mut unset = all_unset();
-        unset.registered_bytes = false;
-        fit(
-            &mut limits,
-            &unset,
-            workers,
-            true,
-            &floors(8),
-            cap(total / 2),
-            u64::MAX,
-        )
-        .unwrap();
-        assert_eq!(limits.registered_bytes.get() as u64, 8 * 384 * MIB);
     }
 
     #[test]
@@ -763,7 +653,6 @@ mod tests {
         let required = crate::fd_limit::required(&limits, workers);
         let fitted = fit(
             &mut limits,
-            &all_unset(),
             workers,
             false,
             &floors(16),

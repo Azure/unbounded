@@ -1,45 +1,55 @@
-//! [`AzureTokenSource`] over the managed and workload identity providers in
-//! [`crate::origin::azure_auth`].
+//! Node-wide Azure token caches and worker-local read handles.
 //!
 //! [`AzureTokenCaches`] is node-wide: one [`AzureTokenCache`] per distinct
 //! credential (kind, client ID, tenant ID), created on first use so a node
-//! without credentialed caches never reads token settings. [`AzureTokens`] is
-//! the worker-local view holding one fetching source per credential.
+//! without credentialed caches never reads token settings. One node-wide
+//! refresher fetches and publishes tokens. [`AzureTokens`] is the worker-local
+//! read handle: it never performs token HTTP itself.
 //!
-//! Storage 401s feed back through [`AzureTokenSource::rejected`]: a
-//! challenge teaches workload identity its tenant, and a rejected token is
-//! dropped so the retry fetches a fresh one. Only the token that was sent is
-//! dropped: when another request or worker already replaced it, the retry
-//! uses the newer token and nothing is evicted. Token drops are rate limited
-//! per worker and credential so a persistent 401 cannot hammer the token
-//! service.
+//! Storage 401s feed back through [`AzureTokenSource::rejected`]: the rejected
+//! token is dropped so the retry reads a freshly published one. Only the token
+//! that was sent is dropped: when another request or worker already replaced
+//! it, the retry uses the newer token and nothing is evicted. Token drops are
+//! rate limited per worker and credential so a persistent 401 cannot hammer
+//! the token service.
 
 use super::{AzureTokenSource, BearerToken};
+use crate::admission::AdmissionPolicy;
 use crate::error::{Error, Operation, Result};
-use crate::origin::azure_auth::{self, AuthEndpoints, AuthError, AzureTokenCache};
+use crate::model::RequestId;
+use crate::origin::azure_auth::{AuthEndpoints, AuthError, AzureTokenCache};
+#[cfg(test)]
 use crate::remote::Resolver;
 use crate::runtime::{Reactor, RequestScope};
 use racer_wire::control::AzureCredential;
 use racer_wire::control::OriginDefinition;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 /// Shortest interval between token drops for one credential on one worker.
 const INVALIDATE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Longest one token refresh may take on the node-wide refresher.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Threads this module may start; the thread plan reserves them.
+pub const THREADS: usize = 1;
+
 /// Token cache identity: (kind, client ID, tenant ID).
 type Key = (u8, Option<String>, Option<String>);
 
-/// The token provider credential and cache key, or `None` for anonymous access.
-fn provider(credential: &AzureCredential) -> Option<(Key, azure_auth::AzureCredential)> {
+/// The cache key and credential, or `None` for anonymous access.
+fn provider(credential: &AzureCredential) -> Option<(Key, AzureCredential)> {
     match credential {
         AzureCredential::Anonymous => None,
         AzureCredential::ManagedIdentity { client_id } => Some((
             (1, client_id.clone(), None),
-            azure_auth::AzureCredential::ManagedIdentity {
+            AzureCredential::ManagedIdentity {
                 client_id: client_id.clone(),
             },
         )),
@@ -47,8 +57,8 @@ fn provider(credential: &AzureCredential) -> Option<(Key, azure_auth::AzureCrede
             client_id,
             tenant_id,
         } => Some((
-            (2, Some(client_id.clone()), tenant_id.clone()),
-            azure_auth::AzureCredential::WorkloadIdentity {
+            (2, Some(client_id.clone()), Some(tenant_id.clone())),
+            AzureCredential::WorkloadIdentity {
                 client_id: client_id.clone(),
                 tenant_id: tenant_id.clone(),
             },
@@ -56,12 +66,19 @@ fn provider(credential: &AzureCredential) -> Option<(Key, azure_auth::AzureCrede
     }
 }
 
-/// Node-wide token caches, shared by every worker.
+/// The node-wide refresher's request sender and thread.
+struct Refresher {
+    sender: std::sync::mpsc::Sender<Arc<AzureTokenCache>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// Node-wide token caches, shared by every worker, and the one refresher.
 pub struct AzureTokenCaches {
     endpoints: AuthEndpoints,
     /// Weak, so a credential no worker uses any more drops its cache (and its
-    /// tokens). Workers own the caches through their sources.
+    /// tokens). Workers own the caches while they hold a token read.
     caches: Mutex<HashMap<Key, std::sync::Weak<AzureTokenCache>>>,
+    refresher: Mutex<Option<Refresher>>,
 }
 
 impl AzureTokenCaches {
@@ -69,14 +86,87 @@ impl AzureTokenCaches {
         Self {
             endpoints,
             caches: Mutex::default(),
+            refresher: Mutex::default(),
         }
     }
 
-    fn cache(
-        &self,
-        key: &Key,
-        credential: azure_auth::AzureCredential,
-    ) -> Result<Arc<AzureTokenCache>> {
+    /// Start the single node-wide token refresher. Call once at node assembly,
+    /// before workers share the caches. Without this, a refresh request fails
+    /// immediately; tests may instead drive a fetcher inline.
+    pub(crate) fn start_refresher(&self, limits: crate::config::Limits, ctx: racer_io::WorkerCtx) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("racer-azure-token".into())
+            .spawn(move || refresher_main(receiver, limits, ctx));
+        match spawned {
+            Ok(thread) => {
+                *self.refresher.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Refresher { sender, thread });
+            }
+            Err(error) => eprintln!("racer: stage=azure-token-refresher error={error}"),
+        }
+    }
+
+    /// Stop the refresher and wait up to `timeout` for its thread to exit.
+    /// Returns whether the thread was joined.
+    ///
+    /// Dropping the request sender ends the receive loop once any in-flight
+    /// token request completes. That request is bounded by `REFRESH_TIMEOUT`;
+    /// if it outlasts `timeout`, the thread is detached so process teardown
+    /// cannot hang on it.
+    pub(crate) fn shutdown(&self, timeout: Duration) -> bool {
+        let Some(refresher) = self
+            .refresher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return true;
+        };
+        let Refresher { sender, thread } = refresher;
+        drop(sender);
+        let deadline = Instant::now() + timeout;
+        while !thread.is_finished() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(1)));
+        }
+        thread.join().is_ok()
+    }
+
+    #[cfg(test)]
+    fn has_refresher(&self) -> bool {
+        self.refresher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Request a refresh of `cache`. The refresher publishes the result through
+    /// the cache; callers wait on its generation.
+    fn request(&self, cache: Arc<AzureTokenCache>) {
+        if !cache.request_refresh() {
+            return;
+        }
+        let sender = self
+            .refresher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|refresher| refresher.sender.clone());
+        match sender {
+            Some(sender) => {
+                if sender.send(cache.clone()).is_err() {
+                    cache.complete_refresh(Some(AuthError::Unavailable));
+                }
+            }
+            None => cache.complete_refresh(Some(AuthError::Unavailable)),
+        }
+    }
+
+    fn cache(&self, key: &Key, credential: AzureCredential) -> Result<Arc<AzureTokenCache>> {
         let mut caches = self.caches.lock().map_err(|_| Error::Internal)?;
         if let Some(cache) = caches.get(key).and_then(std::sync::Weak::upgrade) {
             return Ok(cache);
@@ -102,17 +192,107 @@ impl std::fmt::Debug for AzureTokenCaches {
     }
 }
 
-struct Source {
-    source: Rc<azure_auth::AzureTokenSource>,
-    invalidated: Option<Instant>,
+/// Run one token refresh on the node-wide refresher thread.
+fn refresher_main(
+    receiver: std::sync::mpsc::Receiver<Arc<AzureTokenCache>>,
+    limits: crate::config::Limits,
+    ctx: racer_io::WorkerCtx,
+) {
+    let env = racer_io::Env::new(racer_io::Driver::Uring, ctx);
+    let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+    let reactor = Rc::new(Reactor::new(admission, &env));
+    if reactor.init().is_err() {
+        while let Ok(cache) = receiver.recv() {
+            cache.complete_refresh(Some(AuthError::Unavailable));
+        }
+        return;
+    }
+    while let Ok(cache) = receiver.recv() {
+        let source =
+            crate::origin::azure_auth::AzureTokenFetcher::new(cache.clone(), reactor.clone());
+        let scope = RequestScope::with_clock(
+            RequestId([0; 16]),
+            reactor.ctx().clock.now() + REFRESH_TIMEOUT,
+            reactor.ctx().clock.clone(),
+        );
+        let result = match scope {
+            Ok(scope) => drive_refresh(&reactor, source.bearer(&scope)),
+            Err(_) => Err(AuthError::Unavailable),
+        };
+        cache.complete_refresh(result.err());
+    }
 }
 
-/// Worker-local token sources.
+/// Drive one refresh future on the refresher's reactor until it completes.
+fn drive_refresh<T>(
+    reactor: &Rc<Reactor>,
+    future: impl Future<Output = std::result::Result<T, AuthError>>,
+) -> std::result::Result<T, AuthError> {
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(result) = future
+            .as_mut()
+            .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
+        {
+            return result;
+        }
+        match reactor.poll_budgeted(8) {
+            Ok(0) => reactor
+                .wait(Duration::from_millis(1))
+                .map_err(|_| AuthError::Unavailable)?,
+            Ok(_) => {}
+            Err(_) => return Err(AuthError::Unavailable),
+        }
+    }
+}
+
+/// Wait for the cache's refresh generation to change.
+struct RefreshWait<'a> {
+    cache: &'a AzureTokenCache,
+    seen: u64,
+}
+
+impl Future for RefreshWait<'_> {
+    type Output = ();
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.cache.poll_refresh(self.seen, cx)
+    }
+}
+
+async fn wait_for_refresh(
+    reactor: &Rc<Reactor>,
+    cache: &Arc<AzureTokenCache>,
+    seen: u64,
+    scope: &RequestScope,
+) -> std::result::Result<(), AuthError> {
+    use futures::future::{Either, select};
+    let wait = RefreshWait { cache, seen };
+    let expiry = reactor.sleep_until(scope.deadline.0, scope);
+    match select(wait, expiry).await {
+        Either::Left(((), _)) => Ok(()),
+        Either::Right((slept, _)) => {
+            slept?;
+            scope.check()?;
+            Err(AuthError::DeadlineExceeded)
+        }
+    }
+}
+
+#[cfg(test)]
+struct Source {
+    source: Rc<crate::origin::azure_auth::AzureTokenFetcher>,
+}
+
+/// Worker-local token read handle.
 pub struct AzureTokens {
     caches: Arc<AzureTokenCaches>,
     reactor: Rc<Reactor>,
+    #[cfg(test)]
     resolver: Option<Rc<dyn Resolver>>,
+    #[cfg(test)]
     sources: RefCell<HashMap<Key, Source>>,
+    invalidations: RefCell<HashMap<Key, Instant>>,
 }
 
 impl AzureTokens {
@@ -122,47 +302,79 @@ impl AzureTokens {
         self.sources.borrow().len()
     }
 
-    /// Fetch on `reactor` with DNS resolution.
+    /// Read tokens published by the node-wide refresher.
     pub fn new(caches: Arc<AzureTokenCaches>, reactor: Rc<Reactor>) -> Self {
         Self {
             caches,
             reactor,
+            #[cfg(test)]
             resolver: None,
+            #[cfg(test)]
             sources: RefCell::default(),
+            invalidations: RefCell::default(),
         }
     }
 
     /// Fetch with an explicit resolver (tests).
+    #[cfg(test)]
     pub fn with_resolver(mut self, resolver: Rc<dyn Resolver>) -> Self {
         self.resolver = Some(resolver);
         self
     }
 
+    #[cfg(test)]
     fn source(
         &self,
         key: &Key,
-        credential: azure_auth::AzureCredential,
-    ) -> Result<Rc<azure_auth::AzureTokenSource>> {
+        credential: AzureCredential,
+    ) -> Result<Rc<crate::origin::azure_auth::AzureTokenFetcher>> {
         if let Some(source) = self.sources.borrow().get(key) {
             return Ok(source.source.clone());
         }
         let cache = self.caches.cache(key, credential)?;
         let source = Rc::new(match &self.resolver {
-            Some(resolver) => azure_auth::AzureTokenSource::with_resolver(
+            Some(resolver) => crate::origin::azure_auth::AzureTokenFetcher::with_resolver(
                 cache,
                 self.reactor.clone(),
                 resolver.clone(),
             ),
-            None => azure_auth::AzureTokenSource::new(cache, self.reactor.clone()),
+            None => crate::origin::azure_auth::AzureTokenFetcher::new(cache, self.reactor.clone()),
         });
         self.sources.borrow_mut().insert(
             key.clone(),
             Source {
                 source: source.clone(),
-                invalidated: None,
             },
         );
         Ok(source)
+    }
+
+    /// Read the current token, asking the node-wide refresher when it is due.
+    async fn token(
+        &self,
+        credential: &AzureCredential,
+        scope: &RequestScope,
+    ) -> std::result::Result<Arc<str>, AuthError> {
+        let Some((key, provider)) = provider(credential) else {
+            return Err(AuthError::Unavailable);
+        };
+        let cache = self.caches.cache(&key, provider)?;
+        scope.check()?;
+        let now = self.reactor.ctx().clock.wall_now();
+        if let Some(token) = cache.fresh(now) {
+            return Ok(token);
+        }
+        let seen = cache.refresh_generation();
+        self.caches.request(cache.clone());
+        wait_for_refresh(&self.reactor, &cache, seen, scope).await?;
+        let now = self.reactor.ctx().clock.wall_now();
+        if let Some(token) = cache.fresh(now) {
+            return Ok(token);
+        }
+        if let Some(error) = cache.refresh_failure() {
+            return cache.unexpired(now).ok_or(error);
+        }
+        Err(AuthError::Unavailable)
     }
 }
 
@@ -173,87 +385,87 @@ impl AzureTokenSource for AzureTokens {
         scope: &'a RequestScope,
     ) -> Operation<'a, Option<BearerToken>> {
         Box::pin(async move {
-            let Some((key, provider)) = provider(credential) else {
+            if matches!(credential, AzureCredential::Anonymous) {
                 return Ok(None);
-            };
-            let source = self.source(&key, provider)?;
-            match source.bearer(scope).await {
-                Ok(token) => BearerToken::new(token.as_bytes().to_vec()).map(Some),
-                // Send anonymously; the 401 challenge names the tenant.
-                Err(AuthError::TenantUnknown) => Ok(None),
-                Err(error) => Err(error.into()),
             }
+            // Tests with no node-wide refresher drive the fetcher inline on
+            // their own reactor. Production always has the refresher.
+            #[cfg(test)]
+            if !self.caches.has_refresher() {
+                let Some((key, provider)) = provider(credential) else {
+                    return Ok(None);
+                };
+                let source = self.source(&key, provider)?;
+                let token = source.bearer(scope).await?;
+                return BearerToken::new(token.as_bytes().to_vec()).map(Some);
+            }
+            let token = self.token(credential, scope).await?;
+            BearerToken::new(token.as_bytes().to_vec()).map(Some)
         })
     }
 
     fn rejected(
         &self,
         credential: &AzureCredential,
-        challenge: Option<&[u8]>,
+        _challenge: Option<&[u8]>,
         sent: Option<&[u8]>,
     ) -> bool {
-        self.rejected_at(credential, challenge, sent, self.reactor.ctx().clock.now())
+        self.rejected_at(credential, sent, self.reactor.ctx().clock.now())
     }
 
-    /// Drop sources for credentials no published origin uses. A request in
-    /// flight keeps its own `Rc` to the source.
+    /// Drop per-worker invalidation state for credentials no published origin
+    /// uses. In-flight reads keep their cache.
     fn retain(&self, live: &[&OriginDefinition]) {
         let live: HashSet<Key> = live
             .iter()
             .filter_map(|origin| provider(&origin.azure.credential).map(|(key, _)| key))
             .collect();
-        let mut sources = self.sources.borrow_mut();
-        let stale: Vec<_> = sources.extract_if(|key, _| !live.contains(key)).collect();
-        drop(sources);
-        drop(stale);
+        self.invalidations
+            .borrow_mut()
+            .retain(|key, _| live.contains(key));
+        #[cfg(test)]
+        self.sources
+            .borrow_mut()
+            .retain(|key, _| live.contains(key));
     }
 }
 
 impl AzureTokens {
     /// [`AzureTokenSource::rejected`] at `now`, so tests can step the
     /// invalidation window without sleeping.
-    fn rejected_at(
-        &self,
-        credential: &AzureCredential,
-        challenge: Option<&[u8]>,
-        sent: Option<&[u8]>,
-        now: Instant,
-    ) -> bool {
+    fn rejected_at(&self, credential: &AzureCredential, sent: Option<&[u8]>, now: Instant) -> bool {
         let Some((key, provider)) = provider(credential) else {
             return false;
         };
-        let Ok(source) = self.source(&key, provider) else {
+        let Ok(cache) = self.caches.cache(&key, provider) else {
             return false;
         };
-        let cache = source.cache();
         let Some(sent) = sent else {
-            // Only workload identity without a tenant sends anonymously.
-            return challenge.is_some_and(|challenge| cache.learn_tenant(challenge));
+            return false;
         };
-        if let Some(challenge) = challenge {
-            cache.learn_tenant(challenge);
-        }
         if !cache.holds(sent) {
-            // Already dropped or replaced (by a tenant change, another
-            // request, or another worker): retry with the current token
-            // without spending this worker's invalidation window.
+            // Already dropped or replaced (by another request or worker):
+            // retry with the current token without spending this worker's
+            // invalidation window.
             return true;
         }
-        let mut sources = self.sources.borrow_mut();
-        let Some(entry) = sources.get_mut(&key) else {
-            return false;
-        };
-        if entry
-            .invalidated
-            .is_some_and(|at| now < at + INVALIDATE_INTERVAL)
+        if self
+            .invalidations
+            .borrow()
+            .get(&key)
+            .is_some_and(|at| now < *at + INVALIDATE_INTERVAL)
         {
             return false;
         }
-        entry.invalidated = Some(now);
+        self.invalidations.borrow_mut().insert(key, now);
         // Compare and drop under the cache lock: a newer token stored since
         // the check above survives.
-        cache.invalidate_sent(sent);
-        true
+        if cache.invalidate_sent(sent) {
+            self.caches.request(cache);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -281,6 +493,27 @@ mod tests {
         .unwrap()
         .unwrap();
         String::from_utf8(token.as_bytes().to_vec()).unwrap()
+    }
+
+    #[test]
+    fn shutdown_stops_and_joins_the_refresher() {
+        let caches = AzureTokenCaches::new(AuthEndpoints {
+            imds: RemoteEndpoint::http("127.0.0.1", 9).unwrap(),
+            authority: "https://login.microsoftonline.com/".into(),
+            federated_token_file: None,
+            tls: None,
+        });
+        assert!(!caches.has_refresher());
+        caches.start_refresher(
+            crate::config::Limits::default(),
+            racer_io::WorkerCtx::host(),
+        );
+        assert!(caches.has_refresher());
+
+        assert!(caches.shutdown(Duration::from_secs(30)));
+        assert!(!caches.has_refresher());
+        // Shutdown is idempotent once the thread has been joined.
+        assert!(caches.shutdown(Duration::from_secs(1)));
     }
 
     #[test]
@@ -326,22 +559,22 @@ mod tests {
 
         // A rejected token is dropped and the next bearer fetches a new one.
         let start = Instant::now();
-        assert!(tokens.rejected_at(&a, None, Some(b"a-1"), start));
+        assert!(tokens.rejected_at(&a, Some(b"a-1"), start));
         assert_eq!(bearer(&tokens, &a), "a-3");
         // Other credentials keep their tokens.
         assert_eq!(bearer(&tokens, &b), "b-2");
 
         // Within the window a second rejection keeps the token.
         let within = start + INVALIDATE_INTERVAL - Duration::from_millis(1);
-        assert!(!tokens.rejected_at(&a, None, Some(b"a-3"), within));
+        assert!(!tokens.rejected_at(&a, Some(b"a-3"), within));
         assert_eq!(bearer(&tokens, &a), "a-3");
         // The window is per credential.
-        assert!(tokens.rejected_at(&b, None, Some(b"b-2"), within));
+        assert!(tokens.rejected_at(&b, Some(b"b-2"), within));
         assert_eq!(bearer(&tokens, &b), "b-4");
         assert_eq!(bearer(&tokens, &a), "a-3");
 
         // Once the window passes the rejected token is dropped again.
-        assert!(tokens.rejected_at(&a, None, Some(b"a-3"), start + INVALIDATE_INTERVAL));
+        assert!(tokens.rejected_at(&a, Some(b"a-3"), start + INVALIDATE_INTERVAL));
         assert_eq!(bearer(&tokens, &a), "a-5");
         assert_eq!(bearer(&tokens, &b), "b-4");
         assert_eq!(accepted.load(Ordering::SeqCst), 5);
@@ -390,26 +623,26 @@ mod tests {
 
         // Worker one drops t-1 and refreshes.
         let start = Instant::now();
-        assert!(one.rejected_at(&a, None, Some(b"t-1"), start));
+        assert!(one.rejected_at(&a, Some(b"t-1"), start));
         assert_eq!(bearer(&one, &a), "t-2");
 
         // A late 401 for t-1 on worker two retries with t-2 and keeps it.
-        assert!(two.rejected_at(&a, None, Some(b"t-1"), start));
+        assert!(two.rejected_at(&a, Some(b"t-1"), start));
         assert_eq!(bearer(&two, &a), "t-2");
         assert_eq!(bearer(&one, &a), "t-2");
 
         // That stale rejection did not spend worker two's window: a
         // rejection of the current token still drops it.
-        assert!(two.rejected_at(&a, None, Some(b"t-2"), start));
+        assert!(two.rejected_at(&a, Some(b"t-2"), start));
         assert_eq!(bearer(&one, &a), "t-3");
         // Worker two's window is now spent for the current token.
-        assert!(!two.rejected_at(&a, None, Some(b"t-3"), start));
+        assert!(!two.rejected_at(&a, Some(b"t-3"), start));
         // A stale rejection on the same worker within its own window still
         // retries, since the current token differs.
-        assert!(one.rejected_at(&a, None, Some(b"t-1"), start));
+        assert!(one.rejected_at(&a, Some(b"t-1"), start));
         assert_eq!(bearer(&two, &a), "t-3");
         // An unknown token is never evicted.
-        assert!(one.rejected_at(&a, None, Some(b"other"), start));
+        assert!(one.rejected_at(&a, Some(b"other"), start));
         assert_eq!(bearer(&one, &a), "t-3");
         assert_eq!(accepted.load(Ordering::SeqCst), 3);
 
@@ -428,12 +661,12 @@ mod tests {
         .unwrap();
         let workload = provider(&AzureCredential::WorkloadIdentity {
             client_id: "c".into(),
-            tenant_id: None,
+            tenant_id: "t".into(),
         })
         .unwrap();
         let tenant = provider(&AzureCredential::WorkloadIdentity {
             client_id: "c".into(),
-            tenant_id: Some("t".into()),
+            tenant_id: "u".into(),
         })
         .unwrap();
         let keys = [&managed.0, &assigned.0, &workload.0, &tenant.0];
@@ -444,9 +677,9 @@ mod tests {
         }
         assert_eq!(
             tenant.1,
-            azure_auth::AzureCredential::WorkloadIdentity {
+            AzureCredential::WorkloadIdentity {
                 client_id: "c".into(),
-                tenant_id: Some("t".into())
+                tenant_id: "u".into()
             }
         );
     }

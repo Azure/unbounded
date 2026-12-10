@@ -1,6 +1,5 @@
 //! Racer policy adapters for the standalone fixed-length HTTP implementation.
 
-use crate::admission::AdmissionPolicy;
 use crate::admission::ConnectionReservation;
 use crate::admission::ResourceClass;
 use crate::error::Error;
@@ -90,9 +89,24 @@ pub async fn exchange_head(
             error,
         })
 }
+/// Take the saved request for a stale-connection retry. Returns `Ok(None)`
+/// when the failure is retryable but the one retry was already used, and
+/// `Err(failure.error)` for every non-retryable failure.
+pub fn stale_retry(
+    retry: &mut Option<MessageHead>,
+    failure: &ExchangeFailure,
+    scope: &RequestScope,
+) -> Result<Option<MessageHead>> {
+    if failure.stale && scope.check().is_ok() {
+        Ok(retry.take())
+    } else {
+        Err(failure.error)
+    }
+}
+
 pub struct RacerOpaque;
 impl http1::Opaque for RacerOpaque {
-    const NAMES: &'static [&'static str] = &["authorization", "racer-metadata"];
+    const NAMES: &'static [&'static str] = http1::OPAQUE_FIELDS;
 }
 pub type Codec = http1::Codec<RacerOpaque>;
 pub type ConnectionLease = http1::connection::ConnectionLease<HttpContext>;
@@ -101,17 +115,17 @@ pub type HttpIo = http1::connection::HttpIo<HttpContext>;
 pub type HttpPool = http1::connection::HttpPool<HttpContext>;
 
 /// HTTP's application context, separate from the generic quota authority.
-pub struct HttpContext(pub(crate) Rc<flow_control::Quotas<AdmissionPolicy>>);
+pub struct HttpContext(pub(crate) Rc<crate::admission::Quotas>);
 impl http1::connection::Context for HttpContext {
     type Error = Error;
     type Scope = RequestScope;
     type Reactor = Reactor;
-    type Charge = flow_control::Charge<AdmissionPolicy>;
+    type Charge = crate::admission::Charge;
     type Slot = ConnectionReservation;
     type Opaque = RacerOpaque;
     type State = State;
     type Endpoint = Endpoint;
-    fn charge(&self, bytes: usize) -> Result<flow_control::Charge<AdmissionPolicy>> {
+    fn charge(&self, bytes: usize) -> Result<crate::admission::Charge> {
         self.0
             .reserve(None, ResourceClass::RequestContext, bytes)
             .map_err(Into::into)
@@ -121,9 +135,6 @@ impl http1::connection::Context for HttpContext {
     }
     fn outbound_priority_slot(&self) -> Result<ConnectionReservation> {
         crate::admission::reserve_metadata_connection(&self.0)
-    }
-    fn reclassify_slot(&self, slot: &mut ConnectionReservation, priority: bool) -> Result<()> {
-        slot.reclassify(&self.0, priority)
     }
     fn stopped(&self) -> bool {
         self.0.is_stopped()
@@ -136,20 +147,20 @@ pub struct State {
 
     pub(crate) session: Option<crate::peer::protocol::Session>,
 
-    pub(crate) control_reservation: Option<flow_control::Charge<AdmissionPolicy>>,
+    pub(crate) control_reservation: Option<crate::admission::Charge>,
 }
 
 /// Checkout permits remain owned until the connection reaches its fence.
 #[derive(Default)]
 pub(crate) struct PeerExchange {
-    pub(crate) admission: Option<std::sync::Arc<crate::peer::Permit>>,
+    pub(crate) admission: Option<Rc<crate::peer::Permit>>,
 
     pub(crate) connect_failure: Option<Rc<std::cell::Cell<bool>>>,
 }
 
 impl PeerExchange {
     pub(crate) fn new(
-        admission: Option<std::sync::Arc<crate::peer::Permit>>,
+        admission: Option<Rc<crate::peer::Permit>>,
         connect_failure: Option<Rc<std::cell::Cell<bool>>>,
     ) -> Self {
         Self {
@@ -181,7 +192,7 @@ impl http1::connection::State<Error> for State {
 
     fn sign(&mut self, head: MessageHead) -> Result<MessageHead> {
         match &mut self.session {
-            Some(session) => session.sign(head).map_err(Into::into),
+            Some(session) => session.authenticate(head).map_err(Into::into),
             None => Ok(head),
         }
     }
@@ -206,7 +217,7 @@ impl http1::connection::State<Error> for State {
 }
 pub fn from_accepted(
     fd: Descriptor,
-    admission: &flow_control::Quotas<AdmissionPolicy>,
+    admission: &crate::admission::Quotas,
 ) -> Result<ConnectionLease> {
     from_reserved(
         fd,
@@ -248,7 +259,7 @@ impl peer_wire::Context for HttpContext {
 pub fn new_io(
     reactor: Rc<Reactor>,
     codec: Codec,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     body_limit: u64,
 ) -> HttpIo {
     HttpIo::new(
@@ -259,10 +270,7 @@ pub fn new_io(
         body_limit,
     )
 }
-pub fn client_io(
-    reactor: Rc<Reactor>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-) -> HttpIo {
+pub fn client_io(reactor: Rc<Reactor>, admission: Rc<crate::admission::Quotas>) -> HttpIo {
     HttpIo::new(
         reactor,
         Codec::new(
@@ -338,7 +346,7 @@ impl http1::connection::Endpoint<Error> for Endpoint {
 pub const MAX_ENDPOINTS: usize = crate::topology::LINK_HEALTH_CAPACITY + 64;
 pub fn new_pool(
     reactor: Rc<Reactor>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     per_endpoint: usize,
 ) -> HttpPool {
     pool_with_limits(
@@ -351,7 +359,7 @@ pub fn new_pool(
 }
 pub fn pool_with_limits(
     reactor: Rc<Reactor>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     per_endpoint: usize,
     max_endpoints: usize,
     idle_timeout: Duration,
@@ -373,7 +381,7 @@ pub fn pool_with_limits(
 pub(crate) fn checkout_peer<'a>(
     pool: &'a HttpPool,
     endpoint: &'a Endpoint,
-    peer: Option<std::sync::Arc<crate::peer::Permit>>,
+    peer: Option<Rc<crate::peer::Permit>>,
     failure: Option<Rc<std::cell::Cell<bool>>>,
     scope: &'a RequestScope,
 ) -> Operation<'a, ConnectionLease> {
@@ -393,47 +401,6 @@ fn peer_connect_failure(errno: Option<i32>) -> bool {
     )
 }
 
-/// One current final send, never an admission to release its CQE-owned leases.
-#[derive(Default)]
-pub(crate) struct FinalSend(std::cell::Cell<FinalSendState>);
-
-/// A provisional release is valid only during the current final send's CQE wait.
-#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
-enum FinalSendState {
-    #[default]
-    Inactive,
-    Pending,
-    Released,
-}
-
-impl FinalSend {
-    /// Accept one exact release without returning any completion-owned resources.
-    pub(crate) fn provisional_release(&self) -> Result<()> {
-        if self.0.get() != FinalSendState::Pending {
-            return Err(Error::InvalidRequest);
-        }
-        self.0.set(FinalSendState::Released);
-        Ok(())
-    }
-
-    /// Only a send covering all remaining bytes can admit a provisional release.
-    fn before_send(&self, count: usize, remaining: usize) {
-        self.0.set(if count == remaining {
-            FinalSendState::Pending
-        } else {
-            FinalSendState::Inactive
-        });
-    }
-
-    /// Clear the send state before rejecting a provisionally released short send.
-    fn after_send(&self, count: usize, accepted: usize) -> Result<()> {
-        let released = self.0.replace(FinalSendState::Inactive) == FinalSendState::Released;
-        if released && accepted != count {
-            return Err(Error::InvalidRequest);
-        }
-        Ok(())
-    }
-}
 /// A fixed immutable view owns the full admitted page through the send fence.
 /// It deliberately implements no receive or mutable-buffer capability.
 struct PageSendRange {
@@ -505,7 +472,6 @@ struct DeliveryObserver<'a> {
     delivery: &'a Delivery,
     scope: &'a RequestScope,
     progressing: bool,
-    final_send: Option<&'a FinalSend>,
 }
 impl http1::delivery::Observer<HttpContext> for DeliveryObserver<'_> {
     fn scope(&self, stalled_at: std::time::Instant) -> Result<RequestScope> {
@@ -533,17 +499,6 @@ impl http1::delivery::Observer<HttpContext> for DeliveryObserver<'_> {
         self.delivery
             .metrics
             .record(crate::telemetry::Event::DeliveryBytes, count as u64);
-    }
-    fn before_send(&self, count: usize, remaining: usize) {
-        if let Some(state) = self.final_send {
-            state.before_send(count, remaining);
-        }
-    }
-    fn after_send(&self, count: usize, accepted: usize) -> Result<()> {
-        if let Some(state) = self.final_send {
-            state.after_send(count, accepted)?;
-        }
-        Ok(())
     }
 }
 impl Delivery {
@@ -582,27 +537,17 @@ impl Delivery {
         connection: ConnectionLease,
         scope: &'a RequestScope,
     ) -> Operation<'a, ConnectionLease> {
-        self.finish_to_inner(reader, connection, scope, false, None)
+        self.finish_to_inner(reader, connection, scope, false)
     }
     /// Client body writes are bounded by lack of socket progress, not total
     /// object duration. Peer writes retain their absolute operation deadline.
-    #[cfg(test)]
     pub(crate) fn finish_progressing<'a>(
         &'a self,
         reader: ReaderLease,
         connection: ConnectionLease,
         scope: &'a RequestScope,
     ) -> Operation<'a, ConnectionLease> {
-        self.finish_to_inner(reader, connection, scope, true, None)
-    }
-    pub(crate) fn finish_subscription<'a>(
-        &'a self,
-        reader: ReaderLease,
-        connection: ConnectionLease,
-        scope: &'a RequestScope,
-        final_send: &'a FinalSend,
-    ) -> Operation<'a, ConnectionLease> {
-        self.finish_to_inner(reader, connection, scope, true, Some(final_send))
+        self.finish_to_inner(reader, connection, scope, true)
     }
     fn finish_to_inner<'a>(
         &'a self,
@@ -610,7 +555,6 @@ impl Delivery {
         mut connection: ConnectionLease,
         scope: &'a RequestScope,
         progressing: bool,
-        final_send: Option<&'a FinalSend>,
     ) -> Operation<'a, ConnectionLease> {
         // Also protect abandonment before the returned future's first poll.
         connection.begin_io();
@@ -634,7 +578,6 @@ impl Delivery {
                     delivery: self,
                     scope,
                     progressing,
-                    final_send,
                 },
             )
             .await?;
@@ -697,7 +640,6 @@ pub(crate) mod tests {
         let degree = (2.83 * 100_000f64.sqrt()).ceil() as usize;
         assert!(4 * degree <= crate::topology::LINK_HEALTH_CAPACITY);
         const {
-            assert!(crate::peer::CAPACITY >= crate::topology::LINK_HEALTH_CAPACITY);
             assert!(MAX_ENDPOINTS > crate::topology::LINK_HEALTH_CAPACITY);
         }
     }
@@ -739,20 +681,25 @@ pub(crate) mod tests {
         use http1::connection::State as _;
         for adaptive in [false, true] {
             let metrics = Metrics::default();
-            let peers = crate::peer::AdaptivePeers::new(
+            let peers = crate::topology::LinkHealth::new(
+                crate::topology::LINK_HEALTH_CAPACITY,
+                racer_io::Clock::host(),
+            )
+            .with_limits(
                 crate::peer::Config {
                     total: 1,
                     per_peer: 1,
                     ..Default::default()
-                },
+                }
+                .per_worker(1),
                 metrics.clone(),
-                racer_io::Clock::host(),
-            )
-            .unwrap();
+            );
             let peer = adaptive.then(|| {
-                peers
-                    .acquire(&racer_wire::control::NodeId("peer".into()))
-                    .unwrap()
+                Rc::new(
+                    peers
+                        .acquire(&racer_wire::control::NodeId("peer".into()))
+                        .unwrap(),
+                )
             });
             let mut state = State::default();
             state.attach(State {
@@ -764,50 +711,6 @@ pub(crate) mod tests {
             assert!(idle.exchange.admission.is_none());
             assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
         }
-    }
-
-    /// Exercise final-send admission, duplicate rejection, short CQEs, and reset.
-    #[test]
-    fn final_send_release_state_preserves_completion_fence() {
-        for (count, remaining) in [(0, 0), (2, 2), (1, 2)] {
-            for release in [false, true] {
-                for accepted in 0..=count {
-                    let send = FinalSend::default();
-                    assert_eq!(send.provisional_release(), Err(Error::InvalidRequest));
-                    send.before_send(count, remaining);
-                    if release {
-                        assert_eq!(
-                            send.provisional_release(),
-                            if count == remaining {
-                                Ok(())
-                            } else {
-                                Err(Error::InvalidRequest)
-                            }
-                        );
-                        assert_eq!(send.provisional_release(), Err(Error::InvalidRequest));
-                    }
-                    assert_eq!(
-                        send.after_send(count, accepted),
-                        if release && count == remaining && accepted != count {
-                            Err(Error::InvalidRequest)
-                        } else {
-                            Ok(())
-                        }
-                    );
-                    assert_eq!(send.0.get(), FinalSendState::Inactive);
-                    assert_eq!(send.provisional_release(), Err(Error::InvalidRequest));
-                    send.before_send(1, 1);
-                    assert_eq!(send.provisional_release(), Ok(()));
-                    assert_eq!(send.after_send(1, 1), Ok(()));
-                }
-            }
-        }
-        let send = FinalSend::default();
-        send.before_send(2, 2);
-        send.provisional_release().unwrap();
-        send.before_send(1, 2);
-        assert_eq!(send.0.get(), FinalSendState::Inactive);
-        assert_eq!(send.after_send(1, 0), Ok(()));
     }
 
     mod delivery {
@@ -833,7 +736,7 @@ pub(crate) mod tests {
         use std::task::Context;
         use std::task::Poll;
         use std::time::Instant;
-        fn admission() -> Rc<flow_control::Quotas<AdmissionPolicy>> {
+        fn admission() -> Rc<crate::admission::Quotas> {
             let small = std::num::NonZeroUsize::new(8).unwrap();
             let bytes = std::num::NonZeroUsize::new(32 * 1024 * 1024).unwrap();
             Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
@@ -852,24 +755,15 @@ pub(crate) mod tests {
                     outbound_connections: small,
                     range_window_pages: small,
                     header_bytes: small,
-                    placement_cache_bytes: small,
-                    path_cache_bytes: small,
-                    active_path_searches: small,
-                    cached_paths: small,
                     retained_snapshots: small,
                     metadata_entries: small,
-                    relay_transfers: small,
                 },
             )))
         }
         fn setup(
             env: &racer_io::Env,
             stall: Duration,
-        ) -> (
-            Rc<flow_control::Quotas<AdmissionPolicy>>,
-            Rc<Reactor>,
-            Delivery,
-        ) {
+        ) -> (Rc<crate::admission::Quotas>, Rc<Reactor>, Delivery) {
             let admission = admission();
             let reactor = Rc::new(Reactor::new(admission.clone(), env));
             (admission, reactor.clone(), Delivery::new(reactor, stall))
@@ -886,7 +780,7 @@ pub(crate) mod tests {
                 holds_receive: false,
             }
         }
-        fn page(admission: &flow_control::Quotas<AdmissionPolicy>, bytes: Vec<u8>) -> VerifiedPage {
+        fn page(admission: &crate::admission::Quotas, bytes: Vec<u8>) -> VerifiedPage {
             VerifiedPage {
                 inner: Arc::new(VerifiedBytes {
                     page: PageId {
@@ -912,7 +806,7 @@ pub(crate) mod tests {
         }
         fn connection(
             socket: Descriptor,
-            admission: &flow_control::Quotas<AdmissionPolicy>,
+            admission: &crate::admission::Quotas,
             length: u64,
         ) -> ConnectionLease {
             let mut connection = crate::http::from_accepted(socket, admission).unwrap();
@@ -920,7 +814,7 @@ pub(crate) mod tests {
             connection
         }
         fn blocked_reader(
-            admission: &flow_control::Quotas<AdmissionPolicy>,
+            admission: &crate::admission::Quotas,
             delivery: &Delivery,
         ) -> (
             ReaderLease,
@@ -1760,18 +1654,14 @@ pub(crate) mod tests {
             )
             .unwrap()
         }
-        fn setup(
-            env: &racer_io::Env,
-        ) -> (
-            Rc<flow_control::Quotas<AdmissionPolicy>>,
-            Rc<Reactor>,
-            HttpPool,
-        ) {
+        fn setup(env: &racer_io::Env) -> (Rc<crate::admission::Quotas>, Rc<Reactor>, HttpPool) {
             let mut limits = crate::test_support::cluster::config(false).limits;
             limits.queue_entries = std::num::NonZeroUsize::new(2).unwrap();
             // A small outbound budget keeps quota-filling tests short.
             limits.outbound_connections = std::num::NonZeroUsize::new(8).unwrap();
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(limits),
+            ));
             let reactor = Rc::new(Reactor::new(admission.clone(), env));
             reactor.init().unwrap();
             let mut pool = new_pool(reactor.clone(), admission.clone(), 1);
@@ -1783,7 +1673,7 @@ pub(crate) mod tests {
             env: &racer_io::Env,
             pool: &HttpPool,
             reactor: &Rc<Reactor>,
-            admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+            admission: &Rc<crate::admission::Quotas>,
             endpoint: &Endpoint,
             listener: &Listener,
         ) -> (ConnectionLease, ConnectionLease) {
@@ -1794,7 +1684,7 @@ pub(crate) mod tests {
             env: &racer_io::Env,
             pool: &HttpPool,
             reactor: &Rc<Reactor>,
-            admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+            admission: &Rc<crate::admission::Quotas>,
             endpoint: &Endpoint,
             listener: &Listener,
             metadata: bool,
@@ -1920,11 +1810,8 @@ pub(crate) mod tests {
                     ));
                 }
                 drop(lease);
-                let Poll::Ready(Ok(lease)) =
-                    pool.checkout_wait(&other, &scope).as_mut().poll(&mut cx)
-                else {
-                    panic!("unrelated endpoint blocked")
-                };
+                let lease = drive(&reactor, pool.checkout_wait(&other, &scope))
+                    .expect("unrelated endpoint blocked");
                 drop(lease);
             }
             let control = admission
@@ -1937,14 +1824,10 @@ pub(crate) mod tests {
                 newer.as_mut().poll(&mut cx).is_pending(),
                 "FIFO cannot be bypassed"
             );
-            let Poll::Ready(Ok(lease)) = older.as_mut().poll(&mut cx) else {
-                panic!("oldest must reuse released slot")
-            };
+            let lease = drive(&reactor, older).expect("oldest must reuse released slot");
             assert!(newer.as_mut().poll(&mut cx).is_pending());
             drop(second);
-            let Poll::Ready(Ok(next)) = newer.as_mut().poll(&mut cx) else {
-                panic!("second waiter must progress")
-            };
+            let next = drive(&reactor, newer).expect("second waiter must progress");
             assert_eq!(admission.used(ResourceClass::RequestContext), baseline);
             drop((lease, next, a, b));
             pool.close();
@@ -1997,14 +1880,30 @@ pub(crate) mod tests {
             drop(second);
             let (second, address) = pool.prepare_connection(&origin).unwrap();
             assert!(
-                address.is_none(),
-                "second origin slot available despite peer cap one"
+                address.is_some(),
+                "ordinary checkout must not reuse metadata's idle socket"
+            );
+            let classes = pool.snapshot().classes;
+            assert!(
+                classes
+                    .iter()
+                    .any(|(endpoint, metadata, active, _)| *endpoint == origin
+                        && !metadata
+                        && *active == 1)
+            );
+            assert!(
+                classes
+                    .iter()
+                    .any(|(endpoint, metadata, _, idle)| *endpoint == origin
+                        && *metadata
+                        && *idle == 1)
             );
             assert!(matches!(
                 pool.prepare_connection(&origin),
                 Err(Error::Overloaded)
             ));
             drop((first, second, a, b));
+            pool.release_idle();
             let quota = admission
                 .reserve(
                     None,
@@ -2197,7 +2096,7 @@ pub(crate) mod tests {
             let (lease, address) = pool
                 .prepare_connection(&a)
                 .expect("idle pages in another cache are reclaimed");
-            assert!(address.is_none(), "metadata socket reclassified and reused");
+            assert!(address.is_some(), "a fresh ordinary connection is used");
             assert_eq!(pool.snapshot().entries[&b].1, 0);
             assert_eq!(admission.used(ResourceClass::OrdinaryOutboundConnection), 1);
             drop((lease, peers));
@@ -2207,9 +2106,11 @@ pub(crate) mod tests {
         #[test]
         fn staging_and_connection_reservations_survive_reactor_abandonment() {
             let env = racer_io::Env::host();
-            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                crate::test_support::cluster::config(false).limits,
-            )));
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(
+                    crate::test_support::cluster::config(false).limits,
+                ),
+            ));
             let reactor = Rc::new(Reactor::new(admission.clone(), &env));
             reactor.init().unwrap();
             let baseline = admission.used(ResourceClass::RequestContext);
@@ -2266,24 +2167,29 @@ pub(crate) mod tests {
             ] {
                 let simulation = SimOs::new();
                 let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
-                let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-                    crate::test_support::cluster::config(false).limits,
-                )));
+                let admission = Rc::new(flow_control::Quotas::new(
+                    crate::admission::AdmissionPolicy::new(
+                        crate::test_support::cluster::config(false).limits,
+                    ),
+                ));
                 let reactor = Rc::new(Reactor::new(admission.clone(), &env));
                 let pool = new_pool(reactor.clone(), admission, 1);
                 let metrics = Metrics::default();
-                let peers = crate::peer::AdaptivePeers::new(
+                let peers = crate::topology::LinkHealth::new(
+                    crate::topology::LINK_HEALTH_CAPACITY,
+                    racer_io::Clock::host(),
+                )
+                .with_limits(
                     crate::peer::Config {
                         total: 1,
                         per_peer: 1,
                         ..Default::default()
-                    },
+                    }
+                    .per_worker(1),
                     metrics.clone(),
-                    racer_io::Clock::host(),
-                )
-                .unwrap();
+                );
                 let node = racer_wire::control::NodeId("peer".into());
-                let permit = peers.acquire(&node).unwrap();
+                let permit = Rc::new(peers.acquire(&node).unwrap());
                 let failure = Rc::new(std::cell::Cell::new(false));
                 let scope = RequestScope::host(
                     crate::model::RequestId([88; 16]),
@@ -2312,7 +2218,7 @@ pub(crate) mod tests {
                 drop(checkout);
                 drop(permit);
                 assert_eq!(failure.get(), blame);
-                assert_eq!(peers.available(&node), !blame);
+                assert_eq!(peers.available(&node).unwrap(), !blame);
                 assert_eq!(metrics.count(Event::PeerLinkFailure), u64::from(blame));
                 assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
             }
@@ -2322,14 +2228,16 @@ pub(crate) mod tests {
     fn setup(
         env: &racer_io::Env,
     ) -> (
-        Rc<flow_control::Quotas<AdmissionPolicy>>,
+        Rc<crate::admission::Quotas>,
         Rc<Reactor>,
         HttpIo,
         RequestScope,
     ) {
-        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
-            crate::test_support::cluster::config(false).limits,
-        )));
+        let admission = Rc::new(flow_control::Quotas::new(
+            crate::admission::AdmissionPolicy::new(
+                crate::test_support::cluster::config(false).limits,
+            ),
+        ));
         let reactor = Rc::new(Reactor::new(admission.clone(), env));
         let io = new_io(
             reactor.clone(),

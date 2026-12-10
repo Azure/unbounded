@@ -15,12 +15,10 @@
 //!   ciphertext. Receives and sends go through the same reactor operations as
 //!   plain TCP on per-connection ciphertext buffers, and rustls encrypts and
 //!   decrypts in the calling task: no thread, socket pair, or blocking wait.
-//!   An Auto mode endpoint whose `tls` ULP attach fails with `ENOENT`,
-//!   `EOPNOTSUPP`, or `ENOPROTOOPT` stops trying kernel TLS; other errors
-//!   (for example `EPERM`) are retried per connection. In Auto mode, if the kernel rejects the negotiated keys after the socket
-//!   switched to the `tls` ULP, the socket is closed and the connection is
-//!   redone on a fresh socket with userspace TLS; the endpoint then skips
-//!   kernel TLS for that cipher suite. Kernel mode fails instead.
+//!   Kernel TLS support is probed once at startup. A ULP attach failure falls
+//!   back to userspace on that connection; a key-install failure after the
+//!   socket switched to the `tls` ULP fails the connection, since the socket
+//!   cannot be reused.
 //!
 //! The handshake reads one TLS record at a time so no bytes beyond the final
 //! handshake record are buffered in userspace before the secrets move to the
@@ -72,20 +70,6 @@ const TLS_CIPHER_AES_GCM_128: u16 = 51;
 const TLS_CIPHER_AES_GCM_256: u16 = 52;
 const TLS_CIPHER_CHACHA20_POLY1305: u16 = 54;
 
-/// How a connection's record layer is placed.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum TlsMode {
-    /// Kernel TLS when available, otherwise userspace TLS.
-    #[default]
-    Auto,
-
-    /// Kernel TLS only; connections fail if it cannot be enabled.
-    Kernel,
-
-    /// Always use userspace TLS.
-    Userspace,
-}
-
 /// Server identity and client policy for one HTTPS endpoint.
 #[derive(Clone)]
 pub struct TlsClient {
@@ -93,25 +77,15 @@ pub struct TlsClient {
 
     name: ServerName<'static>,
 
-    mode: TlsMode,
-
-    /// Bit `i` is set once the kernel rejected the traffic keys for the `i`th
-    /// configured cipher suite; Auto mode then uses userspace TLS directly.
-    /// Shared by clones so one endpoint learns once.
-    rejected_suites: Arc<AtomicU64>,
-
-    /// Set once attaching the `tls` ULP failed in a way that will not change
-    /// (module absent or ULP unsupported). Per endpoint rather than per process
-    /// so one failure cannot disable kernel TLS for unrelated endpoints, and
-    /// shared by clones so the endpoint learns once.
-    kernel_unavailable: Arc<AtomicBool>,
+    /// Test-only forced record-layer placement.
+    #[cfg(any(test, feature = "test-util"))]
+    test_kernel: Option<bool>,
 }
 
 impl std::fmt::Debug for TlsClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsClient")
             .field("name", &self.name)
-            .field("mode", &self.mode)
             .finish()
     }
 }
@@ -125,21 +99,22 @@ impl TlsClient {
         Ok(Self {
             config,
             name,
-            mode: TlsMode::Auto,
-            rejected_suites: Arc::default(),
-            kernel_unavailable: Arc::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            test_kernel: None,
         })
     }
 
-    /// Select the record-layer placement.
-    pub fn with_mode(mut self, mode: TlsMode) -> Self {
-        self.mode = mode;
+    /// Force the record-layer placement for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_test_kernel(mut self, kernel: bool) -> Self {
+        self.test_kernel = Some(kernel);
         self
     }
 
-    /// The configured record-layer placement.
-    pub fn mode(&self) -> TlsMode {
-        self.mode
+    /// Test-only forced placement, for pool-key identity.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_kernel(&self) -> Option<bool> {
+        self.test_kernel
     }
 
     /// The client configuration.
@@ -189,7 +164,7 @@ pub fn trust_store_from_pem(pem: &[u8]) -> std::io::Result<RootCertStore> {
 pub fn client_config(roots: RootCertStore) -> Arc<ClientConfig> {
     let mut config = ClientConfig::builder_with_provider(Arc::new(kernel_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .expect("ring supports TLS 1.2 and 1.3")
+        .expect("aws-lc-rs supports TLS 1.2 and 1.3")
         .with_root_certificates(roots)
         .with_no_client_auth();
     prepare_client_config(&mut config);
@@ -207,9 +182,9 @@ pub fn prepare_client_config(config: &mut ClientConfig) {
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 }
 
-/// The ring provider restricted to cipher suites Linux kernel TLS supports.
+/// The aws-lc-rs provider restricted to cipher suites Linux kernel TLS supports.
 pub fn kernel_provider() -> rustls::crypto::CryptoProvider {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites.retain(|suite| {
         use rustls::CipherSuite::*;
         matches!(
@@ -250,6 +225,7 @@ static KERNEL_FAILURES: AtomicU64 = AtomicU64::new(0);
 static TICKETS: AtomicU64 = AtomicU64::new(0);
 static KERNEL_LOGGED: AtomicBool = AtomicBool::new(false);
 static USERSPACE_LOGGED: AtomicBool = AtomicBool::new(false);
+static KERNEL_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// Snapshot the process-wide record-layer counters.
 pub fn stats() -> TlsStats {
@@ -268,16 +244,69 @@ pub fn kernel_tls_loaded() -> bool {
         .is_ok_and(|ulps| ulps.split_whitespace().any(|ulp| ulp == "tls"))
 }
 
+/// Probe kernel TLS once for this process. Call at startup; later calls are
+/// cheap. A failed probe selects userspace TLS for every connection.
+pub fn probe_kernel_tls() -> bool {
+    *KERNEL_PROBE.get_or_init(|| {
+        // TCP_ULP requires a connected TCP socket, so connect a loopback
+        // pair and probe the client end.
+        // SAFETY: plain socket calls with initialized addresses.
+        unsafe {
+            let listener = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            if listener < 0 {
+                return false;
+            }
+            let mut address: libc::sockaddr_in = std::mem::zeroed();
+            address.sin_family = libc::AF_INET as libc::sa_family_t;
+            address.sin_addr.s_addr = libc::htonl(libc::INADDR_LOOPBACK);
+            let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+            let bound = libc::bind(
+                listener,
+                (&address as *const libc::sockaddr_in).cast(),
+                length,
+            ) == 0
+                && libc::listen(listener, 1) == 0
+                && libc::getsockname(
+                    listener,
+                    (&mut address as *mut libc::sockaddr_in).cast(),
+                    &mut length,
+                ) == 0;
+            let client = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let connected = bound
+                && client >= 0
+                && libc::connect(
+                    client,
+                    (&address as *const libc::sockaddr_in).cast(),
+                    length,
+                ) == 0;
+            let accepted = if connected {
+                libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            } else {
+                -1
+            };
+            let result = connected
+                && libc::setsockopt(client, SOL_TCP, TCP_ULP, b"tls".as_ptr().cast(), 3) == 0;
+            if accepted >= 0 {
+                libc::close(accepted);
+            }
+            if client >= 0 {
+                libc::close(client);
+            }
+            libc::close(listener);
+            result
+        }
+    })
+}
+
+/// Whether new connections should attempt kernel TLS.
+fn kernel_available() -> bool {
+    probe_kernel_tls()
+}
+
 /// Outcome of [`establish`].
 pub(crate) enum Established<C: Context> {
     /// The lease carries a usable record layer.
     Ready(ConnectionLease<C>),
-
-    /// Auto mode attached the kernel `tls` ULP but the kernel rejected the
-    /// traffic keys. The socket cannot revert to plain TCP and the session's
-    /// secrets are consumed, so the caller must reconnect on a fresh socket and
-    /// call [`establish`] again with `userspace` set.
-    Retry(ConnectionLease<C>),
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -305,26 +334,13 @@ pub fn fail_next_key_installs(count: u32) {
     FAIL_KEY_INSTALL.with(|c| c.set(count));
 }
 
-/// Index of the negotiated suite within the client's provider, if trackable.
-fn suite_bit(tls: &TlsClient, session: &ClientConnection) -> Option<u64> {
-    let suite = session.negotiated_cipher_suite()?.suite();
-    let index = tls
-        .config
-        .crypto_provider()
-        .cipher_suites
-        .iter()
-        .position(|s| s.suite() == suite)?;
-    (index < 64).then(|| 1u64 << index)
-}
-
 /// Complete the handshake on a freshly connected lease and place its record
-/// layer. `userspace` forces userspace TLS regardless of mode.
+/// layer.
 pub(crate) async fn establish<C: Context>(
     reactor: &C::Reactor,
     context: &C,
     mut connection: ConnectionLease<C>,
     tls: &TlsClient,
-    userspace: bool,
     scope: &C::Scope,
 ) -> crate::connection::Result<C, Established<C>> {
     let mut session = ClientConnection::new(tls.config.clone(), tls.name.clone())
@@ -370,34 +386,15 @@ pub(crate) async fn establish<C: Context>(
     }
     scope.check()?;
     drop(fd);
-    let suite = suite_bit(tls, &session);
-    let kernel = match tls.mode {
-        _ if userspace => false,
-        TlsMode::Userspace => false,
-        TlsMode::Kernel => true,
-        TlsMode::Auto => {
-            !tls.kernel_unavailable.load(Ordering::Relaxed)
-                && suite.is_none_or(|bit| tls.rejected_suites.load(Ordering::Relaxed) & bit == 0)
-        }
-    };
+    #[cfg(any(test, feature = "test-util"))]
+    let kernel = tls.test_kernel.unwrap_or_else(kernel_available);
+    #[cfg(not(any(test, feature = "test-util")))]
+    let kernel = kernel_available();
     if kernel {
         let fd = connection.socket();
         let raw = fd.as_raw_fd();
         if let Err(error) = set_ulp(raw) {
             KERNEL_FAILURES.fetch_add(1, Ordering::Relaxed);
-            if tls.mode == TlsMode::Kernel {
-                return Err(racer_io::Error::Unavailable.into());
-            }
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::ENOENT | libc::EOPNOTSUPP | libc::ENOPROTOOPT)
-            ) {
-                // The module is missing or the kernel lacks the ULP. Remember
-                // it for this endpoint only. EPERM (a seccomp or LSM policy,
-                // possibly temporary) is not remembered: each new connection
-                // retries, which costs one failed setsockopt.
-                tls.kernel_unavailable.store(true, Ordering::Relaxed);
-            }
             log_once(
                 &USERSPACE_LOGGED,
                 &format!("racer: kernel TLS unavailable ({error}); using userspace TLS"),
@@ -422,27 +419,13 @@ pub(crate) async fn establish<C: Context>(
                     .and_then(|()| install(raw, version, secrets.rx, TLS_RX))
             };
             if let Err(error) = installed {
-                // The socket is half switched and unusable. Auto mode remembers
-                // the rejected suite for this endpoint and asks for a fresh
-                // connection with userspace TLS; Kernel mode fails.
+                // The socket is half switched and cannot be reused.
                 KERNEL_FAILURES.fetch_add(1, Ordering::Relaxed);
-                if tls.mode == TlsMode::Kernel {
-                    log_once(
-                        &USERSPACE_LOGGED,
-                        &format!("racer: kernel TLS key install failed ({error})"),
-                    );
-                    return Err(racer_io::Error::Unavailable.into());
-                }
-                if let Some(bit) = suite {
-                    tls.rejected_suites.fetch_or(bit, Ordering::Relaxed);
-                }
                 log_once(
                     &USERSPACE_LOGGED,
-                    &format!(
-                        "racer: kernel TLS key install failed ({error}); reconnecting with userspace TLS"
-                    ),
+                    &format!("racer: kernel TLS key install failed ({error})"),
                 );
-                return Ok(Established::Retry(connection));
+                return Err(racer_io::Error::Unavailable.into());
             }
             if version == Some(ProtocolVersion::TLSv1_3) {
                 // Lets the kernel decrypt in place; it retries if a record is padded.
@@ -628,7 +611,7 @@ impl RecordReader {
         BoundedRead { state: self, fd }
     }
 
-    /// Account for bytes delivered, returning how many may be read next.
+    /// Account for bytes delivered, advancing the record-boundary state.
     fn advance(&mut self, bytes: &[u8]) {
         if self.have < 5 {
             self.header[self.have..self.have + bytes.len()].copy_from_slice(bytes);

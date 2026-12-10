@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/Azure/unbounded/cmd/unbounded-operator/confighash"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
@@ -31,10 +32,11 @@ const (
 	dataplaneContainerName = workload.ContainerName
 	dataplaneConfigHash    = "unbounded-cloud.io/racer-settings-hash"
 
-	// minThreads covers one I/O worker, one crypto helper, and the
-	// dedicated control plane thread. It applies only when
+	// minThreads covers one I/O worker, one crypto helper, the job
+	// thread, the Azure token refresher, the blocking diagnostics thread,
+	// and the dedicated control plane thread. It applies only when
 	// RACER_ENABLE_RDMA is false.
-	minThreads = 3
+	minThreads = 6
 
 	// minThreadsRDMA adds the RDMA owner thread, which the dataplane
 	// reserves whenever RACER_ENABLE_RDMA is auto (with hardware present)
@@ -42,8 +44,21 @@ const (
 	minThreadsRDMA = minThreads + 1
 )
 
-// planDataplaneConfig creates racer-settings when it is absent, seeded from
-// the owned pre-rename racer-dataplane-config or else empty, and otherwise
+// warnDataplaneConfig logs settings the dataplane raises to its own minimum
+// at startup. They are non-fatal, so reconciliation continues.
+func warnDataplaneConfig(ctx context.Context, data map[string]string) {
+	warnings := dataplaneConfigWarnings(data, false)
+	if len(warnings) == 0 {
+		return
+	}
+
+	logger := log.FromContext(ctx).WithName("racer")
+	for _, warning := range warnings {
+		logger.Info("racer-settings value is below the dataplane minimum", "warning", warning)
+	}
+}
+
+// planDataplaneConfig creates racer-settings when it is absent and otherwise
 // reads it. Every key is administrator payload; its hash rolls the DaemonSet.
 func planDataplaneConfig(ctx context.Context, env *component.Env, plan *component.Plan) (*corev1.ConfigMap, error) {
 	decoded, err := env.DecodeManifestFiles(manifests.Manifests, []string{"dataplane-config.yaml"}, nil)
@@ -66,25 +81,6 @@ func planDataplaneConfig(ctx context.Context, env *component.Env, plan *componen
 		config.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"}
 		markManaged(config)
 
-		// Carry settings over from the pre-rename ConfigMap the operator owns.
-		renamed, err := renamedConfigData(ctx, env)
-		if err != nil {
-			return nil, err
-		}
-
-		if renamed != nil {
-			// Drop retired keys the earlier template seeded with defaults.
-			renamed, _ = migrateRetiredSettings(renamed)
-
-			// Reject bad carried-over values before the new DaemonSet rolls
-			// out, as for an existing racer-settings.
-			if err := validateDataplaneConfig(renamed); err != nil {
-				return nil, err
-			}
-
-			config.Data = renamed
-		}
-
 		plan.Add(component.Operation{Kind: component.OpCreateIfAbsent, Object: component.ToUnstructured(config), Component: name})
 
 		return config, nil
@@ -96,49 +92,16 @@ func planDataplaneConfig(ctx context.Context, env *component.Env, plan *componen
 
 	config.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("ConfigMap"))
 
-	if err := validateAdoptable(ctx, env, config); err != nil {
+	if err := validateAdoptable(config); err != nil {
 		return nil, err
-	}
-
-	// Earlier templates seeded settings that are now retired. Drop them and
-	// write the result back, so Pods never import the old keys through
-	// envFrom. The patch carries the observed resourceVersion, so a
-	// concurrent edit conflicts and the pass retries.
-	if migrated, changed := migrateRetiredSettings(config.Data); changed {
-		observed := config.Data
-
-		if err := validateDataplaneConfig(migrated); err != nil {
-			return nil, err
-		}
-
-		config.Data = migrated
-		ref := component.RefOf(component.ToUnstructured(config))
-
-		// Legacy migration may already patch this ConfigMap from the same
-		// resourceVersion to drop its stamp. Fold the data into that patch,
-		// since a second patch from the same version would conflict.
-		for i := range plan.Operations {
-			op := &plan.Operations[i]
-			if op.Kind == component.OpMergePatch && op.Ref() == ref {
-				if err := unstructured.SetNestedStringMap(op.Object.Object, migrated, "data"); err != nil {
-					return nil, err
-				}
-
-				return config, nil
-			}
-		}
-
-		base := config.DeepCopy()
-		base.Data = observed
-
-		plan.Add(component.Operation{Kind: component.OpMergePatch, Object: component.ToUnstructured(config), Base: component.ToUnstructured(base), Component: name})
-
-		return config, nil
 	}
 
 	if err := validateDataplaneConfig(config.Data); err != nil {
 		return nil, err
 	}
+
+	warnDataplaneConfig(ctx, config.Data)
+	warnRetiredDataplaneSettings("ConfigMap "+dataplaneConfigName, config.Data)
 
 	return config, nil
 }
@@ -160,7 +123,7 @@ func planDataplane(ctx context.Context, env *component.Env, plan *component.Plan
 
 	plan.Add(op)
 
-	cfg := workload.DefaultConfig(env.Namespace, env.Config.Image(dataplaneImageName), env.Config.Image(objectImageName))
+	cfg := workload.DefaultConfig(env.Namespace, env.Config.Image(dataplaneImageName))
 	// The NVIDIA mode changes the Pod shape, not only its environment, so it
 	// is read here rather than left to the ConfigMap import.
 	cfg.NVIDIA = workload.NVIDIAInjection(config.Data[workload.NVIDIAKey])
@@ -177,23 +140,13 @@ func planDataplane(ctx context.Context, env *component.Env, plan *component.Plan
 
 	ds.Spec.Template.Annotations[dataplaneConfigHash] = confighash.Sum(config)
 	ds.Spec.Template.Annotations[nativeOriginAnnotation] = "true"
+	ds.Spec.Template.Annotations[protocolEpochAnnotation] = protocolEpoch
 
 	container := &ds.Spec.Template.Spec.Containers[0]
 	// Explicit env wiring wins over these imports.
 	container.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: dataplaneConfigName}}}}
 
 	dependsOn := append(append([]component.ObjectRef(nil), dependencies...), op.Ref())
-
-	// The Pod template hash covers the migrated payload, so roll Pods only
-	// after the ConfigMap patch that writes it lands.
-	configRef := component.RefOf(component.ToUnstructured(config))
-	for _, planned := range plan.Operations {
-		if planned.Kind == component.OpMergePatch && planned.Ref() == configRef {
-			dependsOn = append(dependsOn, configRef)
-
-			break
-		}
-	}
 
 	op, err = ownedOperation(ctx, env, component.Operation{
 		Kind: component.OpApply, Object: component.ToUnstructured(ds), Component: name,
@@ -210,14 +163,11 @@ func planDataplane(ctx context.Context, env *component.Env, plan *component.Plan
 }
 
 // recordedStateUID returns the racer-state UID an existing installation runs
-// on, or empty when no managed dataplane object records one. The retired
-// controller's DaemonSet records none, so migration starts a new identity.
-// The pre-rename DaemonSet and ServiceAccount are read too, until
-// planRenamedCleanup removes them, so the rename keeps failing closed.
+// on, or empty when no managed dataplane object records one.
 func recordedStateUID(ctx context.Context, env *component.Env) (string, error) {
 	var uid string
 
-	for _, objName := range []string{dataplaneName, renamedDataplane} {
+	for _, objName := range []string{dataplaneName} {
 		for _, obj := range []client.Object{&corev1.ServiceAccount{}, &unstructured.Unstructured{Object: map[string]any{"apiVersion": "apps/v1", "kind": "DaemonSet"}}} {
 			err := env.LiveReader().Get(ctx, objectKey(env, objName), obj)
 			if apierrors.IsNotFound(err) {
@@ -240,7 +190,7 @@ func recordedStateUID(ctx context.Context, env *component.Env) (string, error) {
 			}
 
 			if uid != "" && uid != recorded {
-				return "", fmt.Errorf("racer dataplane ServiceAccounts and DaemonSets (%s, %s) record different racer-state UIDs", dataplaneName, renamedDataplane)
+				return "", fmt.Errorf("racer dataplane ServiceAccounts and DaemonSets record different racer-state UIDs")
 			}
 
 			uid = recorded
@@ -367,6 +317,8 @@ func ValidateDataplaneOverride(original, candidate *unstructured.Unstructured) e
 	if problems := dataplaneConfigProblems(settings, true); len(problems) != 0 {
 		return fmt.Errorf("racer DaemonSet container dataplane env is invalid: %s; tune ConfigMap %s instead", strings.Join(problems, "; "), dataplaneConfigName)
 	}
+
+	warnRetiredDataplaneSettings("racer DaemonSet container dataplane env", settings)
 
 	for _, entry := range beforeEnvs {
 		e, ok := entry.(map[string]any)

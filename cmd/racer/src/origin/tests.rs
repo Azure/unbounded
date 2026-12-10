@@ -60,6 +60,56 @@ pub(super) fn response_head(status: u16, fields: &[(&str, &[u8])]) -> MessageHea
 // Endpoint-level socket scenarios allocate here; production callers supply their
 // existing reservation through the Origin trait's reserved operations.
 impl OriginClient {
+    async fn bootstrap_reserved_at(
+        &self,
+        endpoint: &Endpoint,
+        context: &OriginContext,
+        reservation: crate::admission::Charge,
+        scope: &RequestScope,
+    ) -> Result<MetadataReply> {
+        scope.check()?;
+        self.validate_reservation(&reservation, context)?;
+        let size = self.page_size()?;
+        let mut head = request(context, "GET")?;
+        // The first page, as the page fetch below would request it.
+        head.headers.push(Header::new(
+            "Range",
+            format!("bytes=0-{}", size.get() - 1).as_bytes(),
+        ));
+        let mut response = self.exchange_head(endpoint, false, head, scope).await?;
+        let (metadata, length) = validate_bootstrap(&response.value, &context.object, size)?;
+        if length == 0 {
+            scope.check()?;
+            response
+                .connection
+                .finish_exchange()
+                .map_err(|_| Error::BadGateway)?;
+            return Ok(MetadataReply {
+                metadata,
+                page_zero: None,
+            });
+        }
+        let buffer = self.buffers.plaintext(reservation, length as usize)?;
+        let mut body = self.read_page(response.connection, buffer, scope).await?;
+        let page = PageId {
+            version: metadata.version.clone(),
+            number: PageNumber(0),
+        };
+        validate_page(&response.value, &page, size, body.bytes)?;
+        scope.check()?;
+        body.lease
+            .finish_exchange()
+            .map_err(|_| Error::BadGateway)?;
+        Ok(MetadataReply {
+            page_zero: Some(OriginPage {
+                metadata: metadata.clone(),
+                plaintext: body.buffer,
+                page_size: size,
+            }),
+            metadata,
+        })
+    }
+
     async fn bootstrap_at(
         &self,
         endpoint: &Endpoint,
@@ -92,9 +142,7 @@ impl OriginClient {
             .await
     }
 }
-fn credentials(
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
-) -> Rc<crate::security::CredentialCrypto> {
+fn credentials(admission: Rc<crate::admission::Quotas>) -> Rc<crate::security::CredentialCrypto> {
     use crate::security::CredentialCrypto;
     use racer_crypto::identity::KeyEpochs;
     use racer_crypto::identity::Keyring;
@@ -110,13 +158,7 @@ fn credentials(
         racer_io::WorkerCtx::host().rng,
     ))
 }
-fn client(
-    env: &racer_io::Env,
-) -> (
-    OriginClient,
-    Rc<flow_control::Quotas<AdmissionPolicy>>,
-    Rc<Reactor>,
-) {
+fn client(env: &racer_io::Env) -> (OriginClient, Rc<crate::admission::Quotas>, Rc<Reactor>) {
     let n = NonZeroUsize::new(32).unwrap();
     let bytes = NonZeroUsize::new(4 * PAGE_BYTES as usize).unwrap();
     let limits = Limits {
@@ -134,15 +176,12 @@ fn client(
         outbound_connections: n,
         range_window_pages: n,
         header_bytes: NonZeroUsize::new(32768).unwrap(),
-        placement_cache_bytes: n,
-        path_cache_bytes: n,
-        active_path_searches: n,
-        cached_paths: n,
         retained_snapshots: n,
         metadata_entries: n,
-        relay_transfers: n,
     };
-    let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(limits)));
+    let admission = Rc::new(flow_control::Quotas::new(
+        crate::admission::AdmissionPolicy::new(limits),
+    ));
     let reactor = Rc::new(Reactor::new(admission.clone(), env));
     let pool = Rc::new(crate::http::new_pool(reactor.clone(), admission.clone(), 2));
     let io = Rc::new(crate::http::new_io(
@@ -172,7 +211,7 @@ fn published_client(
     env: &racer_io::Env,
 ) -> (
     OriginClient,
-    Rc<flow_control::Quotas<AdmissionPolicy>>,
+    Rc<crate::admission::Quotas>,
     Rc<Reactor>,
     std::sync::Arc<crate::control::Snapshot>,
 ) {
@@ -762,8 +801,14 @@ fn real_uds_bootstrap_head_and_pinned_page_reuse_without_context_retention() {
     let env = racer_io::Env::host();
     let (_path, listener, endpoint) = listen();
     let server = thread::spawn(move || {
-        // All three exchanges must use this one accepted connection.
+        // Bulk pages use one connection; the metadata HEAD uses its own.
         let mut stream = accept(&listener);
+        let metadata_listener = listener.try_clone().unwrap();
+        let metadata = thread::spawn(move || {
+            let mut stream = accept(&metadata_listener);
+            check_request(&receive(&mut stream), "HEAD", Some(b"\"v\""), None, false);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nRacer-Content-Type: text/plain\r\nETag: \"v\"\r\nRacer-Expires-At: 1234\r\n\r\n").unwrap();
+        });
         check_request(
             &receive(&mut stream),
             "GET",
@@ -774,8 +819,6 @@ fn real_uds_bootstrap_head_and_pinned_page_reuse_without_context_retention() {
         stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Type: application/octet-stream\r\nRacer-Content-Type: text/plain\r\nContent-Range: bytes 0-2/3\r\nETag: \"v\"\r\nRacer-Expires-At: 1234\r\n\r\na").unwrap();
         thread::sleep(Duration::from_millis(10));
         stream.write_all(b"bc").unwrap();
-        check_request(&receive(&mut stream), "HEAD", Some(b"\"v\""), None, false);
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nRacer-Content-Type: text/plain\r\nETag: \"v\"\r\nRacer-Expires-At: 1234\r\n\r\n").unwrap();
         check_request(
             &receive(&mut stream),
             "GET",
@@ -786,6 +829,7 @@ fn real_uds_bootstrap_head_and_pinned_page_reuse_without_context_retention() {
         stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Type: application/octet-stream\r\nRacer-Content-Type: text/plain\r\nContent-Range: bytes 0-2/3\r\nETag: \"v\"\r\nRacer-Expires-At: 1234\r\n\r\nab").unwrap();
         thread::sleep(Duration::from_millis(10));
         stream.write_all(b"c").unwrap();
+        metadata.join().unwrap();
     });
     let (client, admission, reactor) = client(&env);
     let mut context = context();
@@ -1052,10 +1096,6 @@ fn public_operations_reject_wrong_authority_before_io() {
             )
             .unwrap()
     };
-    assert!(matches!(
-        block_on(client.bootstrap_reserved(&authority, &wrong, reserve(), &scope)),
-        Err(Error::Unauthorized)
-    ));
     assert_eq!(admission.used(ResourceClass::Plaintext), 0);
     let page = PageId {
         version: crate::model::ObjectVersion {

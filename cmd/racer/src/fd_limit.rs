@@ -8,7 +8,7 @@
 //! connection ceilings the environment left unset until the budget fits the
 //! hard limit; startup is refused only when even their floors do not fit.
 
-use crate::config::{Limits, ScaledLimits};
+use crate::config::Limits;
 use crate::error::{Error, Result};
 use crate::sizing::Floors;
 use std::num::NonZeroUsize;
@@ -22,7 +22,7 @@ pub const BASE_DESCRIPTORS: u64 = 1024;
 pub const WORKER_DESCRIPTORS: u64 = 64;
 
 /// Variables whose values set the descriptor budget, named in errors.
-pub const VARIABLES: &str = "RACER_CLIENT_CONNECTIONS(_PER_WORKER), RACER_PEER_CONNECTIONS(_PER_WORKER), RACER_OUTBOUND_CONNECTIONS(_PER_WORKER), RACER_IO_WORKERS";
+pub const VARIABLES: &str = "RACER_CLIENT_CONNECTIONS, RACER_PEER_CONNECTIONS";
 
 /// Descriptors needed for node-wide (not partitioned) `limits` across `workers` I/O workers.
 /// Saturates instead of overflowing.
@@ -54,16 +54,15 @@ pub fn message(required: u64, hard: u64) -> String {
     )
 }
 
-/// Lower the unset connection ceilings in node-wide `limits` until the
-/// descriptors for `workers` workers fit `hard`: peer connections first, then
-/// client, then outbound, each no lower than its floor. Returns the required
-/// count before and after when anything was lowered.
+/// Lower the connection ceilings in node-wide `limits` until the descriptors
+/// for `workers` workers fit `hard`: peer connections first, then client, then
+/// outbound, each no lower than its floor. Returns the required count before
+/// and after when anything was lowered.
 ///
 /// # Errors
 /// The operator-facing message when the requirement at the floors still exceeds `hard`.
 pub fn fit(
     limits: &mut Limits,
-    unset: &ScaledLimits,
     workers: usize,
     hard: u64,
     floors: &Floors,
@@ -73,26 +72,17 @@ pub fn fit(
     if excess == 0 {
         return Ok(None);
     }
-    for (lower, value, floor) in [
+    for (value, floor) in [
+        (&mut limits.peer_connections, floors.peer_connections),
+        (&mut limits.client_connections, floors.client_connections),
         (
-            unset.peer_connections,
-            &mut limits.peer_connections,
-            floors.peer_connections,
-        ),
-        (
-            unset.client_connections,
-            &mut limits.client_connections,
-            floors.client_connections,
-        ),
-        (
-            unset.outbound_connections,
             &mut limits.outbound_connections,
             floors.outbound_connections,
         ),
     ] {
         let current = value.get() as u64;
         let cut = current.saturating_sub(floor.max(1)).min(excess);
-        if lower && cut > 0 {
+        if cut > 0 {
             *value = NonZeroUsize::new(usize::try_from(current - cut).unwrap_or(usize::MAX))
                 .unwrap_or(NonZeroUsize::MIN);
             excess -= cut;
@@ -225,22 +215,8 @@ mod tests {
         assert_eq!(error, message(40_000, 4096));
         assert!(error.contains("hard limit 4096"), "{error}");
         assert!(error.contains("40000 file descriptors"), "{error}");
-        for name in [
-            "RACER_CLIENT_CONNECTIONS",
-            "RACER_PEER_CONNECTIONS",
-            "RACER_OUTBOUND_CONNECTIONS",
-            "RACER_IO_WORKERS",
-        ] {
+        for name in ["RACER_CLIENT_CONNECTIONS", "RACER_PEER_CONNECTIONS"] {
             assert!(error.contains(name), "{name} missing from {error}");
-        }
-    }
-
-    fn unset() -> ScaledLimits {
-        ScaledLimits {
-            client_connections: true,
-            peer_connections: true,
-            outbound_connections: true,
-            ..ScaledLimits::default()
         }
     }
 
@@ -258,7 +234,7 @@ mod tests {
         let mut l = limits(64, 2048, 64);
         let before = l.clone();
         let need = required(&l, 1);
-        assert_eq!(fit(&mut l, &unset(), 1, need, &floors()), Ok(None));
+        assert_eq!(fit(&mut l, 1, need, &floors()), Ok(None));
         assert_eq!(l, before);
     }
 
@@ -268,7 +244,7 @@ mod tests {
         let need = required(&l, 1);
         // Peer connections alone cover a small shortfall.
         assert_eq!(
-            fit(&mut l, &unset(), 1, need - 100, &floors()),
+            fit(&mut l, 1, need - 100, &floors()),
             Ok(Some((need, need - 100)))
         );
         assert_eq!(
@@ -279,7 +255,7 @@ mod tests {
         let mut l = limits(64, 2048, 64);
         let at_peer_floor = need - 2047;
         assert_eq!(
-            fit(&mut l, &unset(), 1, at_peer_floor - 60, &floors()),
+            fit(&mut l, 1, at_peer_floor - 60, &floors()),
             Ok(Some((need, at_peer_floor - 60)))
         );
         assert_eq!(
@@ -293,26 +269,18 @@ mod tests {
     }
 
     #[test]
-    fn fit_fails_when_floors_or_explicit_values_do_not_fit() {
+    fn fit_fails_when_floors_do_not_fit() {
         let mut l = limits(64, 2048, 64);
         let floor_need = BASE_DESCRIPTORS + 12 + 1 + 8 + WORKER_DESCRIPTORS;
         assert_eq!(
-            fit(&mut l, &unset(), 1, floor_need, &floors()).map(|f| f.map(|(_, after)| after)),
+            fit(&mut l, 1, floor_need, &floors()).map(|f| f.map(|(_, after)| after)),
             Ok(Some(floor_need))
         );
         let mut l = limits(64, 2048, 64);
         assert_eq!(
-            fit(&mut l, &unset(), 1, floor_need - 1, &floors()),
+            fit(&mut l, 1, floor_need - 1, &floors()),
             Err(message(floor_need, floor_need - 1))
         );
-        // Explicit connection budgets are never lowered.
-        let mut l = limits(64, 2048, 64);
-        let need = required(&l, 1);
-        assert_eq!(
-            fit(&mut l, &ScaledLimits::default(), 1, need - 1, &floors()),
-            Err(message(need, need - 1))
-        );
-        assert_eq!(l.peer_connections.get(), 2048);
     }
 
     #[test]

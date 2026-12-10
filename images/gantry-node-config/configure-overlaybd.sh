@@ -16,6 +16,10 @@ set -eu
 : "${CURL_BIN:=curl}"
 : "${READY_MARKER:=/run/gantry-overlaybd/configured}"
 : "${HOST_STATE_DIR:=/var/lib/gantry/snapshotter-config}"
+# The activation selects the snapshotter for containerd. It lives on the host's
+# /run, which every boot empties, so containerd never starts routing this pod's
+# own sandbox through a snapshotter that is not running yet.
+: "${HOST_ACTIVATION_DIR:=/run/gantry-overlaybd/containerd.d}"
 
 STATE_DIR="$HOST_ROOT$HOST_STATE_DIR"
 HOST_SOCKET="$HOST_ROOT$GANTRY_SNAPSHOTTER_ADDRESS"
@@ -38,6 +42,13 @@ host_exec() {
 	"$NSENTER_BIN" -t 1 -m -u -i -n -p --root=/proc/1/root --wd=/ -- "$@"
 }
 
+# snapshotter_serving reports whether the snapshotter accepts connections. A
+# socket file alone does not show that: a killed snapshotter leaves its socket
+# behind, and selecting it then would hide every image from the kubelet.
+snapshotter_serving() {
+	"$CONFIG_TOOL" --action probe --socket "$HOST_SOCKET" >/dev/null 2>&1
+}
+
 wait_for_services() {
 	deadline=$(($(date +%s) + GANTRY_READY_TIMEOUT_SECONDS))
 	while :; do
@@ -45,7 +56,7 @@ wait_for_services() {
 		[ "$remaining" -gt 0 ] || break
 		probe_timeout=2
 		[ "$remaining" -ge "$probe_timeout" ] || probe_timeout=$remaining
-		if "$CURL_BIN" --fail --silent --show-error --max-time "$probe_timeout" "$GANTRY_STREAMING_READYZ" >/dev/null && [ -S "$HOST_SOCKET" ]; then
+		if "$CURL_BIN" --fail --silent --show-error --max-time "$probe_timeout" "$GANTRY_STREAMING_READYZ" >/dev/null && snapshotter_serving; then
 			[ "$(date +%s)" -lt "$deadline" ] || break
 			return 0
 		fi
@@ -70,30 +81,33 @@ configure() {
 		--action "$1" \
 		--config "$HOST_ROOT/etc/containerd/config.toml" \
 		--drop-in "$HOST_ROOT/etc/containerd/conf.d/99-gantry-overlaybd.toml" \
+		--activation "$HOST_ROOT$HOST_ACTIVATION_DIR/99-gantry-overlaybd.toml" \
+		--activation-import "$HOST_ACTIVATION_DIR/*.toml" \
 		--state "$STATE_DIR" \
 		--address "$GANTRY_SNAPSHOTTER_ADDRESS" \
 		--snapshotter-root "$GANTRY_SNAPSHOTTER_ROOT"
 }
 
 restart_containerd() {
-	host_exec systemctl restart containerd
-	host_exec systemctl is-active --quiet containerd
+	host_exec systemctl restart containerd && host_exec systemctl is-active --quiet containerd
 }
 
+# activate_config returns an error rather than relying on set -e, so it also
+# fails correctly where deactivate_config retries it.
 activate_config() {
 	pending=false
 	[ ! -f "$PENDING_ACTIVATION" ] || pending=true
 	# Persist intent before the tool can change files or remove restore state.
-	touch "$PENDING_ACTIVATION"
-	result=$(configure "$1")
+	touch "$PENDING_ACTIVATION" || return 1
+	result=$(configure "$1") || return 1
 	case "$result" in
 	changed|unchanged) ;;
 	*) echo "unexpected configuration result: $result" >&2; return 1 ;;
 	esac
 	if [ "$result" = changed ] || [ "$pending" = true ]; then
-		restart_containerd
+		restart_containerd || return 1
 	else
-		host_exec systemctl is-active --quiet containerd
+		host_exec systemctl is-active --quiet containerd || return 1
 	fi
 	rm -f "$PENDING_ACTIVATION"
 }
@@ -111,13 +125,37 @@ restore_config() {
 	activate_config restore
 }
 
+# watch_snapshotter returns once the snapshotter has stopped serving.
+watch_snapshotter() {
+	"$CONFIG_TOOL" --action watch --socket "$HOST_SOCKET"
+}
+
+# deactivate_config switches containerd back to its previous snapshotter. It
+# retries until containerd runs without the activation, because until then no
+# container can be created on the node, the snapshotter's replacement included.
+deactivate_config() {
+	rm -f "$READY_MARKER"
+	until activate_config deactivate; do
+		echo "could not switch containerd back to its previous snapshotter; retrying" >&2
+		sleep 2
+	done
+}
+
 case "${1:-apply}" in
 apply)
 	acquire_lock
 	apply_config
 	release_lock
 	if [ "${GANTRY_OVERLAYBD_ONESHOT:-false}" != true ]; then
-		exec tail -f /dev/null
+		watch_snapshotter
+		echo "the snapshotter stopped serving; switching containerd back to its previous snapshotter so its replacement can start" >&2
+		acquire_lock
+		deactivate_config
+		release_lock
+		# Select the snapshotter again once its replacement serves. If it does
+		# not serve in time, this container exits, and its own replacement no
+		# longer depends on the snapshotter.
+		exec /bin/sh "$0" apply
 	fi
 	;;
 restore)

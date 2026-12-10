@@ -16,14 +16,13 @@ The table puts every variable in one of three tiers:
 
 - **Settings**, which administrators set in `racer-settings`:
   `RACER_MAX_THREADS`, `RACER_DISK_PERCENT`, `RACER_ENABLE_RDMA`,
-  `RACER_ENABLE_GPU`, `RACER_CONTROL_SEATS`, `RACER_NVIDIA` (read only by the
-  operator), and `RACER_PPROF_ENABLED`. Everything else is sized or detected on
+  `RACER_ENABLE_GPU`, `RACER_CONTROL_SEATS`, and `RACER_NVIDIA` (read only by
+  the operator). Everything else is sized or detected on
   each node; `/debug/config` on the diagnostics listener shows the result.
 - **Wiring**, which the operator and kubelet set on the Pod: `RACER_NAMESPACE`,
-  `RACER_POD_NAME`, `RACER_POD_UID`, `RACER_NODE_NAME`, `RACER_POD_IP`,
-  `RACER_POD_IPS`, `RACER_OBJECT_IMAGE`, and `KUBERNETES_SERVICE_HOST` and
-  `_PORT`. In managed mode the listeners bind `RACER_POD_IP` at fixed ports
-  (peer 8082, diagnostics 9090, control 8443, webhook 9443), and the token,
+  `RACER_POD_NAME`, `RACER_POD_UID`, `RACER_NODE_NAME`, `RACER_POD_IP`, and
+  `KUBERNETES_SERVICE_HOST` and `_PORT`. In managed mode the listeners bind `RACER_POD_IP` at fixed ports
+  (peer 8082, diagnostics 9090, control 8443), and the token,
   identity, slab, and device paths are the operator's mount points.
 - **Hidden** test and benchmark overrides: every other table entry, such as the
   budgets, timeouts, listener addresses, and standalone control
@@ -48,9 +47,9 @@ Other rules:
 - Errors name the variable, its value, and the rule it broke, for example
   `RACER_RANGE_WINDOW_PAGES="65": must be from 1 to 64`.
 - A budget that I/O workers share, such as `RACER_PLAINTEXT_BYTES`, is a
-  node-wide total when set. Unset, its per-worker default is multiplied by the
-  final worker count and may be lowered to fit node memory or the open-file
-  limit.
+  per-worker value. Startup multiplies it by the planned worker count, lowers
+  the node-wide total to fit node memory or the open-file limit, and divides
+  it back across the final workers.
 
 Renamed and removed Prometheus metrics (no compatibility aliases). Update
 dashboards and alerts that use the old names:
@@ -67,6 +66,10 @@ dashboards and alerts that use the old names:
 | `racer_disk_class_index_evicted_payload_bytes_total` | Removed |
 | `racer_retention_heat_entries` | Removed |
 | `racer_peer_local_pressure_total` | Removed; `racer_peer_admission_limit` is now a fixed cap |
+| `racer_worker_relay_used` | Removed with relay admission |
+| `racer_worker_relay_limit` | Removed with relay admission |
+| `racer_admission_used{class="relay"}` | Removed; the `relay` resource class no longer exists |
+| `racer_admission_limit{class="relay"}` | Removed; the `relay` resource class no longer exists |
 
 
 ## Origin HTTPS

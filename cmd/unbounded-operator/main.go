@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"os"
 	"os/signal"
@@ -29,16 +30,24 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	unboundednetv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 	racerv1alpha1 "github.com/Azure/unbounded/api/racer/v1alpha1"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/components/gantry"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/components/racer"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/operator"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/racer/injector"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/webhookcert"
 	"github.com/Azure/unbounded/internal/helpers/clusterinfo"
 	"github.com/Azure/unbounded/internal/systemns"
 	"github.com/Azure/unbounded/internal/version"
 )
+
+// webhookCertSecret holds the admission webhook's CA and serving key pairs.
+const webhookCertSecret = "unbounded-operator-webhook-cert"
 
 func main() {
 	cmd := newCommand(run)
@@ -74,6 +83,8 @@ func newCommand(runFn func(context.Context, config) error) *cobra.Command {
 
 	cmd.Flags().StringVar(&cfg.metricsAddr, "metrics-bind-address", ":8080", "Address for metrics endpoint")
 	cmd.Flags().StringVar(&cfg.probeAddr, "health-probe-bind-address", ":8081", "Address for health probes")
+	cmd.Flags().IntVar(&cfg.webhookPort, "webhook-port", 9445, "Port the admission webhook server listens on")
+	cmd.Flags().StringVar(&cfg.webhookService, "webhook-service", "unbounded-operator-webhook", "Service in --namespace that routes to the admission webhook, named in its serving certificate")
 	cmd.Flags().BoolVar(&cfg.leaderElection, "leader-elect", true, "Enable leader election")
 	cmd.Flags().StringVar(&cfg.leaderElectionNamespace, "leader-elect-namespace", systemns.Name(), "Namespace for the leader election lease")
 	cmd.Flags().StringVar(&cfg.namespace, "namespace", systemns.Name(), "Namespace the operator reconciles components into and migrates legacy state to")
@@ -89,6 +100,8 @@ func newCommand(runFn func(context.Context, config) error) *cobra.Command {
 type config struct {
 	metricsAddr             string
 	probeAddr               string
+	webhookPort             int
+	webhookService          string
 	leaderElection          bool
 	leaderElectionNamespace string
 	namespace               string
@@ -184,6 +197,19 @@ func run(ctx context.Context, cfg config) error {
 		return fmt.Errorf("bootstrap CRDs: %w", err)
 	}
 
+	// Every replica serves the webhook with the same certificate, kept in a
+	// Secret. Load or create it before the webhook server starts.
+	certs := &webhookcert.Manager{
+		Client:      bootstrapClient,
+		Reader:      bootstrapClient,
+		Namespace:   namespace,
+		SecretName:  webhookCertSecret,
+		ServiceName: cfg.webhookService,
+	}
+	if err := certs.Ensure(ctx); err != nil {
+		return fmt.Errorf("webhook serving certificate: %w", err)
+	}
+
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme: scheme,
 		Client: client.Options{Cache: &client.CacheOptions{Unstructured: true}},
@@ -209,7 +235,11 @@ func run(ctx context.Context, cfg config) error {
 			},
 		},
 
-		Metrics:                       metricsserver.Options{BindAddress: cfg.metricsAddr},
+		Metrics: metricsserver.Options{BindAddress: cfg.metricsAddr},
+		WebhookServer: webhook.NewServer(webhook.Options{
+			Port:    cfg.webhookPort,
+			TLSOpts: []func(*tls.Config){func(c *tls.Config) { c.GetCertificate = certs.GetCertificate }},
+		}),
 		HealthProbeBindAddress:        cfg.probeAddr,
 		LeaderElection:                cfg.leaderElection,
 		LeaderElectionID:              "unbounded-operator",
@@ -219,6 +249,22 @@ func run(ctx context.Context, cfg config) error {
 	if err != nil {
 		return fmt.Errorf("create manager: %w", err)
 	}
+
+	certs.Client, certs.Reader = mgr.GetClient(), mgr.GetAPIReader()
+	if err := mgr.Add(certs); err != nil {
+		return fmt.Errorf("add webhook certificate refresh: %w", err)
+	}
+
+	if err := (&webhookcert.CABundleReconciler{
+		Client: mgr.GetClient(), Manager: certs, Configuration: racer.WebhookConfiguration,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup webhook CA bundle controller: %w", err)
+	}
+
+	objectImage := racer.ObjectImage(component.Config{ImageRegistry: cfg.imageRegistry, ImageTag: version.Version})
+	mgr.GetWebhookServer().Register(injector.Path, &webhook.Admission{
+		Handler: injector.NewHandler(objectImage, injector.APILookups(mgr.GetAPIReader())),
+	})
 
 	if err := (&operator.CRDReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup CRD controller: %w", err)
@@ -267,6 +313,10 @@ func run(ctx context.Context, cfg config) error {
 
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		return fmt.Errorf("add readyz check: %w", err)
+	}
+
+	if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+		return fmt.Errorf("add webhook readyz check: %w", err)
 	}
 
 	ctrl.Log.Info("starting unbounded-operator")

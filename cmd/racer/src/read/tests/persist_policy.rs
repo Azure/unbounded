@@ -2,11 +2,8 @@
 //! (`sim/src/node/world.rs`, `publish_page`).
 
 use super::fill::Fixture;
-use super::fill::drive;
 use super::fill::fixture_with;
 use super::*;
-use crate::origin::OriginPage;
-use crate::read::flight::AcquisitionBudget;
 use racer_core::read::Persist;
 use racer_core::read::PersistFacts;
 
@@ -87,55 +84,6 @@ fn fill_persistence_matches_core_policy() {
     // first-sight ineligible.
     for case in ["Write/1", "Write/0", "NoHeadroom/0", "Ineligible/0"] {
         assert!(cases.contains(case), "{case}: {cases:?}");
-    }
-}
-
-/// A real bootstrap read of an owned page succeeds whether or not dirty
-/// ciphertext is exhausted; persistence is skipped exactly when it is.
-#[test]
-fn dirty_pressure_skips_persistence_while_bootstrap_read_succeeds() {
-    let env = racer_io::Env::host();
-    for full in [false, true] {
-        let mut f = persisting(&env, true, CIPHER);
-        let cache = f.context.object.cache.clone();
-        let admission = f.fill.dependencies.admission.clone();
-        let held = full.then(|| {
-            admission
-                .reserve(Some(&cache), ResourceClass::DirtyCiphertext, CIPHER)
-                .unwrap()
-        });
-        let mut plaintext = f
-            .fill
-            .dependencies
-            .buffers
-            .plaintext(f.fill.reserve_bootstrap(&cache).unwrap(), 3)
-            .unwrap();
-        racer_io::ring::IoBuffer::bytes_mut(&mut plaintext)
-            .unwrap()
-            .copy_from_slice(b"abc");
-        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 4, 8);
-        let result = drive(
-            f.fill.publish_bootstrap_with_context(
-                OriginPage {
-                    page_size: racer_wire::object::PageSize::DEFAULT,
-                    metadata: f.origin.metadata.clone(),
-                    plaintext,
-                },
-                f.membership.clone(),
-                &f.context,
-                &f.scope,
-                &mut budget,
-            ),
-            &mut f.engine,
-            &f.crypto,
-            f.fill.drivers(),
-        )
-        .expect("dirty pressure must not fail the bootstrap read");
-        assert_eq!(result.plaintext.bytes(), b"abc");
-        let writer = &f.fill.dependencies.writer;
-        assert_eq!(writer.pending_count(), usize::from(!full), "full={full}");
-        assert_eq!(writer.discarded_count(), 0);
-        drop(held);
     }
 }
 

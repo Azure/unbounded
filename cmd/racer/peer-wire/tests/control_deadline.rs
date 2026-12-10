@@ -1,6 +1,5 @@
-use http1::MessageHead;
 use peer_wire::{
-    Error, RequestMac, Result, Signatures,
+    Error, Signatures,
     control::{Binding, Phase},
     decode_deadline, encode_deadline,
 };
@@ -14,18 +13,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, UNIX_EPOCH},
 };
-
-struct NoMac;
-
-impl RequestMac for NoMac {
-    fn sign(&self, _: &Keyring, _: &mut MessageHead) -> Result<()> {
-        Ok(())
-    }
-
-    fn verify(&self, _: &Keyring, _: &MessageHead) -> Result<()> {
-        Ok(())
-    }
-}
 
 fn signatures() -> Signatures {
     signatures_with(racer_io::WorkerCtx::host())
@@ -63,7 +50,7 @@ fn signatures_with(ctx: racer_io::WorkerCtx) -> Signatures {
     .unwrap();
     keys.install_signing_identity(Arc::new(identity)).unwrap();
     let certificates = Rc::new(Certificates::new(cluster, keys.clone()));
-    Signatures::new(keys, certificates, Rc::new(NoMac), ctx)
+    Signatures::new(keys, certificates, ctx)
 }
 
 fn binding(deadline: u64) -> Binding {
@@ -98,7 +85,7 @@ fn head_and_sign_reject_unmappable_deadlines() {
     let signatures = signatures_with(sim.ctx(0));
     let clock = signatures.ctx().clock.clone();
     binding(wall_seconds * 1000)
-        .sign(
+        .authenticate(
             &signatures,
             signatures.node(),
             Phase::Finish,
@@ -118,7 +105,7 @@ fn head_and_sign_reject_unmappable_deadlines() {
             Err(Error::Runtime(racer_io::Error::InvalidInput))
         ));
         assert!(matches!(
-            binding.sign(
+            binding.authenticate(
                 &signatures,
                 signatures.node(),
                 Phase::Finish,
@@ -149,7 +136,7 @@ fn representable_deadline_boundaries_preserve_verification_policy() {
             Some(deadline.to_string().as_bytes())
         );
         let signed = binding
-            .sign(
+            .authenticate(
                 &signatures,
                 signatures.node(),
                 Phase::Finish,
@@ -185,7 +172,7 @@ fn future_deadline_signs_and_verifies() {
         .unwrap(),
     );
     let signed = binding
-        .sign(
+        .authenticate(
             &signatures,
             signatures.node(),
             Phase::Finish,

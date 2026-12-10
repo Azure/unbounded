@@ -334,10 +334,6 @@ func TestUDSRunOriginOnlyReadinessAndFailure(t *testing.T) {
 
 			go func() {
 				done <- runWithOriginStarter(ctx, opts, func(_, _ context.Context, config racersdk.OriginConfig, _ racersdk.Origin, _ racersdk.Key, failed func(error)) (func(), error) {
-					if !config.RecoverStaleSocket {
-						return nil, errors.New("ownership required")
-					}
-
 					close(entered)
 					<-release
 

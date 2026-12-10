@@ -7,10 +7,16 @@ metadata:
   labels:
     {{- include "unbounded-operator.labels" . | nindent 4 }}
 spec:
-  replicas: 1
+  # Every replica serves the admission webhook; leader election picks the one
+  # that runs the controllers. The pods use host networking, so two replicas
+  # need two nodes: a surge pod could not bind the ports on a node that
+  # already runs one.
+  replicas: {{ .Values.replicas }}
   strategy:
-    type: Recreate
-    rollingUpdate: null
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: unbounded-operator
@@ -35,6 +41,15 @@ spec:
       hostNetwork: true
       dnsPolicy: Default
       serviceAccountName: unbounded-operator
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: unbounded-operator
       tolerations:
         - key: node.kubernetes.io/not-ready
           operator: Exists
@@ -47,6 +62,8 @@ spec:
             - --leader-elect=true
             - --leader-elect-namespace={{ .Release.Namespace }}
             - --namespace={{ .Release.Namespace }}
+            - --webhook-port=9445
+            - --webhook-service=unbounded-operator-webhook
           envFrom:
             # Environment-specific operator settings. See
             # templates/03-configmap.yaml.
@@ -63,6 +80,9 @@ spec:
               protocol: TCP
             - name: health
               containerPort: 8081
+              protocol: TCP
+            - name: webhook
+              containerPort: 9445
               protocol: TCP
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

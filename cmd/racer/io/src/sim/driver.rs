@@ -135,7 +135,7 @@ impl SimDriver {
         Ok(())
     }
 
-    /// Cancel unexecuted work, preserving held results and both CQE fences.
+    /// Cancel unexecuted work, preserving held results; the reactor ignores the cancel CQE.
     fn cancel(&mut self, id: u64) {
         let removed = self.pending.get(&id).is_some_and(|p| p.result.is_none());
         if removed {

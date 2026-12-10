@@ -97,16 +97,11 @@ impl Descriptor {
         raw
     }
 
-    /// Create a nonblocking, close-on-exec host stream socket.
+    /// Create a blocking, close-on-exec host stream socket. io_uring waits for
+    /// readiness itself; synchronous probes pass `MSG_DONTWAIT`.
     pub fn socket(domain: i32) -> Result<Self> {
         // SAFETY: socket(2) has no memory preconditions.
-        let raw = unsafe {
-            libc::socket(
-                domain,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
+        let raw = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if raw < 0 {
             return Err(Error::last_os_error());
         }
@@ -114,11 +109,9 @@ impl Descriptor {
         Ok(unsafe { Self::from_raw_fd(raw) })
     }
 
-    /// Bind a nonblocking host TCP listener.
+    /// Bind a blocking host TCP listener for ring accepts.
     pub fn tcp_listener(address: SocketAddr) -> Result<Self> {
-        let listener = std::net::TcpListener::bind(address)?;
-        listener.set_nonblocking(true)?;
-        Ok(listener.into())
+        Ok(std::net::TcpListener::bind(address)?.into())
     }
 
     /// Set or clear `TCP_NODELAY`; a no-op for simulated sockets.
@@ -153,8 +146,10 @@ impl Descriptor {
         Some((socket.local_addr().ok()?, socket.peer_addr().ok()?))
     }
 
-    /// Enable `O_NONBLOCK` and `FD_CLOEXEC`; a no-op for simulated descriptors.
-    pub fn set_nonblocking(&self) -> Result<()> {
+    /// Clear `O_NONBLOCK` and set `FD_CLOEXEC` on an adopted descriptor, so
+    /// ring operations wait for readiness instead of failing with `EAGAIN`.
+    /// A no-op for simulated descriptors.
+    pub fn set_blocking(&self) -> Result<()> {
         if self.is_sim() {
             return Ok(());
         }
@@ -165,35 +160,13 @@ impl Descriptor {
             let descriptor_flags = libc::fcntl(fd, libc::F_GETFD);
             if flags < 0
                 || descriptor_flags < 0
-                || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+                || libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0
                 || libc::fcntl(fd, libc::F_SETFD, descriptor_flags | libc::FD_CLOEXEC) < 0
             {
                 return Err(Error::last_os_error());
             }
         }
         Ok(())
-    }
-
-    /// Accept one connection without waiting (`accept4`, nonblocking, cloexec).
-    pub fn try_accept(&self) -> std::io::Result<Self> {
-        match &self.backend {
-            Backend::Sim(os) => os.try_accept(self.raw),
-            _ => {
-                let fd = retry_interrupted(|| {
-                    // SAFETY: live listener; a result is immediately owned.
-                    count(unsafe {
-                        libc::accept4(
-                            self.raw,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                        ) as isize
-                    })
-                })?;
-                // SAFETY: accept4 returned a fresh descriptor.
-                Ok(unsafe { Self::from_raw_fd(fd as RawFd) })
-            }
-        }
     }
 
     /// Send without waiting or raising `SIGPIPE`.
@@ -506,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn nodelay_nonblocking_and_half_close() {
+    fn nodelay_blocking_and_half_close() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let fd = Descriptor::from(client.try_clone().unwrap());
@@ -514,7 +487,11 @@ mod tests {
         assert!(client.nodelay().unwrap());
         fd.enable_tcp_nodelay(false).unwrap();
         assert!(!client.nodelay().unwrap());
-        fd.set_nonblocking().unwrap();
+        client.set_nonblocking(true).unwrap();
+        fd.set_blocking().unwrap();
+        // SAFETY: F_GETFL reads the flags of a live descriptor.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
         assert!(fd.tcp_tuple().is_some());
         fd.validate_socket().unwrap();
 

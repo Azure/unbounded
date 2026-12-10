@@ -1,5 +1,5 @@
 //! Linux Unix socket filesystem ownership. Application layout and access modes
-//! are supplied by callers. [`simulation`] binds the same ownership model in a
+//! are supplied by callers. With the `dst` feature, `simulation` binds the same ownership model in a
 //! `racer-io` simulated filesystem.
 //! Directory mutation must be serialized by cooperating effective-UID owners.
 //! Hostile processes with the same UID (or root) are outside this boundary.
@@ -7,7 +7,7 @@
 #![cfg(target_os = "linux")]
 
 mod directory;
-pub mod publication;
+#[cfg(any(test, feature = "dst"))]
 pub mod simulation;
 #[cfg(test)]
 mod tests;
@@ -52,8 +52,8 @@ impl fmt::Display for Error {
                 "endpoint lock must be a private effective-user-owned single-link regular file"
             }
             Self::OwnershipChanged => "endpoint inode or ownership changed",
-            Self::UnrecognizedSocket => "endpoint socket has no valid ownership witness",
-            Self::LiveSocket => "endpoint witness still has a live or busy listener",
+            Self::UnrecognizedSocket => "endpoint socket has no valid ownership proof",
+            Self::LiveSocket => "endpoint socket still has a live or busy listener",
             Self::PublicationCompleted => "endpoint publication is already completed",
         })
     }
@@ -197,12 +197,11 @@ pub fn pin_socket(directory: &File, basename: &str, device: u64, inode: u64) -> 
 }
 
 /// Stable caller-defined namespace, checked both at construction and for each
-/// actual temporary/witness name. Arbitrary predicates cannot be proven disjoint.
+/// actual temporary name. Arbitrary predicates cannot be proven disjoint.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     lock: &'static str,
     canonical: &'static str,
-    witness_prefix: &'static str,
     temporary_name: fn(&str) -> bool,
 }
 
@@ -215,25 +214,17 @@ impl Layout {
     pub fn new(
         lock: &'static str,
         canonical: &'static str,
-        witness_prefix: &'static str,
         temporary_name: fn(&str) -> bool,
     ) -> io::Result<Self> {
-        for name in [lock, canonical, witness_prefix] {
+        for name in [lock, canonical] {
             component(name.as_bytes())?;
         }
-        if lock == canonical
-            || lock.starts_with(witness_prefix)
-            || canonical.starts_with(witness_prefix)
-            || temporary_name(lock)
-            || temporary_name(canonical)
-            || temporary_name(witness_prefix)
-        {
+        if lock == canonical || temporary_name(lock) || temporary_name(canonical) {
             return Err(error(Error::InvalidLayout));
         }
         Ok(Self {
             lock,
             canonical,
-            witness_prefix,
             temporary_name,
         })
     }
@@ -242,35 +233,28 @@ impl Layout {
     pub fn lock(&self) -> &'static str {
         self.lock
     }
+
     #[must_use]
     pub fn canonical(&self) -> &'static str {
         self.canonical
     }
-    #[must_use]
-    pub fn witness_prefix(&self) -> &'static str {
-        self.witness_prefix
-    }
 
-    fn witness(&self, temporary: &str) -> io::Result<String> {
-        component(temporary.as_bytes())?;
-        let witness = format!("{}{temporary}", self.witness_prefix);
-        component(witness.as_bytes())?;
-        if temporary == self.lock
-            || temporary == self.canonical
-            || temporary.starts_with(self.witness_prefix)
-            || !(self.temporary_name)(temporary)
-            || witness == self.lock
-            || witness == self.canonical
-            || (self.temporary_name)(&witness)
-        {
+    fn temporary(&self, name: &str) -> io::Result<()> {
+        component(name.as_bytes())?;
+        if name == self.lock || name == self.canonical || !(self.temporary_name)(name) {
             return Err(error(Error::InvalidLayout));
         }
-        Ok(witness)
+        Ok(())
+    }
+
+    fn recognizes(&self, name: &str) -> bool {
+        name != self.lock && name != self.canonical && (self.temporary_name)(name)
     }
 }
 
 /// Persistent flock ownership. The lock inode is never removed, including on
-/// clean shutdown. Hard-linked sockets are crash witnesses, not connect heuristics.
+/// clean shutdown. Staged temporary sockets are crash evidence, not connect
+/// heuristics.
 #[derive(Debug)]
 pub struct EndpointOwner {
     lock: File,
@@ -319,7 +303,7 @@ impl EndpointOwner {
     /// Creation uses 0600. Pinning before permission repair also recovers a lock
     /// left with mode 000 by a crash under a restrictive umask.
     /// Recovery retains a constant number of descriptors, independently of the
-    /// number of stale witnesses. Probing a live listener may enqueue a connection
+    /// number of stale sockets. Probing a live listener may enqueue a connection
     /// which immediately closes; that side effect is inherent in this liveness check.
     ///
     /// # Errors
@@ -397,73 +381,44 @@ impl EndpointOwner {
 
     fn recover(&self) -> io::Result<()> {
         let dir = Dir(&self.directory);
-        let mut witnesses = Vec::new();
+        let mut canonical = None;
         let mut temporary = Vec::new();
         for entry in fs::read_dir(file_path(&self.directory))? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
-                if name
-                    .as_encoded_bytes()
-                    .starts_with(self.layout.witness_prefix.as_bytes())
-                {
-                    return Err(error(Error::InvalidName));
-                }
                 continue;
             };
-            if let Some(suffix) = name.strip_prefix(self.layout.witness_prefix) {
-                if self.layout.witness(suffix)? != name {
-                    return Err(error(Error::InvalidLayout));
-                }
-                let metadata = dir.metadata(name)?;
-                if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
-                    return Err(error(Error::UnrecognizedSocket));
-                }
-                witnesses.push((name.to_owned(), metadata));
-            } else if (self.layout.temporary_name)(name) {
-                self.layout.witness(name)?;
-                temporary.push((name.to_owned(), dir.metadata(name)?));
+            if name == self.layout.lock {
+                continue;
+            }
+            let metadata = dir.metadata(name)?;
+            if name == self.layout.canonical {
+                canonical = Some((name.to_owned(), metadata));
+            } else if self.layout.recognizes(name) {
+                temporary.push((name.to_owned(), metadata));
             }
         }
-        let canonical = match dir.metadata(self.layout.canonical) {
-            Ok(metadata) => Some(metadata),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
         // Validate the entire namespace before either repairing permissions or
         // removing names. Foreign inodes never become recovery evidence.
-        for metadata in canonical
-            .iter()
-            .chain(temporary.iter().map(|(_, metadata)| metadata))
-        {
-            if !metadata.file_type().is_socket()
-                || !witnesses.iter().any(|(_, m)| same_inode(metadata, m))
-            {
+        for (_, metadata) in canonical.iter().chain(temporary.iter()) {
+            if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
                 return Err(error(Error::UnrecognizedSocket));
             }
         }
-        for (name, expected) in &witnesses {
-            // Keep descriptor use constant regardless of the number of stale
-            // generations. Reopening must prove identity against the fully
-            // validated snapshot before any permission repair or connection.
+        for (name, expected) in canonical.iter().chain(temporary.iter()) {
+            // Reopen each staged socket through its pinned inode before chmod
+            // or probing. A dead listener's name is removed below; a live one
+            // means another owner still serves it.
             let pinned = pin_socket(&self.directory, name, expected.dev(), expected.ino())?;
             let metadata = pinned.metadata()?;
-            // bind followed by chmod has a crash window. O_PATH pins the socket
-            // even if umask disabled owner write. Repair only that validated inode
-            // before probing it; EACCES is never classified as a dead listener.
             if metadata.mode() & 0o200 == 0 {
                 chmod_pin(&pinned, (metadata.mode() & 0o777) | 0o200)?;
             }
             refused(&file_path(&pinned))?;
         }
         self.validate(&self.directory)?;
-        if let Some(metadata) = canonical {
-            dir.unlink_owned(self.layout.canonical, &metadata)?;
-        }
-        for (name, metadata) in temporary {
-            dir.unlink_owned(&name, &metadata)?;
-        }
-        for (name, metadata) in witnesses {
+        for (name, metadata) in canonical.into_iter().chain(temporary) {
             dir.unlink_owned(&name, &metadata)?;
         }
         Ok(())
@@ -560,20 +515,16 @@ pub struct BoundSocket {
     device: u64,
     inode: u64,
     basename: RefCell<String>,
-    witness: String,
     owner: Rc<EndpointOwner>,
 }
 
 impl BoundSocket {
-    /// Derive the witness and directory from the owner. Bind the witness first so
-    /// a crash before chmod or linking still leaves recoverable evidence.
-    /// Pin and set mode 0600 before listening, so a permissive umask cannot admit
-    /// clients through the witness before access is restricted.
+    /// Bind `temporary`, pin it, restrict it to 0600, then listen. A crash at
+    /// any point leaves a recoverable temporary socket name.
     ///
     /// # Errors
     /// Returns name/layout/ownership validation errors or the underlying bind,
-    /// socket, pin, chmod, listen, or link error. Failed staging preserves recovery
-    /// evidence whenever cleanup cannot prove which inode to remove.
+    /// socket, pin, chmod, or listen error.
     pub fn bind(owner: Rc<EndpointOwner>, temporary: &str) -> io::Result<Self> {
         Self::bind_staged(
             owner,
@@ -589,12 +540,11 @@ impl BoundSocket {
         #[cfg(test)] before_chmod: impl FnOnce(&Self),
     ) -> io::Result<Self> {
         owner.validate(&owner.directory)?;
-        let witness = owner.layout.witness(temporary)?;
+        owner.layout.temporary(temporary)?;
         let basename = RefCell::new(temporary.to_owned());
-        let listener = bind_unlistening(&file_path(&owner.directory).join(&witness))?;
-        // If pin/stat fails, preserve the witness rather than guessing which inode
-        // to unlink. The next owner can recover it after the listener closes.
-        let pinned = Dir(&owner.directory).pin(&witness)?;
+        let listener = bind_unlistening(&file_path(&owner.directory).join(temporary))?;
+        // O_PATH pins the socket even if umask disabled owner write.
+        let pinned = Dir(&owner.directory).pin(temporary)?;
         let metadata = pinned.metadata()?;
         if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
             return Err(rejected());
@@ -605,19 +555,55 @@ impl BoundSocket {
             device: metadata.dev(),
             inode: metadata.ino(),
             basename,
-            witness,
             owner,
         };
         #[cfg(test)]
         before_chmod(&bound);
         bound.set_mode(0o600)?;
-        // SAFETY: bound retains the socket descriptor. Its pinned inode is now
-        // private, so listening cannot queue clients through a permissive witness.
+        // The inode is private before listening, so a permissive umask cannot
+        // admit clients before access is restricted.
+        // SAFETY: bound retains the socket descriptor.
         if unsafe { libc::listen(bound.listener.as_raw_fd(), 128) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Dir(&bound.owner.directory).link(&bound.witness, temporary)?;
         Ok(bound)
+    }
+
+    /// Atomically move the staged socket over the canonical name. `previous`
+    /// is the listener that currently owns that name; without one, the
+    /// canonical name must be absent. Each cache publishes independently.
+    ///
+    /// # Errors
+    /// Returns an ownership error if the staged or canonical inode is not the
+    /// expected one, or the underlying rename error.
+    pub fn publish(&self, previous: Option<&BoundSocket>) -> io::Result<()> {
+        self.owner.validate(&self.owner.directory)?;
+        let temporary = self.basename.borrow().clone();
+        self.owner.layout.temporary(&temporary)?;
+        if !self.owns(&temporary)? {
+            return Err(rejected());
+        }
+        let dir = Dir(&self.owner.directory);
+        match previous {
+            Some(previous) => {
+                if !self.same_directory(previous)? || !previous.owns(self.owner.layout.canonical)? {
+                    return Err(rejected());
+                }
+                dir.rename(&temporary, self.owner.layout.canonical, 0)?;
+            }
+            None => {
+                if !self.absent(self.owner.layout.canonical)? {
+                    return Err(rejected());
+                }
+                dir.rename(
+                    &temporary,
+                    self.owner.layout.canonical,
+                    libc::RENAME_NOREPLACE,
+                )?;
+            }
+        }
+        *self.basename.borrow_mut() = self.owner.layout.canonical.to_owned();
+        Ok(())
     }
 
     /// Accept one queued client without blocking.
@@ -627,14 +613,45 @@ impl BoundSocket {
     pub fn accept(&self) -> io::Result<(UnixStream, SocketAddr)> {
         self.listener.accept()
     }
+
     #[must_use]
     pub fn identity(&self) -> (u64, u64) {
         (self.device, self.inode)
     }
-    /// Read-only snapshot; publication owns cleanup-name mutation.
+
+    /// Current cleanup name: the temporary name before publication, then the
+    /// canonical name.
     #[must_use]
     pub fn basename(&self) -> String {
         self.basename.borrow().clone()
+    }
+
+    /// Whether `basename` names the retained socket inode.
+    pub fn owns(&self, basename: &str) -> io::Result<bool> {
+        match Dir(&self.owner.directory).metadata(basename) {
+            Ok(metadata) => Ok(metadata.file_type().is_socket()
+                && metadata.dev() == self.device
+                && metadata.ino() == self.inode),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `basename` is absent.
+    pub fn absent(&self, basename: &str) -> io::Result<bool> {
+        match Dir(&self.owner.directory).metadata(basename) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Compare retained directory identities.
+    pub fn same_directory(&self, other: &Self) -> io::Result<bool> {
+        Ok(same_inode(
+            &self.owner.directory.metadata()?,
+            &other.owner.directory.metadata()?,
+        ))
     }
 
     /// Set permission bits on the retained socket inode, never a replacement path.
@@ -673,14 +690,8 @@ impl Drop for BoundSocket {
             return;
         };
         let dir = Dir(&self.owner.directory);
-        if dir
-            .unlink_owned(self.basename.get_mut(), &metadata)
-            .is_err()
-        {
-            // Includes stat errors, not only failed unlink. Preserve recovery proof.
-            return;
-        }
-        let _ = dir.unlink_owned(&self.witness, &metadata);
+        // Includes stat errors, not only failed unlink. Preserve recovery proof.
+        let _ = dir.unlink_owned(self.basename.get_mut(), &metadata);
     }
 }
 
@@ -694,31 +705,26 @@ mod admission_tests {
     fn permissive_umask_driver() {
         let root = PathBuf::from(std::env::var_os("UDS_ADMISSION_ROOT").expect("subprocess root"));
         let directory = open_directory(&root, 0o755).unwrap();
-        let layout =
-            Layout::new("lock", "socket", "owned-", |n| n.starts_with("pending-")).unwrap();
+        let layout = Layout::new("lock", "socket", |n| n.starts_with("pending-")).unwrap();
         let owner = Rc::new(EndpointOwner::acquire(&directory, layout).unwrap());
         // SAFETY: only this test runs in a dedicated subprocess. No parallel tests
         // can observe its process-wide umask; process exit discards the change.
         unsafe { libc::umask(0) };
         let anchor = file_path(&directory);
-        let witness = anchor.join("owned-pending-a");
+        let staged = anchor.join("pending-a");
         let bound = BoundSocket::bind_staged(owner.clone(), "pending-a", |bound| {
             assert_eq!(directory.metadata().unwrap().mode() & 0o777, 0o755);
             assert_eq!(bound.pinned.metadata().unwrap().mode() & 0o777, 0o777);
             // Even the owner must be refused until the permissive mode is fixed.
             assert_eq!(
-                UnixStream::connect(&witness).unwrap_err().raw_os_error(),
+                UnixStream::connect(&staged).unwrap_err().raw_os_error(),
                 Some(libc::ECONNREFUSED)
             );
         })
         .unwrap();
-        assert_eq!(fs::metadata(&witness).unwrap().mode() & 0o777, 0o600);
-        assert!(same_inode(
-            &fs::metadata(&witness).unwrap(),
-            &fs::metadata(anchor.join("pending-a")).unwrap()
-        ));
+        assert_eq!(fs::metadata(&staged).unwrap().mode() & 0o777, 0o600);
         assert_eq!(bound.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-        let _client = UnixStream::connect(anchor.join("pending-a")).unwrap();
+        let _client = UnixStream::connect(&staged).unwrap();
         let _accepted = bound.accept().unwrap();
         drop(bound);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);

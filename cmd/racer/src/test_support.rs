@@ -18,8 +18,6 @@ use crate::read::dispatch::WorkerMap;
 use crate::read::fill::Fill;
 use crate::read::fill::FillDependencies;
 use crate::read::flight::Flights;
-use crate::read::metadata::MetadataDependencies;
-use crate::read::metadata::MetadataService;
 use crate::read::range_stream::RangeStreams;
 use crate::runtime::Reactor;
 use crate::security::CredentialCrypto;
@@ -28,12 +26,12 @@ use crate::security::PageCrypto;
 use crate::security::PageCryptoEngine;
 use crate::store::StoreReader;
 use crate::store::StoreWriter;
-use crate::store::catalog::Index;
-use crate::store::catalog::SegmentClock;
+use crate::store::page_table::PageTable;
+use crate::store::page_table::SegmentClock;
 use crate::test_support::origin::AdapterOrigin;
 use crate::topology::Placement;
 use crate::worker::CryptoRuntime;
-use racer_io::scoped::fs::prelude::*;
+use racer_io::fs::prelude::*;
 use racer_wire::control::CacheDefinition;
 use racer_wire::control::MembershipVersion;
 use racer_wire::control::Publication;
@@ -163,7 +161,6 @@ pub mod clock {
 pub mod origin {
     //! Controllable adapter boundary shared by read and client scenarios.
     //! The client, HTTP parser, reactor, and plaintext admission remain production code.
-    use crate::admission::AdmissionPolicy;
     use crate::control::publication::PublicationTarget;
     use crate::http::Codec;
     use crate::memory::BufferPool;
@@ -197,7 +194,7 @@ pub mod origin {
         pub fn client(
             &self,
             snapshots: Rc<PublicationTarget>,
-            admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+            admission: Rc<crate::admission::Quotas>,
             reactor: Rc<Reactor>,
             buffers: BufferPool,
         ) -> Rc<OriginClient> {
@@ -223,6 +220,19 @@ pub mod origin {
 
 /// Minimal real control-plane state for storage and flight fixtures. Callers with
 /// rotating keys or publications should share their own Availability instead.
+/// A worker reactor on `env` with default admission, for timers of
+/// services built without one.
+pub fn timers(env: &racer_io::Env) -> std::rc::Rc<crate::runtime::Reactor> {
+    std::rc::Rc::new(crate::runtime::Reactor::new(
+        std::rc::Rc::new(flow_control::Quotas::new(
+            crate::admission::AdmissionPolicy::new(
+                crate::test_support::cluster::config(false).limits,
+            ),
+        )),
+        env,
+    ))
+}
+
 pub fn availability(env: &racer_io::Env) -> std::rc::Rc<crate::control::Availability> {
     availability_for(
         env,
@@ -249,25 +259,8 @@ impl NoPeers {
         crate::peer::Requester::scripted(
             env.ctx.clock.clone(),
             std::rc::Rc::new(Self),
-            Self::direct_hedge_available,
             Self::request,
-            Self::request_direct,
         )
-    }
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &racer_wire::control::NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: crate::peer::protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a crate::runtime::RequestScope,
-    ) -> crate::error::Operation<'a, crate::peer::forwarding::VerifiedResponse> {
-        panic!("local origin scenario must not hedge to a peer")
     }
     fn request<'a>(
         &'a self,
@@ -314,10 +307,10 @@ pub(crate) async fn projected_file(
     file: &str,
     limit: usize,
     scope: &crate::runtime::RequestScope,
-) -> crate::error::Result<racer_io::scoped::fs::ReadBuffer> {
-    use racer_io::scoped::fs::secure::{BENEATH, NO_MAGICLINKS};
+) -> crate::error::Result<racer_io::fs::ReadBuffer> {
+    use racer_io::fs::secure::{BENEATH, NO_MAGICLINKS};
 
-    let dir = racer_io::scoped::fs::secure::directory(r, path, false, false, scope).await?;
+    let dir = racer_io::fs::secure::directory(r, path, false, false, scope).await?;
     // One openat2 resolves ..data and pins the target directory across rotation.
     // BENEATH rejects absolute/escaping links; NO_MAGICLINKS rejects proc escapes.
     let generation = r
@@ -329,7 +322,7 @@ pub(crate) async fn projected_file(
             scope,
         )
         .await?;
-    racer_io::scoped::fs::secure::read_at(r, &generation, file, limit, false, scope).await
+    racer_io::fs::secure::read_at(r, &generation, file, limit, false, scope).await
 }
 
 /// Enrollment I/O and certificate fixtures shared by control and application tests.
@@ -416,7 +409,7 @@ pub(crate) struct ReadWorker {
     writer: Rc<StoreWriter>,
     memory: Rc<MemoryCache>,
     cache: racer_wire::control::CacheId,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     clock: Rc<SegmentClock>,
     reactor: Rc<Reactor>,
     metrics: crate::telemetry::Metrics,
@@ -445,7 +438,7 @@ impl ReadWorker {
         env: &racer_io::Env,
         cache: CacheDefinition,
         metadata: ObjectMetadata,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         reactor: Rc<Reactor>,
         delivery: Rc<Delivery>,
         window: usize,
@@ -480,7 +473,6 @@ impl ReadWorker {
                         site: String::new(),
                     }],
                     caches: vec![cache.clone()],
-                    page_size: racer_wire::object::PageSize::DEFAULT,
                 }
                 .with_default_pool(),
             )
@@ -495,7 +487,7 @@ impl ReadWorker {
             .unwrap(),
         );
         let buffers = BufferPool::new(admission.clone());
-        let index = Rc::new(Index::new(
+        let index = Rc::new(PageTable::new(
             WorkerId(0),
             16,
             availability.clone(),
@@ -518,6 +510,7 @@ impl ReadWorker {
             slabs.clone(),
             admission.clone(),
             reactor.clone(),
+            buffers.clone(),
             availability.clone(),
         ));
         let clock = Rc::new(SegmentClock::new(index.clone(), segments.clone(), 1));
@@ -571,6 +564,7 @@ impl ReadWorker {
                     availability.clone(),
                     reactor_ctx.clock.clone(),
                     drivers.clone(),
+                    worker_reactor.clone(),
                 )),
                 crypto: Rc::new(PageCrypto::new(
                     keys,
@@ -583,32 +577,17 @@ impl ReadWorker {
             })
             .with_metrics(metrics.clone()),
         );
-        let metadata = Rc::new(MetadataService::new(
-            candidates,
-            client,
-            credentials.clone(),
-            16,
-            MetadataDependencies {
-                index,
-                owners: directory.clone(),
-                fill: fill.clone(),
-            },
-        ));
-        let streams = Rc::new(RangeStreams::new(
-            directory.clone(),
-            delivery,
-            window,
-            drivers.clone(),
-        ));
         let membership = snapshots.current().unwrap().membership.clone();
-        let coordinator = Rc::new(Coordinator::new(
-            snapshots.published.clone(),
-            metadata,
+        let coordinator = Coordinator::assemble(
             fill,
-            streams.clone(),
-            credentials,
+            index,
+            snapshots.published.clone(),
             availability,
-        ));
+            delivery,
+            16,
+            window,
+        );
+        let streams = coordinator.streams().clone();
         let endpoint = directory.install(WorkerId(0), coordinator.clone()).unwrap();
         Self {
             coordinator,
@@ -708,17 +687,12 @@ impl ReadWorker {
     pub fn disk_location(
         &self,
         page: &crate::model::PageId,
-    ) -> Option<crate::store::catalog::RecordLocation> {
+    ) -> Option<crate::store::page_table::RecordLocation> {
         self.writer
             .index()
             .lookup(page)
             .unwrap()
             .map(|entry| entry.location)
-    }
-
-    /// The slab file backing this worker's disk.
-    pub fn slab_path(&self) -> std::path::PathBuf {
-        Self::disk_root(&self.origin).join("slabs/worker-0-slab-0.dat")
     }
 
     /// The origin's directory by its real path. The slab refuses to open
@@ -916,7 +890,20 @@ pub(crate) mod security {
         keys[0].key.cache = CacheId(cache.into());
         keys
     }
-    pub(crate) use crate::app::dst::clone_head;
+    /// Re-encodes a proof so tests can mutate a private copy.
+    pub(crate) fn clone_head(
+        head: &crate::peer::protocol::AuthenticatedHead,
+    ) -> crate::peer::protocol::AuthenticatedHead {
+        use crate::http::Codec;
+        use crate::peer::protocol;
+        use crate::peer::protocol::AuthenticatedHead;
+        let codec = Codec::new(protocol::MAX_HEAD);
+        let encoded = codec.encode_head(&head.head).unwrap();
+        AuthenticatedHead {
+            head: codec.decode_head(&encoded).unwrap().unwrap().0,
+            peer: head.peer.clone(),
+        }
+    }
     pub fn identities(
         env: &racer_io::Env,
         cluster: ClusterId,
@@ -970,8 +957,6 @@ pub(crate) mod security {
     }
     #[cfg(test)]
     mod tests {
-        use super::*;
-        use racer_crypto::identity::KeyPurpose;
         #[test]
         fn complete_component_error_mapping_preserves_application_meanings() {
             use crate::error::Error as App;
@@ -987,43 +972,12 @@ pub(crate) mod security {
                 assert_eq!(App::from(component), application);
             }
         }
-        #[test]
-        fn request_key_purpose_separation() {
-            let env = racer_io::Env::host();
-            let keys = keys(&env);
-            let cache = CacheId(CACHE.into());
-            let mut tag = [0; 32];
-            assert!(
-                keys.active(&cache, KeyPurpose::Page)
-                    .unwrap()
-                    .request_mac(&cache, b"request", &mut tag)
-                    .is_err()
-            );
-            let credential = keys.active(&cache, KeyPurpose::OriginCredentials).unwrap();
-            credential
-                .request_mac(&cache, b"request", &mut tag)
-                .unwrap();
-            credential
-                .verify_request_mac(&cache, credential.id(), b"request", &tag)
-                .unwrap();
-            assert!(
-                credential
-                    .verify_request_mac(&cache, credential.id(), b"changed", &tag)
-                    .is_err()
-            );
-        }
     }
 }
 
 /// Bind a file-mode slab to `env`'s simulated world, if it has one.
-pub(crate) fn simulated_slab<C: page_alloc::Charge>(
-    slab: page_alloc::Slab<C>,
-    env: &racer_io::Env,
-) -> page_alloc::Slab<C> {
-    if let Some(sim) = env.sim_os() {
-        slab.simulate_in(sim.clone());
-    }
-    slab
+pub(crate) fn simulated_slab(slab: page_alloc::Slab, env: &racer_io::Env) -> page_alloc::Slab {
+    slab.in_os(env.sim_os().cloned())
 }
 
 /// Counts owned and borrowed wakes across threads.

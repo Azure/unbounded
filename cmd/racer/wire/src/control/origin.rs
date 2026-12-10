@@ -66,7 +66,7 @@ pub enum AzureCredential {
     /// Microsoft Entra Workload ID federated token exchange.
     WorkloadIdentity {
         client_id: String,
-        tenant_id: Option<String>,
+        tenant_id: String,
     },
 }
 
@@ -285,7 +285,7 @@ impl AzureCredential {
             Self::WorkloadIdentity {
                 client_id,
                 tenant_id,
-            } => valid_guid(client_id) && tenant_id.as_deref().is_none_or(valid_guid),
+            } => valid_guid(client_id) && valid_guid(tenant_id),
         };
         ok.then_some(()).ok_or(Error::InvalidRequest)
     }
@@ -572,11 +572,7 @@ mod tests {
             },
             AzureCredential::WorkloadIdentity {
                 client_id: guid.clone(),
-                tenant_id: None,
-            },
-            AzureCredential::WorkloadIdentity {
-                client_id: guid.clone(),
-                tenant_id: Some(guid.clone()),
+                tenant_id: guid.clone(),
             },
         ] {
             assert_eq!(
@@ -595,11 +591,11 @@ mod tests {
             },
             AzureCredential::WorkloadIdentity {
                 client_id: "nope".into(),
-                tenant_id: None,
+                tenant_id: guid.clone(),
             },
             AzureCredential::WorkloadIdentity {
                 client_id: guid.clone(),
-                tenant_id: Some("x".into()),
+                tenant_id: "x".into(),
             },
         ] {
             assert!(

@@ -18,7 +18,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 )
@@ -84,10 +83,10 @@ func TestMutatingWebhookManifest(t *testing.T) {
 
 	hook := config.Webhooks[0]
 	require.Equal(t, "racer-object-sidecar.racer.unbounded-cloud.io", hook.Name)
-	// The runtime primary owns caBundle. Without it the webhook fails closed.
+	// The operator sets caBundle. Without it the webhook fails closed.
 	require.Empty(t, hook.ClientConfig.CABundle)
 	require.Nil(t, hook.ClientConfig.URL)
-	require.Equal(t, &admissionregistrationv1.ServiceReference{Name: "racer-webhook", Namespace: "unbounded-system", Path: ptr("/mutate-racer-object-sidecar"), Port: ptr(int32(9443))}, hook.ClientConfig.Service)
+	require.Equal(t, &admissionregistrationv1.ServiceReference{Name: "unbounded-operator-webhook", Namespace: "unbounded-system", Path: ptr("/mutate-racer-object-sidecar"), Port: ptr(int32(443))}, hook.ClientConfig.Service)
 
 	require.Len(t, hook.Rules, 1)
 	rule := hook.Rules[0]
@@ -99,8 +98,8 @@ func TestMutatingWebhookManifest(t *testing.T) {
 
 	require.Equal(t, map[string]string{"racer.unbounded-cloud.io/object-sidecar": "enabled"}, hook.ObjectSelector.MatchLabels)
 	require.Empty(t, hook.ObjectSelector.MatchExpressions)
-	// The dataplane namespace is excluded so the seats that serve this webhook
-	// can always start.
+	// The operator namespace is excluded so the operator that serves this
+	// webhook, and the dataplane, can always start.
 	require.Len(t, hook.NamespaceSelector.MatchExpressions, 1)
 	require.Equal(t, "kubernetes.io/metadata.name", hook.NamespaceSelector.MatchExpressions[0].Key)
 	require.EqualValues(t, "NotIn", hook.NamespaceSelector.MatchExpressions[0].Operator)
@@ -130,14 +129,9 @@ func TestMutatingWebhookManifest(t *testing.T) {
 
 func TestControlObjects(t *testing.T) {
 	objects := documents(t, "control.yaml")
-	require.Len(t, objects, 19)
+	require.Len(t, objects, 18)
 
-	service := convert[corev1.Service](t, objects[0])
-	require.Equal(t, "racer-webhook", service.Name)
-	require.Empty(t, service.Spec.Selector)
-	require.Equal(t, []corev1.ServicePort{{Name: "webhook", Port: 9443, TargetPort: intstr.FromInt32(9443), Protocol: corev1.ProtocolTCP}}, service.Spec.Ports)
-
-	secret := convert[corev1.Secret](t, objects[1])
+	secret := convert[corev1.Secret](t, objects[0])
 	require.Equal(t, "racer-state", secret.Name)
 	require.Equal(t, corev1.SecretTypeOpaque, secret.Type)
 	require.Empty(t, secret.Data)
@@ -146,7 +140,7 @@ func TestControlObjects(t *testing.T) {
 
 	var leases []string
 
-	for _, obj := range objects[2:] {
+	for _, obj := range objects[1:] {
 		lease := convert[coordinationv1.Lease](t, obj)
 		require.Equal(t, "unbounded-system", lease.Namespace)
 		require.Equal(t, "true", lease.Labels["racer.unbounded-cloud.io/control"])
@@ -178,7 +172,6 @@ func TestRBACGrantsExactly(t *testing.T) {
 		{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list", "watch"}},
 		{APIGroups: []string{"racer.unbounded-cloud.io"}, Resources: []string{"clustercaches"}, Verbs: []string{"get", "list", "watch"}},
 		{APIGroups: []string{"authentication.k8s.io"}, Resources: []string{"tokenreviews"}, Verbs: []string{"create"}},
-		{APIGroups: []string{"admissionregistration.k8s.io"}, Resources: []string{"mutatingwebhookconfigurations"}, ResourceNames: []string{"racer-object-sidecar-injector"}, Verbs: []string{"get", "patch"}},
 	}, clusterRole.Rules)
 
 	role := convert[rbacv1.Role](t, objects[2])
@@ -194,7 +187,6 @@ func TestRBACGrantsExactly(t *testing.T) {
 		{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get", "list", "watch", "patch"}},
 		{APIGroups: []string{"apps"}, Resources: []string{"daemonsets"}, ResourceNames: []string{"racer"}, Verbs: []string{"get"}},
 		{APIGroups: []string{""}, Resources: []string{"serviceaccounts"}, ResourceNames: []string{"racer"}, Verbs: []string{"get"}},
-		{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, ResourceNames: []string{"racer-webhook"}, Verbs: []string{"get", "update"}},
 	}, role.Rules)
 
 	for _, obj := range []*unstructured.Unstructured{objects[1], objects[3]} {
@@ -206,7 +198,7 @@ func TestRBACGrantsExactly(t *testing.T) {
 
 func TestPoliciesBindEachPolicy(t *testing.T) {
 	objects := documents(t, "policies.yaml")
-	require.Len(t, objects, 10)
+	require.Len(t, objects, 6)
 
 	for i := 0; i < len(objects); i += 2 {
 		policy := convert[admissionregistrationv1.ValidatingAdmissionPolicy](t, objects[i])

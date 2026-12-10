@@ -4,7 +4,7 @@ import pytest
 
 import racer
 
-# Computed with internal/racerobject.NewRequest (Go encoding/json + SHA-256).
+# Golden vectors from the Rust racer-object identity implementation.
 VECTORS = [
     (
         "models",

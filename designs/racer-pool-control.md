@@ -2,10 +2,10 @@
 
 ## Summary
 
-Racer keeps three kinds of reusable buffers: each worker's page buffer pool
-(`page_alloc::buf::Pool`, one per worker), each worker's disk-write staging
-slab pool, and the node's registered RDMA receive pool (one per rail, owned by
-the native thread). All three are sized by the same controller,
+Racer keeps two kinds of reusable buffers: each worker's page buffer pool
+(`page_alloc::buf::Pool`, one per worker, which also serves disk-write
+staging), and the node's registered RDMA receive pool (one per rail, owned by
+the native thread). Both are sized by the same controller,
 `page_alloc::Provision` (`cmd/racer/alloc/src/demand.rs`). It holds enough
 capacity for recent demand, grows at once when demand rises, and gives
 surplus back only after demand has stayed lower for a hold time derived from
@@ -49,8 +49,8 @@ Non-goals:
 
 - Prefilling host buffers ahead of demand on helper threads. Host misses
   still map on the request path; the controller only makes them rarer.
-- Changing GPU device pools, which are registered once per round, or the
-  per-grant registration that registration-mode devices (MANA) already do.
+- Changing the per-grant registration that registration-mode devices (MANA)
+  already do.
 - New settings. Every constant is internal.
 
 ## Why not a plain PID controller
@@ -137,20 +137,6 @@ neither freed ciphertext admission. Origin fills reserve the padded capacity
 up front through the reclaiming path instead, so encryption output rarely has
 anything to top up.
 
-## Staging slab pool
-
-The slab pool has one `Provision` in 64 KiB granules over checked-out plus
-idle storage, floor 0, with acquire cost of 20 us. It keeps every return that
-fits the 128 MiB budget and frees surplus oldest first on
-`Slab::maintain_idle`, in whole buffers. Without pressure it skips a buffer
-whose removal would leave less than the target, so a large buffer stays while
-it backs the target and goes once returns of other sizes do. `Elevated`
-refuses returns beyond the spare target, so it frees whole buffers even below
-the target, which is at most one granule above in-use; otherwise an idle
-buffer no current request can reuse would stay. `Critical` frees every idle
-buffer. Idle slab buffers keep their primary charge, so there is no cold
-stage.
-
 ## RDMA registered pool
 
 Registered memory is pinned, so it cannot be cooled with `MADV_DONTNEED`;
@@ -204,13 +190,13 @@ sized from the ceiling.
 
 The sampling worker computes the node pressure level; every worker applies
 transitions in `apply_pressure` (`cmd/racer/src/app.rs`), which sets the
-pressure of its page buffer and staging pools and, through
+pressure of its page buffer pool and, through
 `Links::set_pool_pressure`, of the node's RDMA pools (idempotent across
-workers). A rising transition still reclaims idle buffers and staging at once.
+workers). A rising transition still reclaims idle buffers at once.
 
 ## Telemetry
 
-Host pools export `racer_buffer_pool_*` and `racer_staging_pool_*`: entries,
+Host pools export `racer_buffer_pool_*`: entries,
 warm, in-use, target, and cold bytes, and hits, misses, cold hits, rejects,
 trimmed, and unpooled counters. RDMA pools export
 `racer_rdma_pool_{registered,capacity,target,in_use}_bytes` (registered

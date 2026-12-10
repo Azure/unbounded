@@ -191,9 +191,9 @@ open flavor supports Turing and later GPUs only.
 - **GPUDirect RDMA (dma-buf).** Needs the open kernel module, Linux 5.12 or
   later, and rdma-core 34 or later. No extra module is needed. The Azure Linux
   NVIDIA host image (`host-azurelinux3-nvidia`) installs `cuda-open-hwe`,
-  which is the open flavor. The Ubuntu NVSwitch host image
-  (`host-ubuntu2404-nvidia`) installs `nvidia-headless-open`, also the open
-  flavor.
+  which selects the matching HWE kernel and open driver. The Ubuntu NVSwitch
+  host image (`host-ubuntu2404-nvidia`) installs `nvidia-headless-open`, also
+  the open flavor.
 - **GPUDirect Storage.** On local NVMe with ext4 or xfs, prefer the kernel's
   PCI P2PDMA path: Linux 6.2 or later, the open driver, and cuFile 1.13
   (CUDA 12.8) or later. It needs no `nvidia-fs`. The `nvidia-fs` path to local
@@ -201,10 +201,7 @@ open flavor supports Turing and later GPUs only.
   images do not install `nvidia-fs`; its repository has no package for it.
   The Ubuntu NVSwitch host image does not install it either; see
   [GPUDirect Storage]({{< relref "reference/gpu/nvswitch-host-image#gpudirect-storage" >}}).
-  cuFile uses P2PDMA only when asked. Racer asks when the node has no
-  `nvidia-fs*` device. On GB200 also mount an ext4 cache filesystem with an
-  explicit `data=ordered` option; see
-  [cuFile troubleshooting]({{< relref "reference/racer#cufile-troubleshooting" >}}).
+  cuFile uses P2PDMA only when the workload asks for it.
 
 On Ubuntu Azure VMs, `hack/agent/azure-gpu-vm/install-nvidia-drivers.sh`
 installs `nvidia-fs` when you pass `--gds`:

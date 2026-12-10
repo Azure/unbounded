@@ -331,7 +331,7 @@ pub fn place_exact(
         return fail(format!(
             "io_workers={lanes} + crypto_helpers={helpers} = {total} do not fit on distinct CPUs \
              with each helper NUMA-local to its lanes: {eligible} of {visible} usable CPUs are \
-             eligible (RACER_ALLOW_SMT={allow_smt}); eligible CPUs per node: {}",
+             eligible (allow_smt={allow_smt}); eligible CPUs per node: {}",
             per_node
         ));
     };
@@ -570,7 +570,7 @@ mod placement_tests {
                 .to_string()
         };
         assert!(message(65, 65, 255, false).contains("eligible CPUs per node: node0=64 node1=64"));
-        assert!(message(65, 65, 255, false).contains("RACER_ALLOW_SMT=false"));
+        assert!(message(65, 65, 255, false).contains("allow_smt=false"));
         assert!(message(64, 64, 100, true).contains("thread budget 100"));
         assert!(message(4, 5, 100, true).contains("exceeds io_workers"));
         assert!(message(0, 1, 100, true).contains("at least 1"));

@@ -396,10 +396,9 @@ help: ## Show this help
 	@echo "  racer-fmt                        Format the Rust Racer workspace"
 	@echo "  racer-lint                       Check Rust formatting, workspace Clippy, and Racer purity"
 	@echo "  racer-purity-graph               Fail when a pure Racer crate depends on an IO crate"
-	@echo "  racer-gpu-test                   Build the CUDA shim with kernels and run GPU hardware tests"
+	@echo "  racer-gpu-test                   Run GPU hardware tests (needs a GPU)"
 	@echo "  racer-fuzz                       Run each Racer libFuzzer target briefly (FUZZ_SECONDS, default 30)"
 	@echo "  racer-dst                        Run the Racer DST seed set twice each (DST_SEEDS, DST_STEPS, DST_FILTER)"
-	@echo "  racer-dst-report                 Write one Model scenario's JSON report (ARGS='--scenario full-failover --nodes 200')"
 	@echo "  racer-envtest                    Run Racer and node RBAC API-server tests with KUBEBUILDER_ASSETS"
 	@echo "  racer-envtest-ci                 Provision pinned assets and run Racer and node RBAC API-server tests"
 	@echo "  racer-generate                   Generate Racer deepcopy and CRD artifacts"
@@ -640,6 +639,10 @@ racer-go-test: ## Lint and race-test the Go Racer API and workload packages
 racer-rust-test: ## Test the Rust Racer workspace, including the embedded cluster control plane
 	timeout --signal=TERM --kill-after=10s 1500s cargo test --locked --manifest-path cmd/racer/Cargo.toml --workspace
 
+.PHONY: racer-sdk-conformance
+racer-sdk-conformance: ## Run the Go SDK against the Rust client protocol and HTTP code (needs Go)
+	RACER_SDK_ROOT="$(CURDIR)" timeout --signal=TERM --kill-after=10s 900s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer --test client_origin_conformance sdk:: -- --ignored
+
 racer-test: racer-go-test racer-rust-test ## Check Racer
 
 RACER_RUST_TOOLCHAIN ?= 1.96.0
@@ -654,7 +657,6 @@ racer-purity-graph: ## Fail when a pure Racer crate depends on an IO crate
 racer-lint: racer-purity-graph ## Check Rust formatting, workspace Clippy, and Racer purity
 	timeout --signal=TERM --kill-after=10s 300s cargo +$(RACER_RUST_TOOLCHAIN) fmt --manifest-path cmd/racer/Cargo.toml --all --check
 	timeout --signal=TERM --kill-after=10s 1200s cargo +$(RACER_RUST_TOOLCHAIN) clippy --locked --manifest-path cmd/racer/Cargo.toml --workspace --all-targets -- -D warnings
-	timeout --signal=TERM --kill-after=10s 600s cargo +$(RACER_RUST_TOOLCHAIN) test --locked --manifest-path cmd/racer/Cargo.toml -p racer-core --test purity
 
 FUZZ_SECONDS ?= 30
 RACER_FUZZ_TARGETS ?= http_head small_body peer_envelope control_documents store_record checkpoint
@@ -665,7 +667,6 @@ racer-fuzz: ## Run each Racer libFuzzer target for FUZZ_SECONDS (default 30)
 		timeout --signal=TERM --kill-after=10s 1500s env RUSTC_BOOTSTRAP=1 cargo +$(RACER_RUST_TOOLCHAIN) fuzz run "$$target" "corpus/$$target" -- -max_total_time=$(FUZZ_SECONDS) || exit 1; \
 	done
 
-RACER_GPU_NATIVE ?= $(CURDIR)/bin/racer-gpu-native
 # 1 skips when no GPU is found; require fails instead (dedicated GPU runners).
 RACER_GPU_TESTS ?= require
 # The same for the Python tensor tests when torch with CUDA is missing.
@@ -675,11 +676,9 @@ RACER_PY_GPU_VENV ?= $(CURDIR)/tmp/racer-python-gpu-venv
 RACER_TORCH_INDEX ?= https://download.pytorch.org/whl/cu128
 
 .PHONY: racer-gpu-test
-racer-gpu-test: ## Build the CUDA shim with kernels (needs nvcc) and run GPU hardware tests (needs a GPU)
-	RACER_GPU_REQUIRE_PTX=1 timeout --signal=TERM --kill-after=10s 600s sh images/racer/build-native-cuda.sh cmd/racer/gpu/native "$(RACER_GPU_NATIVE)/libracer_gpu_cuda.so.1"
-	LD_LIBRARY_PATH="$(RACER_GPU_NATIVE)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" timeout --signal=TERM --kill-after=10s 300s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer-gpu --no-default-features --features native --lib ffi::tests::required_native_shim_loads_abi_and_symbols -- --exact --ignored
-	LD_LIBRARY_PATH="$(RACER_GPU_NATIVE)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" RACER_GPU_TESTS=$(RACER_GPU_TESTS) timeout --signal=TERM --kill-after=10s 900s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer-gpu --no-default-features --features native --test hardware -- --nocapture --test-threads=1
-	LD_LIBRARY_PATH="$(RACER_GPU_NATIVE)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" RACER_GPU_TESTS=$(RACER_GPU_TESTS) timeout --signal=TERM --kill-after=10s 1800s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer --features cuda --lib gpu::hardware:: -- --nocapture --test-threads=1
+racer-gpu-test: ## Run GPU hardware tests (needs a GPU)
+	RACER_GPU_TESTS=$(RACER_GPU_TESTS) timeout --signal=TERM --kill-after=10s 900s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer-gpu --no-default-features --features native --test hardware -- --nocapture --test-threads=1
+	RACER_GPU_TESTS=$(RACER_GPU_TESTS) timeout --signal=TERM --kill-after=10s 1800s cargo test --locked --manifest-path cmd/racer/Cargo.toml -p racer --features cuda --lib gpu::hardware:: -- --nocapture --test-threads=1
 	@test -x "$(RACER_PY_GPU_VENV)/bin/pytest" || { timeout --signal=TERM --kill-after=10s 120s python3 -m venv "$(RACER_PY_GPU_VENV)" && \
 		timeout --signal=TERM --kill-after=10s 1200s "$(RACER_PY_GPU_VENV)/bin/pip" install -q torch --index-url "$(RACER_TORCH_INDEX)" && \
 		timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_GPU_VENV)/bin/pip" install -q pytest numpy; }
@@ -712,13 +711,6 @@ RACER_DST_TIMEOUT ?= 1200s
 .PHONY: racer-dst
 racer-dst: ## Run the Racer deterministic simulation tests; every seed runs twice and must match
 	DST_SEEDS="$(DST_SEEDS)" DST_STEPS="$(DST_STEPS)" DST_FILTER="$(DST_FILTER)" timeout --signal=TERM --kill-after=10s $(RACER_DST_TIMEOUT) cargo +$(RACER_RUST_TOOLCHAIN) run --locked --profile test --manifest-path cmd/racer/Cargo.toml -p racer-dst --bin racer-dst
-
-RACER_DST_REPORT_TIMEOUT ?= 7200s
-
-# One Model scenario's JSON report: --scenario, --nodes, --seed, --duration, --config, --out.
-.PHONY: racer-dst-report
-racer-dst-report: ## Write one Racer Model scenario's JSON report; pass options with ARGS='--scenario full-failover --nodes 200'
-	timeout --signal=TERM --kill-after=10s $(RACER_DST_REPORT_TIMEOUT) cargo +$(RACER_RUST_TOOLCHAIN) run --release --locked --manifest-path cmd/racer/Cargo.toml -p racer-dst --bin racer-dst -- $(ARGS)
 
 $(SETUP_ENVTEST):
 	@mkdir -p bin tmp/envtest-tools
