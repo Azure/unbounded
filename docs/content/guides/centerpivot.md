@@ -812,6 +812,25 @@ seconds, Nebraska's view of each instance in `nebraska.json`, every Omaha
 request and answer in `omaha.json`, and diagnostics from the cluster and
 Nebraska, with the VMs' journals after a failure.
 
+### Drive it by hand
+
+`run` takes each scenario from start to end. To go one step at a time, set
+labels and settings yourself, inject a failure, or look at a hold before
+clearing it, use the harness's interactive tool:
+
+```bash
+hack/acl-abupdate/pivot.py demo            # a menu, beside a live view of the rollout
+hack/acl-abupdate/pivot.py demo rolling    # the same, walking the rolling scenario
+hack/acl-abupdate/pivot.py demo stop
+```
+
+It opens a tmux session with three panes: a menu, or a walkthrough of a
+scenario that pauses before each step; a live view of each node's phase, hold,
+and grant, and of `CenterPivotReady`; and the harness's front, which serves the
+update and records each Omaha request. Without tmux, run `pivot.py` for the
+menu, `pivot.py watch`, and `pivot.py serve` in terminals of their own. The
+harness's README describes every command.
+
 ### Tear it down
 
 ```bash

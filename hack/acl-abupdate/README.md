@@ -6,6 +6,8 @@ This directory runs Azure Container Linux (ACL) in local KVM VMs, for two jobs:
    Two ACL VMs join a kind cluster as Unbounded nodes, through Unbounded's host
    agent, and [centerpivot](../../designs/centerpivot.md) updates them from a
    real Nebraska, through `trident-acl-agent` and Trident. Nothing is faked.
+   [`pivot.py`](pivot.py) drives the same environment by hand, for a demo; see
+   [Demo centerpivot by hand](#demo-centerpivot-by-hand).
 2. **A/B updates by hand**, [`abupdate.py`](abupdate.py). One ACL VM, whose
    Trident A/B updates you run and check step by step, and save and restore at
    any point. The end-to-end test runs each of its VMs with it.
@@ -19,6 +21,7 @@ The rest are modules both use:
 | [`nebraska.py`](nebraska.py) | Nebraska, built from source, in a Podman pod with Postgres |
 | [`cosibuild.py`](cosibuild.py) | Custom COSIs, for `abupdate.py image build` |
 | [`scenarios.py`](scenarios.py) | `abupdate.py`'s scenarios |
+| [`pivot_demo.py`](pivot_demo.py) | What `pivot.py` does to the environment |
 
 ## Requirements
 
@@ -300,6 +303,89 @@ The `ACL_AB_` settings of [The images](#the-images) apply too.
    `abupdate.py` command works on it the same way.
 4. On a VM, `sudo /opt/unbounded/agent/bin/unbounded-agent exec -- CMD` runs a
    command in the node's nspawn machine.
+
+## Demo centerpivot by hand
+
+`pivot.py` drives the end-to-end environment by hand: it sets the Site and the
+nodes' labels, walks through any of the scenarios one step at a time, injects
+their failures, shows what centerpivot, each node's agent, and Nebraska did,
+and recovers. It uses the harness's own scenarios, injections, and checks.
+
+```bash
+hack/acl-abupdate/centerpivot_e2e.py up    # once, or pivot.py up
+hack/acl-abupdate/pivot.py demo            # the menu beside the live view, with serve below
+hack/acl-abupdate/pivot.py demo rolling    # the same, walking a scenario
+hack/acl-abupdate/pivot.py demo stop       # end the session, and its serve
+```
+
+`demo` opens a tmux session, `centerpivot`, with three panes: the menu, or a
+walkthrough, which waits for serve; `watch`, the live view; and `serve`, which
+serves the update COSI and passes Omaha's requests to Nebraska, recording
+them. A serve already running elsewhere is used instead. In tmux, `Ctrl-b`
+and an arrow key moves between panes, `Ctrl-b z` zooms one, and `Ctrl-b d`
+detaches, leaving everything running; `demo` again returns to it. A pane that
+exits keeps its output; `Ctrl-b :respawn-pane -k` runs it again.
+
+Without tmux, run `pivot.py serve` in one terminal, leave it running, and run
+`pivot.py` for the menu, and `pivot.py watch`, in others. Use the same
+`CP_E2E_*` settings in every terminal: `demo` passes them on to its panes. Set
+`CP_E2E_STATE_DIR` to an absolute path. The demo and the end-to-end test use
+the same cluster, VMs, bridge, and Nebraska, so they take turns: `up`, `run`,
+and `down` hold the environment while they work, so the demo's commands that
+change it refuse until they end, and `run` and `down` refuse while a demo's
+serve is running.
+Different checkouts share the cluster and the bridge too, so use one
+environment per machine.
+
+| Menu | What to try |
+|---|---|
+| **Environment** | `status`, `up`, `serve`, `recover`, `down`. Quitting stops a serve the menu started. `down` removes the VMs and their snapshots, kind, and Nebraska; saved runs stay. |
+| **Site and nodes** | `site` prints the settings. `enable rolling` gives one slot, with the test's deadlines; `enable rebuild` allows a longer restart; `enable paused` gives no slots, but keeps centerpivot running, and an update under way keeps its deadlines. `disable` stops new updates: it pauses centerpivot, since turning it off for the Site would have the operator uninstall it, or, in an environment up with `--direct`, turns it off. `labels` and `label` show or set the managed, canary, paused, app, and track labels on the live Nodes; a MachineConfiguration's labels don't change, and each walk, and each scenario `run`, starts from the labels the nodes joined with. |
+| **Observe** | `view` takes one sample; `watch` repeats it until `Ctrl-C`. Each node's phase and reason, its updating taint, request, grant, and hold, the moved workloads' availability, the Site's `CenterPivotReady`, which the operator writes, the blocked-updates metric, and the app's Nebraska instances. `omaha` shows the last five Omaha requests and answers, of the running serve or a saved run. |
+| **Walkthroughs** | Any of the [seven scenarios](#scenarios). At each step, `Enter` takes it, `v` shows the rollout, `o` the Omaha requests, and `q` stops there. A wait for a short phase and the injection that needs it run together. centerpivot keeps running while the walk waits. A walk leaves the Site and any holds as they are, for a look. |
+| **Recovery** | `agent 1 stop` silences a node's `trident-acl-agent`, as `silent-agent` does, and `agent 1 start` starts it again; `budget block` and `budget release` close and open the demo workload's PodDisruptionBudget. Once its cause is fixed, `clear-hold 1` shows a hold's reason and reach, then removes it. `channel later` offers the same COSI as a later version, as `next-grant` does; no node can install it, so it needs new slots paused first. `channel update` offers the update again. |
+
+For example, the `silent-agent` walk ends with the canary held. Start its
+agent, look at the hold, which stops only that node, with `view`, then clear
+it and watch the node update. A hold after `boot-failure` stops the app in
+every Site: look at the update and the channel before clearing it.
+
+After the machine restarts, the cluster, the VMs, and Nebraska are stopped.
+`pivot.py recover` brings kind and Nebraska back, Nebraska with an empty
+database, so the Site is paused until a walk or `enable` makes a new app. Then
+start serve, and walk a scenario, which restores the VMs.
+
+### Driving the demo from a script
+
+After `up`, keep `hack/acl-abupdate/pivot.py serve` running in one terminal.
+From the repository root in another:
+
+```bash
+pivot=hack/acl-abupdate/pivot.py
+"$pivot" enable paused                # make the demo app, without starting updates
+"$pivot" label 1 canary true
+"$pivot" label 2 track e2e
+"$pivot" labels
+"$pivot" enable rolling                # the same app, with a slot
+"$pivot" watch --count 3 --interval 5
+"$pivot" label 2 track -               # remove the label
+"$pivot" omaha --list                  # also works after down
+"$pivot" omaha --limit 10              # or --file PATH from the listing
+```
+
+`walk finalize-hold` asks before restoring the joined snapshots, and before
+clearing the hold. `walk finalize-hold --yes` answers both, and doesn't pause
+at the steps. A walk saves the scenario's timeline, Omaha requests, Nebraska's
+instances, and check results under `runs/`, as `run` does, including when
+it's stopped partway. A walk restores the VMs only while their Nodes are the
+ones the environment recorded, or gone, as after a rebuild that didn't finish;
+`status` shows them.
+
+`up`, `down`, `recover`, and `clear-hold` also ask first, or take `--yes`.
+`clear-hold` refuses while the node's grant is still being ended or the
+workloads it moved are still recovering, and removes the hold only if it's
+still the one shown. Stop a serve running elsewhere before `down`. Each
+command's arguments: `pivot.py COMMAND --help`.
 
 ## A/B updates by hand
 
