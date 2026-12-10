@@ -1364,7 +1364,8 @@ mod tests {
     }
 
     /// An identity saved under an older control-wire schema, as after an
-    /// upgrade, is not fatal: the node enrolls again and replaces it. An old
+    /// upgrade, is not fatal: the node enrolls again and replaces it. The
+    /// older record may also carry fields the new schema removed. An old
     /// record bound to another cluster is still rejected and kept.
     #[test]
     fn identity_from_another_schema_version_is_replaced_by_enrollment() {
@@ -1374,7 +1375,7 @@ mod tests {
             "\"schema_version\":{}",
             racer_wire::control::SCHEMA_VERSION - 1
         );
-        for other_cluster in [false, true] {
+        for (other_cluster, removed_field) in [(false, false), (true, false), (false, true)] {
             let sim = Simulation::new();
             let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
             let (files, e, scope) = fixture(&env);
@@ -1389,7 +1390,13 @@ mod tests {
             .unwrap();
             let mut stale = rewrite_saved_response(&sim, |json| {
                 assert!(json.contains(&current));
-                let json = json.replace(&current, &older);
+                let mut json = json.replace(&current, &older);
+                if removed_field {
+                    json = json.replace(
+                        "\"certificate_chain\"",
+                        "\"block_devices\":\"^nvme-.*$\",\"certificate_chain\"",
+                    );
+                }
                 if other_cluster {
                     json.replace(CLUSTER, OTHER)
                 } else {

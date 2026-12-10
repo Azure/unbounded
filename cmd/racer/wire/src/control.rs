@@ -1195,7 +1195,18 @@ mod codec {
 
     /// Decode enrollment correlation and certificate syntax without establishing trust.
     pub fn decode_enrollment_response(b: &[u8]) -> Result<EnrollmentResponse> {
-        let r: Response = decode(b, MAX_ENROLLMENT_BYTES)?;
+        let value = strict_json(b, MAX_ENROLLMENT_BYTES)?;
+        // A response saved by an older release can carry fields this schema no
+        // longer defines. Classify the schema mismatch before typed decoding so
+        // an upgrade re-enrolls instead of failing on an unknown field.
+        if value
+            .get("schema_version")
+            .and_then(Value::as_u64)
+            .is_some_and(|version| version != u64::from(SCHEMA_VERSION))
+        {
+            return Err(Error::IncompatibleMembership);
+        }
+        let r: Response = serde_json::from_value(value).map_err(|_| Error::InvalidRequest)?;
         header(r.schema_version, &r.cluster)?;
         uuid(&r.node)?;
         uuid(&r.enrollment)?;
@@ -2719,6 +2730,44 @@ mod codec {
                 let b = fixture(name);
                 assert_eq!(round_trip(name, &b).unwrap(), b, "{name}");
             }
+        }
+
+        /// An older schema reports the version mismatch before typed decoding
+        /// rejects fields that schema has since removed.
+        #[test]
+        fn enrollment_response_schema_mismatch_precedes_unknown_fields() {
+            let current = fixture("bootstrap-response.json");
+
+            let mut older: Value = serde_json::from_slice(&current).unwrap();
+            older["schema_version"] = serde_json::json!(SCHEMA_VERSION - 1);
+            older["block_devices"] = serde_json::json!("^nvme-.*$");
+            assert_eq!(
+                decode_enrollment_response(&serde_json::to_vec(&older).unwrap()).err(),
+                Some(Error::IncompatibleMembership)
+            );
+
+            let mut unknown: Value = serde_json::from_slice(&current).unwrap();
+            unknown["block_devices"] = serde_json::json!("^nvme-.*$");
+            assert_eq!(
+                decode_enrollment_response(&serde_json::to_vec(&unknown).unwrap()).err(),
+                Some(Error::InvalidRequest)
+            );
+
+            for version in [Value::Null, serde_json::json!("3"), serde_json::json!(3.0)] {
+                let mut malformed: Value = serde_json::from_slice(&current).unwrap();
+                malformed["schema_version"] = version;
+                assert_eq!(
+                    decode_enrollment_response(&serde_json::to_vec(&malformed).unwrap()).err(),
+                    Some(Error::InvalidRequest)
+                );
+            }
+
+            let mut missing: Value = serde_json::from_slice(&current).unwrap();
+            missing.as_object_mut().unwrap().remove("schema_version");
+            assert_eq!(
+                decode_enrollment_response(&serde_json::to_vec(&missing).unwrap()).err(),
+                Some(Error::InvalidRequest)
+            );
         }
 
         /// NIC limits count physical ports, permit shared rails, and normalize order.
