@@ -152,6 +152,7 @@ spec:
                 - HostPowerOff
                 - HostPowerOn
                 - HostReplace
+                - HostClearPowerCap
                 - HostAllocate
                 - HostRelease
                 type: string

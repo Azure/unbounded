@@ -11,6 +11,7 @@ import (
 	"net"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,10 @@ const (
 	reasonWaitingForOlderOperation = "WaitingForOlderOperation"
 	reasonTimedOut                 = "TimedOut"
 	reasonExperimentalModeDisabled = "ExperimentalModeDisabled"
+	reasonPowerCapRefused          = "PowerCapRefused"
+	reasonInvalidParameters        = "InvalidParameters"
+
+	paramLimitWatts = "limitWatts"
 )
 
 // PowerClient is the Redfish power operation subset used by MachineOperation reconciliation.
@@ -59,6 +64,7 @@ type PowerClient interface {
 	SetHTTPBootOverride(ctx context.Context, bootURL string) error
 	SetBIOSStaticIPv4(ctx context.Context, config redfish.StaticIPv4Config) error
 	SetBIOSHTTPBootURI(ctx context.Context, bootURL string) error
+	ClearPowerCap(ctx context.Context, limitWatts int) error
 }
 
 // PowerClientFactory builds a PowerClient for a Machine.
@@ -492,6 +498,8 @@ func (r *Reconciler) advanceTarget(ctx context.Context, op *v1alpha3.MachineOper
 		return r.advancePowerOn(ctx, op, &machine, target, now)
 	case v1alpha3.OperationHostHardReboot:
 		return r.advanceReboot(ctx, op, &machine, target, now)
+	case v1alpha3.OperationHostClearPowerCap:
+		return r.advanceClearPowerCap(ctx, op, &machine, target, now)
 	case v1alpha3.OperationHostReplace:
 		// Refuse before the first power action; a replace already under way
 		// is left to finish or time out.
@@ -637,6 +645,50 @@ func (r *Reconciler) advanceReboot(ctx context.Context, op *v1alpha3.MachineOper
 	default:
 		return failTarget(target, reasonExecutionFailed, fmt.Sprintf("unknown stage %s", target.Stage), now)
 	}
+}
+
+func (r *Reconciler) advanceClearPowerCap(ctx context.Context, op *v1alpha3.MachineOperation, machine *v1alpha3.Machine, target v1alpha3.MachineOperationTargetStatus, now metav1.Time) targetChange {
+	limitWatts, err := parseClearPowerCapLimitWatts(op.Spec.Parameters)
+	if err != nil {
+		return failTarget(target, reasonInvalidParameters, err.Error(), now)
+	}
+
+	pc, err := r.PowerClients.ForMachine(ctx, machine)
+	if err != nil {
+		return retryTarget(target, err, now, r.maxAttempts())
+	}
+
+	if err := pc.ClearPowerCap(ctx, limitWatts); err != nil {
+		if errors.Is(err, redfish.ErrUnsupported) {
+			return failTarget(target, reasonUnsupportedTarget, err.Error(), now)
+		}
+
+		if errors.Is(err, redfish.ErrPowerCapRefused) {
+			return failTarget(target, reasonPowerCapRefused, err.Error(), now)
+		}
+
+		return retryTarget(target, err, now, r.maxAttempts())
+	}
+
+	return completeTarget(target, "HostClearPowerCap completed", now)
+}
+
+func parseClearPowerCapLimitWatts(params map[string]string) (int, error) {
+	raw := strings.TrimSpace(params[paramLimitWatts])
+	if raw == "" {
+		return 0, nil
+	}
+
+	watts, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q: must be an integer", paramLimitWatts, raw)
+	}
+
+	if err := redfish.ValidatePowerCapLimitWatts(watts); err != nil {
+		return 0, err
+	}
+
+	return watts, nil
 }
 
 // disableBootOverride clears the Redfish boot source override so the next boot
@@ -1389,7 +1441,7 @@ func isExternalProviderMachine(machine *v1alpha3.Machine) bool {
 // wait for a HostSoftReboot.
 func isHostOperation(operation v1alpha3.OperationKind) bool {
 	switch operation {
-	case v1alpha3.OperationHostHardReboot, v1alpha3.OperationHostPowerOff, v1alpha3.OperationHostPowerOn, v1alpha3.OperationHostReplace:
+	case v1alpha3.OperationHostHardReboot, v1alpha3.OperationHostPowerOff, v1alpha3.OperationHostPowerOn, v1alpha3.OperationHostReplace, v1alpha3.OperationHostClearPowerCap:
 		return true
 	default:
 		return false

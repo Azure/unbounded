@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,10 +25,14 @@ import (
 var ErrNotReady = errors.New("BMC is not ready after AC power on")
 
 const (
-	rackManagerPath    = "/redfish/v1/Managers/RackManager"
-	rackSystemPath     = "/redfish/v1/System"
-	rackRecoveryGrace  = 10 * time.Minute
-	rackRequestTimeout = 3 * time.Minute
+	rackManagerPath           = "/redfish/v1/Managers/RackManager"
+	rackSystemPath            = "/redfish/v1/System"
+	rackChassisPowerPath      = "/redfish/v1/Chassis/System/Power"
+	rackPowerShelvesPath      = "/redfish/v1/PowerEquipment/PowerShelves"
+	rackRecoveryGrace         = 10 * time.Minute
+	rackRequestTimeout        = 3 * time.Minute
+	defaultRackPowerCapDwell  = 2 * time.Second
+	powerCapDeactivateTimeout = 30 * time.Second
 )
 
 // rackManager talks to a rack manager that fronts many blade BMCs. A blade
@@ -38,6 +43,7 @@ type rackManager struct {
 	root             *bmcSession
 	slot             string
 	powerOnTarget    string
+	powerCapDwell    time.Duration
 	mu               sync.Mutex
 	now              func() time.Time
 	deadline         time.Time
@@ -125,7 +131,13 @@ func detectRackManager(ctx context.Context, blade *bmcSession) (rack *rackManage
 	blade.httpClient = &httpClient
 	root.httpClient = &httpClient
 
-	return &rackManager{root: root, slot: slot, powerOnTarget: powerOnTarget, now: time.Now}, false, nil
+	return &rackManager{
+		root:          root,
+		slot:          slot,
+		powerOnTarget: powerOnTarget,
+		powerCapDwell: defaultRackPowerCapDwell,
+		now:           time.Now,
+	}, false, nil
 }
 
 // slotPowerOnTarget finds the vendor action that powers on one slot. Its key
@@ -425,4 +437,382 @@ func rackUnavailable(err error) bool {
 	return response.cause == nil && (response.status == http.StatusNotFound ||
 		response.status == http.StatusInternalServerError || response.status == http.StatusBadGateway ||
 		response.status == http.StatusServiceUnavailable || response.status == http.StatusGatewayTimeout)
+}
+
+type rackPowerControl struct {
+	state                  string
+	alertActive            bool
+	bmcForceThrottleActive bool
+	activateTarget         string
+	deactivateTarget       string
+}
+
+func (c *Client) rackClearPowerCap(ctx context.Context, limitWatts int) error {
+	if limitWatts == 0 {
+		limitWatts = DefaultPowerCapLimitWatts
+	}
+
+	if err := ValidatePowerCapLimitWatts(limitWatts); err != nil {
+		return err
+	}
+
+	r := c.rack
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	r.rearmCompletedRecovery()
+
+	data, err := rackRequest(ctx, c.session, http.MethodGet, rackChassisPowerPath, nil)
+	if err != nil {
+		return r.classifyPowerReadError(err)
+	}
+
+	control, err := parseRackPowerControl(data, r.slot)
+	if err != nil {
+		return err
+	}
+
+	if err := checkRackSlotPowerSafe(r.slot, control); err != nil {
+		return err
+	}
+
+	if err := r.checkPowerShelves(ctx); err != nil {
+		return err
+	}
+
+	patchBody := map[string]any{
+		"PowerControl": []map[string]any{
+			{"PowerLimit": map[string]int{"LimitInWatts": limitWatts}},
+		},
+	}
+	if _, err := rackRequest(ctx, c.session, http.MethodPatch, rackChassisPowerPath, patchBody); err != nil {
+		return fmt.Errorf("setting static power limit to %dW for slot %s: %w", limitWatts, r.slot, err)
+	}
+
+	if _, err := rackRequest(ctx, c.session, http.MethodPost, control.activateTarget, nil); err != nil {
+		if ctx.Err() != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), powerCapDeactivateTimeout)
+			defer cancel()
+
+			if _, deactivateErr := rackRequest(cleanupCtx, c.session, http.MethodPost, control.deactivateTarget, nil); deactivateErr != nil {
+				return fmt.Errorf("activating static power limit for slot %s (%w); best-effort deactivate also failed: %w", r.slot, err, deactivateErr)
+			}
+		}
+
+		return fmt.Errorf("activating static power limit for slot %s: %w", r.slot, err)
+	}
+
+	if err := waitPowerCapDwell(ctx, r.powerCapDwell); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), powerCapDeactivateTimeout)
+		defer cancel()
+
+		if _, deactivateErr := rackRequest(cleanupCtx, c.session, http.MethodPost, control.deactivateTarget, nil); deactivateErr != nil {
+			return fmt.Errorf("clearing power cap interrupted (%w); deactivating power limit for slot %s also failed: %w", err, r.slot, deactivateErr)
+		}
+
+		return err
+	}
+
+	if _, err := rackRequest(ctx, c.session, http.MethodPost, control.deactivateTarget, nil); err != nil {
+		return fmt.Errorf("deactivating static power limit for slot %s after activation: %w", r.slot, err)
+	}
+
+	verifyData, err := rackRequest(ctx, c.session, http.MethodGet, rackChassisPowerPath, nil)
+	if err != nil {
+		return fmt.Errorf("verifying power limit state for slot %s after deactivation: %w", r.slot, err)
+	}
+
+	verified, err := parseRackPowerControl(verifyData, r.slot)
+	if err != nil {
+		return fmt.Errorf("parsing verified power limit state for slot %s: %w", r.slot, err)
+	}
+
+	if verified.state != "Disabled" {
+		return fmt.Errorf("slot %s power limit remained %q after deactivation", r.slot, verified.state)
+	}
+
+	slog.InfoContext(ctx, "Redfish cleared rack power cap", "slot", r.slot, "limitWatts", limitWatts)
+
+	return nil
+}
+
+// classifyPowerReadError runs with mu held.
+func (r *rackManager) classifyPowerReadError(err error) error {
+	var respErr *responseError
+	if errors.As(err, &respErr) && respErr.cause == nil {
+		if respErr.status == http.StatusNotImplemented || (respErr.status == http.StatusNotFound && r.pending == recoveryNone) {
+			return fmt.Errorf("slot %s power resource unavailable: %w", r.slot, ErrUnsupported)
+		}
+	}
+
+	if rackUnavailable(err) {
+		return r.readiness(err)
+	}
+
+	return err
+}
+
+func checkRackSlotPowerSafe(slot string, control rackPowerControl) error {
+	if control.state != "Disabled" {
+		return fmt.Errorf("%w: slot %s power limit state is %q, expected Disabled", ErrPowerCapRefused, slot, control.state)
+	}
+
+	if control.alertActive {
+		return fmt.Errorf("%w: slot %s power alert is active", ErrPowerCapRefused, slot)
+	}
+
+	if control.bmcForceThrottleActive {
+		return fmt.Errorf("%w: slot %s BMC force throttle is active", ErrPowerCapRefused, slot)
+	}
+
+	return nil
+}
+
+func parseRackPowerControl(data []byte, slot string) (rackPowerControl, error) {
+	var doc struct {
+		PowerControl []struct {
+			Status struct {
+				State string `json:"State"`
+			} `json:"Status"`
+			Oem map[string]json.RawMessage `json:"Oem"`
+		} `json:"PowerControl"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return rackPowerControl{}, fmt.Errorf("parsing slot %s power resource: %w", slot, err)
+	}
+
+	if len(doc.PowerControl) == 0 {
+		return rackPowerControl{}, fmt.Errorf("slot %s power resource has no PowerControl entries: %w", slot, ErrUnsupported)
+	}
+
+	pc := doc.PowerControl[0]
+	oemKeys := make([]string, 0, len(pc.Oem))
+
+	for key := range pc.Oem {
+		oemKeys = append(oemKeys, key)
+	}
+
+	slices.Sort(oemKeys)
+
+	for _, key := range oemKeys {
+		var oem struct {
+			AlertActive            bool `json:"AlertActive"`
+			BmcForceThrottleActive bool `json:"BmcForceThrottleActive"`
+			Actions                map[string]struct {
+				Target string `json:"target"`
+			} `json:"Actions"`
+		}
+		if json.Unmarshal(pc.Oem[key], &oem) != nil {
+			continue
+		}
+
+		activate, deactivate := powerLimitActionTargets(oem.Actions, slot)
+		if activate == "" || deactivate == "" {
+			continue
+		}
+
+		return rackPowerControl{
+			state:                  pc.Status.State,
+			alertActive:            oem.AlertActive,
+			bmcForceThrottleActive: oem.BmcForceThrottleActive,
+			activateTarget:         activate,
+			deactivateTarget:       deactivate,
+		}, nil
+	}
+
+	return rackPowerControl{}, fmt.Errorf("slot %s does not advertise power-limit actions: %w", slot, ErrUnsupported)
+}
+
+func powerLimitActionTargets(actions map[string]struct {
+	Target string `json:"target"`
+}, slot string,
+) (activate, deactivate string) {
+	keys := make([]string, 0, len(actions))
+	for key := range actions {
+		keys = append(keys, key)
+	}
+
+	slices.Sort(keys)
+
+	for _, key := range keys {
+		target := rackPowerLimitActionPath(actions[key].Target, slot)
+		if target == "" {
+			continue
+		}
+
+		switch {
+		case activate == "" && strings.HasSuffix(key, "#PowerLimit.Activate"):
+			activate = target
+		// Tested rack-manager firmware spells the action key "#PowerLimit.Dectivate"
+		// while pointing target at ".../PowerLimit.Deactivate". Accept both spellings.
+		case deactivate == "" && (strings.HasSuffix(key, "#PowerLimit.Deactivate") || strings.HasSuffix(key, "#PowerLimit.Dectivate")):
+			deactivate = target
+		}
+	}
+
+	return activate, deactivate
+}
+
+func rackPowerLimitActionPath(target, slot string) string {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return ""
+	}
+
+	slotPrefix := "/" + slot + "/"
+	if strings.HasPrefix(target, slotPrefix) {
+		target = strings.TrimPrefix(target, "/"+slot)
+	}
+
+	u, err := url.Parse(target)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.RawQuery != "" || u.Fragment != "" || u.Path != target {
+		return ""
+	}
+
+	if strings.Contains(target, "..") || !strings.HasPrefix(target, rackChassisPowerPath+"/Actions/") {
+		return ""
+	}
+
+	return target
+}
+
+func (r *rackManager) checkPowerShelves(ctx context.Context) error {
+	data, err := rackRequest(ctx, r.root, http.MethodGet, rackPowerShelvesPath, nil)
+	if err != nil {
+		var respErr *responseError
+		if errors.As(err, &respErr) && respErr.cause == nil && isUnsupportedStatus(respErr.status) {
+			return nil
+		}
+
+		return fmt.Errorf("reading rack power shelves: %w", err)
+	}
+
+	var collection struct {
+		Members []struct {
+			ODataID string `json:"@odata.id"`
+		} `json:"Members"`
+	}
+	if err := json.Unmarshal(data, &collection); err != nil {
+		return fmt.Errorf("parsing rack power shelves collection: %w", err)
+	}
+
+	for _, member := range collection.Members {
+		shelfPath, err := redfishPathFromODataID(member.ODataID, rackPowerShelvesPath)
+		if err != nil || !strings.HasPrefix(shelfPath, rackPowerShelvesPath+"/") || strings.Contains(shelfPath, "..") {
+			return fmt.Errorf("invalid rack power shelf link %q", member.ODataID)
+		}
+
+		if err := r.checkPowerShelf(ctx, shelfPath); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (r *rackManager) checkPowerShelf(ctx context.Context, shelfPath string) error {
+	data, err := rackRequest(ctx, r.root, http.MethodGet, shelfPath, nil)
+	if err != nil {
+		return fmt.Errorf("reading rack power shelf %s: %w", shelfPath, err)
+	}
+
+	var shelf struct {
+		ID     string `json:"Id"`
+		Status struct {
+			Health     string            `json:"Health"`
+			Conditions []json.RawMessage `json:"Conditions"`
+		} `json:"Status"`
+		Oem map[string]json.RawMessage `json:"Oem"`
+	}
+	if err := json.Unmarshal(data, &shelf); err != nil {
+		return fmt.Errorf("parsing rack power shelf %s: %w", shelfPath, err)
+	}
+
+	shelfName := shelf.ID
+	if shelfName == "" {
+		shelfName = shelfPath
+	}
+
+	if shelf.Status.Health != "OK" {
+		return fmt.Errorf("%w: power shelf %s health is %q", ErrPowerCapRefused, shelfName, shelf.Status.Health)
+	}
+
+	if len(shelf.Status.Conditions) > 0 {
+		return fmt.Errorf("%w: power shelf %s has %d active condition(s)", ErrPowerCapRefused, shelfName, len(shelf.Status.Conditions))
+	}
+
+	oemKeys := make([]string, 0, len(shelf.Oem))
+	for key := range shelf.Oem {
+		oemKeys = append(oemKeys, key)
+	}
+
+	slices.Sort(oemKeys)
+
+	for _, key := range oemKeys {
+		var oem struct {
+			PowerMeter struct {
+				ODataID string `json:"@odata.id"`
+			} `json:"PowerMeter"`
+		}
+		if json.Unmarshal(shelf.Oem[key], &oem) != nil || oem.PowerMeter.ODataID == "" {
+			continue
+		}
+
+		meterPath, err := redfishPathFromODataID(oem.PowerMeter.ODataID, shelfPath)
+		if err != nil || !strings.HasPrefix(meterPath, shelfPath+"/") || strings.Contains(meterPath, "..") {
+			return fmt.Errorf("invalid rack power meter link %q on shelf %s", oem.PowerMeter.ODataID, shelfName)
+		}
+
+		if err := r.checkPowerMeter(ctx, shelfName, meterPath); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (r *rackManager) checkPowerMeter(ctx context.Context, shelfName, meterPath string) error {
+	data, err := rackRequest(ctx, r.root, http.MethodGet, meterPath, nil)
+	if err != nil {
+		return fmt.Errorf("reading rack power meter %s: %w", meterPath, err)
+	}
+
+	var meter struct {
+		AlertActive              bool `json:"AlertActive"`
+		DatacenterThrottleActive bool `json:"DatacenterThrottleActive"`
+		ForceThrottleActive      bool `json:"ForceThrottleActive"`
+	}
+	if err := json.Unmarshal(data, &meter); err != nil {
+		return fmt.Errorf("parsing rack power meter %s: %w", meterPath, err)
+	}
+
+	if meter.AlertActive {
+		return fmt.Errorf("%w: power shelf %s power meter alert is active", ErrPowerCapRefused, shelfName)
+	}
+
+	if meter.DatacenterThrottleActive {
+		return fmt.Errorf("%w: power shelf %s datacenter throttle is active", ErrPowerCapRefused, shelfName)
+	}
+
+	if meter.ForceThrottleActive {
+		return fmt.Errorf("%w: power shelf %s force throttle is active", ErrPowerCapRefused, shelfName)
+	}
+
+	return nil
+}
+
+func waitPowerCapDwell(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

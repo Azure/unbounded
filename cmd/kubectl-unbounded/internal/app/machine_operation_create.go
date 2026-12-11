@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,7 +88,7 @@ terminal phase.`,
 }
 
 func addMachineOperationCreateFlags(cmd *cobra.Command, o *machineOperationCreateOptions) {
-	cmd.Flags().StringVar((*string)(&o.kind), "kind", "", "Operation kind: NodeReboot, AgentUpgrade, AgentReset, HostHardReboot, HostSoftReboot, HostPowerOff, HostPowerOn, or HostReplace")
+	cmd.Flags().StringVar((*string)(&o.kind), "kind", "", "Operation kind: NodeReboot, AgentUpgrade, AgentReset, HostHardReboot, HostSoftReboot, HostPowerOff, HostPowerOn, HostReplace, or HostClearPowerCap")
 	cmd.Flags().StringVar(&o.machine, "machine", "", "Target Machine name")
 	cmd.Flags().StringVarP(&o.selector, "selector", "l", "", "Machine label selector")
 	cmd.Flags().StringArrayVar(&o.parameterArgs, "param", nil, "Operation parameter as key=value (repeatable)")
@@ -110,6 +111,7 @@ func addMachineOperationCreateFlags(cmd *cobra.Command, o *machineOperationCreat
 			string(v1alpha3.OperationHostPowerOff),
 			string(v1alpha3.OperationHostPowerOn),
 			string(v1alpha3.OperationHostReplace),
+			string(v1alpha3.OperationHostClearPowerCap),
 		}, cobra.ShellCompDirectiveNoFileComp
 	})
 	_ = cmd.RegisterFlagCompletionFunc("output", func(*cobra.Command, []string, string) ([]string, cobra.ShellCompDirective) { //nolint:errcheck
@@ -229,6 +231,15 @@ func (o *machineOperationCreateOptions) validate() error {
 
 	if o.kind == v1alpha3.OperationAgentUpgrade && parameters["downloadURL"] == "" {
 		return fmt.Errorf("AgentUpgrade requires --param downloadURL=<url>")
+	}
+
+	if o.kind == v1alpha3.OperationHostClearPowerCap {
+		if raw := strings.TrimSpace(parameters["limitWatts"]); raw != "" {
+			watts, err := strconv.Atoi(raw)
+			if err != nil || watts < 1 || watts > 32767 {
+				return fmt.Errorf("HostClearPowerCap --param limitWatts must be an integer between 1 and 32767, got %q", raw)
+			}
+		}
 	}
 
 	return nil

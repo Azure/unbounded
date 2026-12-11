@@ -144,16 +144,17 @@ func TestOperationBeforeUsesQueueTime(t *testing.T) {
 
 func TestIsOutOfBandHostOperation(t *testing.T) {
 	tests := map[v1alpha3.OperationKind]bool{
-		v1alpha3.OperationHostHardReboot: true,
-		v1alpha3.OperationHostPowerOff:   true,
-		v1alpha3.OperationHostPowerOn:    true,
-		v1alpha3.OperationHostReplace:    true,
-		v1alpha3.OperationHostSoftReboot: false,
-		v1alpha3.OperationNodeReboot:     false,
-		v1alpha3.OperationAgentUpgrade:   false,
-		v1alpha3.OperationAgentReset:     false,
-		v1alpha3.OperationHostAllocate:   false,
-		v1alpha3.OperationHostRelease:    false,
+		v1alpha3.OperationHostHardReboot:    true,
+		v1alpha3.OperationHostPowerOff:      true,
+		v1alpha3.OperationHostPowerOn:       true,
+		v1alpha3.OperationHostReplace:       true,
+		v1alpha3.OperationHostClearPowerCap: true,
+		v1alpha3.OperationHostSoftReboot:    false,
+		v1alpha3.OperationNodeReboot:        false,
+		v1alpha3.OperationAgentUpgrade:      false,
+		v1alpha3.OperationAgentReset:        false,
+		v1alpha3.OperationHostAllocate:      false,
+		v1alpha3.OperationHostRelease:       false,
 	}
 
 	for kind, want := range tests {

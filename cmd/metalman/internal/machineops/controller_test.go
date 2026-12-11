@@ -2453,6 +2453,7 @@ type recordingPowerClient struct {
 	httpBootURIAbsent       map[string]bool
 	staticIPv4Unsupported   map[string]bool
 	biosHTTPBootUnsupported map[string]bool
+	clearPowerCapErrors     map[string]error
 	resetErrors             map[redfish.ResetType]error
 	methodErrors            map[string]error
 	calls                   []string
@@ -2603,6 +2604,18 @@ func (c *recordingMachinePowerClient) SetBIOSHTTPBootURI(_ context.Context, boot
 	}
 
 	return nil
+}
+
+func (c *recordingMachinePowerClient) ClearPowerCap(_ context.Context, limitWatts int) error {
+	c.parent.mu.Lock()
+	defer c.parent.mu.Unlock()
+
+	c.parent.calls = append(c.parent.calls, fmt.Sprintf("%s:ClearPowerCap:%d", c.machine, limitWatts))
+	if err := c.parent.clearPowerCapErrors[c.machine]; err != nil {
+		return err
+	}
+
+	return c.parent.methodErrors["clearPowerCap"]
 }
 
 func testScheme(t *testing.T) *runtime.Scheme {
@@ -2813,4 +2826,151 @@ func TestReconcilerPowerOnClearsBootOverrideBeforeOn(t *testing.T) {
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(op), &updated))
 	require.Equal(t, v1alpha3.OperationPhaseComplete, updated.Status.Phase)
 	require.Equal(t, []string{"machine-1:DisableBootOverride", "machine-1:On"}, power.calls)
+}
+
+func TestReconcilerHostClearPowerCapSuccess(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		params     map[string]string
+		wantCalled string
+	}{
+		{"defaultLimit", nil, "machine-1:ClearPowerCap:0"},
+		{"explicitLimit", map[string]string{"limitWatts": "4000"}, "machine-1:ClearPowerCap:4000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			machine := testBareMetalMachine("machine-1", "rack-a")
+			machine.Generation = 4
+			op := testOperation("op-clear-cap", v1alpha3.OperationHostClearPowerCap)
+			op.Spec.MachineRef = machine.Name
+			op.Spec.Parameters = tc.params
+
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(machine, op).WithStatusSubresource(op).Build()
+			power := &recordingPowerClient{}
+			r := testReconciler(c, power, "rack-a")
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: op.Name}})
+			require.NoError(t, err)
+
+			var updated v1alpha3.MachineOperation
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(op), &updated))
+			require.Equal(t, v1alpha3.OperationPhaseComplete, updated.Status.Phase)
+			require.Equal(t, int64(4), updated.Status.ObservedMachineGeneration)
+			require.Equal(t, []string{tc.wantCalled}, power.calls)
+		})
+	}
+}
+
+func TestReconcilerHostClearPowerCapFailsImmediately(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		params     map[string]string
+		err        error
+		wantReason string
+		wantCalls  int
+	}{
+		{
+			name:       "unsupportedBMC",
+			err:        fmt.Errorf("slot 7: %w", redfish.ErrUnsupported),
+			wantReason: reasonUnsupportedTarget,
+			wantCalls:  1,
+		},
+		{
+			name:       "refusedByRack",
+			err:        fmt.Errorf("%w: slot 7 power alert is active", redfish.ErrPowerCapRefused),
+			wantReason: reasonPowerCapRefused,
+			wantCalls:  1,
+		},
+		{
+			name:       "invalidLimitNonInteger",
+			params:     map[string]string{"limitWatts": "six-thousand"},
+			wantReason: reasonInvalidParameters,
+			wantCalls:  0,
+		},
+		{
+			name:       "invalidLimitOutOfRange",
+			params:     map[string]string{"limitWatts": "65535"},
+			wantReason: reasonInvalidParameters,
+			wantCalls:  0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			machine := testBareMetalMachine("machine-1", "rack-a")
+			op := testOperation("op-clear-cap-fail", v1alpha3.OperationHostClearPowerCap)
+			op.Spec.MachineRef = machine.Name
+			op.Spec.Parameters = tc.params
+
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(machine, op).WithStatusSubresource(op).Build()
+
+			power := &recordingPowerClient{}
+			if tc.err != nil {
+				power.clearPowerCapErrors = map[string]error{machine.Name: tc.err}
+			}
+
+			r := testReconciler(c, power, "rack-a")
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: op.Name}})
+			require.NoError(t, err)
+
+			var updated v1alpha3.MachineOperation
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(op), &updated))
+			require.Equal(t, v1alpha3.OperationPhaseFailed, updated.Status.Phase)
+			require.Len(t, updated.Status.Targets, 1)
+			require.Contains(t, updated.Status.Targets[0].Message, tc.wantReason)
+			require.Len(t, power.calls, tc.wantCalls)
+		})
+	}
+}
+
+func TestReconcilerHostClearPowerCapRetriesTransientAndNotReady(t *testing.T) {
+	t.Parallel()
+
+	machine := testBareMetalMachine("machine-1", "rack-a")
+	op := testOperation("op-clear-cap-retry", v1alpha3.OperationHostClearPowerCap)
+	op.Spec.MachineRef = machine.Name
+
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(machine, op).WithStatusSubresource(op).Build()
+	power := &recordingPowerClient{
+		clearPowerCapErrors: map[string]error{
+			machine.Name: fmt.Errorf("slot 7: %w", redfish.ErrNotReady),
+		},
+	}
+	r := testReconciler(c, power, "rack-a")
+	r.MaxAttempts = 2
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: op.Name}}
+
+	_, err := r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+
+	var updated v1alpha3.MachineOperation
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(op), &updated))
+	require.Equal(t, v1alpha3.OperationPhaseInProgress, updated.Status.Phase)
+	require.Zero(t, updated.Status.Targets[0].Attempts, "ErrNotReady must not consume attempts")
+
+	power.mu.Lock()
+	power.clearPowerCapErrors[machine.Name] = errors.New("temporary timeout")
+	power.mu.Unlock()
+
+	for range 2 {
+		_, err = r.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(op), &updated))
+	require.Equal(t, v1alpha3.OperationPhaseInProgress, updated.Status.Phase)
+	require.Equal(t, int32(2), updated.Status.Targets[0].Attempts)
+
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(op), &updated))
+	require.Equal(t, v1alpha3.OperationPhaseFailed, updated.Status.Phase)
+	require.Contains(t, updated.Status.Targets[0].Message, "temporary timeout")
 }

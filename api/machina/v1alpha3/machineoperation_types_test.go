@@ -90,6 +90,7 @@ func TestMachineOperationKindSchemaEnum(t *testing.T) {
 		string(OperationHostPowerOff),
 		string(OperationHostPowerOn),
 		string(OperationHostReplace),
+		string(OperationHostClearPowerCap),
 		string(OperationHostAllocate),
 		string(OperationHostRelease),
 	}
@@ -121,6 +122,7 @@ func TestOperationKindIsAllocationOperation(t *testing.T) {
 		{OperationHostPowerOff, false},
 		{OperationHostPowerOn, false},
 		{OperationHostReplace, false},
+		{OperationHostClearPowerCap, false},
 		{OperationHostAllocate, true},
 		{OperationHostRelease, true},
 		{"", false},
