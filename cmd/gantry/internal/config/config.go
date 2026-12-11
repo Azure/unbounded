@@ -36,6 +36,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
 )
 
 // Recognized StorageMode values.
@@ -512,6 +514,9 @@ type Config struct {
 
 	// LogFormat is "json" (production) or "text" (development).
 	LogFormat string `yaml:"log_format"`
+
+	// LayerHandoffDigests selects complete layer blobs to trace from advertisement to peer use.
+	LayerHandoffDigests []string `yaml:"layer_handoff_digests,omitempty"`
 }
 
 // UpstreamRegistry describes one OCI registry the agent mirrors.
@@ -1069,6 +1074,16 @@ func (c *Config) RacerEnabled() bool {
 // otherwise returns a joined error listing every problem found.
 func (c *Config) Validate() error {
 	var errs []error
+
+	for _, raw := range c.LayerHandoffDigests {
+		if _, err := digest.Parse(raw); err != nil {
+			errs = append(errs, fmt.Errorf("layer_handoff_digests: %w", err))
+		}
+	}
+
+	if c.RacerEnabled() && len(c.LayerHandoffDigests) != 0 {
+		errs = append(errs, errors.New("layer_handoff_digests requires the containerd peer transfer backend"))
+	}
 
 	if c.RacerEnabled() {
 		// The cache names a ClusterCache, so it follows Kubernetes object
