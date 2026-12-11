@@ -432,10 +432,11 @@ Create a `MachineOperation`.
 | Name | Type | Description |
 |------|------|-------------|
 | `NAME` | argument | Name of the `MachineOperation` resource |
-| `--kind` | string | Operation kind: `NodeReboot`, `AgentUpgrade`, `AgentReset`, `HostHardReboot`, `HostSoftReboot`, `HostPowerOff`, `HostPowerOn`, or `HostReplace` |
+| `--kind` | string | Operation kind: `NodeReboot`, `AgentUpgrade`, `AgentReset`, `HostHardReboot`, `HostSoftReboot`, `HostPowerOff`, `HostPowerOn`, `HostReplace`, or `HostClearPowerCap` |
 | `--machine` or `--selector` | string | Target one Machine by name or select Machines by label selector |
 
 `AgentUpgrade` requires `--param downloadURL=<url>` and optionally accepts `--param sha256=<archive-sha256>`.
+`HostClearPowerCap` optionally accepts `--param limitWatts=<1-32767>` (default `6000`).
 
 #### Optional Flags
 

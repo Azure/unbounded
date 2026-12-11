@@ -506,5 +506,53 @@ func executeMachineOperationCreateCommand(t *testing.T, args ...string) (string,
 	return out.String(), err
 }
 
+func TestMachineOperationCreateHostClearPowerCap(t *testing.T) {
+	t.Parallel()
+
+	out, err := executeMachineOperationCreateCommand(
+		t,
+		"clear-cap-worker-01",
+		"--kind", string(v1alpha3.OperationHostClearPowerCap),
+		"--machine", "worker-01",
+		"--param", "limitWatts=4000",
+		"--dry-run=client",
+		"-o", "yaml",
+	)
+	require.NoError(t, err)
+	require.Contains(t, out, "operationKind: HostClearPowerCap")
+	require.Contains(t, out, `limitWatts: "4000"`)
+
+	out, err = executeMachineOperationCreateCommand(
+		t,
+		"clear-cap-worker-01",
+		"--kind", string(v1alpha3.OperationHostClearPowerCap),
+		"--machine", "worker-01",
+		"--dry-run=client",
+		"-o", "yaml",
+	)
+	require.NoError(t, err)
+	require.Contains(t, out, "operationKind: HostClearPowerCap")
+
+	for _, bad := range []string{"0", "-10", "32768", "65535", "abc"} {
+		_, err = executeMachineOperationCreateCommand(
+			t,
+			"clear-cap-worker-01",
+			"--kind", string(v1alpha3.OperationHostClearPowerCap),
+			"--machine", "worker-01",
+			"--param", "limitWatts="+bad,
+			"--dry-run=client",
+		)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "limitWatts")
+	}
+
+	cmd := newMachineOperationCreateCommand(&machineCommandRuntime{})
+	complete, ok := cmd.GetFlagCompletionFunc("kind")
+	require.True(t, ok)
+
+	completions, _ := complete(cmd, nil, "")
+	require.Contains(t, completions, string(v1alpha3.OperationHostClearPowerCap))
+}
+
 // A mode change is declared in the Machine's spec.isolation and applied at the
 // next repave, so there is no operation kind for it.

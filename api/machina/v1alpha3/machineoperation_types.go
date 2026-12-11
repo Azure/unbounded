@@ -70,7 +70,7 @@ type MachineOperationList struct {
 // OperationKind identifies the kind of operation to perform. Predefined
 // operations cover common lifecycle actions; custom operations may be
 // supported by individual cloud controllers.
-// +kubebuilder:validation:Enum=NodeReboot;AgentUpgrade;AgentReset;HostHardReboot;HostSoftReboot;HostPowerOff;HostPowerOn;HostReplace;HostAllocate;HostRelease
+// +kubebuilder:validation:Enum=NodeReboot;AgentUpgrade;AgentReset;HostHardReboot;HostSoftReboot;HostPowerOff;HostPowerOn;HostReplace;HostClearPowerCap;HostAllocate;HostRelease
 type OperationKind string
 
 const (
@@ -109,6 +109,11 @@ const (
 	// OperationHostReplace replaces the host VM through an out-of-band provider
 	// and reinstalls the unbounded-agent so the node can rejoin the cluster.
 	OperationHostReplace OperationKind = "HostReplace"
+
+	// OperationHostClearPowerCap clears a latched out-of-band power cap on the
+	// host through its rack manager without rebooting the host. Handled by
+	// metalman on bare-metal Redfish rack-manager targets.
+	OperationHostClearPowerCap OperationKind = "HostClearPowerCap"
 
 	// OperationHostAllocate launches the host for the MachineAllocation named
 	// by spec.allocationRef. The shared machine-ops controller, metalman and

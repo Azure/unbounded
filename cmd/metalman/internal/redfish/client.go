@@ -22,6 +22,31 @@ import (
 // ErrUnsupported indicates the BMC does not support the requested operation.
 var ErrUnsupported = errors.New("not supported by BMC")
 
+// ErrPowerCapRefused indicates that clearing a power cap was refused because
+// the rack or slot reports an active power limit, alert, throttle, or
+// unhealthy power shelf.
+var ErrPowerCapRefused = errors.New("refusing to clear power cap")
+
+const (
+	// DefaultPowerCapLimitWatts is the static power limit ceiling written when
+	// cycling a rack-manager slot's power limit to clear a latched cap.
+	DefaultPowerCapLimitWatts = 6000
+
+	// MaxPowerCapLimitWatts is the maximum valid power limit value supported by
+	// rack-manager firmware (65535 is an unset sentinel).
+	MaxPowerCapLimitWatts = 32767
+)
+
+// ValidatePowerCapLimitWatts validates the watts ceiling used when cycling a
+// rack-manager slot's static power limit.
+func ValidatePowerCapLimitWatts(limitWatts int) error {
+	if limitWatts < 1 || limitWatts > MaxPowerCapLimitWatts {
+		return fmt.Errorf("power cap limitWatts must be between 1 and %d, got %d", MaxPowerCapLimitWatts, limitWatts)
+	}
+
+	return nil
+}
+
 var errTLSCertPin = errors.New("TLS certificate pin verification failed")
 
 type responseError struct {
@@ -608,6 +633,20 @@ func (c *Client) DisableBootOverride(ctx context.Context) error {
 	slog.InfoContext(ctx, "Redfish disabled boot override", "device", c.deviceID)
 
 	return nil
+}
+
+// ClearPowerCap clears a latched out-of-band power cap by cycling the slot's
+// static power limit on and back off at limitWatts (or
+// DefaultPowerCapLimitWatts when limitWatts is zero). Returns ErrUnsupported
+// on BMCs that do not expose rack-manager power-limit actions, and
+// ErrPowerCapRefused when the rack or slot reports an active power limit,
+// alert, throttle, or unhealthy power shelf.
+func (c *Client) ClearPowerCap(ctx context.Context, limitWatts int) error {
+	if c.rack == nil {
+		return ErrUnsupported
+	}
+
+	return c.rackClearPowerCap(ctx, limitWatts)
 }
 
 func (c *Client) findEthernetInterfacePath(ctx context.Context, mac string) (string, error) {
