@@ -2692,7 +2692,7 @@ def create_vm_bridge() -> None:
          "-s", f"{VM_SUBNET}.0/24", "!", "-d", f"{VM_SUBNET}.0/24", "-j", "MASQUERADE"])
 
     # TAP device
-    run(["sudo", "ip", "tuntap", "add", "dev", TAP_NAME, "mode", "tap"])
+    run(["sudo", "ip", "tuntap", "add", "dev", TAP_NAME, "mode", "tap", "user", str(os.getuid())])
     run(["sudo", "ip", "link", "set", TAP_NAME, "master", BRIDGE_NAME])
     run(["sudo", "ip", "link", "set", TAP_NAME, "up"])
 
@@ -2707,7 +2707,7 @@ def launch_vm() -> None:
 
     # TAP device
     run_quiet(["sudo", "ip", "link", "delete", TAP_NAME], check=False)
-    run(["sudo", "ip", "tuntap", "add", "dev", TAP_NAME, "mode", "tap"])
+    run(["sudo", "ip", "tuntap", "add", "dev", TAP_NAME, "mode", "tap", "user", str(os.getuid())])
     run(["sudo", "ip", "link", "set", TAP_NAME, "master", BRIDGE_NAME])
     run(["sudo", "ip", "link", "set", TAP_NAME, "up"])
     _nm_unmanage(TAP_NAME)
