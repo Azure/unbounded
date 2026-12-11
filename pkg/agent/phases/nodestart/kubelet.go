@@ -198,6 +198,8 @@ func defaultKubeletConfiguration() map[string]any {
 		"resolvConf":                     "/etc/resolv.conf",
 		"rotateCertificates":             true,
 		"runtimeRequestTimeout":          "15m",
+		"serializeImagePulls":            false,
+		"maxParallelImagePulls":          5,
 		"staticPodPath":                  goalstates.KubeletStaticPodManifestsDir,
 		"streamingConnectionIdleTimeout": "4h",
 		"tlsCipherSuites": []string{

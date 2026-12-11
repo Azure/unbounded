@@ -634,6 +634,30 @@ func TestResolveMachine_GantryDisabled(t *testing.T) {
 	assert.True(t, got.NodeStart.Gantry.Disabled)
 }
 
+func TestResolveGantry_StartupNoFallback(t *testing.T) {
+	t.Parallel()
+
+	got := ResolveGantry(&config.GantryConfig{
+		StartupNoFallbackRegistries: []string{"MyACR.azurecr.io", "myacr.azurecr.io", "other.azurecr.io"},
+	})
+	require.False(t, got.Disabled)
+	require.Equal(t, []string{"myacr.azurecr.io", "other.azurecr.io"}, got.StartupNoFallbackRegistries)
+	require.Equal(t, config.DefaultGantryStartupNoFallbackTimeout, got.StartupNoFallbackTimeout)
+
+	custom := ResolveGantry(&config.GantryConfig{
+		StartupNoFallbackRegistries: []string{"myacr.azurecr.io"},
+		StartupNoFallbackTimeout:    "2m",
+	})
+	require.Equal(t, "2m0s", custom.StartupNoFallbackTimeout.String())
+
+	disabled := ResolveGantry(&config.GantryConfig{
+		Disabled:                    true,
+		StartupNoFallbackRegistries: []string{"myacr.azurecr.io"},
+	})
+	require.True(t, disabled.Disabled)
+	require.Empty(t, disabled.StartupNoFallbackRegistries)
+}
+
 func TestResolveMachine_AdditionalHostDevices(t *testing.T) {
 	cfg := &config.AgentConfig{
 		MachineName:           "machine-1",

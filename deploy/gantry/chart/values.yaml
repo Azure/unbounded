@@ -10,6 +10,14 @@ namespace:
 
 manager: helm
 
+# PriorityClass assigned to Gantry pods (agent, node-config, overlaybd-config).
+# Defaults to the chart-managed PriorityClass/gantry-low (-1000, preemptible
+# under cluster pressure). Set to an existing higher-priority class such as
+# system-node-critical so Gantry schedules ahead of workload DaemonSets during
+# large scale-outs; PriorityClass/gantry-low stays unchanged for ownership checks
+# and clean Helm upgrades.
+priorityClassName: gantry-low
+
 # Rollout strategy for the agent DaemonSet. Lower maxUnavailable on large
 # clusters to bound how many nodes lose the local mirror at once.
 updateStrategy:
@@ -33,6 +41,13 @@ nodeConfig:
   enabled: true
   hostPath: /etc/containerd/certs.d
   reconcileIntervalSeconds: 5
+  # Optional: disable upstream fallback for these registry hostnames on new
+  # nodes until the local Gantry mirror serves /v2/ with HTTP 200 or
+  # timeoutSeconds elapses. Do not include the registry hosting Gantry's own
+  # image or CNI images.
+  startupNoFallback:
+    registries: []
+    timeoutSeconds: 300
 
 # Optional headless Service over the agents' Prometheus endpoint (:9095), for
 # scrapers that discover targets from Services or their annotations.

@@ -204,6 +204,8 @@ func TestConfigureKubeletWritesConfiguration(t *testing.T) {
 	require.Equal(t, "/etc/kubernetes/volumeplugins", got["volumePluginDir"])
 	require.Equal(t, goalstates.KubeletStaticPodManifestsDir, got["staticPodPath"])
 	require.Equal(t, "15m", got["runtimeRequestTimeout"])
+	require.Equal(t, false, got["serializeImagePulls"])
+	require.EqualValues(t, 5, got["maxParallelImagePulls"])
 	require.Equal(t, "systemd", got["cgroupDriver"])
 	require.Equal(t, true, got["cgroupsPerQOS"])
 	require.Equal(t, []any{"pods"}, got["enforceNodeAllocatable"])

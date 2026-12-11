@@ -524,6 +524,81 @@ func TestAgentConfig_DeepCopy(t *testing.T) {
 	require.Equal(t, "/usr/bin/systemctl start app-pre-start@%i.service", original.NSpawnLifecycle.PreStartCommand)
 }
 
+func TestGantryConfigValidateAndDeepCopy(t *testing.T) {
+	t.Parallel()
+
+	orig := &GantryConfig{
+		StartupNoFallbackRegistries: []string{"myacr.azurecr.io", "registry.example.com:5000", "10.0.0.5:5000"},
+		StartupNoFallbackTimeout:    "3m",
+	}
+	require.NoError(t, orig.Validate())
+
+	copied := orig.DeepCopy()
+	copied.StartupNoFallbackRegistries[0] = "other.azurecr.io"
+	require.Equal(t, "myacr.azurecr.io", orig.StartupNoFallbackRegistries[0])
+
+	for _, tc := range []struct {
+		name    string
+		cfg     *GantryConfig
+		wantErr string
+	}{
+		{name: "nil", cfg: nil},
+		{name: "empty", cfg: &GantryConfig{}},
+		{
+			name:    "disabled with registries",
+			cfg:     &GantryConfig{Disabled: true, StartupNoFallbackRegistries: []string{"myacr.azurecr.io"}},
+			wantErr: "cannot be set when Gantry.Disabled is true",
+		},
+		{
+			name:    "empty registry",
+			cfg:     &GantryConfig{StartupNoFallbackRegistries: []string{""}},
+			wantErr: "must not be empty",
+		},
+		{
+			name:    "url with scheme",
+			cfg:     &GantryConfig{StartupNoFallbackRegistries: []string{"https://myacr.azurecr.io"}},
+			wantErr: "bare registry hostname",
+		},
+		{
+			name:    "path traversal",
+			cfg:     &GantryConfig{StartupNoFallbackRegistries: []string{"../etc"}},
+			wantErr: "bare registry hostname",
+		},
+		{
+			name:    "default dir reserved",
+			cfg:     &GantryConfig{StartupNoFallbackRegistries: []string{"_default"}},
+			wantErr: "bare registry hostname",
+		},
+		{
+			name:    "invalid port",
+			cfg:     &GantryConfig{StartupNoFallbackRegistries: []string{"myacr.azurecr.io:99999"}},
+			wantErr: "invalid port",
+		},
+		{
+			name:    "invalid timeout",
+			cfg:     &GantryConfig{StartupNoFallbackTimeout: "not-a-duration"},
+			wantErr: "StartupNoFallbackTimeout",
+		},
+		{
+			name:    "non-positive timeout",
+			cfg:     &GantryConfig{StartupNoFallbackTimeout: "0s"},
+			wantErr: "must be positive",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := tc.cfg.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
 func TestAgentKubeletConfigValidate(t *testing.T) {
 	t.Parallel()
 

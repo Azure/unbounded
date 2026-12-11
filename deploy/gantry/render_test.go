@@ -704,6 +704,62 @@ func TestChairRBACAllowsLeaseRecovery(t *testing.T) {
 	}
 }
 
+func TestRendersConfiguredPriorityClassName(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{want: "gantry-low"},
+		{args: []string{"--set-string", "priorityClassName=system-node-critical"}, want: "system-node-critical"},
+	} {
+		objects := renderedObjects(t, renderChart(t, false, tc.args...))
+
+		if got := objects["PriorityClass//gantry-low"]["value"]; got != -1000 {
+			t.Fatalf("PriorityClass/gantry-low value = %v, want -1000", got)
+		}
+
+		for _, key := range []string{"DaemonSet/unbounded-system/gantry", "DaemonSet/unbounded-system/gantry-containerd-config"} {
+			spec := objects[key]["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			if got := spec["priorityClassName"]; got != tc.want {
+				t.Fatalf("%s priorityClassName = %v, want %q", key, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestNodeConfigStartupNoFallback(t *testing.T) {
+	t.Parallel()
+
+	outputDir := renderChart(t, false,
+		"--set", "nodeConfig.startupNoFallback.registries[0]=workload.azurecr.io",
+		"--set", "nodeConfig.startupNoFallback.timeoutSeconds=2",
+		"--set", "nodeConfig.reconcileIntervalSeconds=1",
+	)
+	objects := renderedObjects(t, outputDir)
+
+	ds := objects["DaemonSet/unbounded-system/gantry-containerd-config"]
+
+	podSpec := ds["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if hostNet, _ := podSpec["hostNetwork"].(bool); !hostNet {
+		t.Fatal("gantry-containerd-config should enable hostNetwork when startupNoFallback registries are set")
+	}
+
+	raw, err := os.ReadFile(filepath.Join(outputDir, "node-config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Contains(raw, []byte(`server = "http://127.0.0.1:5000"`)) {
+		t.Fatal("node-config.yaml missing startup no-fallback server directive")
+	}
+
+	if !bytes.Contains(raw, []byte(`"workload.azurecr.io"`)) {
+		t.Fatal("node-config.yaml missing configured startup no-fallback registry")
+	}
+}
+
 func TestStandaloneProfileContinuouslyReconcilesNodeConfig(t *testing.T) {
 	t.Parallel()
 

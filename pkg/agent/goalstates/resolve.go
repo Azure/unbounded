@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Azure/unbounded/pkg/agent/config"
 )
@@ -231,7 +232,42 @@ func resolveMachine(
 }
 
 func ResolveGantry(cfg *config.GantryConfig) Gantry {
-	return Gantry{Disabled: cfg != nil && cfg.Disabled}
+	if cfg == nil {
+		return Gantry{}
+	}
+
+	g := Gantry{Disabled: cfg.Disabled}
+	if g.Disabled || len(cfg.StartupNoFallbackRegistries) == 0 {
+		return g
+	}
+
+	seen := make(map[string]struct{}, len(cfg.StartupNoFallbackRegistries))
+	for _, raw := range cfg.StartupNoFallbackRegistries {
+		host := strings.ToLower(strings.TrimSpace(raw))
+		if host == "" {
+			continue
+		}
+
+		if _, ok := seen[host]; ok {
+			continue
+		}
+
+		seen[host] = struct{}{}
+		g.StartupNoFallbackRegistries = append(g.StartupNoFallbackRegistries, host)
+	}
+
+	if len(g.StartupNoFallbackRegistries) == 0 {
+		return g
+	}
+
+	g.StartupNoFallbackTimeout = config.DefaultGantryStartupNoFallbackTimeout
+	if raw := strings.TrimSpace(cfg.StartupNoFallbackTimeout); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			g.StartupNoFallbackTimeout = d
+		}
+	}
+
+	return g
 }
 
 // resolveKubelet builds the kubelet goal state from an agent config.

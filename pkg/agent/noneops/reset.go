@@ -17,6 +17,7 @@ import (
 	"github.com/Azure/unbounded/pkg/agent/hostnode"
 	"github.com/Azure/unbounded/pkg/agent/isolation/none"
 	"github.com/Azure/unbounded/pkg/agent/phases"
+	"github.com/Azure/unbounded/pkg/agent/phases/nodestart"
 )
 
 // gantryHostsMarker identifies the containerd hosts file the agent wrote for
@@ -159,22 +160,32 @@ func (t *Teardown) RemoveConfig() phases.Task {
 }
 
 func (t *Teardown) removeGantryHosts() error {
+	var errs []error
+
+	if _, err := nodestart.RemoveGantryStartupNoFallbackHosts(t.path(goalstates.ContainerdCertsDir)); err != nil {
+		errs = append(errs, err)
+	}
+
 	p := t.path(goalstates.ContainerdDefaultHostsPath)
 
 	data, err := os.ReadFile(p)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return errors.Join(errs...)
 	}
 
 	if err != nil {
-		return err
+		return errors.Join(append(errs, err)...)
 	}
 
 	if !bytes.Contains(data, []byte(gantryHostsMarker)) {
-		return nil
+		return errors.Join(errs...)
 	}
 
-	return os.Remove(p)
+	if err := os.Remove(p); err != nil {
+		errs = append(errs, err)
+	}
+
+	return errors.Join(errs...)
 }
 
 // Destroy returns the task that removes the node: units, drop-ins and versions

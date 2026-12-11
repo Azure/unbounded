@@ -40,7 +40,10 @@ spec:
         checksum/hosts-config: {{ include "gantry.nodeConfigPayload" . | sha256sum }}
     spec:
       automountServiceAccountToken: false
-      priorityClassName: gantry-low
+      {{- if .Values.nodeConfig.startupNoFallback.registries }}
+      hostNetwork: true
+      {{- end }}
+      priorityClassName: {{ .Values.priorityClassName }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
       tolerations:
@@ -67,11 +70,95 @@ spec:
                       fi
                       rm -f "$managed_file"
                     done
+                    {{- if .Values.nodeConfig.startupNoFallback.registries }}
+                    for managed_file in /host-certs/.gantry-managed-startup/*/hosts.toml; do
+                      [ -f "$managed_file" ] || continue
+                      relative_path=${managed_file#/host-certs/.gantry-managed-startup/}
+                      target_file=/host-certs/$relative_path
+                      if cmp -s "$managed_file" "$target_file"; then
+                        rm -f "$target_file"
+                        rmdir "$(dirname "$target_file")" 2>/dev/null || true
+                      fi
+                      rm -f "$managed_file"
+                    done
+                    rm -f /host-certs/.gantry-managed-startup/.started
+                    {{- end }}
           command:
             - sh
             - -c
             - |
               set -eu
+              {{- if .Values.nodeConfig.startupNoFallback.registries }}
+
+              mirror_url="${GANTRY_MIRROR_URL:-http://127.0.0.1:5000/v2/}"
+              startup_dir=/host-certs/.gantry-managed-startup
+              started_file="$startup_dir/.started"
+              timeout_secs={{ .Values.nodeConfig.startupNoFallback.timeoutSeconds | int }}
+
+              cleanup_startup() {
+                for managed_file in "$startup_dir"/*/hosts.toml; do
+                  [ -f "$managed_file" ] || continue
+                  relative_path=${managed_file#"$startup_dir"/}
+                  target_file=/host-certs/$relative_path
+                  if cmp -s "$managed_file" "$target_file"; then
+                    rm -f "$target_file"
+                    rmdir "$(dirname "$target_file")" 2>/dev/null || true
+                    echo "restored fallback for $target_file"
+                  else
+                    echo "preserved modified or missing $target_file"
+                  fi
+                  rm -f "$managed_file"
+                done
+                rm -f "$started_file"
+              }
+
+              if wget -q -T 1 -O /dev/null "$mirror_url" 2>/dev/null; then
+                cleanup_startup
+              else
+                mkdir -p "$startup_dir"
+                if [ ! -f "$started_file" ]; then
+                  date +%s > "$started_file"
+                fi
+                started_at=$(cat "$started_file")
+
+                for registry in {{- range .Values.nodeConfig.startupNoFallback.registries }} {{ . | quote }}{{- end }}; do
+                  target_dir="/host-certs/$registry"
+                  target_file="$target_dir/hosts.toml"
+                  managed_dir="$startup_dir/$registry"
+                  managed_file="$managed_dir/hosts.toml"
+                  mkdir -p "$target_dir" "$managed_dir"
+                  if [ -f "$target_file" ] && { [ ! -f "$managed_file" ] || ! cmp -s "$managed_file" "$target_file"; }; then
+                    echo "preserved unmanaged $target_file"
+                    continue
+                  fi
+                  cat > "$managed_file.tmp" <<'EOF'
+              # Managed by the Gantry Helm chart for Gantry startup.
+              server = "http://127.0.0.1:5000"
+              capabilities = ["pull", "resolve"]
+              dial_timeout = "200ms"
+              EOF
+                  mv "$managed_file.tmp" "$managed_file"
+                  cp "$managed_file" "$target_dir/.hosts.toml.gantry.tmp"
+                  chmod 0644 "$target_dir/.hosts.toml.gantry.tmp"
+                  mv "$target_dir/.hosts.toml.gantry.tmp" "$target_file"
+                  echo "disabled upstream fallback for $registry until Gantry serves"
+                done
+
+                while true; do
+                  if wget -q -T 1 -O /dev/null "$mirror_url" 2>/dev/null; then
+                    echo "Gantry mirror ready; restoring upstream fallback"
+                    break
+                  fi
+                  now=$(date +%s)
+                  if [ $((now - started_at)) -ge "$timeout_secs" ]; then
+                    echo "Gantry startup fallback timeout elapsed; restoring upstream fallback"
+                    break
+                  fi
+                  sleep 1
+                done
+                cleanup_startup
+              fi
+              {{- end }}
 
               while true; do
                 for managed_file in /host-certs/.gantry-managed/*/hosts.toml; do
