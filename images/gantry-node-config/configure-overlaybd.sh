@@ -23,6 +23,7 @@ set -eu
 
 STATE_DIR="$HOST_ROOT$HOST_STATE_DIR"
 HOST_SOCKET="$HOST_ROOT$GANTRY_SNAPSHOTTER_ADDRESS"
+ACTIVATION="$HOST_ROOT$HOST_ACTIVATION_DIR/99-gantry-overlaybd.toml"
 PENDING_ACTIVATION="$STATE_DIR/pending-activation"
 
 umask 077
@@ -81,7 +82,7 @@ configure() {
 		--action "$1" \
 		--config "$HOST_ROOT/etc/containerd/config.toml" \
 		--drop-in "$HOST_ROOT/etc/containerd/conf.d/99-gantry-overlaybd.toml" \
-		--activation "$HOST_ROOT$HOST_ACTIVATION_DIR/99-gantry-overlaybd.toml" \
+		--activation "$ACTIVATION" \
 		--activation-import "$HOST_ACTIVATION_DIR/*.toml" \
 		--state "$STATE_DIR" \
 		--address "$GANTRY_SNAPSHOTTER_ADDRESS" \
@@ -122,7 +123,17 @@ apply_config() {
 
 restore_config() {
 	rm -f "$READY_MARKER"
-	activate_config restore
+	if activate_config restore; then
+		return 0
+	fi
+	# Restore removes the activation before it restores the persistent files,
+	# and it can still fail after that, for example when it keeps files that
+	# someone else changed. containerd must restart anyway, or it keeps
+	# selecting the snapshotter that is stopping and no replacement pod starts.
+	if [ ! -e "$ACTIVATION" ]; then
+		restart_containerd || echo "could not restart containerd after removing the activation" >&2
+	fi
+	return 1
 }
 
 # watch_snapshotter returns once the snapshotter has stopped serving.

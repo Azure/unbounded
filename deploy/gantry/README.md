@@ -289,7 +289,8 @@ which lets the adapter pod start, and the configurator writes the activation
 again and restarts containerd. A persistent activation would instead route every
 new sandbox, including the adapter's own, through a snapshotter that is not
 running, and no pod could start on the node. Restore removes the activation
-first, even when a conflict keeps the persistent files. While containerd
+first, even when a conflict keeps the persistent files, and restarts containerd
+whenever it removed the activation, even if the restore then fails. While containerd
 selects it, the configurator checks every two seconds that the snapshotter
 accepts connections. After three failed checks in a row, such as when the
 snapshotter process was killed, it removes the activation and restarts
