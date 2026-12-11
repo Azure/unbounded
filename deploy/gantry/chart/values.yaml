@@ -46,6 +46,7 @@ nodeConfig:
   # timeoutSeconds elapses. Do not include the registry hosting Gantry's own
   # image or CNI images.
   startupNoFallback:
+    enabled: false
     registries: []
     timeoutSeconds: 300
 

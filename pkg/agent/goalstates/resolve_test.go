@@ -637,7 +637,14 @@ func TestResolveMachine_GantryDisabled(t *testing.T) {
 func TestResolveGantry_StartupNoFallback(t *testing.T) {
 	t.Parallel()
 
+	// Default off: registries are ignored until StartupNoFallbackEnabled is true.
+	off := ResolveGantry(&config.GantryConfig{
+		StartupNoFallbackRegistries: []string{"myacr.azurecr.io"},
+	})
+	require.Empty(t, off.StartupNoFallbackRegistries)
+
 	got := ResolveGantry(&config.GantryConfig{
+		StartupNoFallbackEnabled:    true,
 		StartupNoFallbackRegistries: []string{"MyACR.azurecr.io", "myacr.azurecr.io", "other.azurecr.io"},
 	})
 	require.False(t, got.Disabled)
@@ -645,6 +652,7 @@ func TestResolveGantry_StartupNoFallback(t *testing.T) {
 	require.Equal(t, config.DefaultGantryStartupNoFallbackTimeout, got.StartupNoFallbackTimeout)
 
 	custom := ResolveGantry(&config.GantryConfig{
+		StartupNoFallbackEnabled:    true,
 		StartupNoFallbackRegistries: []string{"myacr.azurecr.io"},
 		StartupNoFallbackTimeout:    "2m",
 	})
@@ -652,6 +660,7 @@ func TestResolveGantry_StartupNoFallback(t *testing.T) {
 
 	disabled := ResolveGantry(&config.GantryConfig{
 		Disabled:                    true,
+		StartupNoFallbackEnabled:    true,
 		StartupNoFallbackRegistries: []string{"myacr.azurecr.io"},
 	})
 	require.True(t, disabled.Disabled)

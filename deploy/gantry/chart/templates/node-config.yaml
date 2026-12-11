@@ -40,7 +40,7 @@ spec:
         checksum/hosts-config: {{ include "gantry.nodeConfigPayload" . | sha256sum }}
     spec:
       automountServiceAccountToken: false
-      {{- if .Values.nodeConfig.startupNoFallback.registries }}
+      {{- if and .Values.nodeConfig.startupNoFallback.enabled .Values.nodeConfig.startupNoFallback.registries }}
       hostNetwork: true
       {{- end }}
       priorityClassName: {{ .Values.priorityClassName }}
@@ -70,7 +70,7 @@ spec:
                       fi
                       rm -f "$managed_file"
                     done
-                    {{- if .Values.nodeConfig.startupNoFallback.registries }}
+                    {{- if and .Values.nodeConfig.startupNoFallback.enabled .Values.nodeConfig.startupNoFallback.registries }}
                     for managed_file in /host-certs/.gantry-managed-startup/*/hosts.toml; do
                       [ -f "$managed_file" ] || continue
                       relative_path=${managed_file#/host-certs/.gantry-managed-startup/}
@@ -88,7 +88,7 @@ spec:
             - -c
             - |
               set -eu
-              {{- if .Values.nodeConfig.startupNoFallback.registries }}
+              {{- if and .Values.nodeConfig.startupNoFallback.enabled .Values.nodeConfig.startupNoFallback.registries }}
 
               mirror_url="${GANTRY_MIRROR_URL:-http://127.0.0.1:5000/v2/}"
               startup_dir=/host-certs/.gantry-managed-startup

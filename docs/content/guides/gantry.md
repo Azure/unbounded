@@ -526,15 +526,19 @@ Until the local Gantry agent serves pulls on a new node, containerd falls back
 to the upstream registry. When hundreds of nodes join at once, DaemonSet pulls
 on those nodes can exceed the registry's rate limit (`429 Too Many Requests`).
 
-- **Agent-provisioned nodes:** set `Gantry.StartupNoFallbackRegistries` in the
-  agent configuration to the workload registry hostnames (for example
-  `["workload.azurecr.io"]`), and optionally set
-  `Gantry.StartupNoFallbackTimeout` (default `5m`).
-- **Standalone Helm installations:** set
-  `nodeConfig.startupNoFallback.registries` (and optionally
+- **Agent-provisioned nodes:** opt in by setting
+  `Gantry.StartupNoFallbackEnabled: true` and
+  `Gantry.StartupNoFallbackRegistries` in the agent configuration (for example
+  `["workload.azurecr.io"]`), plus optional `Gantry.StartupNoFallbackTimeout`
+  (default `5m`).
+- **Standalone Helm installations:** opt in by setting
+  `nodeConfig.startupNoFallback.enabled=true` and
+  `nodeConfig.startupNoFallback.registries` (plus optional
   `nodeConfig.startupNoFallback.timeoutSeconds`, default `300`) so the
   node-config DaemonSet manages the temporary file. Existing nodes where Gantry
   already returns HTTP 200 are unaffected during `helm upgrade`.
+
+Both flags default to `false` so existing behavior is unchanged until opted in.
 
 In both modes:
 

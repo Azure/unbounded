@@ -732,7 +732,22 @@ func TestRendersConfiguredPriorityClassName(t *testing.T) {
 func TestNodeConfigStartupNoFallback(t *testing.T) {
 	t.Parallel()
 
+	// Default off: registries alone do not activate startup no-fallback.
+	disabledDir := renderChart(t, false,
+		"--set", "nodeConfig.startupNoFallback.registries[0]=workload.azurecr.io",
+	)
+
+	disabledRaw, err := os.ReadFile(filepath.Join(disabledDir, "node-config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if bytes.Contains(disabledRaw, []byte(`server = "http://127.0.0.1:5000"`)) {
+		t.Fatal("node-config.yaml rendered startup no-fallback while enabled=false")
+	}
+
 	outputDir := renderChart(t, false,
+		"--set", "nodeConfig.startupNoFallback.enabled=true",
 		"--set", "nodeConfig.startupNoFallback.registries[0]=workload.azurecr.io",
 		"--set", "nodeConfig.startupNoFallback.timeoutSeconds=2",
 		"--set", "nodeConfig.reconcileIntervalSeconds=1",

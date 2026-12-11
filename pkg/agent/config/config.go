@@ -205,10 +205,15 @@ type GantryConfig struct {
 	// containerd registry routing independently.
 	Disabled bool `json:"Disabled,omitempty"`
 
+	// StartupNoFallbackEnabled turns on per-registry startup fallback control
+	// for StartupNoFallbackRegistries. Off by default.
+	StartupNoFallbackEnabled bool `json:"StartupNoFallbackEnabled,omitempty"`
+
 	// StartupNoFallbackRegistries lists registry hostnames (for example
 	// myacr.azurecr.io) whose upstream fallback is disabled in containerd until
 	// the local Gantry mirror serves pulls or StartupNoFallbackTimeout elapses.
-	// Do not include the registry hosting Gantry's own image or CNI images.
+	// Only takes effect when StartupNoFallbackEnabled is true. Do not include
+	// the registry hosting Gantry's own image or CNI images.
 	StartupNoFallbackRegistries []string `json:"StartupNoFallbackRegistries,omitempty"`
 
 	// StartupNoFallbackTimeout bounds how long upstream fallback stays disabled
@@ -238,8 +243,12 @@ func (g *GantryConfig) Validate() error {
 
 	var errs []error
 
-	if g.Disabled && len(g.StartupNoFallbackRegistries) > 0 {
-		errs = append(errs, fmt.Errorf("Gantry.StartupNoFallbackRegistries cannot be set when Gantry.Disabled is true"))
+	if g.Disabled && (g.StartupNoFallbackEnabled || len(g.StartupNoFallbackRegistries) > 0) {
+		errs = append(errs, fmt.Errorf("Gantry.StartupNoFallback* cannot be set when Gantry.Disabled is true"))
+	}
+
+	if g.StartupNoFallbackEnabled && len(g.StartupNoFallbackRegistries) == 0 {
+		errs = append(errs, fmt.Errorf("Gantry.StartupNoFallbackEnabled requires at least one entry in Gantry.StartupNoFallbackRegistries"))
 	}
 
 	for _, raw := range g.StartupNoFallbackRegistries {

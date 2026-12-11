@@ -124,13 +124,15 @@ Until the local Gantry agent serves pulls on a new node, containerd falls back
 to the upstream registry. When hundreds of nodes join at once, those direct
 pulls can exceed the registry's rate limit.
 
-On nodes provisioned by `unbounded-agent`, configure
-`Gantry.StartupNoFallbackRegistries` (and optionally
-`Gantry.StartupNoFallbackTimeout`, default `5m`) in the agent configuration.
-On standalone Helm clusters without `unbounded-agent`, set
-`nodeConfig.startupNoFallback.registries` (and optionally
+On nodes provisioned by `unbounded-agent`, opt in by setting
+`Gantry.StartupNoFallbackEnabled: true` and `Gantry.StartupNoFallbackRegistries`
+(plus optional `Gantry.StartupNoFallbackTimeout`, default `5m`) in the agent
+configuration. On standalone Helm clusters without `unbounded-agent`, opt in by
+setting `nodeConfig.startupNoFallback.enabled=true` and
+`nodeConfig.startupNoFallback.registries` (plus optional
 `nodeConfig.startupNoFallback.timeoutSeconds`, default `300`) so the
-`gantry-containerd-config` DaemonSet manages the same temporary file.
+`gantry-containerd-config` DaemonSet manages the same temporary file. Both flags
+default to `false`.
 
 In both modes, a per-registry `hosts.toml` with
 `server = "http://127.0.0.1:5000"` prevents upstream fallback while Gantry is

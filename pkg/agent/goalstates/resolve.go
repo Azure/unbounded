@@ -237,7 +237,7 @@ func ResolveGantry(cfg *config.GantryConfig) Gantry {
 	}
 
 	g := Gantry{Disabled: cfg.Disabled}
-	if g.Disabled || len(cfg.StartupNoFallbackRegistries) == 0 {
+	if g.Disabled || !cfg.StartupNoFallbackEnabled || len(cfg.StartupNoFallbackRegistries) == 0 {
 		return g
 	}
 

@@ -528,6 +528,7 @@ func TestGantryConfigValidateAndDeepCopy(t *testing.T) {
 	t.Parallel()
 
 	orig := &GantryConfig{
+		StartupNoFallbackEnabled:    true,
 		StartupNoFallbackRegistries: []string{"myacr.azurecr.io", "registry.example.com:5000", "10.0.0.5:5000"},
 		StartupNoFallbackTimeout:    "3m",
 	}
@@ -544,6 +545,15 @@ func TestGantryConfigValidateAndDeepCopy(t *testing.T) {
 	}{
 		{name: "nil", cfg: nil},
 		{name: "empty", cfg: &GantryConfig{}},
+		{
+			name: "flag off with registries",
+			cfg:  &GantryConfig{StartupNoFallbackRegistries: []string{"myacr.azurecr.io"}},
+		},
+		{
+			name:    "flag on without registries",
+			cfg:     &GantryConfig{StartupNoFallbackEnabled: true},
+			wantErr: "requires at least one entry",
+		},
 		{
 			name:    "disabled with registries",
 			cfg:     &GantryConfig{Disabled: true, StartupNoFallbackRegistries: []string{"myacr.azurecr.io"}},

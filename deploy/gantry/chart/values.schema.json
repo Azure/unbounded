@@ -186,10 +186,14 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "enabled",
             "registries",
             "timeoutSeconds"
           ],
           "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
             "registries": {
               "type": "array",
               "items": {
