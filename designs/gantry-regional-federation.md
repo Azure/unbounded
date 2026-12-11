@@ -158,6 +158,53 @@ prevention and SSRF isolation are enforced by topology, not only by headers:
 
 ## Request Flow
 
+### Pull Priority Hierarchy (Layer `foo`)
+
+When a node in Cluster A needs a digest-addressed layer `foo` (`sha256:...`),
+Gantry resolves it strictly from closest to furthest, stopping at the first tier
+that can serve `foo`:
+
+```text
+  Node in Cluster A requests layer foo (sha256:...)
+    |
+    | 1. Local node store (containerd content store on this node)
+    |    HIT  -> serve locally (0 network hops)
+    |    MISS
+    v
+    | 2. Intra-cluster P2P (Cluster A local DHT -> local peer :5001)
+    |    HIT  -> stream from peer inside Cluster A (0 cross-cluster, 0 ACR)
+    |    MISS -> cold-start chair selected in Cluster A (please_pull)
+    v
+    | 3. Regional peer clusters (Cluster A gateway :5003 -> peer gateways :5443)
+    |    HIT  -> peer cluster already holds foo (200 OK)
+    |            stream to Cluster A chair -> commit & advertise in Cluster A DHT
+    |            (0 ACR calls; peer clusters never pull from ACR for Cluster A)
+    |    MISS -> no peer cluster has foo (404) or peer gateway unavailable/429
+    v
+    | 4. Regional ACR (origin fallback)
+         Cluster A chair pulls foo directly from ACR with Cluster A local auth
+         -> commit & advertise in Cluster A DHT
+```
+
+| Priority | Source | Scope | Trigger | ACR Calls |
+| --- | --- | --- | --- | --- |
+| **1** | Local containerd content store | Requesting node | Always checked first | `0` |
+| **2** | Intra-cluster Gantry peers | Cluster A (local DHT + `:5001`) | Local store miss | `0` |
+| **3** | Regional peer cluster gateways | Federation ring (`<= 10` clusters, `:5003 -> :5443`) | Cluster A cold-start chair miss | `0` (read-only `200`/`404`) |
+| **4** | Regional ACR | Upstream registry | Regional miss (`404`) or gateway error/timeout | Bounded by `chair_seed_count` |
+
+Two properties make this hierarchy compose cleanly with Gantry's existing
+cold-start behavior:
+
+- **Intra-cluster fan-out after Tier 3 or Tier 4:** Only Cluster A's selected
+  cold-start chair(s) cross into Tier 3 or Tier 4. Once a chair commits `foo`
+  and advertises it in Cluster A's local DHT, every other node in Cluster A
+  pulls `foo` at **Tier 2** (intra-cluster P2P).
+- **Retry promotion on ACR `429`:** If a Tier 4 pull is throttled by ACR and
+  retried after backoff, the chair re-checks **Tier 3** before calling ACR
+  again. Any sibling cluster that finished pulling `foo` in the meantime absorbs
+  the retry at Tier 3.
+
 ### Integration Seam in `gantry agent`
 
 Gantry's intra-cluster mirror, DHT, transfer server, and chair election remain
