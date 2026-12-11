@@ -834,7 +834,7 @@ fill the same chunk, the one that commits second sees the object
 already there and treats it as the truth.
 
 **Why this is safe.** The chunk's storage path includes its ETag
-([s5](#5-chunking-and-identity)). New ETag, new path. So the only
+([s5](#5-chunk-model)). New ETag, new path. So the only
 way two writers ever target the same key is when they are writing
 byte-identical content. A last-writer-wins overwrite of identical
 bytes is therefore safe, and even a torn read during such an

@@ -7,10 +7,10 @@ description: "Racer resources, configuration, diagnostics, Go SDK, and RDMA requ
 {{< callout type="warning" >}}
 Racer is pre-release. Its APIs, flags, and on-disk formats may change without a
 migration path. Cached data is disposable; Racer is not durable storage. Start
-with the [Azure Blob cache guide]({{< relref "guides/azure-blob-cache" >}}).
+with the [Azure Blob cache guide](https://unbounded-cloud.io/guides/azure-blob-cache/).
 {{< /callout >}}
 
-See [Racer concepts]({{< relref "concepts/racer" >}}) and the [Azure Blob cache guide]({{< relref "guides/azure-blob-cache" >}}).
+See [Racer concepts](https://unbounded-cloud.io/concepts/racer/) and the [Azure Blob cache guide](https://unbounded-cloud.io/guides/azure-blob-cache/).
 
 ## ClusterCache
 
@@ -235,7 +235,7 @@ reads the origin instead. Do these steps before you upgrade:
   ServiceAccount. Add a federated credential to each identity with your cluster's
   OIDC issuer, subject `system:serviceaccount:<Racer namespace>:racer`, and
   audience `api://AzureADTokenExchange`. See
-  [Private Containers]({{< relref "guides/azure-blob-cache" >}}#private-containers)
+  [Private Containers](https://unbounded-cloud.io/guides/azure-blob-cache/#private-containers)
   for an `az` example. Remove the old `racer-origin-<cache>` credentials after
   the rollout.
 - **`default` caches.** The dataplane gets tokens from IMDS on its own node. Attach
@@ -1307,7 +1307,7 @@ Workload overrides may target `{component: racer, kind: DaemonSet}` to set, for
 example, `nodeSelector`, tolerations, `updateStrategy`, annotations, resources, or
 additional container `env` entries. A `RACER_*` entry must be one of the
 settings listed under [Environment variables](#environment-variables), with a
-literal value; see [workload overrides](workload-overrides.md). Overrides cannot change or remove the
+literal value; see [workload overrides](https://unbounded-cloud.io/reference/workload-overrides/). Overrides cannot change or remove the
 operator-wired `env` entries, `envFrom`, volumes, or service account of the
 `dataplane` container. Set the seat count through the ConfigMap, not an override.
 
@@ -1793,7 +1793,7 @@ nightly and on demand. It runs only when the repository variable
 `RACER_GPU_RUNNER` holds the GPU runner labels as a JSON array, for example
 `["self-hosted", "linux", "gpu"]`.
 
-See [Load vLLM models from Racer]({{< relref "guides/racer-vllm" >}}).
+See [Load vLLM models from Racer](https://unbounded-cloud.io/guides/racer-vllm/).
 
 ## RDMA
 

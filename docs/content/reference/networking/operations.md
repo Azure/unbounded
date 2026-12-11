@@ -6,7 +6,7 @@ description: "Deployment, monitoring, troubleshooting, and operational procedure
 
 This guide covers deployment, monitoring, troubleshooting, and day-2 operations.
 For configuration details, see
-[Configuration]({{< relref "reference/networking/configuration" >}}).
+[Configuration](https://unbounded-cloud.io/reference/networking/configuration/).
 
 ## Deployment
 
@@ -46,7 +46,7 @@ wg --version
 > **Note:** After `kubectl unbounded install` bootstraps the operator,
 > `kubectl unbounded site init` creates the initial Site and gateway resources
 > (steps 2-4) and lets the operator deploy controller and node workloads. See the
-> [Getting Started guide]({{< relref "guides/getting-started" >}}).
+> [Getting Started guide](https://unbounded-cloud.io/guides/getting-started/).
 
 ---
 
@@ -450,9 +450,9 @@ rules:
 
 ## Next Steps
 
-- **[Architecture]({{< relref "reference/networking/architecture" >}})** --
+- **[Architecture](https://unbounded-cloud.io/reference/networking/architecture/)** --
   System internals.
-- **[Custom Resources]({{< relref "reference/networking/custom-resources" >}})** --
+- **[Custom Resources](https://unbounded-cloud.io/reference/networking/custom-resources/)** --
   CRD specifications.
-- **[Configuration]({{< relref "reference/networking/configuration" >}})** --
+- **[Configuration](https://unbounded-cloud.io/reference/networking/configuration/)** --
   All flags and settings.

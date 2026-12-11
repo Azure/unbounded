@@ -5,7 +5,7 @@ description: "All flags, environment variables, ConfigMap settings, and tuning g
 ---
 
 This document describes all configuration options for unbounded-net components.
-For a conceptual introduction, see [Networking Concepts]({{< relref "concepts/networking" >}}).
+For a conceptual introduction, see [Networking Concepts](https://unbounded-cloud.io/concepts/networking/).
 
 ## Runtime Configuration
 
@@ -113,7 +113,7 @@ unbounded-managed kube-proxy DaemonSets, for example when pulling kube-proxy
 through a private registry. The setting defaults to an empty string. When the
 operator manages unbounded-net, its overrides ConfigMap can set the same image
 and takes precedence over this runtime setting. See
-[Overriding the managed kube-proxy image]({{< relref "reference/workload-overrides#overriding-the-managed-kube-proxy-image" >}}).
+[Overriding the managed kube-proxy image](https://unbounded-cloud.io/reference/workload-overrides/#overriding-the-managed-kube-proxy-image).
 
 #### Image selection
 
@@ -489,7 +489,7 @@ When `Auto`, links using external IPs use WireGuard; internal-only links use
 the preferred private encap (default GENEVE). The **security-wins rule** ensures
 WireGuard is used if any scope explicitly requests it.
 
-See [Routing Flows]({{< relref "reference/networking/routing-flows" >}}) for
+See [Routing Flows](https://unbounded-cloud.io/reference/networking/routing-flows/) for
 the full protocol selection algorithm.
 
 ### Status Push
@@ -604,9 +604,9 @@ args:
 
 ## Next Steps
 
-- **[Custom Resources]({{< relref "reference/networking/custom-resources" >}})** --
+- **[Custom Resources](https://unbounded-cloud.io/reference/networking/custom-resources/)** --
   CRD specifications.
-- **[Routing Flows]({{< relref "reference/networking/routing-flows" >}})** --
+- **[Routing Flows](https://unbounded-cloud.io/reference/networking/routing-flows/)** --
   Packet-level routing details.
-- **[Operations]({{< relref "reference/networking/operations" >}})** --
+- **[Operations](https://unbounded-cloud.io/reference/networking/operations/)** --
   Deployment, monitoring, and troubleshooting.

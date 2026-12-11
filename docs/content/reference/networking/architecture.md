@@ -6,7 +6,7 @@ description: "Deep dive into unbounded-net system design, dataplane, data flows,
 
 This document provides a detailed overview of unbounded-net's architecture,
 components, and their interactions. For a conceptual introduction, see the
-[Networking Concepts]({{< relref "concepts/networking" >}}) page.
+[Networking Concepts](https://unbounded-cloud.io/concepts/networking/) page.
 
 ## System Overview
 
@@ -134,7 +134,7 @@ spec:
 
 When initializing the site with the CLI, pass `--manage-cni-plugin=false` so the
 generated Site resource is configured the same way. See the
-[Bring Your Own Cluster]({{< relref "guides/existing-cluster" >}}) guide for the
+[Bring Your Own Cluster](https://unbounded-cloud.io/guides/existing-cluster/) guide for the
 end-to-end workflow.
 
 ### Division of Responsibilities
@@ -182,7 +182,7 @@ The `tunnelProtocol` field on CRD specs controls selection. When set to `Auto`
 **security-wins rule** ensures that if any scope explicitly sets `WireGuard`,
 the link uses WireGuard regardless of other scopes.
 
-See [Routing Flows]({{< relref "reference/networking/routing-flows" >}}) for
+See [Routing Flows](https://unbounded-cloud.io/reference/networking/routing-flows/) for
 the full protocol selection algorithm.
 
 ## Tunnel Dataplane
@@ -330,11 +330,11 @@ single-gateway failures.
 
 ## Next Steps
 
-- **[Custom Resources]({{< relref "reference/networking/custom-resources" >}})** --
+- **[Custom Resources](https://unbounded-cloud.io/reference/networking/custom-resources/)** --
   Full CRD specifications.
-- **[Configuration]({{< relref "reference/networking/configuration" >}})** --
+- **[Configuration](https://unbounded-cloud.io/reference/networking/configuration/)** --
   All flags and settings.
-- **[Routing Flows]({{< relref "reference/networking/routing-flows" >}})** --
+- **[Routing Flows](https://unbounded-cloud.io/reference/networking/routing-flows/)** --
   Packet-level routing details.
-- **[Operations]({{< relref "reference/networking/operations" >}})** --
+- **[Operations](https://unbounded-cloud.io/reference/networking/operations/)** --
   Deployment and troubleshooting.

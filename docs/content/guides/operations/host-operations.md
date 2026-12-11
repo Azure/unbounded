@@ -271,7 +271,7 @@ address reachable from replaced hosts; the generated agent bootstrap config uses
 that value. A Machine that declares the experimental `spec.isolation: container`
 is replaced only when `azure-machine-ops-controller` runs with
 `--experimental-container-isolation`; see
-[Enabling the container mode]({{< relref "reference/agent/isolation#enabling-the-container-mode" >}}).
+[Enabling the container mode](https://unbounded-cloud.io/reference/agent/isolation/#enabling-the-container-mode).
 
 **Bare metal (PXE)** - metalman sets the PXE or HTTP boot override, force-restarts
 the machine through Redfish, writes the selected host OS image, installs or
@@ -294,10 +294,10 @@ failure without updating for every cloud-init log entry.
 `HostReplace` deletes and recreates the entire host. If you only need to replace
 the nspawn rootfs (for example, to upgrade the Kubernetes version), delete the
 Kubernetes Node object instead and let the agent reconcile. See
-[Node Operations]({{< relref "guides/operations/node-operations" >}}) for
+[Node Operations](https://unbounded-cloud.io/guides/operations/node-operations/) for
 details.
 
 ## See Also
 
-- [Machine Operations Overview]({{< relref "guides/operations" >}})
-- [MachineOperation CRD Reference]({{< relref "reference/machina-crd" >}})
+- [Machine Operations Overview](https://unbounded-cloud.io/guides/operations/)
+- [MachineOperation CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)

@@ -10,9 +10,9 @@ node stack runs: containerd, kubelet, CNI plugins, and CoreDNS.
 
 | Mode | Node stack runs | Status |
 |---|---|---|
-| [`nspawn`]({{< relref "reference/agent/nspawn" >}}) | In a systemd-nspawn machine | Default. Existing behavior. |
-| [`none`]({{< relref "reference/agent/isolation-none" >}}) | Directly on the host as agent-owned systemd units | Experimental. |
-| [`container`]({{< relref "reference/agent/isolation-container" >}}) | In a privileged OCI container supervised by an agent-owned unit | Experimental, and off unless explicitly enabled. |
+| [`nspawn`](https://unbounded-cloud.io/reference/agent/nspawn/) | In a systemd-nspawn machine | Default. Existing behavior. |
+| [`none`](https://unbounded-cloud.io/reference/agent/isolation-none/) | Directly on the host as agent-owned systemd units | Experimental. |
+| [`container`](https://unbounded-cloud.io/reference/agent/isolation-container/) | In a privileged OCI container supervised by an agent-owned unit | Experimental, and off unless explicitly enabled. |
 
 {{< callout type="important" >}}
 `nspawn` is the default and the only mode validated on real hosts. `none` and
@@ -60,7 +60,7 @@ Set the mode at provisioning time with any of:
 
 - `spec.isolation` on the `Machine`.
 - `--isolation` on `kubectl unbounded machine manual-bootstrap`.
-- `Isolation` in the [agent config]({{< relref "reference/agent/configuration" >}}).
+- `Isolation` in the [agent config](https://unbounded-cloud.io/reference/agent/configuration/).
 - `--isolation` on `unbounded-agent start` (and `unbounded-agent preflight`),
   which overrides `Isolation` from the config file.
 
@@ -89,9 +89,9 @@ is enabled:
 
 | Where | How to enable | Refused without it |
 |---|---|---|
-| Agent | `"Experimental": {"ContainerIsolation": true}` in the [agent config]({{< relref "reference/agent/configuration" >}}) | The config fails validation, `--isolation container` is rejected, and a change to `container` at a repave is reported `Failed` with reason `ExperimentalNotEnabled` |
+| Agent | `"Experimental": {"ContainerIsolation": true}` in the [agent config](https://unbounded-cloud.io/reference/agent/configuration/) | The config fails validation, `--isolation container` is rejected, and a change to `container` at a repave is reported `Failed` with reason `ExperimentalNotEnabled` |
 | Machina | `experimentalContainerIsolation: true` in `config.yaml` of the `machina-config` ConfigMap in `unbounded-system`. The operator keeps your edits to that ConfigMap and restarts machina when it changes. For manifests rendered from the repository, `make machina-manifests MACHINA_EXPERIMENTAL_CONTAINER_ISOLATION=true` sets it | Machina does not provision a Machine that declares `container` (it is marked `Failed`), and `IsolationDrift` reports `ExperimentalModeDisabled` |
-| Metalman | `--experimental-container-isolation` on `metalman serve-pxe` (for the operator-managed Deployment, append it with a metalman `extraArgs` [workload override]({{< relref "reference/workload-overrides" >}})) | A `HostReplace` of a Machine that declares `container` fails before any power action (target reason `ExperimentalModeDisabled`), and netboot serves no agent configuration for it and no installer boot while an install is pending. Without a pending install, `grub.cfg` still chainloads the local disk, so the host keeps booting what it has installed |
+| Metalman | `--experimental-container-isolation` on `metalman serve-pxe` (for the operator-managed Deployment, append it with a metalman `extraArgs` [workload override](https://unbounded-cloud.io/reference/workload-overrides/)) | A `HostReplace` of a Machine that declares `container` fails before any power action (target reason `ExperimentalModeDisabled`), and netboot serves no agent configuration for it and no installer boot while an install is pending. Without a pending install, `grub.cfg` still chainloads the local disk, so the host keeps booting what it has installed |
 | azure-machine-ops-controller | `--experimental-container-isolation` on `azure-machine-ops-controller` (`MACHINE_OPS_EXPERIMENTAL_CONTAINER_ISOLATION=true` for `make machine-ops-manifests`) | A `HostReplace` of a Machine that declares `container` fails before the provider runs |
 | kubectl | `--experimental-container-isolation` on `kubectl unbounded machine manual-bootstrap` | `--isolation container` is rejected before the cluster is contacted |
 
@@ -233,7 +233,7 @@ drift. The agent never writes `spec` on an existing Machine: the declaration is
 yours, so a mismatch you create stays visible until a repave applies it or you
 withdraw it. The only time the agent sets `spec.isolation` is when it creates
 the Machine itself at self-registration, where it records the mode it runs. See
-[Machina CRDs]({{< relref "reference/machina-crd" >}}).
+[Machina CRDs](https://unbounded-cloud.io/reference/machina-crd/).
 
 Machina does not check the agent version. Pin an agent version that supports
 the mode you set with `spec.agent.version`. An agent that predates isolation
@@ -249,7 +249,7 @@ an agent binary that cannot operate the mode the node runs in.
 
 ## See also
 
-- [systemd-nspawn Isolation]({{< relref "reference/agent/nspawn" >}})
-- [none Mode]({{< relref "reference/agent/isolation-none" >}})
-- [container Mode (Experimental)]({{< relref "reference/agent/isolation-container" >}})
-- [Agent Configuration]({{< relref "reference/agent/configuration" >}})
+- [systemd-nspawn Isolation](https://unbounded-cloud.io/reference/agent/nspawn/)
+- [none Mode](https://unbounded-cloud.io/reference/agent/isolation-none/)
+- [container Mode (Experimental)](https://unbounded-cloud.io/reference/agent/isolation-container/)
+- [Agent Configuration](https://unbounded-cloud.io/reference/agent/configuration/)

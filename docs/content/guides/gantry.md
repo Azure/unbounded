@@ -525,7 +525,7 @@ metrics:
 {{< callout type="warning" >}}
 Racer is pre-release. Its APIs, flags, and on-disk formats may change without a
 migration path. Cached data is disposable; Racer is not durable storage. Start
-with the [Azure Blob cache guide]({{< relref "guides/azure-blob-cache" >}}).
+with the [Azure Blob cache guide](https://unbounded-cloud.io/guides/azure-blob-cache/).
 {{< /callout >}}
 
 The installation and distribution flow above describe Gantry's default containerd
@@ -546,7 +546,7 @@ Racer mode gives image distribution the same benefits as other Racer caches:
   each cache's `spec.priority`.
 
 Racer mode needs the operator-managed Gantry install and the Racer
-[node requirements]({{< relref "reference/racer" >}}#node-requirements). The
+[node requirements](https://unbounded-cloud.io/reference/racer/#node-requirements). The
 standalone Helm chart does not support Racer mode.
 
 ### Turn On Racer Mode

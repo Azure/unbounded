@@ -35,7 +35,7 @@ This document describes the custom resource definitions shipped with machina: **
 
 A change takes effect at the node's next repave. A change that needs a
 reprovision also needs the annotation `unbounded-cloud.io/allow-reprovision:
-"true"`. See [Isolation Modes]({{< relref "reference/agent/isolation" >}}).
+"true"`. See [Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/).
 
 ### spec.ssh
 
@@ -74,7 +74,7 @@ top-level `spec.pxe` remains a deprecated fallback for existing Machines.
 | `host.netboot.dhcpLeases[].gateway` | string | Yes | - | Default gateway. |
 | `host.netboot.dhcpLeases[].dns` | []string | No | - | DNS server addresses. |
 | `host.netboot.targetDisk` | string | No | Installer-selected | Block device the installer writes the machine image to, such as `/dev/nvme0n1` or `/dev/disk/by-id/...`. When omitted, the initrd selects a disk automatically. |
-| `host.netboot.network` | HostNetworkSpec | No | - | Static host networking with bonds and VLANs, used by the installer and written to the installed OS. Requires `bootProtocol: VirtualMedia` and a `dhcpLeases` entry. See [Bonds and VLANs]({{< relref "/guides/pxe#bonds-and-vlans" >}}). |
+| `host.netboot.network` | HostNetworkSpec | No | - | Static host networking with bonds and VLANs, used by the installer and written to the installed OS. Requires `bootProtocol: VirtualMedia` and a `dhcpLeases` entry. See [Bonds and VLANs](https://unbounded-cloud.io/guides/pxe/#bonds-and-vlans). |
 | `host.netboot.network.ethernets` | []EthernetSpec | Yes | - | Physical NICs, 1 to 16. |
 | `host.netboot.network.ethernets[].name` | string | Yes | - | Interface name on the host. |
 | `host.netboot.network.ethernets[].macAddress` | string | Yes | - | Lowercase MAC address used to match the NIC. |
@@ -419,7 +419,7 @@ operation. New operations carry the trusted Redfish certificate in
 | `Provisioned` | machina | `True` after successful SSH provisioning. `ObservedGeneration` tracks the spec generation. |
 | `CloudInitDone` | metalman | Observed first-boot cloud-init result for PXE machines. Metalman also mirrors cloud-init progress to active `HostReplace` `MachineOperation` conditions. |
 | `RedfishReachable` | metalman | `True` when the BMC is reachable using the trusted certificate. `False` with reason `CertificateNotTrusted` until an administrator pins the observed fingerprint. Other reasons are `CertificateMismatch`, `AuthenticationFailed`, and `Unreachable`. |
-| `IsolationDrift` | machina | Compares `spec.isolation` with `status.isolation` and `status.isolationChange`. Absent until the agent has reported a mode. The reasons are listed under [Drift]({{< relref "reference/agent/isolation#drift" >}}). |
+| `IsolationDrift` | machina | Compares `spec.isolation` with `status.isolation` and `status.isolationChange`. Absent until the agent has reported a mode. The reasons are listed under [Drift](https://unbounded-cloud.io/reference/agent/isolation/#drift). |
 
 ### Phase lifecycle
 
@@ -1047,13 +1047,13 @@ older than the one with the allocation launch check, before you set
 
 ## See Also
 
-- **[SSH Guide]({{< relref "guides/ssh" >}})** -- SSH provisioning walkthrough
+- **[SSH Guide](https://unbounded-cloud.io/guides/ssh/)** -- SSH provisioning walkthrough
   using these CRDs.
-- **[PXE Guide]({{< relref "guides/pxe" >}})** -- Bare-metal provisioning
+- **[PXE Guide](https://unbounded-cloud.io/guides/pxe/)** -- Bare-metal provisioning
   walkthrough using Machine and OCI netboot images.
-- **[Networking CRDs]({{< relref "reference/networking/custom-resources" >}})**
+- **[Networking CRDs](https://unbounded-cloud.io/reference/networking/custom-resources/)**
   -- Site, GatewayPool, and related CRDs from unbounded-net.
-- **[CLI Reference]({{< relref "reference/cli" >}})** -- The `kubectl unbounded`
+- **[CLI Reference](https://unbounded-cloud.io/reference/cli/)** -- The `kubectl unbounded`
   commands that create these resources.
-- **[Architecture]({{< relref "reference/architecture" >}})** -- How these
+- **[Architecture](https://unbounded-cloud.io/reference/architecture/)** -- How these
   CRDs drive the provisioning pipelines.

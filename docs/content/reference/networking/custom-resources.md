@@ -7,7 +7,7 @@ description: "Specifications for all 7 unbounded-net CRDs."
 unbounded-net uses the shared `Site` resource in the `unbounded-cloud.io` API
 group plus network resources in the `net.unbounded-cloud.io` API group. For a
 conceptual introduction to Sites and GatewayPools, see
-[Networking Concepts]({{< relref "concepts/networking" >}}).
+[Networking Concepts](https://unbounded-cloud.io/concepts/networking/).
 
 ## Site
 
@@ -468,9 +468,9 @@ deterministic name order and the first profile is kept.
 
 ## Next Steps
 
-- **[Architecture]({{< relref "reference/networking/architecture" >}})** --
+- **[Architecture](https://unbounded-cloud.io/reference/networking/architecture/)** --
   System internals and data flows.
-- **[Configuration]({{< relref "reference/networking/configuration" >}})** --
+- **[Configuration](https://unbounded-cloud.io/reference/networking/configuration/)** --
   All flags and tuning options.
-- **[Operations]({{< relref "reference/networking/operations" >}})** --
+- **[Operations](https://unbounded-cloud.io/reference/networking/operations/)** --
   Deployment and troubleshooting.

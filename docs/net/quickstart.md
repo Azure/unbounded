@@ -127,7 +127,7 @@ Key fields:
   external IPs and GENEVE for internal IPs. Options: `WireGuard`, `IPIP`,
   `GENEVE`, `VXLAN`, `None`, `Auto`
 
-See [docs/templates/site.yaml](templates/site.yaml) for a fully annotated
+See the [Site reference](custom-resources.md#site) for a fully annotated
 example with all optional fields.
 
 #### 4. Verify
@@ -215,7 +215,7 @@ spec:
   type: External
 ```
 
-See [docs/templates/gatewaypool.yaml](templates/gatewaypool.yaml) for a fully
+See the [GatewayPool reference](custom-resources.md#gatewaypool) for a fully
 annotated example.
 
 ### Creating the site-gateway assignment
@@ -236,7 +236,7 @@ spec:
 ```
 
 See
-[docs/templates/sitegatewaypoolassignment.yaml](templates/sitegatewaypoolassignment.yaml)
+[SiteGatewayPoolAssignment reference](custom-resources.md#sitegatewaypoolassignment)
 for a fully annotated example.
 
 ## Multi-Site Setup
@@ -262,7 +262,7 @@ spec:
   meshNodes: true
 ```
 
-See [docs/templates/peering.yaml](templates/peering.yaml) for a fully annotated
+See the [SitePeering reference](custom-resources.md#sitepeering) for a fully annotated
 example.
 
 ### Routed peering with GatewayPoolPeering

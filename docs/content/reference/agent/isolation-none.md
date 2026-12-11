@@ -8,7 +8,7 @@ In `none` mode there is no machine and no container. containerd and kubelet run
 directly on the host as systemd units that the agent owns, installed from the
 same release artifacts the agent downloads for the other modes. The agent and
 its daemon run on the host, as in every mode. See
-[Isolation Modes]({{< relref "reference/agent/isolation" >}}) to compare.
+[Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/) to compare.
 
 {{< callout type="important" >}}
 `none` mode is experimental and has not yet been validated on real hosts.
@@ -35,7 +35,7 @@ small temporary file in `/etc`, `/var` and the node base directory (or the
 nearest existing parent of it).
 
 Select it as described in
-[Selecting a mode]({{< relref "reference/agent/isolation#selecting-a-mode" >}}).
+[Selecting a mode](https://unbounded-cloud.io/reference/agent/isolation/#selecting-a-mode).
 
 ## Layout
 
@@ -46,7 +46,7 @@ Select it as described in
 | `/etc/systemd/system/unbounded-containerd.service` | containerd, agent-owned. |
 | `/etc/systemd/system/unbounded-kubelet.service` | kubelet, agent-owned. Wants and starts after the containerd unit. |
 | `/etc/systemd/system/unbounded-localdns.service` | CoreDNS, agent-owned, when LocalDNS is enabled. Starts before containerd and kubelet. |
-| `/etc/systemd/system/unbounded-kubelet-launch-check.service` and `/etc/systemd/system/unbounded-kubelet.service.d/10-launch-check.conf` | The allocation launch check and the kubelet drop-in that requires it. Written only on an allocation host; every kubelet start runs the check first. See [`spec.allocationRef` and `spec.fenced`]({{< relref "reference/machina-crd" >}}#specallocationref-and-specfenced). |
+| `/etc/systemd/system/unbounded-kubelet-launch-check.service` and `/etc/systemd/system/unbounded-kubelet.service.d/10-launch-check.conf` | The allocation launch check and the kubelet drop-in that requires it. Written only on an allocation host; every kubelet start runs the check first. See [`spec.allocationRef` and `spec.fenced`](https://unbounded-cloud.io/reference/machina-crd/#specallocationref-and-specfenced). |
 | `/etc/systemd/system/<unit>.d/` | Drop-ins for the agent-owned units: `PATH` with the active version first, kubelet environment, LocalDNS ordering. |
 | `/opt/unbounded/node/<version>/libexec/` | The LocalDNS supervisor script for that version. |
 | `/opt/cni/bin/<plugin>` | A symlink per plugin of the active version, through `current`. Plugins other components install here (for example unbounded-net's IPAM plugin) are left alone. |
@@ -68,7 +68,7 @@ The agent never writes or edits the distro's `kubelet.service` or
 `containerd.service`.
 
 The same-path contract holds, as in every mode; see
-[Isolation Modes]({{< relref "reference/agent/isolation" >}}).
+[Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/).
 
 ## Operations
 
@@ -81,8 +81,8 @@ The same-path contract holds, as in every mode; see
 | Repave and upgrade | The new version is installed beside the running one. Then the units stop, the pods left running are ended (the shims of the agent's containerd and the pods' cgroups), host networking is cleaned as for an `nspawn` repave, kubelet's old credentials are removed so it bootstraps again, `current` flips, the units are written for the new configuration, the units start, and the agent waits for LocalDNS and kubelet. If any step after the flip fails, the link is flipped back and the previous version is started with the units, configuration and host networking it ran with. The node is briefly down. The caller drains and deletes the Node first, as for `nspawn`. A reconfiguration that turns LocalDNS off disables its unit after the stack has stopped, before the unit file is removed. A declared change of `spec.isolation` is refused, and the repave goes ahead in `none`. |
 | Reset and delete | `unbounded-agent reset`. It always runs the `nspawn` teardown, which does nothing on a host without machines, and runs the `none` teardown because the host has the agent's units or `/opt/unbounded/node`. Same order as `nspawn`: stop the units, remove WireGuard keys, remove the configuration the agent wrote at shared paths, end the shims of the agent's containerd and every process left in the pods' cgroup (`kubepods.slice`, or `kubepods` with the cgroupfs driver), remove the units, drop-ins, the agent's links in `/opt/cni/bin` and `/opt/unbounded/node`, unmount and remove `/var/lib/kubelet`, `/var/lib/containerd` and `/etc/cni/net.d`, then the host-global cleanup. A unit that does not stop keeps its file and the installed versions stay, so a second reset can finish. A data directory with a mount that cannot be unmounted is kept and the failure is reported, so a volume mounted below it is never deleted through the mount; a mount table that cannot be read is an error. |
 | Health | Both units are active, kubelet is healthy, and LocalDNS answers when enabled. |
-| Exec and logs | `unbounded-agent exec` runs on the host. `unbounded-agent logs` reads the journal of the agent-owned units; `--unit kubelet` and `--unit containerd` select them. See [Running commands and reading logs]({{< relref "reference/agent/isolation" >}}#running-commands-and-reading-logs). |
-| GPU and devices | Native. Nothing is bind-mounted because the stack sees the host directly. NVIDIA GPUs need the NVIDIA Container Toolkit on the host. See [Toolkit and CDI in `none` mode]({{< relref "reference/gpu/nvidia#toolkit-and-cdi-in-none-mode" >}}) and [AMD]({{< relref "reference/gpu/amd" >}}). |
+| Exec and logs | `unbounded-agent exec` runs on the host. `unbounded-agent logs` reads the journal of the agent-owned units; `--unit kubelet` and `--unit containerd` select them. See [Running commands and reading logs](https://unbounded-cloud.io/reference/agent/isolation/#running-commands-and-reading-logs). |
+| GPU and devices | Native. Nothing is bind-mounted because the stack sees the host directly. NVIDIA GPUs need the NVIDIA Container Toolkit on the host. See [Toolkit and CDI in `none` mode](https://unbounded-cloud.io/reference/gpu/nvidia/#toolkit-and-cdi-in-none-mode) and [AMD](https://unbounded-cloud.io/reference/gpu/amd/). |
 | LocalDNS | CoreDNS runs as the `unbounded-localdns.service` host unit, as a systemd `DynamicUser`, so `/etc/unbounded` and `/etc/unbounded/localdns` are made world-traversable (`0755`). The LocalDNS network unit is unchanged. The host's own `/etc/resolv.conf` is not rewritten; kubelet uses its dedicated resolver file. |
 
 ## Limits
@@ -118,13 +118,13 @@ The same-path contract holds, as in every mode; see
   reboot does not: the pods keep running while the units restart.
 - **NVIDIA GPUs.** The host driver and the NVIDIA Container Toolkit must be
   installed on the host; the agent does not install them in this mode. See
-  [Toolkit and CDI in `none` mode]({{< relref "reference/gpu/nvidia#toolkit-and-cdi-in-none-mode" >}}).
+  [Toolkit and CDI in `none` mode](https://unbounded-cloud.io/reference/gpu/nvidia/#toolkit-and-cdi-in-none-mode).
 - **Changing the mode.** A change to or from `none` is a reprovision: at the
   next repave the agent resets the host and bootstraps it again in the declared
   mode, and only when the Machine carries the annotation
   `unbounded-cloud.io/allow-reprovision: "true"`. Without it the change is
   reported as refused and repaves go ahead in the current mode. See
-  [Changing the mode]({{< relref "reference/agent/isolation#changing-the-mode" >}}).
+  [Changing the mode](https://unbounded-cloud.io/reference/agent/isolation/#changing-the-mode).
 
 ## Troubleshooting
 

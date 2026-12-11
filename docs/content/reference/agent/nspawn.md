@@ -113,11 +113,11 @@ paths needed by the corresponding Kubernetes device plugin:
   including NVIDIA IMEX channel devices used by multi-node GPU and NVLink
   communication, grants cgroup device permissions, generates a CDI spec, and
   configures the NVIDIA container runtime. See
-  [NVIDIA GPU Support]({{< relref "reference/gpu/nvidia" >}}).
+  [NVIDIA GPU Support](https://unbounded-cloud.io/reference/gpu/nvidia/).
 - **AMD GPUs.** Bind-mounts `/dev/kfd` and DRM device nodes, grants cgroup
   device permissions, and exposes AMD sysfs paths read-only so the AMD
   Kubernetes device plugin can discover GPUs inside nspawn. See
-  [AMD GPU Support]({{< relref "reference/gpu/amd" >}}).
+  [AMD GPU Support](https://unbounded-cloud.io/reference/gpu/amd/).
 
 When virtualization device nodes are present on the host, the agent
 automatically bind-mounts them into the container and grants cgroup device
@@ -449,16 +449,16 @@ The container operates in the host's network namespace (`VirtualEthernet=no`):
 | `/etc/systemd/nspawn/<MachineName>.nspawn` | nspawn configuration file. |
 | `/etc/systemd/system/systemd-nspawn@<MachineName>.service.d/override.conf` | Systemd service override. |
 | `/etc/systemd/system/unbounded-agent-regenerate-config@<MachineName>.service` | Host-side retrying oneshot unit that regenerates host-side configuration before machine start. |
-| `/opt/unbounded/agent/bin/unbounded-agent-nspawn-lifecycle` | Lifecycle command binary retained across daemon binary rollback, unless `NSpawnLifecycle` is set. On a host installed by a release before `/opt/unbounded/agent`, that directory is a link to `/usr/local` until the agent moves the files; see [Where the agent installs]({{< relref "guides/agent#where-the-agent-installs" >}}). |
+| `/opt/unbounded/agent/bin/unbounded-agent-nspawn-lifecycle` | Lifecycle command binary retained across daemon binary rollback, unless `NSpawnLifecycle` is set. On a host installed by a release before `/opt/unbounded/agent`, that directory is a link to `/usr/local` until the agent moves the files; see [Where the agent installs](https://unbounded-cloud.io/guides/agent/#where-the-agent-installs). |
 | `/run/host-nvidia/<index>/` | (Inside container) Read-only bind-mount of host NVIDIA library directories. |
 
 ## See Also
 
-- **[Agent Configuration]({{< relref "reference/agent/configuration" >}})**:
+- **[Agent Configuration](https://unbounded-cloud.io/reference/agent/configuration/)**:
   JSON config file specification including `MachineName` and `OCIImage`.
-- **[NVIDIA GPU Support]({{< relref "reference/gpu/nvidia" >}})**:
+- **[NVIDIA GPU Support](https://unbounded-cloud.io/reference/gpu/nvidia/)**:
   How GPU devices and libraries are forwarded into the nspawn container.
-- **[Agent Guide]({{< relref "guides/agent" >}})**:
+- **[Agent Guide](https://unbounded-cloud.io/guides/agent/)**:
   End-to-end walkthrough of the three-phase bootstrap.
-- **[Agent Operations]({{< relref "guides/operations/agent-operations" >}})**:
+- **[Agent Operations](https://unbounded-cloud.io/guides/operations/agent-operations/)**:
   Upgrading the agent and resetting hosts.
