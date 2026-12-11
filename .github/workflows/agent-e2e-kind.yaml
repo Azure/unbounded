@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - cmd/agent/**
+      - cmd/machina/**
       - cmd/agent-artifacts-builder/**
       - cmd/kubectl-unbounded/**
       - pkg/agent/**
@@ -37,6 +38,7 @@ on:
     branches: [main, release-*]
     paths:
       - cmd/agent/**
+      - cmd/machina/**
       - cmd/agent-artifacts-builder/**
       - cmd/kubectl-unbounded/**
       - pkg/agent/**
@@ -205,6 +207,9 @@ jobs:
           - id: bootstrap-recovery
             title: bootstrap recovery
             suite: bootstrap-recovery
+          - id: ssh-registration
+            title: SSH registration and incomplete-install retry
+            suite: ssh-registration
           # A host installed by the last release before the host root, linked
           # and then moved. That release cannot be installed on an immutable
           # host, so one conventional host covers it.
