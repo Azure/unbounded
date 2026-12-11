@@ -139,6 +139,47 @@ func TestConfiguratorWaitsForSnapshotterConnections(t *testing.T) {
 	}
 }
 
+// Restore removes the activation before it can fail on the persistent files.
+// When it fails after that, containerd still restarts so it stops selecting the
+// stopping snapshotter, and the failure is still reported. A failure that left
+// the activation in place restarts nothing.
+func TestConfiguratorRestartsAfterFailedRestoreRemovedActivation(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		activationExists bool
+		want             []string
+	}{
+		{name: "removed", want: []string{"restart containerd", "is-active --quiet containerd"}},
+		{name: "kept", activationExists: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newConfiguratorFixture(t)
+
+			if tc.activationExists {
+				activation := filepath.Join(fixture.hostRoot, "run/gantry-overlaybd/containerd.d/99-gantry-overlaybd.toml")
+				if err := os.MkdirAll(filepath.Dir(activation), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.WriteFile(activation, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			command := exec.Command("/bin/sh", "configure-overlaybd.sh", "restore")
+
+			command.Env = append(fixture.env, "TEST_CONFIG_FAIL=true")
+			if output, err := command.CombinedOutput(); err == nil {
+				t.Fatalf("restore reported success after the config tool failed: %s", output)
+			}
+
+			if calls := readLines(t, fixture.systemctlLog); strings.Join(calls, "\n") != strings.Join(tc.want, "\n") {
+				t.Fatalf("systemctl calls = %q, want %q", calls, tc.want)
+			}
+		})
+	}
+}
+
 type configuratorFixture struct {
 	env               []string
 	hostRoot          string
