@@ -624,6 +624,7 @@ func (r *MachineReconciler) provisionMachine(
 		},
 		ProviderLabels: providerLabels,
 		BootstrapToken: bootstrapToken,
+		NodeName:       machine.NodeName(),
 
 		ExperimentalContainerIsolation: r.ExperimentalContainerIsolation,
 	})
