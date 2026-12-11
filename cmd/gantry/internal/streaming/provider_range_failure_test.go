@@ -50,13 +50,19 @@ func TestPeerAttemptReservesCallerDeadline(t *testing.T) {
 	defer cancel()
 
 	server := &Server{opts: Options{PeerAttemptTimeout: 10 * time.Second}}
+	parentDeadline, _ := parent.Deadline()
 	before := time.Now()
 
 	attempt, stop := server.peerAttemptContext(parent)
+	after := time.Now()
+
 	defer stop()
 
+	// Account for elapsed time while the attempt context is created.
+	latestDeadline := after.Add(parentDeadline.Sub(before) / 2)
+
 	deadline, ok := attempt.Deadline()
-	if !ok || deadline.After(before.Add(time.Second/2)) {
+	if !ok || deadline.After(latestDeadline) {
 		t.Fatalf("attempt deadline = %v, must leave half the caller budget", deadline)
 	}
 
