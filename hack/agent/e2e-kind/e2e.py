@@ -3490,8 +3490,12 @@ def _run_ssh_registration_inner(agent_url: str) -> None:
         die("SSH registration requires a fresh VM with a mismatched hostname")
     # Capture before registration; a Failed status can immediately become Provisioning.
     resource_version = ""
-    for resource in ("nodes", "machines"):
-        listing = json.loads(kubectl_capture(["get", resource, "-o", "json"]))
+    # A generic kubectl List can omit the collection's watch cursor.
+    for resource, args in (
+        ("nodes", ["get", "nodes", "-o", "json"]),
+        ("machines", ["get", "--raw", "/apis/unbounded-cloud.io/v1alpha3/machines"]),
+    ):
+        listing = json.loads(kubectl_capture(args))
         existing = listing["items"]
         if any(obj["metadata"]["name"] in (machine_name, hostname) for obj in existing):
             die(f"SSH registration requires fresh {resource}")

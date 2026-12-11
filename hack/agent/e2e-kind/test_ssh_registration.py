@@ -170,16 +170,21 @@ class SSHRegistrationAssertions(unittest.TestCase):
             "message": f"writing {e2e.DAEMON_BIN_DIR}/unbounded-agent-daemon-recovery.sh: is a directory",
         }}, "12")
         body = watch_output(blocked, machine_event({"status": {"phase": "Provisioning"}}, "13")).encode()
+        collection = json.dumps({
+            "apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "MachineList",
+            "metadata": {"resourceVersion": "10"}, "items": [],
+        }).encode()
         requests = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append(self.path)
+                response = body if urllib.parse.urlsplit(self.path).query else collection
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(response)))
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(response)
 
             def log_message(self, *_args):
                 pass
@@ -201,15 +206,20 @@ class SSHRegistrationAssertions(unittest.TestCase):
             thread.start()
             try:
                 with patch.dict(os.environ, {"KUBECONFIG": str(config)}):
+                    listing = json.loads(e2e.kubectl_capture([
+                        "get", "--raw", "/apis/unbounded-cloud.io/v1alpha3/machines",
+                    ]))
                     observed = e2e.wait_for_ssh_machine_phase(
-                        "machine", "Failed", resource_version="10", timeout_secs=10)
+                        "machine", "Failed",
+                        resource_version=listing["metadata"]["resourceVersion"], timeout_secs=10)
             finally:
                 server.shutdown()
                 thread.join(timeout=2)
             self.assertFalse(thread.is_alive())
         self.assertEqual(observed, blocked["object"])
-        self.assertEqual(len(requests), 1)
-        url = urllib.parse.urlsplit(requests[0])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0], "/apis/unbounded-cloud.io/v1alpha3/machines")
+        url = urllib.parse.urlsplit(requests[1])
         self.assertEqual(url.path, "/apis/unbounded-cloud.io/v1alpha3/machines")
         query = urllib.parse.parse_qs(url.query)
         self.assertEqual(query["watch"], ["true"])
@@ -244,6 +254,8 @@ class SSHRegistrationPath(unittest.TestCase):
 
         def cluster_read(args):
             if args[:2] == ["get", "machines"]:
+                return '{"metadata":{"resourceVersion":""},"items":[]}'
+            if args == ["get", "--raw", "/apis/unbounded-cloud.io/v1alpha3/machines"]:
                 return '{"metadata":{"resourceVersion":"10"},"items":[]}'
             if args[:2] == ["get", "nodes"]:
                 return json.dumps({"items": next(node_reads)})
