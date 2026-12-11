@@ -3516,7 +3516,6 @@ def _run_ssh_registration_inner(agent_url: str) -> None:
         "metadata": {"name": config_name},
         "spec": {"updateStrategy": {"type": "OnDelete"}, "template": {
             "kubernetes": {"version": kubernetes_server_version()},
-            "agent": {"url": agent_url},
         }},
     }).encode())
 

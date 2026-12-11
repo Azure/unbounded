@@ -285,7 +285,10 @@ class SSHRegistrationPath(unittest.TestCase):
         self.assertEqual(registration[registration.index("--site") + 1], "e2e")
         manifests = [json.loads(call.kwargs["input"]) for call in kubectl.call_args_list
                      if "input" in call.kwargs]
-        self.assertTrue(any(doc["kind"] == "MachineConfiguration" for doc in manifests))
+        configuration = next(doc for doc in manifests if doc["kind"] == "MachineConfiguration")
+        self.assertEqual(configuration["spec"]["template"], {
+            "kubernetes": {"version": "v1.34.0"},
+        })
         patches = [json.loads(call.args[0][-1]) for call in kubectl.call_args_list
                    if call.args[0][0] == "patch"]
         self.assertEqual(patches, [{"spec": {"configurationRef": {"name": "e2e-agent-e2e-config"}}}])
