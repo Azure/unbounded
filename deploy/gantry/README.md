@@ -118,6 +118,40 @@ many nodes lose their local mirror during a rollout:
 --set-string updateStrategy.rollingUpdate.maxUnavailable=10%
 ```
 
+## Cold scale-out: startup fallback control and scheduling priority
+
+Until the local Gantry agent serves pulls on a new node, containerd falls back
+to the upstream registry. When hundreds of nodes join at once, those direct
+pulls can exceed the registry's rate limit.
+
+On nodes provisioned by `unbounded-agent`, opt in by setting
+`Gantry.StartupNoFallbackEnabled: true` and `Gantry.StartupNoFallbackRegistries`
+(plus optional `Gantry.StartupNoFallbackTimeout`, default `5m`) in the agent
+configuration. On standalone Helm clusters without `unbounded-agent`, opt in by
+setting `nodeConfig.startupNoFallback.enabled=true` and
+`nodeConfig.startupNoFallback.registries` (plus optional
+`nodeConfig.startupNoFallback.timeoutSeconds`, default `300`) so the
+`gantry-containerd-config` DaemonSet manages the same temporary file. Both flags
+default to `false`.
+
+In both modes, a per-registry `hosts.toml` with
+`server = "http://127.0.0.1:5000"` prevents upstream fallback while Gantry is
+starting. Pods pulling from those registries retry on kubelet backoff with zero
+upstream traffic until `http://127.0.0.1:5000/v2/` returns 200 or the timeout
+elapses, at which point the temporary file is removed and normal fallback
+resumes. On existing nodes during a Helm upgrade, Gantry already returns 200 so
+fallback is never blocked. Do not include the registry that hosts Gantry's own
+image or critical CNI images.
+
+`priorityClassName` (default `gantry-low`, value `-1000`) sets the priority
+class of the Gantry pods. The low default keeps the agent preemptible under
+cluster pressure, but makes the scheduler place it after other pending pods
+during a large scale-out. Set `priorityClassName` to an existing higher-priority
+class (such as `system-node-critical`) to schedule Gantry first; `PriorityClass/gantry-low`
+stays unchanged so Helm upgrades succeed without deleting it. Operator-managed
+installations can override `spec.template.spec.priorityClassName` on the agent
+DaemonSet through a component workload override.
+
 ## Peer transfer tuning
 
 `gantry.peerFetchTimeout` (default `15m`) caps one complete peer blob request,

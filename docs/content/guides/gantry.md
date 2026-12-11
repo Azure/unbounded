@@ -520,6 +520,47 @@ metrics:
 | `gantry_advertise_reconcile_total` | Continues increasing as Gantry reconciles containerd content with the DHT. |
 | `gantry_containerd_lease_created_total` | Increases when coordinated background pulls ingest new content. |
 
+### 7. Optional: Prevent Upstream Throttling During Large Scale-Outs
+
+Until the local Gantry agent serves pulls on a new node, containerd falls back
+to the upstream registry. When hundreds of nodes join at once, DaemonSet pulls
+on those nodes can exceed the registry's rate limit (`429 Too Many Requests`).
+
+- **Agent-provisioned nodes:** opt in by setting
+  `Gantry.StartupNoFallbackEnabled: true` and
+  `Gantry.StartupNoFallbackRegistries` in the agent configuration (for example
+  `["workload.azurecr.io"]`), plus optional `Gantry.StartupNoFallbackTimeout`
+  (default `5m`).
+- **Standalone Helm installations:** opt in by setting
+  `nodeConfig.startupNoFallback.enabled=true` and
+  `nodeConfig.startupNoFallback.registries` (plus optional
+  `nodeConfig.startupNoFallback.timeoutSeconds`, default `300`) so the
+  node-config DaemonSet manages the temporary file. Existing nodes where Gantry
+  already returns HTTP 200 are unaffected during `helm upgrade`.
+
+Both flags default to `false` so existing behavior is unchanged until opted in.
+
+In both modes:
+
+- A temporary per-registry `hosts.toml` routes that registry only to
+  `http://127.0.0.1:5000`, leaving other registries untouched.
+- While Gantry is starting, pulls from those registries fail locally and retry
+  on kubelet backoff (`ImagePullBackOff`) without contacting the upstream
+  registry.
+- Once Gantry serves `/v2/` with HTTP 200, or the timeout elapses, the temporary
+  file is removed and normal fallback resumes without restarting containerd.
+
+Do not list the registry that hosts Gantry's own image or your CNI images, or
+Gantry will not be able to start before the timeout expires.
+
+To start Gantry earlier during a scale-out, raise its scheduling priority:
+
+- **Standalone Helm chart:** set `priorityClassName` to an existing
+  higher-priority class such as `system-node-critical` (no manual PriorityClass
+  deletion needed on `helm upgrade`).
+- **Operator-managed:** override `spec.template.spec.priorityClassName` on the
+  Gantry DaemonSet with a component workload override.
+
 ## Use Racer as the Backend
 
 {{< callout type="warning" >}}

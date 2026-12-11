@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/internal/utilio"
@@ -32,6 +33,16 @@ const (
 [host."http://127.0.0.1:5000"]
   capabilities = ["pull", "resolve"]
   dial_timeout = "200ms"
+`
+
+	// GantryStartupNoFallbackManagedMarker identifies a per-registry hosts.toml
+	// written by unbounded-agent to disable upstream fallback until Gantry
+	// serves pulls. Files without this marker are left untouched.
+	GantryStartupNoFallbackManagedMarker = "# Managed by unbounded-agent for Gantry startup."
+	gantryStartupNoFallbackHostsConfig   = GantryStartupNoFallbackManagedMarker + `
+server = "http://127.0.0.1:5000"
+capabilities = ["pull", "resolve"]
+dial_timeout = "200ms"
 `
 )
 
@@ -72,6 +83,12 @@ func (c *configureContainerd) Do(_ context.Context) error {
 	if !c.goalState.Gantry.Disabled || containerdMirrorHost(c.goalState.RegistryMirror) != "" {
 		if err := c.ensureContainerdHostsConfig(); err != nil {
 			return fmt.Errorf("ensure containerd registry hosts config: %w", err)
+		}
+	}
+
+	if !c.goalState.Gantry.Disabled && len(c.goalState.Gantry.StartupNoFallbackRegistries) > 0 {
+		if err := c.ensureGantryStartupNoFallbackHosts(); err != nil {
+			return fmt.Errorf("ensure gantry startup no-fallback hosts config: %w", err)
 		}
 	}
 
@@ -185,13 +202,159 @@ func containerdMirrorHost(mirror string) string {
 }
 
 func hasGantryHostsManagedMarker(content []byte) bool {
+	return hasManagedLine(content, gantryHostsManagedMarker)
+}
+
+func hasManagedLine(content []byte, marker string) bool {
 	for _, line := range bytes.Split(content, []byte{'\n'}) {
-		if string(bytes.TrimSpace(line)) == gantryHostsManagedMarker {
+		if string(bytes.TrimSpace(line)) == marker {
 			return true
 		}
 	}
 
 	return false
+}
+
+func (c *configureContainerd) ensureGantryStartupNoFallbackHosts() error {
+	for _, registry := range c.goalState.Gantry.StartupNoFallbackRegistries {
+		relPath := filepath.Join(goalstates.ContainerdCertsDir, registry, "hosts.toml")
+		dest := c.goalState.Root().Path(relPath)
+
+		existing, err := os.ReadFile(dest)
+		switch {
+		case err == nil:
+			if !hasManagedLine(existing, GantryStartupNoFallbackManagedMarker) {
+				return fmt.Errorf("refusing to overwrite unmanaged containerd hosts file %s", relPath)
+			}
+		case errors.Is(err, os.ErrNotExist):
+		default:
+			return err
+		}
+
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+
+		if err := c.write(dest, []byte(gantryStartupNoFallbackHostsConfig), 0o644); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ManagedGantryStartupNoFallbackModTime scans certsDir for per-registry
+// hosts.toml files carrying GantryStartupNoFallbackManagedMarker and returns
+// the earliest modification time among them.
+func ManagedGantryStartupNoFallbackModTime(certsDir string) (time.Time, bool, error) {
+	entries, err := os.ReadDir(certsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, false, nil
+	}
+
+	if err != nil {
+		return time.Time{}, false, err
+	}
+
+	var (
+		earliest time.Time
+		found    bool
+	)
+
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() == "_default" {
+			continue
+		}
+
+		path := filepath.Join(certsDir, entry.Name(), "hosts.toml")
+
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+
+		if err != nil {
+			return time.Time{}, false, err
+		}
+
+		if !hasManagedLine(data, GantryStartupNoFallbackManagedMarker) {
+			continue
+		}
+
+		info, err := os.Stat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+
+			return time.Time{}, false, err
+		}
+
+		if !found || info.ModTime().Before(earliest) {
+			earliest = info.ModTime()
+			found = true
+		}
+	}
+
+	return earliest, found, nil
+}
+
+// RemoveGantryStartupNoFallbackHosts deletes every per-registry hosts.toml
+// under certsDir that carries GantryStartupNoFallbackManagedMarker and removes
+// its parent directory when empty. Files without the marker are left untouched.
+func RemoveGantryStartupNoFallbackHosts(certsDir string) (int, error) {
+	entries, err := os.ReadDir(certsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+
+	if err != nil {
+		return 0, err
+	}
+
+	var (
+		removed int
+		errs    []error
+	)
+
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() == "_default" {
+			continue
+		}
+
+		dir := filepath.Join(certsDir, entry.Name())
+		path := filepath.Join(dir, "hosts.toml")
+
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+
+		if !hasManagedLine(data, GantryStartupNoFallbackManagedMarker) {
+			continue
+		}
+
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+			continue
+		}
+
+		removed++
+
+		// Remove the registry directory only when empty so unrelated files
+		// (such as custom CA certs) stay intact.
+		if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			// Ignore non-empty directory errors.
+			_ = err
+		}
+	}
+
+	return removed, errors.Join(errs...)
 }
 
 // ensureContainerdServiceUnit renders and writes the containerd systemd unit

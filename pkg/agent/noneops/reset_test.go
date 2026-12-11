@@ -105,6 +105,7 @@ func TestTeardownRemoveConfig(t *testing.T) {
 
 	put(t, root, "/etc/modules-load.d/unbounded-kubernetes.conf", "overlay\n")
 	put(t, root, goalstates.ContainerdDefaultHostsPath, gantryHostsMarker+"\n[host]\n")
+	put(t, root, filepath.Join(goalstates.ContainerdCertsDir, "workload.azurecr.io", "hosts.toml"), "# Managed by unbounded-agent for Gantry startup.\nserver = \"http://127.0.0.1:5000\"\n")
 
 	// Not ours: a foreign containerd drop-in and CA file must survive, and so
 	// must the directories they keep alive.
@@ -118,7 +119,7 @@ func TestTeardownRemoveConfig(t *testing.T) {
 	require.FileExists(t, filepath.Join(root, goalstates.ContainerdConfigPath))
 	require.NoDirExists(t, filepath.Join(root, filepath.Dir(none.ContainerdConfigPath)))
 
-	for _, p := range []string{none.ContainerdConfigPath, goalstates.KubeletAPIServerCACertPath, "/etc/unbounded/localdns", goalstates.ContainerdDefaultHostsPath, "/etc/systemd/system/localdns.slice"} {
+	for _, p := range []string{none.ContainerdConfigPath, goalstates.KubeletAPIServerCACertPath, "/etc/unbounded/localdns", goalstates.ContainerdDefaultHostsPath, filepath.Join(goalstates.ContainerdCertsDir, "workload.azurecr.io", "hosts.toml"), "/etc/systemd/system/localdns.slice"} {
 		require.NoFileExists(t, filepath.Join(root, p), p)
 	}
 

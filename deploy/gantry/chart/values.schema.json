@@ -6,6 +6,7 @@
     "image",
     "namespace",
     "manager",
+    "priorityClassName",
     "updateStrategy",
     "nodeSelector",
     "tolerations",
@@ -70,6 +71,12 @@
       "enum": [
         "helm"
       ]
+    },
+    "priorityClassName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
     },
     "updateStrategy": {
       "type": "object",
@@ -160,7 +167,8 @@
       "required": [
         "enabled",
         "hostPath",
-        "reconcileIntervalSeconds"
+        "reconcileIntervalSeconds",
+        "startupNoFallback"
       ],
       "properties": {
         "enabled": {
@@ -173,6 +181,32 @@
         "reconcileIntervalSeconds": {
           "type": "integer",
           "minimum": 1
+        },
+        "startupNoFallback": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "registries",
+            "timeoutSeconds"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "registries": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?$"
+              }
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
         }
       }
     },

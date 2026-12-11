@@ -60,6 +60,9 @@ type repaveReconciler struct {
 	// installation ownership, since it may have rebuilt or restarted the node
 	// stack. Nil notifies no one.
 	stackChanges registryauth.Changes
+	// onRepaved is called after RepaveNode succeeds with the newly active
+	// machine. Nil is a no-op.
+	onRepaved func(*ActiveMachine)
 }
 
 // handoffState records that a reprovision took the host over from this daemon.
@@ -196,6 +199,9 @@ func runController(
 		nodeOperator:     nodeOperator,
 		handoff:          handoff,
 		stackChanges:     stackChanges,
+		onRepaved: func(a *ActiveMachine) {
+			go watchGantryStartupNoFallback(mgrCtx, log, a)
+		},
 	}
 
 	if err := daemon.SetupController(
