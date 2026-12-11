@@ -2,27 +2,70 @@
 
 **Status:** Draft for review
 
-## Summary
+## Executive Summary
 
-Gantry deduplicates OCI image pulls inside a single Kubernetes cluster using a
-local libp2p Kademlia DHT and Lease-backed cold-start chairs. When multiple
-clusters in the same Azure region share one regional Azure Container Registry
-(ACR) and deploy the same images concurrently, each cluster runs an independent
-cold-start cohort against ACR, which can trigger regional ACR throttling.
+**Problem:** Gantry eliminates duplicate OCI image pulls *within* a single
+Kubernetes cluster, but when multiple clusters in the same Azure region share
+one regional Azure Container Registry (ACR) and deploy concurrently, each
+cluster runs an independent cold-start pull cohort against ACR (up to 8x per
+layer per cluster). That multiplies origin load and triggers regional ACR `429`
+throttling.
 
-This design proposes a two-tier, **passive, read-only** cluster federation model
-for small regional rings (`<= 10` clusters):
+**Proposal:** Connect small regional rings (`<= 10` clusters) in a **passive,
+read-only** two-tier federation so a cluster checks peer clusters for
+already-cached image layers before contacting ACR:
 
-- Each cluster keeps its existing intra-cluster P2P swarm, DHT, and Lease chairs
-  completely cluster-local.
-- Each cluster deploys a small, unprivileged `gantry gateway` Deployment with two
-  structurally separated HTTP listeners: an internal egress listener for local
-  Gantry agents, and an external TLS 1.3 federation listener authenticated with
-  Entra ID Workload Identity.
-- Peer clusters **only serve digests they already hold locally** (`200` or
-  `404`). A cluster never pulls from ACR on behalf of another cluster; on a
-  regional miss, the requesting cluster falls through directly to ACR using its
-  existing local credentials.
+- **Cluster isolation stays intact:** Each cluster keeps its existing local P2P
+  swarm, DHT, Lease chairs, failure domain, and ACR credentials. No flat
+  cross-cluster pod networking is required.
+- **Small, unprivileged gateway:** Each cluster deploys an optional 2-3 replica
+  `gantry gateway` Deployment behind an Azure Internal Load Balancer or Private
+  Link Service.
+- **Strictly passive and read-only:** Peer clusters only serve digests they
+  already hold (`200` or `404`). Cluster B never pulls from ACR on behalf of
+  Cluster A; on a miss, Cluster A pulls directly from ACR using its own local
+  credentials.
+
+**Pull Priority (closest to furthest):**
+1. Local node cache -> 2. Same-cluster Gantry peers -> 3. Regional peer
+   clusters -> 4. Regional ACR.
+
+**Security and Reliability Posture:**
+- **Minimal blast radius:** Gateways hold **no `AcrPull` permissions**, no host
+  mounts, and no containerd socket access. Local registry credentials never
+  cross cluster boundaries.
+- **Mutual authentication:** Cross-cluster calls require verified TLS 1.3 and
+  Entra ID Workload Identity scoped to a specific ring (revoking a cluster is a
+  single Entra App Role change).
+- **Fail-open by design:** Any peer outage, timeout (`250ms` probe cap), or
+  overload falls back immediately to ACR without stalling rollouts or poisoning
+  local caches.
+
+**Why Not Alternatives?**
+- *Shared regional pull-through cache:* Adds a stateful HA proxy fleet to size,
+  scale, and operate, plus regional multi-repo auth.
+- *Single multi-cluster P2P mesh:* Couples failure domains and requires flat
+  cross-cluster pod networking.
+- *Active cross-cluster leader pulls:* Forces gateways to hold ACR credentials
+  or forward tokens across clusters.
+
+**Key v1 Tradeoff:** If all clusters deploy a brand-new layer at the exact same
+second (`t = 0`), they all miss and fall back to ACR on the first wave. Shared
+base layers, staggered/canary rollouts, autoscaling, and `429` retries are
+absorbed immediately by warm peers. Active `202 IN_FLIGHT` waiting is deferred
+to v2 if real-world rollouts show it is needed.
+
+**Decisions Needed:**
+1. **Entra App Registration:** Can target tenants provision a dedicated Entra
+   App Registration with ring App Roles, or does v1 need a zero-App-Registration
+   mTLS mode?
+2. **TLS PKI:** Can v1 assume an existing internal CA / cert-manager / Key Vault
+   PKI, or must it support pinned self-signed certs?
+3. **Scope:** Is the default P2P backend sufficient for v1, or is Racer backend
+   federation also required?
+
+> Detailed wire protocol, JWT validation rules, YAML configuration, and
+> Prometheus metrics are in the [Appendix: Technical Specification](#appendix-technical-specification).
 
 ## Problem
 
@@ -269,9 +312,69 @@ Cluster A's internal gateway listener should:
    cross-cluster VNet boundary. (Alternatively, clusters running with
    `chair_seed_count: 1` avoid duplicate cross-cluster streams without teeing.)
 
-## Wire Protocol
+## Alternatives Considered
 
-### External Federation Listener (`:5443`, HTTPS TLS 1.3)
+### 1. Regional Pull-Through Cache / Hub Tier
+Deploy a shared regional OCI caching service in front of ACR and point every
+cluster's `upstream_registries` at it.
+- **Why not chosen:** Requires sizing, scaling, and operating a stateful HA
+  regional storage/proxy fleet, adds a mandatory hop to all cold pulls, and
+  needs a regional private-repo authorization layer in front of ACR.
+
+### 2. Flat Multi-Cluster DHT and Shared Chair Leases
+Point multiple clusters at one shared chair Lease namespace and join them into a
+single regional libp2p DHT.
+- **Why not chosen:** Requires flat L3 pod/node reachability across clusters
+  (non-overlapping CIDRs or cross-cluster overlay), exposes plaintext `h2c`
+  transfer traffic across cluster boundaries, and couples DHT and Lease failure
+  domains across all clusters.
+
+### 3. Active Cross-Cluster Leader Pulls (Remote `please_pull`)
+Use regional HRW to elect one cluster to pull a cold digest from ACR on behalf
+of peer clusters.
+- **Why not chosen:** Violates the requirement that Cluster B never pull from
+  ACR on behalf of Cluster A; requires either granting `AcrPull` to gateways
+  plus implementing native Entra-to-ACR OAuth exchange in Gantry, or forwarding
+  delegated ACR tokens across clusters; introduces cross-cluster quota and disk
+  amplification risk.
+
+### 4. Passive Peering with `202 IN_FLIGHT` + HRW Rank Stagger
+Keep read-only peering, but have gateways also expose `202 IN_FLIGHT` when the
+local cluster is already pulling a digest and have non-leader clusters wait a
+short rank-based grace window before going to ACR.
+- **Why deferred:** Adds cross-cluster polling, stall-timeout handling, and wait
+  latency on cold layers. Keeping v1 strictly `200`/`404` is simpler and already
+  relieves shared-layer, staggered, and `429`-retry traffic while leaving
+  `202 IN_FLIGHT` as a clean, backward-compatible v2 extension if `t = 0`
+  bursts still overwhelm ACR.
+
+## Open Questions
+
+1. **Entra App Registration policy:** Can target customer tenants provision a
+   dedicated Entra App Registration with ring App Roles, or should v1 also
+   prioritize a zero-App-Registration auth mode (for example, regional CA mTLS)
+   for restricted tenants?
+2. **Server TLS certificate management:** Should v1 assume an existing internal
+   CA / cert-manager / Key Vault PKI for gateway TLS certs, or also ship
+   first-class support for pinned self-signed gateway certificates?
+3. **Local gateway stream teeing vs. bounded concurrency:** For clusters running
+   `chair_seed_count > 1`, should v1 implement in-memory stream teeing on
+   `:5003` so only one copy crosses VNet peering, or start with `singleflight`
+   on `HEAD` probes plus operator guidance on `chair_seed_count`?
+4. **Racer backend support:** Does regional federation also need to integrate
+   with Gantry's Racer backend, or is the default P2P backend sufficient for v1?
+5. **Follow-up `202 IN_FLIGHT` / cold-start stagger:** After measuring real
+   multi-cluster rollouts with passive `200`/`404` federation, determine whether
+   the initial `t = 0` simultaneous wave still warrants adding `202 IN_FLIGHT`
+   status or short cluster jitter.
+
+---
+
+## Appendix: Technical Specification
+
+### Wire Protocol
+
+#### External Federation Listener (`:5443`, HTTPS TLS 1.3)
 
 | Method and Path | Purpose | Required Headers | Responses |
 | --- | --- | --- | --- |
@@ -295,7 +398,7 @@ Notes on external handler behavior:
   local peer responds `404` or `429`, the gateway tries the next local DHT
   provider before returning `404` or `429`.
 
-### Internal Egress Listener (`:5003`, ClusterIP)
+#### Internal Egress Listener (`:5003`, ClusterIP)
 
 | Method and Path | Purpose | Responses |
 | --- | --- | --- |
@@ -305,9 +408,9 @@ Notes on external handler behavior:
 The internal listener never accepts or forwards an `Authorization` header from
 the calling agent.
 
-## Trust Model and Authentication
+### Trust Model and Authentication
 
-### Scoped Federation Rings
+#### Scoped Federation Rings
 
 Federation operates on explicit, operator-defined **rings** (for example,
 `prod-eastus`, `staging-eastus`). Each ring is a shared read trust domain:
@@ -320,7 +423,7 @@ Federation operates on explicit, operator-defined **rings** (for example,
   does not restrict serves by which upstream registry originally supplied the
   layer.
 
-### Mutual Authentication: Entra ID Workload Identity + TLS 1.3
+#### Mutual Authentication: Entra ID Workload Identity + TLS 1.3
 
 Because cross-cluster traffic traverses VNet peering, ILBs, or Private Link
 outside single-cluster `NetworkPolicy`, both sides of every cross-cluster
@@ -379,7 +482,7 @@ connection are authenticated:
      content writer (and again by containerd on commit). A compromised peer
      cluster cannot tamper with blob or manifest contents.
 
-### Residual Risks and Threat Boundaries
+#### Residual Risks and Threat Boundaries
 
 | Risk | Mitigation / Acceptance |
 | --- | --- |
@@ -388,7 +491,7 @@ connection are authenticated:
 | **Peer gateway DoS / local starvation.** A remote cluster rollout could flood Cluster B's gateway and starve Cluster B's local nodes. | Mitigated by dedicated remote-serve concurrency and bandwidth caps on `:5443` (independent of intra-cluster `:5001` transfer quotas), shedding excess with `429` and `Retry-After`. |
 | **Gateway compromise on Cluster B.** | Blast radius is limited to read-only access to already-cached digests in Cluster B's swarm and read-only ring queries. The gateway holds no `AcrPull` credential, no host mounts, no containerd socket, and no Lease write permissions. |
 
-## Failure Isolation and Guardrails
+### Failure Isolation and Guardrails
 
 - **Bounded probe latency:** The parallel `HEAD` fan-out across `<= 9` peers is
   bounded by `probe_timeout` (default `250ms`) and cancels remaining probes as
@@ -412,14 +515,14 @@ connection are authenticated:
   gateway has bootstrapped its client-mode DHT from local chair Leases and
   loaded the Entra JWKS bundle.
 
-## Configuration and Deployment
+### Configuration and Deployment
 
 Because rings are capped at `<= 10` clusters, ring membership is configured
 statically via Helm values / GitOps ConfigMap (no regional discovery service
 required). Each cluster can share the exact same peer list; the gateway
 automatically skips its own entry by matching `cluster_name`.
 
-### Gateway Configuration (`gantry gateway`)
+#### Gateway Configuration (`gantry gateway`)
 
 ```yaml
 cluster_name: aks-eastus-01
@@ -461,14 +564,14 @@ peers:
     # cert_sha256: "..."
 ```
 
-### Agent Configuration (`gantry agent`)
+#### Agent Configuration (`gantry agent`)
 
 ```yaml
 # Optional. Empty disables regional federation.
 federation_gateway_url: "http://gantry-gateway.gantry-system.svc.cluster.local:5003"
 ```
 
-### Kubernetes Deployment Shape
+#### Kubernetes Deployment Shape
 
 - Disabled by default in both the standalone Helm chart and operator-managed
   installations; enabled explicitly when `federation.enabled=true`.
@@ -481,7 +584,7 @@ federation_gateway_url: "http://gantry-gateway.gantry-system.svc.cluster.local:5
 - `NetworkPolicy` restricts `:5003` ingress to local `gantry` DaemonSet pods and
   restricts `:5443` ingress to peer cluster VNet/gateway CIDRs.
 
-## Observability
+### Observability
 
 Federation emits its own Prometheus counters and histograms so true ACR traffic
 (`p2p_origin_pull_*`) stays strictly separated from cross-cluster peer traffic:
@@ -501,43 +604,7 @@ OpenTelemetry `traceparent` headers propagate across `:5003` and `:5443` so
 regional peer hits appear as child spans of the requesting node's pull trace
 while scrubbing any bearer tokens from span attributes.
 
-## Alternatives Considered
-
-### 1. Regional Pull-Through Cache / Hub Tier
-Deploy a shared regional OCI caching service in front of ACR and point every
-cluster's `upstream_registries` at it.
-- **Why not chosen:** Requires sizing, scaling, and operating a stateful HA
-  regional storage/proxy fleet, adds a mandatory hop to all cold pulls, and
-  needs a regional private-repo authorization layer in front of ACR.
-
-### 2. Flat Multi-Cluster DHT and Shared Chair Leases
-Point multiple clusters at one shared chair Lease namespace and join them into a
-single regional libp2p DHT.
-- **Why not chosen:** Requires flat L3 pod/node reachability across clusters
-  (non-overlapping CIDRs or cross-cluster overlay), exposes plaintext `h2c`
-  transfer traffic across cluster boundaries, and couples DHT and Lease failure
-  domains across all clusters.
-
-### 3. Active Cross-Cluster Leader Pulls (Remote `please_pull`)
-Use regional HRW to elect one cluster to pull a cold digest from ACR on behalf
-of peer clusters.
-- **Why not chosen:** Violates the requirement that Cluster B never pull from
-  ACR on behalf of Cluster A; requires either granting `AcrPull` to gateways
-  plus implementing native Entra-to-ACR OAuth exchange in Gantry, or forwarding
-  delegated ACR tokens across clusters; introduces cross-cluster quota and disk
-  amplification risk.
-
-### 4. Passive Peering with `202 IN_FLIGHT` + HRW Rank Stagger
-Keep read-only peering, but have gateways also expose `202 IN_FLIGHT` when the
-local cluster is already pulling a digest and have non-leader clusters wait a
-short rank-based grace window before going to ACR.
-- **Why deferred:** Adds cross-cluster polling, stall-timeout handling, and wait
-  latency on cold layers. Keeping v1 strictly `200`/`404` is simpler and already
-  relieves shared-layer, staggered, and `429`-retry traffic while leaving
-  `202 IN_FLIGHT` as a clean, backward-compatible v2 extension if `t = 0`
-  bursts still overwhelm ACR.
-
-## Complementary ACR Throttling Considerations
+### Complementary ACR Throttling Considerations
 
 Blob federation eliminates cross-cluster duplicate blob and digest-manifest
 downloads once any cluster in the ring has a digest. Operators seeing regional
@@ -557,23 +624,3 @@ ACR throttling should also keep three orthogonal multipliers in mind:
    delegated-auth cold starts do not short-circuit on `FailureRateLimited`.
    Addressing origin `429` handling pairs naturally with passive federation so
    throttled clusters back off cleanly and hit warm peer gateways on retry.
-
-## Open Questions
-
-1. **Entra App Registration policy:** Can target customer tenants provision a
-   dedicated Entra App Registration with ring App Roles, or should v1 also
-   prioritize a zero-App-Registration auth mode (for example, regional CA mTLS)
-   for restricted tenants?
-2. **Server TLS certificate management:** Should v1 assume an existing internal
-   CA / cert-manager / Key Vault PKI for gateway TLS certs, or also ship
-   first-class support for pinned self-signed gateway certificates?
-3. **Local gateway stream teeing vs. bounded concurrency:** For clusters running
-   `chair_seed_count > 1`, should v1 implement in-memory stream teeing on
-   `:5003` so only one copy crosses VNet peering, or start with `singleflight`
-   on `HEAD` probes plus operator guidance on `chair_seed_count`?
-4. **Racer backend support:** Does regional federation also need to integrate
-   with Gantry's Racer backend, or is the default P2P backend sufficient for v1?
-5. **Follow-up `202 IN_FLIGHT` / cold-start stagger:** After measuring real
-   multi-cluster rollouts with passive `200`/`404` federation, determine whether
-   the initial `t = 0` simultaneous wave still warrants adding `202 IN_FLIGHT`
-   status or short cluster jitter.
