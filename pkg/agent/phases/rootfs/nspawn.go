@@ -139,6 +139,7 @@ func writeNSpawnConfigs(log *slog.Logger, goalState *goalstates.RootFS) error {
 	}
 
 	templateData.ApplyGrants(goalState.Grants())
+	templateData.ApplyGrants(goalstates.AdditionalHostMountGrants(goalstates.HostMachineIDMounts()))
 
 	if n := len(templateData.HostDevicePaths); n > 0 {
 		log.Info("host devices detected, configuring nspawn bind-mounts",

@@ -474,6 +474,27 @@ func HostIsImageManaged() bool {
 	return HostDistroIsImageManaged(detectHostDistro())
 }
 
+// HostIsAzureContainerLinux reports whether the host runs Azure Container
+// Linux.
+func HostIsAzureContainerLinux() bool {
+	return detectHostDistro() == hostDistroAzureContainerLinux
+}
+
+// HostMachineIDMounts returns the host mounts that show a node its host's
+// identity: on Azure Container Linux, the host's /etc/machine-id, read-only,
+// at HostMachineIDPath. Other hosts get none.
+func HostMachineIDMounts() []config.AdditionalHostMount {
+	return hostMachineIDMounts(HostIsAzureContainerLinux())
+}
+
+func hostMachineIDMounts(isACL bool) []config.AdditionalHostMount {
+	if !isACL {
+		return nil
+	}
+
+	return []config.AdditionalHostMount{{Source: "/etc/machine-id", Target: HostMachineIDPath, ReadOnly: true}}
+}
+
 // HostDistroIsImageManaged reports whether a detected host distro is
 // image-managed. Split out from HostIsImageManaged so it can be tested without
 // a real /etc/os-release.

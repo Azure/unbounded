@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/Azure/unbounded/cmd/agent/internal/nspawnops"
 	"github.com/Azure/unbounded/internal/executil"
 	"github.com/Azure/unbounded/internal/provision"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
@@ -113,7 +114,7 @@ func (NSpawnOperator) RepaveNode(
 		rootfs.Provision(log, gs.RootFS),
 		nodestop.StopNode(log, oldMachine),
 		reset.CleanupNetwork(log),
-		nodestart.StartNode(log, gs.NodeStart),
+		nspawnops.StartNode(log, gs.NodeStart),
 		PersistAppliedConfig(log, gs.NodeStart.MachineName, &newCfg.AgentConfig),
 		nodestart.WaitForKubelet(log, newMachine),
 		reset.CleanupMachine(log, oldMachine),

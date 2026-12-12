@@ -6,6 +6,8 @@ tmp/
 bin/
 frontend/node_modules/
 frontend/dist/
+# The ACL harnesses keep VM disks, snapshots, and image caches here.
+.vm/
 
 # Test and coverage output.
 *.test

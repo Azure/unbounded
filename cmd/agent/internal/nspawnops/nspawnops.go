@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/Azure/unbounded/cmd/centerpivot/hostagent"
 	"github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/isolation"
@@ -55,6 +56,17 @@ func Backend(p Params) *nspawn.Backend {
 			Destroy: o.destroy,
 		},
 	}
+}
+
+// StartNode starts a machine's node stack, then configures trident-acl-agent
+// on the host, so centerpivot can update an Azure Container Linux node. Every
+// start of an nspawn node goes through it, so the agent follows the active
+// slot.
+func StartNode(log *slog.Logger, gs *goalstates.NodeStart) phases.Task {
+	return phases.Serial(log,
+		nodestart.StartNode(log, gs),
+		hostagent.ConfigureTridentACLAgent(log, gs),
+	)
 }
 
 type ops struct {
@@ -117,7 +129,7 @@ func (o *ops) start(ctx context.Context, r isolation.SlotRef) error {
 		return err
 	}
 
-	return nodestart.StartNode(o.p.Log, gs.NodeStart).Do(ctx)
+	return StartNode(o.p.Log, gs.NodeStart).Do(ctx)
 }
 
 func (o *ops) stop(ctx context.Context, r isolation.SlotRef) error {

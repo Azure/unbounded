@@ -1,0 +1,231 @@
+# What centerpivot's two service accounts may change, beyond what RBAC can
+# say. The CEL expressions compare whole maps and lists, so fields added in
+# later Kubernetes versions are protected too.
+---
+# centerpivot may change only its updating taint and the update request on
+# Nodes, and Karpenter's do-not-disrupt while it updates or holds them, and a
+# request may name only the Nebraska URL and one of the app IDs of a Site that
+# enables it. The operator sets allowedSources from the Sites: one pair of JSON
+# fragments, "server":<url> and "appId":<id>, per app. The request's JSON is
+# written without spaces, and the agent rejects duplicate fields, so a fragment
+# can only match the field it names.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: centerpivot-node-restriction
+  labels:
+    app.kubernetes.io/name: centerpivot
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["nodes"]
+  matchConditions:
+    - name: is-centerpivot
+      expression: "request.userInfo.username == 'system:serviceaccount:{{ default "unbounded-system" .Namespace }}:centerpivot'"
+  variables:
+    - name: allowedSources
+      expression: "[]"
+  validations:
+    - expression: "object.status == oldObject.status"
+      message: "centerpivot may not change a Node's status"
+    - expression: "object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({})"
+      message: "centerpivot may not change a Node's labels"
+    - expression: >-
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: "centerpivot may not change a Node's finalizers or owner references"
+    - expression: >-
+        object.spec.all(k, k == 'taints' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])) &&
+        oldObject.spec.all(k, k == 'taints' || (k in object.spec && oldObject.spec[k] == object.spec[k])) &&
+        object.spec.?taints.orValue([]).filter(t, t.key != 'centerpivot.unbounded-cloud.io/updating') ==
+          oldObject.spec.?taints.orValue([]).filter(t, t.key != 'centerpivot.unbounded-cloud.io/updating') &&
+        object.spec.?taints.orValue([]).filter(t, t.key == 'centerpivot.unbounded-cloud.io/updating').all(t,
+          t.effect == 'NoSchedule' && t.?value.orValue('') == '') &&
+        object.spec.?taints.orValue([]).filter(t, t.key == 'centerpivot.unbounded-cloud.io/updating').size() <= 1
+      message: "centerpivot may only add or remove its updating taint"
+    - expression: >-
+        object.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/update-request' ||
+          k == 'karpenter.sh/do-not-disrupt' || k == 'centerpivot.unbounded-cloud.io/do-not-disrupt' ||
+          (k in oldObject.metadata.?annotations.orValue({}) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) &&
+        oldObject.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/update-request' ||
+          k == 'karpenter.sh/do-not-disrupt' || k == 'centerpivot.unbounded-cloud.io/do-not-disrupt' ||
+          (k in object.metadata.?annotations.orValue({}) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))
+      message: "centerpivot may only change a Node's update-request annotation, and Karpenter's do-not-disrupt"
+    # Karpenter's do-not-disrupt changes only together with centerpivot's own
+    # marker: set to "true", with the marker "true", where Karpenter's isn't,
+    # or removed where the marker says centerpivot set it. One something else
+    # set stays. The marker alone, as after something else removed Karpenter's,
+    # lets centerpivot set it again.
+    - expression: >-
+        (object.metadata.?annotations.orValue({})[?'karpenter.sh/do-not-disrupt'] ==
+            oldObject.metadata.?annotations.orValue({})[?'karpenter.sh/do-not-disrupt'] &&
+          object.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/do-not-disrupt'] ==
+            oldObject.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/do-not-disrupt']) ||
+        (!('karpenter.sh/do-not-disrupt' in oldObject.metadata.?annotations.orValue({})) &&
+          object.metadata.?annotations.orValue({})[?'karpenter.sh/do-not-disrupt'].orValue('') == 'true' &&
+          object.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/do-not-disrupt'].orValue('') == 'true') ||
+        ('centerpivot.unbounded-cloud.io/do-not-disrupt' in oldObject.metadata.?annotations.orValue({}) &&
+          !('karpenter.sh/do-not-disrupt' in object.metadata.?annotations.orValue({})) &&
+          !('centerpivot.unbounded-cloud.io/do-not-disrupt' in object.metadata.?annotations.orValue({})))
+      message: "centerpivot may only set karpenter.sh/do-not-disrupt with its own marker, and remove only one it set"
+    - expression: >-
+        !('centerpivot.unbounded-cloud.io/update-request' in object.metadata.?annotations.orValue({})) ||
+        object.metadata.annotations['centerpivot.unbounded-cloud.io/update-request'] ==
+          oldObject.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/update-request'].orValue('') ||
+        variables.allowedSources.exists(s,
+          object.metadata.annotations['centerpivot.unbounded-cloud.io/update-request'].contains(s[0]) &&
+          object.metadata.annotations['centerpivot.unbounded-cloud.io/update-request'].contains(s[1]))
+      message: "centerpivot may only name the Nebraska URL and an app ID of a Site that enables it"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: centerpivot-node-restriction
+  labels:
+    app.kubernetes.io/name: centerpivot
+spec:
+  policyName: centerpivot-node-restriction
+  validationActions: ["Deny"]
+---
+# centerpivot may change only its state annotation on Machines, and its
+# finalizer, which keeps a Machine whose state records a Nebraska grant until
+# the grant is ended.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: centerpivot-machine-restriction
+  labels:
+    app.kubernetes.io/name: centerpivot
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["unbounded-cloud.io"]
+        apiVersions: ["*"]
+        operations: ["UPDATE"]
+        resources: ["machines"]
+  matchConditions:
+    - name: is-centerpivot
+      expression: "request.userInfo.username == 'system:serviceaccount:{{ default "unbounded-system" .Namespace }}:centerpivot'"
+  validations:
+    - expression: >-
+        object.spec == oldObject.spec &&
+        object.?status.orValue({}) == oldObject.?status.orValue({}) &&
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({})
+      message: "centerpivot may not change a Machine's spec, status, or labels"
+    - expression: >-
+        object.metadata.?finalizers.orValue([]).filter(f, f != 'centerpivot.unbounded-cloud.io/grant') ==
+          oldObject.metadata.?finalizers.orValue([]).filter(f, f != 'centerpivot.unbounded-cloud.io/grant') &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: "centerpivot may not change a Machine's finalizers, but its own, or owner references"
+    - expression: >-
+        object.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/state' ||
+          (k in oldObject.metadata.?annotations.orValue({}) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) &&
+        oldObject.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/state' ||
+          (k in object.metadata.?annotations.orValue({}) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))
+      message: "centerpivot may only change a Machine's state annotation"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: centerpivot-machine-restriction
+  labels:
+    app.kubernetes.io/name: centerpivot
+spec:
+  policyName: centerpivot-machine-restriction
+  validationActions: ["Deny"]
+---
+# Only centerpivot may set or change a Machine's state annotation: the service
+# acts on it, taking the node's slot, sending Nebraska what it records, and
+# draining the Node it names. Anyone else may only remove it, which clears a
+# hold. Without this, credentials that may create Machines, as the host
+# agent's can, could forge a state.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: centerpivot-machine-state-protection
+  labels:
+    app.kubernetes.io/name: centerpivot
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["unbounded-cloud.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["machines"]
+  matchConditions:
+    - name: is-not-centerpivot
+      expression: "request.userInfo.username != 'system:serviceaccount:{{ default "unbounded-system" .Namespace }}:centerpivot'"
+  validations:
+    - expression: >-
+        !('centerpivot.unbounded-cloud.io/state' in object.metadata.?annotations.orValue({})) ||
+        (request.operation == 'UPDATE' &&
+          'centerpivot.unbounded-cloud.io/state' in oldObject.metadata.?annotations.orValue({}) &&
+          object.metadata.annotations['centerpivot.unbounded-cloud.io/state'] ==
+            oldObject.metadata.annotations['centerpivot.unbounded-cloud.io/state'])
+      message: "only centerpivot may set or change a Machine's centerpivot.unbounded-cloud.io/state annotation; remove it to clear a hold"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: centerpivot-machine-state-protection
+  labels:
+    app.kubernetes.io/name: centerpivot
+spec:
+  policyName: centerpivot-machine-state-protection
+  validationActions: ["Deny"]
+---
+# centerpivot-node-info may change only the agent-info annotation, and only on
+# the Node its pod's token is bound to.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: centerpivot-node-info-restriction
+  labels:
+    app.kubernetes.io/name: centerpivot-node-info
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["nodes"]
+  matchConditions:
+    - name: is-centerpivot-node-info
+      expression: "request.userInfo.username == 'system:serviceaccount:{{ default "unbounded-system" .Namespace }}:centerpivot-node-info'"
+  validations:
+    - expression: >-
+        request.userInfo.extra[?'authentication.kubernetes.io/node-name'][0].orValue('') == object.metadata.name &&
+        request.userInfo.extra[?'authentication.kubernetes.io/node-uid'][0].orValue('') == object.metadata.uid
+      message: "centerpivot-node-info may only change its own Node"
+    - expression: >-
+        object.spec == oldObject.spec &&
+        object.status == oldObject.status &&
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({})
+      message: "centerpivot-node-info may not change a Node's spec, status, or labels"
+    - expression: >-
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: "centerpivot-node-info may not change a Node's finalizers or owner references"
+    - expression: >-
+        object.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/agent-info' ||
+          (k in oldObject.metadata.?annotations.orValue({}) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) &&
+        oldObject.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/agent-info' ||
+          (k in object.metadata.?annotations.orValue({}) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))
+      message: "centerpivot-node-info may only change a Node's agent-info annotation"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: centerpivot-node-info-restriction
+  labels:
+    app.kubernetes.io/name: centerpivot-node-info
+spec:
+  policyName: centerpivot-node-info-restriction
+  validationActions: ["Deny"]
