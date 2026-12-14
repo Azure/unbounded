@@ -12,9 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 racer = { path = "..", features = ["dst"] }
-racer-authority = { path = "../authority", features = ["sim"] }
-racer-io = { path = "../io" }
-racer-core = { path = "../core" }
-racer-wire = { path = "../wire" }
-topology = { path = "../topology" }
-serde_json = "1"
+racer-authority = { path = "../authority", features = ["dst"] }
+racer-io = { path = "../io", features = ["dst"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }

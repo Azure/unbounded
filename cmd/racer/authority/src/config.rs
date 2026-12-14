@@ -20,7 +20,7 @@ pub enum SeatPolicy {
     Fixed(usize),
 }
 
-/// Cache key and issuer root rotation timing, and page key retention.
+/// Cache key rotation timing and page key retention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rotation {
     pub interval: Duration,
@@ -58,18 +58,6 @@ pub struct Config {
 
     pub control_listen: SocketAddr,
 
-    pub webhook_listen: SocketAddr,
-
-    /// Pod IP of the other address family, from the Pod's IPs, served on
-    /// the webhook port too. A dual-stack Pod's `status.podIP` family need
-    /// not match the primary family of the `racer-webhook` Service, which
-    /// is the only family the API server reaches through its ClusterIP.
-    /// Set only when the webhook listens on `pod_ip`.
-    pub webhook_alternate: Option<IpAddr>,
-
-    /// Image injected as the object sidecar. Webhook serving is off when unset.
-    pub object_image: Option<String>,
-
     /// Kubernetes API `host:port`.
     pub api_server: String,
 
@@ -89,9 +77,6 @@ pub struct Config {
     pub peer_port: u16,
 
     pub rotation: Rotation,
-
-    /// Cluster-wide page size published to every node.
-    pub page_size: racer_wire::object::PageSize,
 }
 
 impl Config {
@@ -109,8 +94,6 @@ impl Config {
             || !label(&self.service_account)
             || self.node_name.is_empty()
             || !racer_wire::control::valid_uuid(&self.pod_uid)
-            || (self.control_listen.port() != 0
-                && self.control_listen.port() == self.webhook_listen.port())
         {
             return Err(Error::InvalidConfiguration);
         }

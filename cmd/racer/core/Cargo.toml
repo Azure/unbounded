@@ -10,9 +10,10 @@ description = "Sans-IO Racer decision logic shared by the dataplane and the simu
 name = "racer_core"
 
 [dependencies]
+arrayvec = "0.7"
+indexmap = "2"
 topology = { path = "../topology" }
 racer-wire = { path = "../wire" }
-racer-flow-core = { path = "../flow-core" }
 sha2 = { version = "0.10", features = ["asm"] }
 
 [dev-dependencies]

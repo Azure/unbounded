@@ -127,13 +127,8 @@ fn reactor(env: &racer_io::Env) -> Option<Rc<Reactor>> {
             outbound_connections: n,
             range_window_pages: n,
             header_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
-            placement_cache_bytes: n,
-            path_cache_bytes: n,
-            active_path_searches: n,
-            cached_paths: n,
             retained_snapshots: n,
             metadata_entries: n,
-            relay_transfers: n,
         }))),
         env,
     ));
@@ -194,7 +189,7 @@ fn context(key: &str) -> OriginContext {
 }
 
 impl<K: AzureTokenSource> Fixture<K> {
-    fn reserve(&self) -> flow_control::Charge<AdmissionPolicy> {
+    fn reserve(&self) -> crate::admission::Charge {
         self.reactor
             .admission()
             .reserve(
@@ -265,7 +260,7 @@ fn plain_http_reads_pages_and_classifies_errors_on_one_connection() {
         etag: "\"v1\"".into(),
     }));
     let state = blobs.clone();
-    let (address, accepted, server) = serve(None, 1, move |head, _| azure(head, &state));
+    let (address, accepted, server) = serve(None, 2, move |head, _| azure(head, &state));
     let url = format!("http://127.0.0.1:{}/account/models", address.port());
     let f = fixture(
         reactor,
@@ -329,8 +324,8 @@ fn plain_http_reads_pages_and_classifies_errors_on_one_connection() {
         "\"v2\""
     );
 
-    // Error bodies were drained, so every request reused one connection.
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    // Error bodies were drained; metadata and bulk each keep one connection.
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
     drop(f);
     server.join().unwrap();
 }
@@ -344,7 +339,7 @@ fn https_with_a_private_ca_by_name() {
         etag: "\"v1\"".into(),
     }));
     let state = blobs.clone();
-    let (address, accepted, server) = serve(Some(identity.server.clone()), 1, move |head, _| {
+    let (address, accepted, server) = serve(Some(identity.server.clone()), 2, move |head, _| {
         assert!(head.contains("\r\nHost: account.blob.example:"));
         azure(head, &state)
     });
@@ -370,7 +365,7 @@ fn https_with_a_private_ca_by_name() {
             .collect::<Vec<_>>()
     );
     assert_eq!(f.metadata("missing").err(), Some(Error::NotFound));
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
     drop(f);
     server.join().unwrap();
 }
@@ -394,10 +389,10 @@ fn https_without_a_trust_bundle_fails_per_request() {
     assert_eq!(f.bootstrap("big").err(), Some(Error::Unavailable));
 }
 
-/// Workload identity without a tenant: the first request goes out anonymously,
-/// the storage challenge names the tenant, and the retry carries a token.
+/// Workload identity fetches its token for the configured tenant before the
+/// first storage request.
 #[test]
-fn workload_identity_learns_its_tenant_from_the_storage_challenge() {
+fn workload_identity_uses_its_configured_tenant() {
     let env = racer_io::Env::host();
     let Some(reactor) = reactor(&env) else { return };
     let identity = test_identity(&["login.example"]);
@@ -444,7 +439,7 @@ fn workload_identity_learns_its_tenant_from_the_storage_challenge() {
         &format!("http://127.0.0.1:{}/account/models", storage.port()),
         AzureCredential::WorkloadIdentity {
             client_id: "app-id".into(),
-            tenant_id: None,
+            tenant_id: "tenant-1".into(),
         },
         MapResolver::new(vec![]),
         TrustRoots::unavailable("/nonexistent/racer-bundle.pem".into()),
@@ -455,7 +450,6 @@ fn workload_identity_learns_its_tenant_from_the_storage_challenge() {
     assert_eq!(
         *seen.lock().unwrap(),
         vec![
-            None,
             Some("Bearer wi-token".to_owned()),
             Some("Bearer wi-token".to_owned())
         ]
@@ -474,7 +468,7 @@ fn decoded_response_head_stays_charged_while_the_exchange_lives() {
         etag: "\"v1\"".into(),
     }));
     let state = blobs.clone();
-    let (address, accepted, server) = serve(None, 1, move |head, _| azure(head, &state));
+    let (address, accepted, server) = serve(None, 2, move |head, _| azure(head, &state));
     let url = format!("http://127.0.0.1:{}/account/models", address.port());
     let f = fixture(
         reactor.clone(),

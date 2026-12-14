@@ -11,7 +11,7 @@ import (
 )
 
 func testConfig() Config {
-	return DefaultConfig("custom-system", "registry.test/racer:v1", "registry.test/racer-object:v1")
+	return DefaultConfig("custom-system", "registry.test/racer:v1")
 }
 
 func envMap(t *testing.T, c corev1.Container) map[string]corev1.EnvVar {
@@ -48,15 +48,10 @@ func TestDaemonSetRuntimeContract(t *testing.T) {
 	for name, path := range map[string]string{
 		"RACER_NAMESPACE": "metadata.namespace", "RACER_POD_NAME": "metadata.name", "RACER_POD_UID": "metadata.uid",
 		"RACER_NODE_NAME": "spec.nodeName", "RACER_POD_IP": "status.podIP",
-		"RACER_POD_IPS": "status.podIPs",
 	} {
 		if e := env[name]; e.ValueFrom == nil || e.ValueFrom.FieldRef == nil || e.ValueFrom.FieldRef.FieldPath != path {
 			t.Fatalf("%s = %+v, want downward %s", name, e, path)
 		}
-	}
-
-	if env["RACER_OBJECT_IMAGE"].Value != "registry.test/racer-object:v1" {
-		t.Fatalf("RACER_OBJECT_IMAGE = %q", env["RACER_OBJECT_IMAGE"].Value)
 	}
 
 	// The runtime derives the cluster from the state Secret and discovers
@@ -65,6 +60,7 @@ func TestDaemonSetRuntimeContract(t *testing.T) {
 	for _, name := range []string{
 		ControlSeatsKey, "RACER_CLUSTER_ID", "RACER_CONTROL_ENDPOINT", "RACER_CONTROL_TRUST_BUNDLE",
 		"RACER_PEER_LISTEN", "RACER_DIAGNOSTICS_LISTEN", "RACER_CONTROL_LISTEN", "RACER_WEBHOOK_LISTEN",
+		"RACER_POD_IPS", "RACER_OBJECT_IMAGE",
 		"RACER_CONTROL_TOKEN", "RACER_AZURE_FEDERATED_TOKEN_FILE", "RACER_IDENTITY_DIRECTORY",
 		"RACER_SLAB_DIRECTORY", "RACER_DEVICE_DIRECTORY",
 	} {
@@ -73,8 +69,8 @@ func TestDaemonSetRuntimeContract(t *testing.T) {
 		}
 	}
 
-	if len(env) != 9 {
-		t.Fatalf("env = %v, want the 7 RACER_* wiring variables and 2 NVIDIA variables", env)
+	if len(env) != 7 {
+		t.Fatalf("env = %v, want the 5 RACER_* wiring variables and 2 NVIDIA variables", env)
 	}
 
 	volumes := map[string]corev1.Volume{}
@@ -139,7 +135,7 @@ func TestDaemonSetRuntimeContract(t *testing.T) {
 		ports[p.Name] = p.ContainerPort
 	}
 
-	if ports["peer"] != 8082 || ports["diagnostics"] != 9090 || ports["control"] != 8443 || ports["webhook"] != 9443 {
+	if len(ports) != 3 || ports["peer"] != 8082 || ports["diagnostics"] != 9090 || ports["control"] != 8443 {
 		t.Fatalf("ports = %v", ports)
 	}
 
@@ -165,7 +161,6 @@ func TestConfigValidation(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
 		"namespace":       func(c *Config) { c.Namespace = "Bad_NS" },
 		"dataplane image": func(c *Config) { c.DataplaneImage = " " },
-		"object image":    func(c *Config) { c.ObjectImage = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testConfig()
@@ -235,54 +230,14 @@ func TestNVIDIAInjectionModes(t *testing.T) {
 				t.Fatalf("CDI annotation = %q (present %v), want present %v", value, hasCDI, tc.wantCDI)
 			}
 
-			// /dev/nvidia-fs* reaches the container through privileged
-			// mode, not the runtime's NVIDIA_GDS hook.
+			// The NVIDIA devices reach the container through privileged mode,
+			// not the runtime's NVIDIA_GDS hook.
 			if _, ok := env["NVIDIA_GDS"]; ok {
 				t.Fatal("NVIDIA_GDS must not be set")
 			}
 
 			if container.SecurityContext == nil || container.SecurityContext.Privileged == nil || !*container.SecurityContext.Privileged {
 				t.Fatal("dataplane must be privileged to see /dev/nvidia-fs*")
-			}
-
-			// cuFile classifies slab devices through the host udev database.
-			hasUdevVolume := false
-
-			for _, volume := range template.Spec.Volumes {
-				if volume.Name == "udev" {
-					hasUdevVolume = volume.HostPath != nil && volume.HostPath.Path == "/run/udev"
-				}
-			}
-
-			hasUdevMount := false
-
-			for _, mount := range container.VolumeMounts {
-				if mount.Name == "udev" {
-					hasUdevMount = mount.MountPath == "/run/udev" && mount.ReadOnly
-				}
-			}
-
-			if hasUdevVolume != tc.wantEnv || hasUdevMount != tc.wantEnv {
-				t.Fatalf("udev volume/mount = %v/%v, want %v", hasUdevVolume, hasUdevMount, tc.wantEnv)
-			}
-
-			// cuFile writes its log to an emptyDir on the read-only root.
-			hasLogVolume, hasLogMount := false, false
-
-			for _, volume := range template.Spec.Volumes {
-				if volume.Name == "cufile-log" {
-					hasLogVolume = volume.EmptyDir != nil && volume.EmptyDir.SizeLimit != nil && volume.EmptyDir.SizeLimit.String() == CUFileLogSizeLimit
-				}
-			}
-
-			for _, mount := range container.VolumeMounts {
-				if mount.Name == "cufile-log" {
-					hasLogMount = mount.MountPath == CUFileLogDirectory && !mount.ReadOnly
-				}
-			}
-
-			if hasLogVolume != tc.wantEnv || hasLogMount != tc.wantEnv {
-				t.Fatalf("cufile-log volume/mount = %v/%v, want %v", hasLogVolume, hasLogMount, tc.wantEnv)
 			}
 
 			// GPU libraries must never come from a GPU resource request.

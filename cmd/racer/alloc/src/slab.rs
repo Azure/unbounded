@@ -1,4 +1,4 @@
-//! Preallocated file or device storage and completion-owned direct I/O.
+//! Preallocated file storage and completion-owned direct I/O.
 //!
 //! Startup is blocking and belongs outside the latency-sensitive worker path.
 //! New files reserve their blocks with `fallocate`; where that fails they stay
@@ -6,17 +6,14 @@
 //! erases disk bytes.
 //! Parent directories must be trusted against hostile rename and unlink, even
 //! though descriptor-relative traversal rejects symlinks and parent components.
+use crate::buf::Buf;
 use crate::segments::TableIdentity;
-use crate::{
-    AlignedBuffer, Alignment, Charge, Error, Extent, Result, SegmentGeometry, SegmentLease,
-    Segments,
-};
+use crate::{Alignment, Charge, Error, Extent, Result, SegmentGeometry, SegmentLease, Segments};
 use racer_io::ring::SharedWriteBuffer;
 use racer_io::scoped::{Reactor, descriptor::Descriptor};
 use racer_io::{Operation, Scope};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     ffi::CString,
     fs::File,
     future::Future,
@@ -27,36 +24,15 @@ use std::{
     path::{Component, Path, PathBuf},
     pin::Pin,
     rc::Rc,
-    sync::Arc,
     task::{Context, Poll, Waker},
 };
-
-/// One logical segment's range on a caller-opened device.
-/// Share one Arc per device within a worker to avoid per-segment descriptors.
-#[derive(Clone, Debug)]
-pub struct DevicePlacement {
-    /// Read/write O_DIRECT file, opened exclusively by the caller for real devices.
-    pub file: Arc<File>,
-
-    /// Physical start of this segment, in bytes.
-    pub offset: u64,
-}
-
-/// Startup resources, before worker-local descriptor creation.
-enum Backing {
-    File(PathBuf),
-    Devices {
-        placements: RefCell<Vec<DevicePlacement>>,
-        geometry: SegmentGeometry,
-    },
-}
 
 /// Direct-I/O cache storage, not a durable storage transaction.
 /// `open_configured` binds submissions to one segment table; read/write require
 /// a successful binding, not merely an open file.
 #[repr(align(64))]
-pub struct Slab<C: Charge> {
-    backing: Backing,
+pub struct Slab {
+    path: PathBuf,
 
     capacity_bytes: u64,
 
@@ -68,16 +44,14 @@ pub struct Slab<C: Charge> {
     reset_mismatched: bool,
 
     /// Simulated filesystem for file-mode backing; `None` opens real files.
-    sim: RefCell<Option<racer_io::sim::SimOs>>,
+    sim: Option<racer_io::sim::SimOs>,
 
     opened: RefCell<Option<OpenSlab>>,
 
     writes: Rc<WriteState>,
-
-    idle_buffer: Rc<crate::StagingPool<C>>,
 }
 
-impl<C: Charge> Slab<C> {
+impl Slab {
     /// Describe a worker's file; validation and blocking I/O happen at startup.
     pub fn new(
         path: PathBuf,
@@ -86,15 +60,14 @@ impl<C: Charge> Slab<C> {
         max_record_bytes: usize,
     ) -> Self {
         Self {
-            backing: Backing::File(path),
+            path,
             capacity_bytes,
             segment_bytes,
             max_record_bytes,
             reset_mismatched: false,
-            sim: RefCell::new(None),
+            sim: None,
             opened: RefCell::new(None),
             writes: Rc::new(WriteState::default()),
-            idle_buffer: Rc::new(crate::StagingPool::default()),
         }
     }
 
@@ -108,123 +81,13 @@ impl<C: Charge> Slab<C> {
         self
     }
 
-    /// Test support: open file-mode backing in `os` instead of the host
-    /// filesystem. Must be called before the slab is opened.
-    #[doc(hidden)]
-    pub fn simulate_in(&self, os: racer_io::sim::SimOs) {
-        *self.sim.borrow_mut() = Some(os);
-    }
-
-    /// Describe device ranges in logical segment order, without creating, sizing,
-    /// or locking files. Bounds use BLKGETSIZE64 for block devices and file length
-    /// for regular direct files. The caller must supply suitable alignment and keep
-    /// exclusive ownership, file flags, and capacity unchanged while in use.
-    /// Overlap checks only compare the same inode or device identity in this slab.
-    /// Whole-disk, partition, and device-mapper aliases are not detected. The caller
-    /// must guarantee disjoint physical storage across aliases and different slabs.
-    /// Files stay owned until `open_configured` creates worker-local descriptors.
-    pub fn from_devices(
-        placements: Vec<DevicePlacement>,
-        segment_bytes: u64,
-        max_record_bytes: usize,
-        alignment: Alignment,
-    ) -> Result<Self> {
-        Self::from_devices_with_capacity(
-            placements,
-            segment_bytes,
-            max_record_bytes,
-            alignment,
-            |file, metadata| {
-                if metadata.mode() & libc::S_IFMT == libc::S_IFBLK {
-                    block_device_capacity(file.as_raw_fd())
-                } else {
-                    Ok(metadata.len())
-                }
-            },
-        )
-    }
-
-    /// Keep capacity probing injectable for tests without block-device access.
-    fn from_devices_with_capacity(
-        placements: Vec<DevicePlacement>,
-        segment_bytes: u64,
-        max_record_bytes: usize,
-        alignment: Alignment,
-        mut capacity: impl FnMut(&File, &std::fs::Metadata) -> Result<u64>,
-    ) -> Result<Self> {
-        let capacity_bytes = (placements.len() as u64)
-            .checked_mul(segment_bytes)
-            .filter(|&size| size != 0 && size <= i64::MAX as u64)
-            .ok_or(Error::InvalidConfiguration)?;
-        let mut slab = Self::new(
-            PathBuf::new(),
-            capacity_bytes,
-            segment_bytes,
-            max_record_bytes,
-        );
-        let geometry = slab.validate_layout(alignment, capacity_bytes)?;
-        let mut files = HashMap::new();
-        let mut ranges = Vec::with_capacity(placements.len());
-        for placement in &placements {
-            let end = placement
-                .offset
-                .checked_add(segment_bytes)
-                .filter(|&end| end <= i64::MAX as u64)
-                .ok_or(Error::InvalidConfiguration)?;
-            if !placement.offset.is_multiple_of(alignment.offset()) {
-                return Err(Error::InvalidConfiguration);
-            }
-            let key = Arc::as_ptr(&placement.file);
-            let (metadata, capacity_bytes) = match files.entry(key) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    // SAFETY: F_GETFL only inspects the live caller-owned descriptor.
-                    let flags = unsafe { libc::fcntl(placement.file.as_raw_fd(), libc::F_GETFL) };
-                    if flags < 0 {
-                        return Err(system_error("fcntl-getfl", std::io::Error::last_os_error()));
-                    }
-                    if flags & libc::O_DIRECT == 0
-                        || flags & libc::O_ACCMODE != libc::O_RDWR
-                        || flags & libc::O_APPEND != 0
-                    {
-                        return Err(Error::InvalidConfiguration);
-                    }
-                    let metadata = placement
-                        .file
-                        .metadata()
-                        .map_err(|e| system_error("fstat", e))?;
-                    if !matches!(
-                        metadata.mode() & libc::S_IFMT,
-                        libc::S_IFREG | libc::S_IFBLK
-                    ) {
-                        return Err(Error::InvalidConfiguration);
-                    }
-                    let capacity_bytes = capacity(&placement.file, &metadata)?;
-                    entry.insert((metadata, capacity_bytes))
-                }
-            };
-            if end > *capacity_bytes {
-                return Err(Error::InvalidConfiguration);
-            }
-            let identity = if metadata.mode() & libc::S_IFMT == libc::S_IFBLK {
-                (libc::S_IFBLK, metadata.rdev(), 0)
-            } else {
-                (libc::S_IFREG, metadata.dev(), metadata.ino())
-            };
-            ranges.push((identity, placement.offset, end));
-        }
-        ranges.sort_unstable();
-        if ranges
-            .windows(2)
-            .any(|pair| pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1)
-        {
-            return Err(Error::InvalidConfiguration);
-        }
-        slab.backing = Backing::Devices {
-            placements: RefCell::new(placements),
-            geometry,
-        };
-        Ok(slab)
+    /// Open the backing file in the simulated `os`, or on the host
+    /// filesystem when `None`. Pass the reactor's own OS so the slab and its
+    /// I/O live in the same world.
+    #[must_use]
+    pub fn in_os(mut self, os: Option<racer_io::sim::SimOs>) -> Self {
+        self.sim = os;
+        self
     }
 
     /// Logical capacity, not a reservation of physical disk blocks.
@@ -240,42 +103,6 @@ impl<C: Charge> Slab<C> {
     /// Accepted writes whose completion guards have not yet been released.
     pub fn writes_in_flight(&self) -> usize {
         self.writes.count.get()
-    }
-
-    /// Accounted backing capacity in the bounded idle free lists.
-    pub fn idle_bytes(&self) -> usize {
-        self.idle_buffer.borrow().bytes()
-    }
-
-    /// Release only idle memory, returning its size without touching live I/O.
-    pub fn reclaim_idle(&self) -> usize {
-        let idle = self.idle_buffer.borrow_mut().take_all();
-        idle.iter().map(|b| b.allocation().layout.size()).sum()
-    }
-
-    /// Run demand maintenance at `now`, freeing whole idle entries the
-    /// controller releases, oldest first, or every idle entry under critical
-    /// pressure. Without pressure an entry stays while freeing it would leave
-    /// less than the target. Returns released bytes.
-    pub fn maintain_idle(&self, now: std::time::Instant) -> usize {
-        let Ok(mut pool) = self.idle_buffer.try_borrow_mut() else {
-            return 0;
-        };
-        let released = pool.maintain(now);
-        drop(pool);
-        released.iter().map(|b| b.allocation().layout.size()).sum()
-    }
-
-    /// Apply memory pressure to the idle pool. Elevated pressure keeps only
-    /// what the controller still targets, critical pressure keeps no returns,
-    /// and maintenance releases the rest, or all idle entries when critical.
-    pub fn set_idle_pressure(&self, pressure: crate::Pressure) {
-        self.idle_buffer.borrow_mut().set_pressure(pressure);
-    }
-
-    /// Current idle pool size, target, and cumulative counters.
-    pub fn idle_pool_stats(&self) -> crate::PoolStats {
-        self.idle_buffer.borrow().stats()
     }
 
     /// Wait for accepted writes to release their runtime completion fences.
@@ -382,39 +209,7 @@ impl<C: Charge> Slab<C> {
         if let Ok(a) = self.alignment() {
             return Ok(a);
         }
-        let path = match &self.backing {
-            Backing::File(path) => path,
-            Backing::Devices {
-                placements,
-                geometry,
-            } => {
-                let mut files = HashMap::new();
-                let mut opened = Vec::with_capacity(placements.borrow().len());
-                for placement in placements.borrow().iter() {
-                    let file = match files.entry(Arc::as_ptr(&placement.file)) {
-                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            let file = placement
-                                .file
-                                .try_clone()
-                                .map_err(|e| system_error("dup", e))?;
-                            entry.insert(Rc::new(Descriptor::from(file)))
-                        }
-                    };
-                    opened.push(OpenPlacement {
-                        file: file.clone(),
-                        offset: placement.offset,
-                    });
-                }
-                *self.opened.borrow_mut() = Some(OpenSlab {
-                    backing: OpenBacking::Devices(opened),
-                    geometry: *geometry,
-                    table: None,
-                });
-                *placements.borrow_mut() = Vec::new();
-                return Ok(geometry.alignment());
-            }
-        };
+        let path = &self.path;
         if self.segment_bytes == 0
             || self.capacity_bytes == 0
             || self.max_record_bytes == 0
@@ -423,8 +218,7 @@ impl<C: Charge> Slab<C> {
         {
             return Err(Error::InvalidConfiguration);
         }
-        let sim = self.sim.borrow().clone();
-        if let Some(sim) = sim {
+        if let Some(sim) = &self.sim {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 sim.create_dir_all(parent)
                     .map_err(|e| system_error("mkdir", e))?;
@@ -529,7 +323,7 @@ impl<C: Charge> Slab<C> {
     /// Publish geometry with its owning file, initially without I/O authority.
     fn publish(&self, file: Descriptor, geometry: SegmentGeometry) {
         *self.opened.borrow_mut() = Some(OpenSlab {
-            backing: OpenBacking::File(Rc::new(file)),
+            file: Rc::new(file),
             geometry,
             table: None,
         });
@@ -553,31 +347,18 @@ impl<C: Charge> Slab<C> {
         .map_err(|_| Error::InvalidConfiguration)
     }
 
-    /// Borrow-check a request before moving its resources into a submission.
-    fn submission(
-        &self,
-        extent: Extent,
-        buffer: &AlignedBuffer<C>,
-        lease: &SegmentLease,
-    ) -> Result<(Rc<Descriptor>, Extent)> {
-        self.locate_checked(extent, lease, |alignment, extent| {
-            alignment.check(extent, buffer)
-        })
-    }
-
-    /// Translate a leased logical extent to the worker-local descriptor and the
-    /// physical byte range on it, without submitting I/O or checking a buffer.
-    /// File backings return the logical extent unchanged; device backings add
-    /// the segment's placement offset. Callers that bypass io_uring (for
-    /// example cuFile) must keep the lease alive for the whole transfer, as
+    /// Check a leased extent and return the worker-local descriptor holding
+    /// it, without submitting I/O or checking a buffer. Callers that bypass
+    /// io_uring (for
+    /// example a direct transfer) must keep the lease alive for the whole transfer, as
     /// the leased generation is what keeps the bytes from being recycled.
     pub fn locate(&self, extent: Extent, lease: &SegmentLease) -> Result<(Rc<Descriptor>, Extent)> {
         self.locate_checked(extent, lease, |_, _| Ok(()))
     }
 
-    /// Validate a request's lease and extent, resolving its physical destination.
-    /// `check` validates the transfer memory against both the logical and the
-    /// physical extent with the slab's alignment.
+    /// Validate a request's lease and extent, resolving its descriptor.
+    /// `check` validates the transfer memory against the extent with the
+    /// slab's alignment.
     fn locate_checked(
         &self,
         extent: Extent,
@@ -617,81 +398,18 @@ impl<C: Charge> Slab<C> {
         {
             return Err(Error::Corrupt);
         }
-        match &slab.backing {
-            OpenBacking::File(file) => Ok((file.clone(), extent)),
-            OpenBacking::Devices(placements) => {
-                let position = usize::try_from(lease.id().0).map_err(|_| Error::Corrupt)?;
-                let placement = placements.get(position).ok_or(Error::Corrupt)?;
-                let offset = placement
-                    .offset
-                    .checked_add(extent.offset() - start)
-                    .ok_or(Error::Corrupt)?;
-                let physical = Extent::new(offset, extent.length())?;
-                let end = offset
-                    .checked_add(extent.length() as u64)
-                    .ok_or(Error::Corrupt)?;
-                if end
-                    > placement
-                        .offset
-                        .checked_add(self.segment_bytes)
-                        .ok_or(Error::Corrupt)?
-                    || end > i64::MAX as u64
-                {
-                    return Err(Error::Corrupt);
-                }
-                check(slab.geometry.alignment(), physical)?;
-                Ok((placement.file.clone(), physical))
-            }
-        }
-    }
-
-    /// Consume a checked request so its descriptor, buffer, and lease travel together.
-    fn prepare(
-        &self,
-        extent: Extent,
-        buffer: AlignedBuffer<C>,
-        lease: SegmentLease,
-    ) -> Result<Submission<C>> {
-        let (file, extent) = self.submission(extent, &buffer, &lease)?;
-        Ok(Submission {
-            file,
-            extent,
-            buffer,
-            lease,
-        })
-    }
-
-    /// Read exactly one checked extent, retaining its buffer and lease until completion.
-    /// Dropping the waiting future does not release kernel-owned resources.
-    /// Neither a lease nor a successful read proves initialization in this
-    /// generation. Append only reserves space; recycled bytes may come from an
-    /// earlier generation or a different cache. Before exposing a valid record,
-    /// the caller must check its integrity, authentication, and cache identity.
-    pub fn read<'a, S: Scope>(
-        &'a self,
-        reactor: &'a Reactor<S>,
-        extent: Extent,
-        buffer: AlignedBuffer<C>,
-        lease: SegmentLease,
-        scope: &'a S,
-    ) -> Operation<'a, AlignedBuffer<C>, S::Error>
-    where
-        S::Error: From<Error>,
-    {
-        Box::pin(async move {
-            self.prepare(extent, buffer, lease)?
-                .read(reactor, scope)
-                .await
-        })
+        Ok((slab.file.clone(), extent))
     }
 
     /// Read exactly one checked extent into a pooled [`crate::buf::Buf`].
     ///
-    /// Ownership rules match [`Self::read`]: the buffer and lease stay with the
-    /// kernel until completion, and the bytes prove nothing until the caller
-    /// validates them. The buffer's length must equal the extent length and its
-    /// first byte must meet the slab's memory alignment. Unlike [`Self::read`],
-    /// dropping the returned buffer returns its storage to the owning pool.
+    /// The buffer and lease stay with the kernel until completion, even when
+    /// the waiting future is dropped. Neither a lease nor a successful read
+    /// proves initialization in this generation: append only reserves space,
+    /// and recycled bytes may come from an earlier generation or a different
+    /// cache. The caller must check integrity, authentication, and cache
+    /// identity before exposing a record. The buffer's length must equal the
+    /// extent length and its first byte must meet the slab's memory alignment.
     pub fn read_buf<'a, D: Charge, S: Scope>(
         &'a self,
         reactor: &'a Reactor<S>,
@@ -730,21 +448,29 @@ impl<C: Charge> Slab<C> {
     /// [`Segments::lease`]; it does not grant exclusive record ownership. The trusted
     /// caller must write only reserved extents it owns, never overwrite published or
     /// readable records, and publish a mapping only after the write succeeds.
-    pub fn write<'a, S: Scope>(
+    pub fn write<'a, D: Charge, S: Scope>(
         &'a self,
         reactor: &'a Reactor<S>,
         extent: Extent,
-        buffer: AlignedBuffer<C>,
+        buffer: Buf<D>,
         lease: SegmentLease,
         scope: &'a S,
-    ) -> Operation<'a, AlignedBuffer<C>, S::Error>
+    ) -> Operation<'a, Buf<D>, S::Error>
     where
         S::Error: From<Error>,
     {
         Box::pin(async move {
-            let submission = self.prepare(extent, buffer, lease)?;
+            let (file, extent) = self.locate_checked(extent, &lease, |alignment, extent| {
+                alignment.check(extent, &buffer)
+            })?;
             let fence = self.writes.acquire()?;
-            submission.write(reactor, scope, fence).await
+            let completion = reactor
+                .write_at(file, extent.offset(), buffer, (lease, fence), scope)
+                .await?;
+            if completion.bytes != extent.length() {
+                return Err(Error::Io.into());
+            }
+            Ok(completion.buffer)
         })
     }
 
@@ -756,22 +482,22 @@ impl<C: Charge> Slab<C> {
     /// sum to the extent length. Fencing, lease ownership, and the caller
     /// obligations match [`Self::write`]. A short or failed completion is an
     /// error and drops both owners after completion; success returns them.
-    pub fn write_vectored<'a, S: Scope, T: SharedWriteBuffer>(
+    pub fn write_vectored<'a, D: Charge, S: Scope, T: SharedWriteBuffer>(
         &'a self,
         reactor: &'a Reactor<S>,
         extent: Extent,
-        header: AlignedBuffer<C>,
+        header: Buf<D>,
         body: T,
         lease: SegmentLease,
         scope: &'a S,
-    ) -> Operation<'a, (AlignedBuffer<C>, T), S::Error>
+    ) -> Operation<'a, (Buf<D>, T), S::Error>
     where
         S::Error: From<Error>,
     {
         Box::pin(async move {
             let (file, extent) = {
                 let body = body.write_bytes()?;
-                let header = header.as_slice();
+                let header: &[u8] = &header;
                 self.locate_checked(extent, &lease, |alignment, extent| {
                     check_vectored(alignment, extent, header, body)
                 })?
@@ -785,56 +511,6 @@ impl<C: Charge> Slab<C> {
             }
             Ok((completion.header, completion.body))
         })
-    }
-
-    /// Reuse charged capacity in the same size class without discarding mismatches.
-    pub fn allocate(&self, length: usize, charge: C) -> Result<AlignedBuffer<C>> {
-        let alignment = self.alignment()?;
-        if length == 0
-            || length > Alignment::MAX_TRANSFER_LENGTH
-            || !length.is_multiple_of(alignment.length())
-            || !charge.covers(length)
-        {
-            return Err(Error::InvalidConfiguration);
-        }
-        let idle = self.idle_buffer.borrow_mut().take_for(length, &charge);
-        if let Some(mut buffer) = idle {
-            buffer.rebind(charge)?;
-            buffer.length = length;
-            return Ok(buffer.pooled(&self.idle_buffer));
-        }
-        let capacity = crate::buffer_capacity(length)
-            .filter(|&n| {
-                length >= crate::HUGE_PAGE_BYTES
-                    && n <= Alignment::MAX_TRANSFER_LENGTH
-                    && n.is_multiple_of(alignment.length())
-                    && charge.covers(n)
-            })
-            .unwrap_or(length);
-        let mut buffer = alignment.allocate(capacity, charge)?;
-        buffer.length = length;
-        Ok(buffer.pooled(&self.idle_buffer))
-    }
-
-    /// Replace file-mode backing for fault tests; device mode is rejected.
-    #[doc(hidden)]
-    pub fn replace_file_for_test(&self, file: File) -> Result<()> {
-        self.replace_descriptor_for_test(file.into())
-    }
-
-    /// Accept a virtual descriptor for file-mode fault tests; geometry stays unchanged.
-    #[doc(hidden)]
-    pub fn replace_descriptor_for_test(&self, file: Descriptor) -> Result<()> {
-        if self.writes_in_flight() != 0 {
-            return Err(Error::Busy);
-        }
-        let mut opened = self.opened.borrow_mut();
-        let slab = opened.as_mut().ok_or(Error::Unavailable)?;
-        let OpenBacking::File(current) = &mut slab.backing else {
-            return Err(Error::InvalidConfiguration);
-        };
-        *current = Rc::new(file);
-        Ok(())
     }
 }
 
@@ -857,92 +533,12 @@ fn check_vectored(alignment: Alignment, extent: Extent, header: &[u8], body: &[u
 
 /// Backing and geometry own their binding; a closed slab cannot retain authority.
 struct OpenSlab {
-    backing: OpenBacking,
+    /// Runtime owner shared by all submissions to the backing file.
+    file: Rc<Descriptor>,
 
     geometry: SegmentGeometry,
 
     table: Option<TableIdentity>,
-}
-
-/// Runtime owners shared by all submissions to a backing file.
-enum OpenBacking {
-    File(Rc<Descriptor>),
-    Devices(Vec<OpenPlacement>),
-}
-
-/// One logical segment's worker-local destination.
-struct OpenPlacement {
-    file: Rc<Descriptor>,
-    offset: u64,
-}
-
-/// A validated transfer owns every resource needed to keep kernel access safe.
-/// Only Slab::prepare constructs this capability, and submission consumes it.
-struct Submission<C: Charge> {
-    file: Rc<Descriptor>,
-
-    extent: Extent,
-
-    buffer: AlignedBuffer<C>,
-
-    lease: SegmentLease,
-}
-
-impl<C: Charge> Submission<C> {
-    /// Move the complete read capability into the reactor's completion ownership.
-    async fn read<S: Scope>(
-        self,
-        reactor: &Reactor<S>,
-        scope: &S,
-    ) -> std::result::Result<AlignedBuffer<C>, S::Error>
-    where
-        S::Error: From<Error>,
-    {
-        let completion = reactor
-            .read_at(
-                self.file,
-                self.extent.offset(),
-                self.buffer,
-                self.lease,
-                scope,
-            )
-            .await?;
-        Self::complete(self.extent, completion.bytes, completion.buffer)
-    }
-
-    /// Move the write capability and its counter guard into completion ownership.
-    async fn write<S: Scope>(
-        self,
-        reactor: &Reactor<S>,
-        scope: &S,
-        fence: WriteFence,
-    ) -> std::result::Result<AlignedBuffer<C>, S::Error>
-    where
-        S::Error: From<Error>,
-    {
-        let completion = reactor
-            .write_at(
-                self.file,
-                self.extent.offset(),
-                self.buffer,
-                (self.lease, fence),
-                scope,
-            )
-            .await?;
-        Self::complete(self.extent, completion.bytes, completion.buffer)
-    }
-
-    /// Return storage only after an exact-length completion; short I/O drops it.
-    fn complete<E: From<Error>>(
-        extent: Extent,
-        bytes: usize,
-        buffer: AlignedBuffer<C>,
-    ) -> std::result::Result<AlignedBuffer<C>, E> {
-        if bytes != extent.length() {
-            return Err(Error::Io.into());
-        }
-        Ok(buffer)
-    }
 }
 
 /// Worker-local write counters and fence registrations, independent of slab lifetime.
@@ -1030,22 +626,6 @@ impl Drop for WriteFence {
             }
         }
     }
-}
-
-/// Read the block device's byte capacity without changing its contents.
-fn block_device_capacity(fd: i32) -> Result<u64> {
-    let mut capacity = 0u64;
-    // Linux fs.h encodes BLKGETSIZE64 with size_t, but the output is always u64.
-    let request = libc::_IOR::<libc::size_t>(0x12, 114);
-    // SAFETY: BLKGETSIZE64 writes one u64 to this live output pointer. Invalid
-    // descriptors are rejected by the kernel without accessing device storage.
-    if unsafe { libc::ioctl(fd, request, &mut capacity) } != 0 {
-        return Err(system_error(
-            "ioctl-blkgetsize64",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    Ok(capacity)
 }
 
 /// Preserve synchronous operating-system diagnostic context.
@@ -1220,6 +800,55 @@ fn open_private_file(path: &Path) -> Result<File> {
 mod tests {
     use super::*;
     use crate::{Generation, SegmentId};
+    use racer_io::ring::IoBuffer;
+
+    /// Unpooled transfer storage at the slab's or alignment's memory unit.
+    trait Allocate {
+        fn memory(&self) -> usize;
+
+        fn allocate<C: Charge>(&self, length: usize, charge: C) -> Result<Buf<C>> {
+            if length == 0 {
+                return Err(Error::InvalidConfiguration);
+            }
+            Buf::unpooled(length, self.memory(), charge, false)
+        }
+    }
+
+    impl Allocate for Slab {
+        fn memory(&self) -> usize {
+            self.alignment().map_or(1, |alignment| alignment.memory())
+        }
+    }
+
+    impl Allocate for Alignment {
+        fn memory(&self) -> usize {
+            Alignment::memory(*self)
+        }
+    }
+
+    trait Slices {
+        fn as_slice(&self) -> &[u8];
+    }
+
+    impl<C: Charge> Slices for Buf<C> {
+        fn as_slice(&self) -> &[u8] {
+            self
+        }
+    }
+
+    impl Slab {
+        /// Resolve a transfer without submitting it.
+        fn submission(
+            &self,
+            extent: Extent,
+            buffer: &[u8],
+            lease: &SegmentLease,
+        ) -> Result<(Rc<Descriptor>, Extent)> {
+            self.locate_checked(extent, lease, |alignment, extent| {
+                alignment.check(extent, buffer)
+            })
+        }
+    }
 
     /// Vectored layout accepts only aligned regions that exactly fill the extent.
     #[test]
@@ -1244,38 +873,6 @@ mod tests {
             check_vectored(alignment, extent, &bytes[..512], &bytes[..512]),
             Err(Error::InvalidConfiguration)
         );
-    }
-
-    /// Counts retained bytes independently of buffer pooling.
-    struct CountingCharge {
-        used: Rc<Cell<usize>>,
-
-        bytes: usize,
-    }
-
-    impl CountingCharge {
-        /// Admit a fixed number of bytes.
-        fn new(used: &Rc<Cell<usize>>, bytes: usize) -> Self {
-            used.set(used.get() + bytes);
-            Self {
-                used: used.clone(),
-                bytes,
-            }
-        }
-    }
-
-    impl Charge for CountingCharge {
-        /// Cover only bytes actually admitted by this guard.
-        fn covers(&self, bytes: usize) -> bool {
-            self.bytes >= bytes
-        }
-    }
-
-    impl Drop for CountingCharge {
-        /// Release accounting exactly once on destruction.
-        fn drop(&mut self) {
-            self.used.set(self.used.get() - self.bytes);
-        }
     }
 
     /// Owns and cleans up an isolated directory inside the project build tree.
@@ -1344,452 +941,6 @@ mod tests {
         );
     }
 
-    /// Open direct files without using the slab's private-file startup path.
-    fn device_file(path: &Path) -> Arc<File> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(path)
-            .unwrap();
-        file.set_len(16384).unwrap();
-        Arc::new(file)
-    }
-
-    /// Queried capacities bound every placement, including cached-file placements.
-    #[test]
-    fn device_capacity_bounds_are_checked_before_startup() {
-        let directory = Directory::new();
-        let file = device_file(&directory.0.join("capacity"));
-        let a = Alignment::new(512, 512, 512).unwrap();
-        for (capacity, offsets, valid) in [
-            (0, vec![0], false),
-            (4095, vec![0], false),
-            (4096, vec![0], true),
-            (8191, vec![4096], false),
-            (8192, vec![4096], true),
-            (8192, vec![8192], false),
-            (8192, vec![0, 4096], true),
-            (8191, vec![0, 4096], false),
-            (u64::MAX, vec![0, 4096], true),
-        ] {
-            let mut queries = 0;
-            let result = Slab::<()>::from_devices_with_capacity(
-                offsets
-                    .into_iter()
-                    .map(|offset| DevicePlacement {
-                        file: file.clone(),
-                        offset,
-                    })
-                    .collect(),
-                4096,
-                512,
-                a,
-                |_, _| {
-                    queries += 1;
-                    Ok(capacity)
-                },
-            );
-            if valid {
-                assert!(result.is_ok(), "capacity {capacity}: {:?}", result.err());
-            } else {
-                assert!(matches!(result, Err(Error::InvalidConfiguration)));
-            }
-            assert_eq!(queries, 1);
-            assert_eq!(file.metadata().unwrap().len(), 16384);
-        }
-    }
-
-    /// Failed capacity queries preserve syscall context rather than allowing a slab.
-    #[test]
-    fn device_capacity_errors_keep_errno() {
-        assert_eq!(
-            block_device_capacity(-1),
-            Err(Error::SystemIo {
-                operation: "ioctl-blkgetsize64",
-                errno: Some(libc::EBADF),
-            })
-        );
-        let directory = Directory::new();
-        let file = device_file(&directory.0.join("capacity-error"));
-        assert_eq!(
-            block_device_capacity(file.as_raw_fd()),
-            Err(Error::SystemIo {
-                operation: "ioctl-blkgetsize64",
-                errno: Some(libc::ENOTTY),
-            })
-        );
-        for errno in [libc::EIO, libc::EACCES, libc::ENOTTY] {
-            let error = system_error(
-                "ioctl-blkgetsize64",
-                std::io::Error::from_raw_os_error(errno),
-            );
-            let result = Slab::<()>::from_devices_with_capacity(
-                vec![DevicePlacement {
-                    file: file.clone(),
-                    offset: 0,
-                }],
-                4096,
-                512,
-                Alignment::new(512, 512, 512).unwrap(),
-                |_, _| Err(error),
-            );
-            assert!(matches!(result, Err(actual) if actual == error));
-        }
-    }
-
-    /// Device layouts reject same-identity overlaps, misalignment, overflow, and invalid flags.
-    #[test]
-    fn device_layout_validation_is_read_only() {
-        use std::os::unix::fs::OpenOptionsExt;
-        let directory = Directory::new();
-        let file = device_file(&directory.0.join("device"));
-        let Some(host_alignment) = real_alignment(probe(&file)) else {
-            return;
-        };
-        for a in [
-            host_alignment,
-            Alignment::new(4096, 4096, 4096).unwrap(),
-            Alignment::new(8192, 8192, 8192).unwrap(),
-            Alignment::new(4096, 768, 512).unwrap(),
-        ] {
-            let unit = a.extent(0, 1).unwrap().length();
-            let segment_bytes = 2 * unit as u64;
-            let file_bytes = 4 * segment_bytes;
-            file.set_len(file_bytes).unwrap();
-            let build = |offsets: &[u64], segment, record| {
-                Slab::<()>::from_devices(
-                    offsets
-                        .iter()
-                        .map(|&offset| DevicePlacement {
-                            file: file.clone(),
-                            offset,
-                        })
-                        .collect(),
-                    segment,
-                    record,
-                    a,
-                )
-            };
-            for (offsets, segment, record) in [
-                (vec![], segment_bytes, unit),
-                (vec![0], 0, unit),
-                (vec![0], segment_bytes, 0),
-                (vec![0], segment_bytes + 1, unit),
-                (vec![0], segment_bytes, segment_bytes as usize + 1),
-                (vec![0, segment_bytes], u64::MAX, unit),
-                (vec![0], i64::MAX as u64 + 1, unit),
-                (vec![1], segment_bytes, unit),
-                (vec![file_bytes], segment_bytes, unit),
-                (vec![u64::MAX], segment_bytes, unit),
-                (
-                    vec![i64::MAX as u64 - segment_bytes + 1],
-                    segment_bytes,
-                    unit,
-                ),
-            ] {
-                assert!(matches!(
-                    build(&offsets, segment, record),
-                    Err(Error::InvalidConfiguration)
-                ));
-            }
-            let duplicate = Arc::new(file.try_clone().unwrap());
-            assert!(!Arc::ptr_eq(&file, &duplicate));
-            for second in [file.clone(), duplicate] {
-                let placement = |offset| DevicePlacement {
-                    file: second.clone(),
-                    offset,
-                };
-                for offset in [0, unit as u64, segment_bytes] {
-                    assert!(
-                        Slab::<()>::from_devices(vec![placement(offset)], segment_bytes, unit, a)
-                            .is_ok()
-                    );
-                }
-                assert!(
-                    Slab::<()>::from_devices(
-                        vec![
-                            DevicePlacement {
-                                file: file.clone(),
-                                offset: 0
-                            },
-                            placement(segment_bytes)
-                        ],
-                        segment_bytes,
-                        unit,
-                        a
-                    )
-                    .is_ok()
-                );
-                for offset in [0, unit as u64] {
-                    assert!(matches!(
-                        Slab::<()>::from_devices(
-                            vec![
-                                DevicePlacement {
-                                    file: file.clone(),
-                                    offset: 0
-                                },
-                                placement(offset),
-                            ],
-                            segment_bytes,
-                            unit,
-                            a
-                        ),
-                        Err(Error::InvalidConfiguration)
-                    ));
-                }
-            }
-            for flags in [0, libc::O_DIRECT | libc::O_APPEND] {
-                let invalid = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(flags)
-                    .open(directory.0.join("device"))
-                    .unwrap();
-                assert!(matches!(
-                    Slab::<()>::from_devices(
-                        vec![DevicePlacement {
-                            file: Arc::new(invalid),
-                            offset: 0,
-                        }],
-                        segment_bytes,
-                        unit,
-                        a
-                    ),
-                    Err(Error::InvalidConfiguration)
-                ));
-            }
-            let readonly = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECT)
-                .open(directory.0.join("device"))
-                .unwrap();
-            assert!(matches!(
-                Slab::<()>::from_devices(
-                    vec![DevicePlacement {
-                        file: Arc::new(readonly),
-                        offset: 0,
-                    }],
-                    segment_bytes,
-                    unit,
-                    a
-                ),
-                Err(Error::InvalidConfiguration)
-            ));
-            let slab = build(&[2 * segment_bytes, segment_bytes], segment_bytes, unit).unwrap();
-            assert_eq!(slab.capacity_bytes(), 2 * segment_bytes);
-            assert_eq!(
-                slab.open_configured(&Segments::new(2 * segment_bytes)),
-                Err(Error::InvalidConfiguration)
-            );
-            let segments = Segments::new(segment_bytes);
-            assert_eq!(slab.open_configured(&segments), Ok(a));
-            assert_eq!(slab.open_configured(&segments), Ok(a));
-            assert_eq!(file.metadata().unwrap().len(), file_bytes);
-            let independent = File::open(directory.0.join("device")).unwrap();
-            // SAFETY: this live independent descriptor tests that startup took no flock.
-            assert_eq!(
-                unsafe { libc::flock(independent.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-                0
-            );
-            let opened = slab.opened.borrow();
-            let OpenBacking::Devices(placements) = &opened.as_ref().unwrap().backing else {
-                unreachable!()
-            };
-            assert!(Rc::ptr_eq(&placements[0].file, &placements[1].file));
-            let Backing::Devices { placements, .. } = &slab.backing else {
-                unreachable!()
-            };
-            assert!(placements.borrow().is_empty());
-        }
-    }
-
-    /// Translation preserves logical authority and rechecks physical bounds and alignment.
-    #[test]
-    fn device_submission_checks_logical_and_physical_extents() {
-        let directory = Directory::new();
-        let file = device_file(&directory.0.join("device"));
-        let Some(a) = real_alignment(probe(&file)) else {
-            return;
-        };
-        let slab = Slab::<()>::from_devices(
-            vec![
-                DevicePlacement {
-                    file: file.clone(),
-                    offset: 8192,
-                },
-                DevicePlacement { file, offset: 0 },
-            ],
-            4096,
-            4096,
-            a,
-        )
-        .unwrap();
-        let segments = Segments::new(4096);
-        let _ = slab.open_configured(&segments).unwrap();
-        let (first, first_extent) = segments.append(4096).unwrap();
-        let (lease, extent) = segments.append(4096).unwrap();
-        let buffer = slab.allocate(4096, ()).unwrap();
-        let (_, physical) = slab.submission(extent, &buffer, &lease).unwrap();
-        assert_eq!(physical, Extent::new(0, 4096).unwrap());
-        // locate performs the same translation without a buffer.
-        let (descriptor, located) = slab.locate(extent, &lease).unwrap();
-        assert_eq!(located, physical);
-        assert!(std::os::fd::AsRawFd::as_raw_fd(descriptor.as_ref()) >= 0);
-        assert_eq!(
-            slab.locate(first_extent, &first).unwrap().1,
-            Extent::new(8192, 4096).unwrap()
-        );
-        drop(first);
-        assert!(matches!(
-            slab.locate(Extent::new(8192, 4096).unwrap(), &lease),
-            Err(Error::Corrupt)
-        ));
-        assert!(matches!(
-            slab.submission(Extent::new(0, 4096).unwrap(), &buffer, &lease),
-            Err(Error::Corrupt)
-        ));
-        assert!(matches!(
-            slab.submission(Extent::new(8192, 4096).unwrap(), &buffer, &lease),
-            Err(Error::Corrupt)
-        ));
-        assert!(matches!(
-            slab.submission(Extent::new(6144, 4096).unwrap(), &buffer, &lease),
-            Err(Error::Corrupt)
-        ));
-        assert!(matches!(
-            slab.submission(Extent::new(4097, 4096).unwrap(), &buffer, &lease),
-            Err(Error::InvalidConfiguration)
-        ));
-        let other = Segments::from_geometry(slab.geometry().unwrap()).unwrap();
-        let (foreign, extent) = other.append(4096).unwrap();
-        assert!(matches!(
-            slab.submission(extent, &buffer, &foreign),
-            Err(Error::Stale)
-        ));
-        let extent = Extent::new(4096, 4096).unwrap();
-        for (offset, expected) in [
-            (1, Error::InvalidConfiguration),
-            (u64::MAX - 511, Error::Corrupt),
-            (i64::MAX as u64 - 511, Error::Corrupt),
-        ] {
-            let mut opened = slab.opened.borrow_mut();
-            let OpenBacking::Devices(placements) = &mut opened.as_mut().unwrap().backing else {
-                unreachable!()
-            };
-            placements[1].offset = offset;
-            drop(opened);
-            // Translation itself does not enforce buffer alignment.
-            if offset == 1 {
-                assert_eq!(
-                    slab.locate(extent, &lease).unwrap().1,
-                    Extent::new(1, 4096).unwrap()
-                );
-            }
-            assert!(
-                matches!(slab.submission(extent, &buffer, &lease), Err(error) if error == expected)
-            );
-        }
-    }
-
-    /// Device submissions keep completion error handling and release their fences.
-    #[test]
-    fn device_io_faults_release_completion_resources() {
-        use racer_io::sim::Fault;
-
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        enum TestError {
-            Alloc(Error),
-            Runtime(racer_io::Error),
-        }
-        impl From<Error> for TestError {
-            fn from(error: Error) -> Self {
-                Self::Alloc(error)
-            }
-        }
-        impl From<racer_io::Error> for TestError {
-            fn from(error: racer_io::Error) -> Self {
-                Self::Runtime(error)
-            }
-        }
-        #[derive(Clone)]
-        struct TestScope;
-        impl Scope for TestScope {
-            type Error = TestError;
-            fn check(&self) -> std::result::Result<(), TestError> {
-                Ok(())
-            }
-        }
-        let directory = Directory::new();
-        let file = device_file(&directory.0.join("device"));
-        let Some(a) = real_alignment(probe(&file)) else {
-            return;
-        };
-        let slab =
-            Slab::<()>::from_devices(vec![DevicePlacement { file, offset: 4096 }], 4096, 4096, a)
-                .unwrap();
-        let segments = Segments::new(4096);
-        let _ = slab.open_configured(&segments).unwrap();
-        let (lease, extent) = segments.append(4096).unwrap();
-        drop(lease);
-        let sim = racer_io::sim::SimOs::new();
-        let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
-        let descriptor = sim
-            .open(
-                None,
-                Path::new("/device-faults"),
-                libc::O_CREAT | libc::O_RDWR,
-            )
-            .unwrap();
-        descriptor.as_sim().unwrap().set_len(8192).unwrap();
-        let mut opened = slab.opened.borrow_mut();
-        let OpenBacking::Devices(placements) = &mut opened.as_mut().unwrap().backing else {
-            unreachable!()
-        };
-        placements[0].file = Rc::new(descriptor);
-        drop(opened);
-        let reactor = Reactor::<TestScope>::new(16, &env);
-        for write in [false, true] {
-            for (fault, expected) in [
-                (Fault::Short(512), TestError::Alloc(Error::Io)),
-                (
-                    Fault::Errno(libc::EIO),
-                    TestError::Runtime(racer_io::Error::Os(libc::EIO)),
-                ),
-            ] {
-                sim.inject(if write { "write" } else { "read" }, fault)
-                    .unwrap();
-                let lease = segments.lease(SegmentId(0), Generation(1)).unwrap();
-                let buffer = slab.allocate(4096, ()).unwrap();
-                let mut operation = if write {
-                    slab.write(&reactor, extent, buffer, lease, &TestScope)
-                } else {
-                    slab.read(&reactor, extent, buffer, lease, &TestScope)
-                };
-                let mut completed = false;
-                for _ in 0..100 {
-                    if let Poll::Ready(result) = operation
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                    {
-                        assert_eq!(result.unwrap_err(), expected);
-                        completed = true;
-                        break;
-                    }
-                    reactor.poll_budgeted(64).unwrap();
-                }
-                assert!(completed);
-                drop(operation);
-                assert_eq!(slab.writes_in_flight(), 0);
-                assert_eq!(reactor.in_flight(), 0);
-            }
-        }
-        segments.begin_evict(SegmentId(0)).unwrap();
-        segments.recycle(SegmentId(0)).unwrap();
-    }
-
     #[test]
     fn preallocation_falls_back_to_a_sparse_file_and_reports_truncate_failures() {
         let directory = Directory::new();
@@ -1810,7 +961,7 @@ mod tests {
     fn real_file_is_direct_aligned_and_preallocated_without_reactor() {
         let directory = Directory::new();
         let path = directory.0.join("caller-chosen.dat");
-        let make = || Slab::<()>::new(path.clone(), 64 * 1024 * 1024, 32 * 1024 * 1024, 1024);
+        let make = || Slab::new(path.clone(), 64 * 1024 * 1024, 32 * 1024 * 1024, 1024);
         let conflicting = make();
         let slabs = make();
         assert!(!path.exists());
@@ -1821,9 +972,7 @@ mod tests {
         assert_eq!(stat.len(), slabs.capacity_bytes());
         assert!(stat.blocks() * 512 >= stat.len());
         let opened = slabs.opened.borrow();
-        let OpenBacking::File(file) = &opened.as_ref().unwrap().backing else {
-            unreachable!()
-        };
+        let file = &opened.as_ref().unwrap().file;
         let fd = file.as_raw_fd();
         // SAFETY: descriptor and buffers remain live throughout these synchronous calls.
         assert_ne!(
@@ -1865,9 +1014,6 @@ mod tests {
             assert_eq!(misaligned, 31);
         }
         drop(buffer);
-        assert_eq!(slabs.idle_bytes(), extent.length());
-        assert_eq!(slabs.reclaim_idle(), extent.length());
-        assert_eq!(slabs.idle_bytes(), 0);
         assert_eq!(conflicting.open_now(), Err(Error::Unavailable));
     }
 
@@ -1891,7 +1037,7 @@ mod tests {
         ];
         for path in &paths {
             let segments = Segments::new(4096);
-            let slab = Slab::<()>::new(path.clone(), 4096 * (crate::MAX_SEGMENTS + 1), 4096, 512);
+            let slab = Slab::new(path.clone(), 4096 * (crate::MAX_SEGMENTS + 1), 4096, 512);
             assert_eq!(
                 slab.open_configured(&segments),
                 Err(Error::InvalidConfiguration)
@@ -1914,14 +1060,14 @@ mod tests {
         let retry_capacity = segment_bytes.checked_mul(2).unwrap();
         for path in &paths {
             let segments = Segments::new(segment_bytes);
-            let slab = Slab::<()>::new(path.clone(), capacity, segment_bytes, 512);
+            let slab = Slab::new(path.clone(), capacity, segment_bytes, 512);
             assert_eq!(
                 slab.open_configured(&segments),
                 Err(Error::InvalidConfiguration)
             );
             assert!(!segments.is_configured());
             assert_eq!(slab.geometry(), Err(Error::Unavailable));
-            let retry = Slab::<()>::new(path.clone(), retry_capacity, segment_bytes, 512);
+            let retry = Slab::new(path.clone(), retry_capacity, segment_bytes, 512);
             if real_alignment(retry.open_configured(&segments)).is_none() {
                 return;
             }
@@ -1950,7 +1096,7 @@ mod tests {
             (u64::MAX, u64::MAX, 512),
         ] {
             let path = directory.0.join("missing/data");
-            let slab = Slab::<()>::new(path.clone(), capacity, segment, record);
+            let slab = Slab::new(path.clone(), capacity, segment, record);
             let segments = Segments::new(segment);
             assert_eq!(
                 slab.open_configured(&segments),
@@ -1983,7 +1129,7 @@ mod tests {
         let segments = Segments::new(segment_bytes);
         segments.configure(capacity, 2, alignment).unwrap();
         let path = directory.0.join("partial");
-        let slab = Slab::<()>::new(path.clone(), capacity, segment_bytes, 512);
+        let slab = Slab::new(path.clone(), capacity, segment_bytes, 512);
         let Some(opened_alignment) = real_alignment(slab.open_configured(&segments)) else {
             return;
         };
@@ -2002,7 +1148,7 @@ mod tests {
     fn reset_mismatched_size_recreates_grown_or_shrunk_files() {
         use std::os::unix::fs::PermissionsExt;
         let directory = Directory::new();
-        let probe = Slab::<()>::new(directory.0.join("capability-probe"), 4096, 4096, 512);
+        let probe = Slab::new(directory.0.join("capability-probe"), 4096, 4096, 512);
         if real_alignment(probe.open_now()).is_none() {
             return;
         }
@@ -2011,11 +1157,11 @@ mod tests {
             std::fs::write(&path, vec![42u8; old as usize]).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             // Without opt-in the stale size is still rejected and preserved.
-            let strict = Slab::<()>::new(path.clone(), new, 4096, 512);
+            let strict = Slab::new(path.clone(), new, 4096, 512);
             assert_eq!(strict.open_now(), Err(Error::InvalidConfiguration));
             assert_eq!(std::fs::metadata(&path).unwrap().len(), old);
             drop(strict);
-            let slab = Slab::<()>::new(path.clone(), new, 4096, 512).reset_mismatched_size();
+            let slab = Slab::new(path.clone(), new, 4096, 512).reset_mismatched_size();
             assert!(real_alignment(slab.open_now()).is_some());
             assert_eq!(slab.capacity_bytes(), new);
             drop(slab);
@@ -2028,7 +1174,7 @@ mod tests {
         let path = directory.0.join("same");
         std::fs::write(&path, vec![7u8; 8192]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let slab = Slab::<()>::new(path.clone(), 8192, 4096, 512).reset_mismatched_size();
+        let slab = Slab::new(path.clone(), 8192, 4096, 512).reset_mismatched_size();
         assert!(real_alignment(slab.open_now()).is_some());
         drop(slab);
         assert!(std::fs::read(&path).unwrap().iter().all(|b| *b == 7));
@@ -2044,7 +1190,7 @@ mod tests {
             (16384, 4096, 4097),
         ] {
             assert_eq!(
-                Slab::<()>::new(path.clone(), capacity, segment, record)
+                Slab::new(path.clone(), capacity, segment, record)
                     .reset_mismatched_size()
                     .open_now(),
                 Err(Error::InvalidConfiguration)
@@ -2058,14 +1204,14 @@ mod tests {
     fn open_rejects_bad_layout_and_existing_size_without_truncating() {
         use std::os::unix::fs::PermissionsExt;
         let directory = Directory::new();
-        let probe = Slab::<()>::new(directory.0.join("capability-probe"), 4096, 4096, 512);
+        let probe = Slab::new(directory.0.join("capability-probe"), 4096, 4096, 512);
         if real_alignment(probe.open_now()).is_none() {
             return;
         }
         let path = directory.0.join("data");
         std::fs::write(&path, [42; 7]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let slab = Slab::<()>::new(path.clone(), 4096, 4096, 512);
+        let slab = Slab::new(path.clone(), 4096, 4096, 512);
         assert_eq!(slab.open_now(), Err(Error::InvalidConfiguration));
         assert_eq!(std::fs::read(&path).unwrap(), [42; 7]);
         for (capacity, segment, record) in [
@@ -2076,19 +1222,18 @@ mod tests {
             (4096, 4096, 4097),
         ] {
             assert_eq!(
-                Slab::<()>::new(directory.0.join("invalid"), capacity, segment, record).open_now(),
+                Slab::new(directory.0.join("invalid"), capacity, segment, record).open_now(),
                 Err(Error::InvalidConfiguration)
             );
         }
         assert_eq!(slab.alignment(), Err(Error::Unavailable));
-        assert!(matches!(slab.allocate(512, ()), Err(Error::Unavailable)));
     }
 
     /// Private validation rejects wrong ranges before any runtime admission.
     #[test]
     fn submission_checks_alignment_segment_and_capacity() {
         let directory = Directory::new();
-        let slab = Slab::<()>::new(directory.0.join("data"), 8192, 4096, 512);
+        let slab = Slab::new(directory.0.join("data"), 8192, 4096, 512);
         let segments = Segments::new(4096);
         let Some(a) = real_alignment(slab.open_configured(&segments)) else {
             return;
@@ -2142,7 +1287,7 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let slab = Slab::<()>::new(PathBuf::new(), 4096, 4096, 512);
+        let slab = Slab::new(PathBuf::new(), 4096, 4096, 512);
         let first_write = slab.writes.acquire().unwrap();
         let last_write = slab.writes.acquire().unwrap();
         let old = Arc::new(WakeCount::default());
@@ -2198,43 +1343,6 @@ mod tests {
         assert_eq!(state.count.get(), 1);
         drop(guard);
         assert_eq!(state.count.get(), 0);
-    }
-
-    /// Validation consumes rejected resources and successful preparation retains its lease.
-    #[test]
-    fn prepared_submission_owns_resources_and_failed_binding_is_recoverable() {
-        let directory = Directory::new();
-        let slab = Slab::<CountingCharge>::new(directory.0.join("prepared"), 8192, 4096, 512);
-        let Some(alignment) = real_alignment(slab.open_now()) else {
-            return;
-        };
-        let table = Segments::new(4096);
-        table.configure(8192, 2, alignment).unwrap();
-        let (lease, extent) = table.append(4096).unwrap();
-        let used = Rc::new(Cell::new(0));
-        let buffer = slab
-            .allocate(4096, CountingCharge::new(&used, 4096))
-            .unwrap();
-        assert!(matches!(
-            slab.prepare(extent, buffer, lease),
-            Err(Error::Unavailable)
-        ));
-        assert_eq!(slab.reclaim_idle(), 4096);
-        assert_eq!(used.get(), 0);
-        assert_eq!(slab.writes_in_flight(), 0);
-        slab.configure_segments(&table).unwrap();
-        let lease = table.lease(SegmentId(0), Generation(1)).unwrap();
-        let buffer = slab
-            .allocate(4096, CountingCharge::new(&used, 4096))
-            .unwrap();
-        let submission = slab.prepare(extent, buffer, lease).unwrap();
-        table.begin_evict(SegmentId(0)).unwrap();
-        assert_eq!(table.recycle(SegmentId(0)), Err(Error::Busy));
-        drop(submission);
-        table.recycle(SegmentId(0)).unwrap();
-        assert_eq!(used.get(), 4096);
-        slab.reclaim_idle();
-        assert_eq!(used.get(), 0);
     }
 
     /// System classification preserves errno and operation without hiding failures.
@@ -2329,7 +1437,7 @@ mod tests {
                 unsafe { libc::flock(prior.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
                 0
             );
-            let slab = Slab::<()>::new(path.clone(), 8192, 4096, 512);
+            let slab = Slab::new(path.clone(), 8192, 4096, 512);
             let mut called = false;
             let result = slab.open_file_with_lock_handoff(|_| {
                 called = true;
@@ -2376,7 +1484,7 @@ mod tests {
                 unsafe { libc::flock(prior.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
                 0
             );
-            let slab = Slab::<()>::new(path.clone(), capacity, segment_bytes, 512);
+            let slab = Slab::new(path.clone(), capacity, segment_bytes, 512);
             let result = slab.open_file_with_lock_handoff(|_| {
                 prior.set_len(size).unwrap();
                 drop(prior);
@@ -2394,7 +1502,7 @@ mod tests {
                 assert_eq!(slab.alignment(), Ok(alignment));
                 assert_eq!(std::fs::metadata(&path).unwrap().len(), capacity);
                 assert_eq!(
-                    Slab::<()>::new(path, capacity, segment_bytes, 512).open_now(),
+                    Slab::new(path, capacity, segment_bytes, 512).open_now(),
                     Err(Error::Unavailable)
                 );
             }
@@ -2406,7 +1514,7 @@ mod tests {
     fn descriptor_relative_open_rejects_symlinks_and_nonregular_files() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let directory = Directory::new();
-        let make = |path| Slab::<()>::new(path, 8192, 4096, 512);
+        let make = |path| Slab::new(path, 8192, 4096, 512);
         let target = directory.0.join("target");
         std::fs::create_dir(&target).unwrap();
         let alias = directory.0.join("alias");
@@ -2462,7 +1570,7 @@ mod tests {
     #[test]
     fn binding_validates_geometry_identity_and_used_extents() {
         let directory = Directory::new();
-        let slab = Slab::<()>::new(directory.0.join("data"), 8192, 4096, 512);
+        let slab = Slab::new(directory.0.join("data"), 8192, 4096, 512);
         let table = Segments::new(4096);
         let Some(a) = real_alignment(slab.open_configured(&table)) else {
             return;
@@ -2488,7 +1596,7 @@ mod tests {
             slab.submission(Extent::new(length as u64, length).unwrap(), &buffer, &lease),
             Err(Error::Corrupt)
         ));
-        let wrong = Slab::<()>::new(directory.0.join("wrong"), 8192, 4096, 512);
+        let wrong = Slab::new(directory.0.join("wrong"), 8192, 4096, 512);
         let _ = wrong.open_now().unwrap();
         assert_eq!(
             wrong.configure_segments(&Segments::new(8192)),
@@ -2519,67 +1627,5 @@ mod tests {
         assert_eq!(table.recycle(SegmentId(0)), Err(Error::Busy));
         drop(lease);
         table.recycle(SegmentId(0)).unwrap();
-    }
-
-    /// Invalid replacement preserves idle accounting until explicit reclamation.
-    #[test]
-    fn idle_size_mismatch_releases_retained_charge_even_on_invalid_replacement() {
-        let directory = Directory::new();
-        let slab = Slab::<CountingCharge>::new(directory.0.join("data"), 8192, 4096, 512);
-        let Some(a) = real_alignment(slab.open_now()) else {
-            return;
-        };
-        let length = a.extent(0, 512).unwrap().length();
-        let used = Rc::new(Cell::new(0));
-        drop(
-            slab.allocate(length, CountingCharge::new(&used, length))
-                .unwrap(),
-        );
-        assert_eq!(slab.idle_bytes(), length);
-        assert_eq!(used.get(), length);
-        assert!(matches!(
-            slab.allocate(0, CountingCharge::new(&used, 0)),
-            Err(Error::InvalidConfiguration)
-        ));
-        assert_eq!(used.get(), length);
-        assert_eq!(slab.idle_bytes(), length);
-        assert_eq!(slab.reclaim_idle(), length);
-        assert_eq!(used.get(), 0);
-        assert_eq!(slab.idle_bytes(), 0);
-    }
-
-    #[test]
-    fn slab_reuses_large_capacity_across_exact_io_lengths() {
-        let directory = Directory::new();
-        let slab =
-            Slab::<CountingCharge>::new(directory.0.join("data"), 16 << 20, 8 << 20, 4 << 20);
-        let Some(a) = real_alignment(slab.open_now()) else {
-            return;
-        };
-        let length = a.extent(0, (2 << 20) + 1).unwrap().length();
-        let next = a.extent(0, length + 1).unwrap().length();
-        let capacity = crate::buffer_capacity(length).unwrap();
-        let used = Rc::new(Cell::new(0));
-        let mut first = slab
-            .allocate(length, CountingCharge::new(&used, capacity))
-            .unwrap();
-        let pointer = first.as_slice().as_ptr();
-        first.as_mut_slice().fill(0xa5);
-        drop(first);
-        assert_eq!(slab.idle_bytes(), capacity);
-        let mismatch = slab
-            .allocate(4 << 20, CountingCharge::new(&used, 4 << 20))
-            .unwrap();
-        assert_eq!(slab.idle_bytes(), capacity);
-        let second = slab
-            .allocate(next, CountingCharge::new(&used, capacity))
-            .unwrap();
-        assert_eq!(second.len(), next);
-        assert_eq!(second.as_slice().as_ptr(), pointer);
-        assert!(second.as_slice().iter().all(|&b| b == 0));
-        a.check(Extent::new(0, next).unwrap(), &second).unwrap();
-        drop((second, mismatch));
-        assert_eq!(slab.reclaim_idle(), capacity + (4 << 20));
-        assert_eq!(used.get(), 0);
     }
 }

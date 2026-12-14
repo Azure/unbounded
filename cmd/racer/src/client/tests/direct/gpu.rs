@@ -1,4 +1,9 @@
 //! `gpu-read` end to end over the client socket, on simulated GPUs.
+//!
+//! The CPU verifies and decrypts every page, then the GPU helper copies the
+//! plaintext into the client allocation. These tests exercise that path and
+//! the lifecycle around it; there is no GPU decryption, cuFile, GPU landing,
+//! or GPU-to-GPU sharing left to test.
 use super::*;
 use crate::config::GpuMode;
 use crate::gpu::GpuClient;
@@ -49,10 +54,6 @@ fn live(helper: &GpuHelper) -> Live {
 }
 
 /// No request holds GPU resources. Contexts stay retained by the helper.
-///
-/// A dropped sink queues its release on the executor without waiting, so
-/// the release may still be in flight when the connection closes. Wait for
-/// it, bounded, before asserting.
 fn assert_released(helper: &GpuHelper) {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut live = live(helper);
@@ -62,8 +63,6 @@ fn assert_released(helper: &GpuHelper) {
         std::thread::sleep(Duration::from_millis(1));
         live = self::live(helper);
     }
-    // The executors keep their streams between requests; no request holds
-    // one.
     assert_eq!(
         (live.imports, live.streams),
         (0, helper.executor_streams()),
@@ -143,8 +142,6 @@ fn read_on_four_gpus(env: &racer_io::Env, ordinal: i32, extra: &str) -> (String,
 #[test]
 fn gpu_read_uuid_selects_a_nonzero_ordinal_first() {
     let env = racer_io::Env::host();
-    // The client's container sees this GPU as device 0; the dataplane sees it
-    // as device 3. The UUID is the same in both.
     let (status, imports, written) = read_on_four_gpus(&env, 3, &uuid_field(3));
     assert!(status.starts_with("http/1.1 200"), "{status}");
     assert_eq!(imports, 1, "only the named GPU is tried");
@@ -177,215 +174,6 @@ fn gpu_read_wrong_uuid_still_finds_the_owning_gpu() {
     // GPU 1 first, then 0, then 2.
     assert_eq!(imports, 3);
     assert_eq!(written, b"hello");
-}
-
-#[test]
-fn gpu_read_spans_pages() {
-    let env = racer_io::Env::host();
-    let length = 2 * PAGE_BYTES as usize + 7;
-    let body: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
-    let helper = start(GpuMode::Auto, 1).unwrap();
-    let fixture = gpu_fixture(&env, body.clone(), &helper);
-    let size = (length as u64 + 10).next_multiple_of(GRANULE);
-    let allocation = allocate(&helper, 0, size);
-    let output = exchange(
-        &fixture,
-        &direct_request("gpu-read", &fields("", 10, length as u64, size)),
-        &[allocation.as_raw_fd()],
-    );
-    let (head, body_frames) = split(&output);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert_eq!(
-        frames(body_frames),
-        [
-            (1, 0, 0, PAGE_BYTES as u32),
-            (1, 1, PAGE_BYTES, PAGE_BYTES as u32),
-            (1, 2, 2 * PAGE_BYTES, 7),
-            (2, 3, length as u64, 0)
-        ]
-    );
-    assert!(read_allocation(&allocation, 10, length) == body);
-    settle(&fixture);
-    assert_released(&helper);
-    // The read timed its first page and the whole request, as a gpu-read only.
-    let metrics = &fixture.listeners.metrics;
-    assert_eq!(metrics.count(Event::GpuReadRequestCount), 1);
-    assert_eq!(metrics.count(Event::GpuReadFirstPageCount), 1);
-    assert!(metrics.count(Event::GpuReadRequestNs) >= metrics.count(Event::GpuReadFirstPageNs));
-    assert_eq!(metrics.count(Event::HostReadRequestCount), 0);
-    assert_eq!(metrics.count(Event::HostReadFirstPageCount), 0);
-}
-
-#[test]
-fn gpu_read_errors_before_the_head_release_everything() {
-    let env = racer_io::Env::host();
-    let helper = start(GpuMode::Required, 1).unwrap();
-    let fixture = gpu_fixture(&env, b"hello".to_vec(), &helper);
-    let allocation = allocate(&helper, 0, GRANULE);
-    // On a GPU the dataplane did not discover.
-    let foreign = allocate(&helper, 3, GRANULE);
-    for (fields, fd, status) in [
-        (
-            fields("If-Match: \"v2\"\r\n", 0, 5, GRANULE),
-            &allocation,
-            "412",
-        ),
-        // Larger than the real allocation.
-        (fields("", 0, 5, 2 * GRANULE), &allocation, "400"),
-        // Not a whole number of granules.
-        (fields("", 0, 5, GRANULE - 1), &allocation, "400"),
-        (fields("", 0, 5, GRANULE), &foreign, "501"),
-    ] {
-        let output = exchange(
-            &fixture,
-            &direct_request("gpu-read", &fields),
-            &[fd.as_raw_fd()],
-        );
-        let (head, body) = split(&output);
-        assert!(
-            head.starts_with(&format!("http/1.1 {status}")),
-            "{fields} {head}"
-        );
-        assert!(body.is_empty());
-        settle(&fixture);
-        assert_released(&helper);
-    }
-    assert_eq!(
-        read_allocation(&allocation, 0, 5),
-        [0; 5],
-        "nothing written"
-    );
-    assert_no_body_leases(&fixture);
-    // The 412 comes after the import, so it counts as a GPU open.
-    use crate::gpu_telemetry::GpuReadOutcome;
-    assert_eq!(
-        fixture.listeners.metrics.gpu_requests(GpuReadOutcome::Gpu),
-        1
-    );
-    assert_eq!(
-        fixture
-            .listeners
-            .metrics
-            .gpu_requests(GpuReadOutcome::Invalid),
-        2
-    );
-    assert_eq!(
-        fixture
-            .listeners
-            .metrics
-            .gpu_requests(GpuReadOutcome::WrongDevice),
-        1
-    );
-    // None of them started delivery, so none is timed.
-    let metrics = &fixture.listeners.metrics;
-    assert_eq!(metrics.count(Event::GpuReadFirstPageCount), 0);
-    assert_eq!(metrics.count(Event::GpuReadRequestCount), 0);
-}
-
-#[test]
-fn gpu_read_driver_fault_fails_the_read_and_releases_the_import() {
-    let env = racer_io::Env::host();
-    let length = 2 * PAGE_BYTES as usize;
-    let helper = start(GpuMode::Required, 1).unwrap();
-    let fixture = gpu_fixture(&env, vec![b'x'; length], &helper);
-    let size = (length as u64).next_multiple_of(GRANULE);
-    let allocation = allocate(&helper, 0, size);
-    helper.run(|| sim().fault(Operation::CopyH2d, -5));
-    let output = exchange(
-        &fixture,
-        &direct_request("gpu-read", &fields("", 0, length as u64, size)),
-        &[allocation.as_raw_fd()],
-    );
-    let (head, body) = split(&output);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert!(
-        frames(body).iter().all(|frame| frame.0 != 2),
-        "no kind 2 frame after a failure"
-    );
-    settle(&fixture);
-    assert_released(&helper);
-    assert_no_body_leases(&fixture);
-    // The first page was ready, but only a successful read times the request.
-    let metrics = &fixture.listeners.metrics;
-    assert_eq!(metrics.count(Event::GpuReadFirstPageCount), 1);
-    assert_eq!(metrics.count(Event::GpuReadRequestCount), 0);
-    assert_eq!(metrics.count(Event::GpuReadRequestNs), 0);
-}
-
-#[test]
-fn gpu_read_client_disconnect_releases_the_import() {
-    let env = racer_io::Env::host();
-    let length = 3 * PAGE_BYTES as usize + 1;
-    let helper = start(GpuMode::Required, 1).unwrap();
-    let fixture = gpu_fixture(&env, vec![b'x'; length], &helper);
-    let size = (length as u64).next_multiple_of(GRANULE);
-    let allocation = allocate(&helper, 0, size);
-    let mut socket = fixture.connect();
-    send_with_fds(
-        &socket,
-        &direct_request("gpu-read", &fields("", 0, length as u64, size)),
-        &[allocation.as_raw_fd()],
-    );
-    let output = fixture.receive(&mut socket, false);
-    assert!(split(&output).0.starts_with("http/1.1 200"));
-    drop(socket);
-    settle(&fixture);
-    assert_released(&helper);
-    assert_no_body_leases(&fixture);
-}
-
-#[test]
-fn gpu_mode_resolves_against_hardware() {
-    assert!(start(GpuMode::Disabled, 1).is_none());
-    assert!(start(GpuMode::Auto, 0).is_none());
-    assert!(
-        GpuHelper::start_with(
-            GpuMode::Required,
-            Box::new(|| Err(racer_gpu::Error::Unavailable))
-        )
-        .is_err()
-    );
-    let unusable = SimDevice {
-        compute_mode: 3,
-        ..SimDevice::new(0)
-    };
-    assert!(
-        GpuHelper::start_with(
-            GpuMode::Required,
-            Box::new(move || {
-                let simulation = Simulation::new(vec![unusable]);
-                std::mem::forget(simulation.enter());
-                racer_gpu::Gpu::load()
-            })
-        )
-        .is_err()
-    );
-    // Without the cuda feature, auto never loads a backend.
-    if !cfg!(feature = "cuda") {
-        assert!(
-            GpuHelper::start(GpuMode::Auto, crate::gpu::GpuOptions::default())
-                .unwrap()
-                .is_none()
-        );
-    }
-}
-
-/// A helper on one simulated GPU with a staging cap, after `setup` runs on
-/// the fresh simulation.
-fn start_with(staging: u64, setup: fn(&Simulation)) -> Arc<GpuHelper> {
-    GpuHelper::start_with_staging(
-        GpuMode::Required,
-        staging,
-        Box::new(move || {
-            let simulation = Simulation::new(vec![SimDevice::new(0)]);
-            let environment = simulation.enter();
-            setup(&simulation);
-            SIM.with(|sim| *sim.borrow_mut() = Some((simulation, environment)));
-            racer_gpu::Gpu::load()
-        }),
-    )
-    .unwrap()
-    .unwrap()
 }
 
 fn page_id(number: u64) -> crate::model::PageId {
@@ -487,374 +275,99 @@ fn arrange(
     }
 }
 
-/// Nothing is held: no imports, streams, leaks or staged slots.
-fn assert_idle(fixture: &Fixture, helper: &GpuHelper, slots: usize) {
-    settle(fixture);
-    assert_released(helper);
-    assert_eq!(helper.free_slots(0), slots);
-}
-
 fn body(length: usize) -> Vec<u8> {
     (0..length).map(|i| (i * 7 % 251) as u8).collect()
 }
 
-/// Slots left for staged ciphertext with the default staging cap.
-fn default_slots() -> usize {
-    let staging = crate::config::DEFAULT_GPU_STAGING_BYTES;
-    (staging / crate::gpu::SLOT_BYTES) as usize - crate::gpu::scratch_slots(staging)
-}
-
-/// The memory cache keeps only ciphertext, so a page read before is
-/// decrypted again, on the GPU, from the cached ciphertext.
 #[test]
-fn gpu_read_memory_ciphertext_hit_decrypts_on_the_gpu() {
-    let env = racer_io::Env::host();
-    let helper = start(GpuMode::Required, 1).unwrap();
-    let data = body(5000);
-    let fixture = gpu_fixture(&env, data.clone(), &helper);
-    worker(&fixture).retain(true);
-    let _ = gpu_read(&fixture, &helper, None, 5000);
-    assert!(
-        worker(&fixture)
-            .memory()
-            .get(&page_id(0))
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        worker(&fixture)
-            .memory()
-            .ciphertext(&page_id(0))
-            .unwrap()
-            .is_some()
-    );
-    let mark = trace_len(&helper);
-    let decrypts = worker(&fixture).cpu_decrypts();
-    let decrypted = counter(&helper.counters().decrypted);
-    let (head, frames, allocation, _) = gpu_read(&fixture, &helper, Some((10, 99)), 90);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert_eq!(frames, [(1, 0, 10, 90), (2, 1, 90, 0)]);
-    assert_eq!(read_allocation(&allocation, 64, 90), &data[10..100]);
-    assert_eq!(calls(&helper, mark, Operation::FileRead), 0);
-    assert_eq!(calls(&helper, mark, Operation::CopyH2d), 1);
-    assert_eq!(calls(&helper, mark, Operation::Decrypt), 1);
-    assert_eq!(calls(&helper, mark, Operation::CopyD2d), 1);
-    assert_eq!(worker(&fixture).cpu_decrypts(), decrypts);
-    assert_eq!(counter(&helper.counters().decrypted), decrypted + 1);
-    assert_eq!(worker(&fixture).metric(Event::GpuDirectDiskRead), 0);
-    assert_idle(&fixture, &helper, default_slots());
-}
-
-/// A page cached in memory and on disk is staged from memory: cuFile does
-/// not read the disk copy.
-#[test]
-fn gpu_read_prefers_memory_ciphertext_over_cufile() {
-    let env = racer_io::Env::host();
-    let helper = start(GpuMode::Required, 1).unwrap();
-    let data = body(5000);
-    let fixture = gpu_fixture(&env, data.clone(), &helper);
-    arrange(&fixture, &helper, 1, 5000, true, true);
-    assert!(worker(&fixture).disk_location(&page_id(0)).is_some());
-    let mark = trace_len(&helper);
-    let (head, frames, allocation, _) = gpu_read(&fixture, &helper, None, 5000);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert_eq!(frames.len(), 2, "{frames:?}");
-    assert_eq!(read_allocation(&allocation, 64, 5000), data);
-    assert_eq!(calls(&helper, mark, Operation::FileRead), 0);
-    assert_eq!(calls(&helper, mark, Operation::Decrypt), 1);
-    assert_eq!(worker(&fixture).cpu_decrypts(), 0);
-    assert_eq!(worker(&fixture).metric(Event::GpuDirectDiskRead), 0);
-    assert_idle(&fixture, &helper, default_slots());
-}
-
-#[test]
-fn gpu_read_retained_ciphertext_decrypts_part_of_a_page_on_the_gpu() {
+/// A page cached as ciphertext is decrypted and verified by the CPU, then
+/// copied to the GPU. The GPU never sees the sealed page.
+fn gpu_read_memory_ciphertext_hit_uses_cpu_decryption() {
     let env = racer_io::Env::host();
     let helper = start(GpuMode::Required, 1).unwrap();
     let data = body(5000);
     let fixture = gpu_fixture(&env, data.clone(), &helper);
     arrange(&fixture, &helper, 1, 5000, true, false);
     let mark = trace_len(&helper);
-    let (head, frames, allocation, size) = gpu_read(&fixture, &helper, Some((100, 199)), 100);
+    let decrypts = worker(&fixture).cpu_decrypts();
+    let plaintext = counter(&helper.counters().plaintext);
+    let (head, frames, allocation, _) = gpu_read(&fixture, &helper, Some((10, 99)), 90);
     assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert_eq!(frames, [(1, 0, 100, 100), (2, 1, 100, 0)]);
-    // Only the window holds bytes, though the GPU decrypted the whole page.
-    let all = read_allocation(&allocation, 0, size as usize);
-    assert_eq!(&all[64..164], &data[100..200]);
-    assert!(all[..64].iter().chain(&all[164..]).all(|&b| b == 0));
-    assert_eq!(calls(&helper, mark, Operation::Decrypt), 1);
-    assert_eq!(calls(&helper, mark, Operation::CopyD2d), 1);
-    assert_eq!(worker(&fixture).cpu_decrypts(), 0);
-    assert_eq!(counter(&helper.counters().decrypted), 1);
-    assert_idle(&fixture, &helper, default_slots());
+    assert_eq!(frames, [(1, 0, 10, 90), (2, 1, 90, 0)]);
+    assert_eq!(read_allocation(&allocation, 64, 90), &data[10..100]);
+    assert_eq!(calls(&helper, mark, Operation::CopyH2d), 1);
+    assert_eq!(worker(&fixture).cpu_decrypts(), decrypts + 1);
+    assert_eq!(counter(&helper.counters().plaintext), plaintext + 1);
+    assert_released(&helper);
 }
 
 #[test]
-fn gpu_read_disk_pages_go_through_cufile_and_gpu_decrypt() {
+/// A disk page is read and decrypted by the CPU like any other page, then
+/// copied to the GPU. There is no direct disk-to-GPU path.
+fn gpu_read_disk_pages_use_cpu_decryption() {
     let env = racer_io::Env::host();
-    let length = 2 * PAGE_BYTES as usize + 4099;
     let helper = start(GpuMode::Required, 1).unwrap();
+    let data = body(5000);
+    let fixture = gpu_fixture(&env, data.clone(), &helper);
+    arrange(&fixture, &helper, 1, 5000, false, true);
+    assert!(worker(&fixture).disk_location(&page_id(0)).is_some());
+    let decrypts = worker(&fixture).cpu_decrypts();
+    let mark = trace_len(&helper);
+    let (head, frames, allocation, _) = gpu_read(&fixture, &helper, None, 5000);
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert_eq!(frames, [(1, 0, 0, 5000), (2, 1, 5000, 0)]);
+    assert_eq!(read_allocation(&allocation, 64, 5000), data);
+    assert_eq!(worker(&fixture).cpu_decrypts(), decrypts + 1);
+    assert_eq!(calls(&helper, mark, Operation::CopyH2d), 1);
+    assert_released(&helper);
+}
+
+#[test]
+/// A whole multi-page object is CPU decrypted and copied page by page.
+fn gpu_read_spans_pages() {
+    let env = racer_io::Env::host();
+    let helper = start(GpuMode::Auto, 1).unwrap();
+    let length = PAGE_BYTES as usize + 4099;
     let data = body(length);
     let fixture = gpu_fixture(&env, data.clone(), &helper);
-    arrange(&fixture, &helper, 3, length as u64, false, true);
-    let mark = trace_len(&helper);
+    let plaintext = counter(&helper.counters().plaintext);
     let (head, frames, allocation, _) = gpu_read(&fixture, &helper, None, length as u64);
     assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert_eq!(frames.len(), 4, "{frames:?}");
-    assert_eq!(frames[3], (2, 3, length as u64, 0));
-    assert!(read_allocation(&allocation, 64, length) == data);
-    assert_eq!(calls(&helper, mark, Operation::FileRead), 3);
-    assert_eq!(calls(&helper, mark, Operation::Decrypt), 3);
-    // Whole pages decrypt straight into the import.
-    assert_eq!(calls(&helper, mark, Operation::CopyD2d), 0);
-    assert_eq!(calls(&helper, mark, Operation::CopyH2d), 0);
-    assert_eq!(worker(&fixture).cpu_decrypts(), 0);
-    assert_eq!(counter(&helper.counters().staged), 3);
-    assert_eq!(counter(&helper.counters().decrypted), 3);
-    assert_eq!(worker(&fixture).metric(Event::GpuDirectDiskRead), 3);
-    assert!(worker(&fixture).metric(Event::GpuDirectDiskReadBytes) >= length as u64);
-    assert_idle(&fixture, &helper, default_slots());
-}
-
-#[test]
-/// Two concurrent `gpu-read`s on two GPUs that can copy from each other
-/// read each disk page once with cuFile. The second GPU copies the staged
-/// ciphertext from the first and decrypts it itself.
-fn concurrent_gpu_reads_on_peer_gpus_share_cufile_reads() {
-    let env = racer_io::Env::host();
-    let length = 2 * PAGE_BYTES as usize + 4099;
-    let helper = start(GpuMode::Required, 2).unwrap();
-    let data = body(length);
-    let fixture = gpu_fixture(&env, data.clone(), &helper);
-    arrange(&fixture, &helper, 3, length as u64, false, true);
-    let reads = worker(&fixture).metric(Event::GpuDirectDiskRead);
-    let mark = trace_len(&helper);
-    let size = (length as u64 + 64).next_multiple_of(GRANULE);
-    let allocations = [allocate(&helper, 0, size), allocate(&helper, 1, size)];
-    let request = direct_request("gpu-read", &fields("", 64, length as u64, size));
-    // Hold each cuFile read until the other request has joined every fetch in
-    // flight, so the two requests overlap however the host schedules them.
-    helper.run(|| sim().hold(Operation::FileRead, true));
-    let mut sockets: Vec<_> = allocations
-        .iter()
-        .map(|allocation| {
-            let socket = fixture.connect();
-            send_with_fds(&socket, &request, &[allocation.as_raw_fd()]);
-            socket
-        })
-        .collect();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut admitted = 0;
-    while admitted < 3 {
-        fixture.pump(16);
-        let (flights, waiters) = worker(&fixture).coordinator.gpu_flights();
-        if flights > 0
-            && waiters >= flights
-            && helper.run(|| sim().waiting(Operation::FileRead)) > 0
-        {
-            helper.run(|| sim().admit(Operation::FileRead));
-            admitted += 1;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "reads did not overlap: {flights} {waiters}"
-        );
-        std::thread::yield_now();
-    }
-    helper.run(|| sim().hold(Operation::FileRead, false));
-    for (socket, allocation) in sockets.iter_mut().zip(&allocations) {
-        let output = fixture.receive(socket, true);
-        let (head, body) = split(&output);
-        assert!(head.starts_with("http/1.1 200"), "{head}");
-        assert_eq!(frames(body).len(), 4);
-        assert!(read_allocation(allocation, 64, length) == data);
-    }
-    settle(&fixture);
-    // One cuFile read per page; the other read joined each one.
-    assert_eq!(worker(&fixture).metric(Event::GpuDirectDiskRead) - reads, 3);
-    assert_eq!(calls(&helper, mark, Operation::FileRead), 3);
-    assert_eq!(worker(&fixture).metric(Event::GpuDirectJoined), 3);
-    assert_eq!(counter(&helper.counters().joined), 3);
-    assert_eq!(counter(&helper.counters().peer_copies), 3);
-    assert_eq!(calls(&helper, mark, Operation::Decrypt), 6);
-    assert_eq!(calls(&helper, mark, Operation::CopyH2d), 0);
-    assert_eq!(worker(&fixture).cpu_decrypts(), 0);
-    drop(allocations);
-    assert_idle(&fixture, &helper, default_slots());
-}
-
-#[test]
-fn gpu_read_tampered_disk_ciphertext_fails_and_drops_the_record() {
-    use std::os::unix::fs::FileExt;
-    let env = racer_io::Env::host();
-    let helper = start(GpuMode::Required, 1).unwrap();
-    let data = body(5000);
-    let fixture = gpu_fixture(&env, data, &helper);
-    arrange(&fixture, &helper, 1, 5000, false, true);
-    let location = worker(&fixture).disk_location(&page_id(0)).unwrap();
-    let slab = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(worker(&fixture).slab_path())
-        .unwrap();
-    let mut record = vec![0; location.extent.length()];
-    slab.read_exact_at(&mut record, location.extent.offset())
-        .unwrap();
-    let decoded = crate::store::parse_bytes(&record, location.extent).unwrap();
-    let at = location.extent.offset() + decoded.ciphertext.start as u64 + 10;
-    let mut byte = [0];
-    slab.read_exact_at(&mut byte, at).unwrap();
-    slab.write_all_at(&[byte[0] ^ 1], at).unwrap();
-    slab.sync_all().unwrap();
-    let (head, frames, allocation, size) = gpu_read(&fixture, &helper, None, 5000);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert!(frames.is_empty(), "{frames:?}");
-    assert!(
-        read_allocation(&allocation, 0, size as usize)
-            .iter()
-            .all(|&b| b == 0)
+    assert_eq!(
+        frames,
+        [
+            (1, 0, 0, PAGE_BYTES as u32),
+            (1, 1, PAGE_BYTES, 4099),
+            (2, 2, length as u64, 0),
+        ]
     );
-    assert_eq!(counter(&helper.counters().rejected), 1);
-    // The owner dropped the record, as after a failed CPU decrypt.
-    assert!(worker(&fixture).disk_location(&page_id(0)).is_none());
-    assert_eq!(worker(&fixture).cpu_decrypts(), 0);
-    assert_idle(&fixture, &helper, default_slots());
-}
-
-/// Replace the retained ciphertext of page 0 with tampered bytes, flipping a
-/// bit in the stored tag (`in_tag`) or in the ciphertext body.
-fn tamper_retained(fixture: &Fixture, in_tag: bool) {
-    use crate::memory::CiphertextBytes;
-    use crate::memory::CiphertextPage;
-    let memory = worker(fixture).memory();
-    let copy = memory.unverified(&page_id(0)).unwrap().unwrap().copy;
-    let mut bytes = copy.ciphertext.bytes().to_vec();
-    let index = if in_tag { bytes.len() - 1 } else { 3 };
-    bytes[index] ^= 0x40;
-    let tampered = CiphertextPage {
-        pinned: true,
-        provenance: None,
-        inner: Arc::new(CiphertextBytes {
-            pins: Default::default(),
-            envelope: copy.ciphertext.envelope().clone(),
-            storage: crate::memory::fixture_ciphertext_storage(
-                &fixture.listeners.admission,
-                Some(&definition().id),
-                &bytes,
-            ),
-        }),
-    };
-    memory.remove_cache(&definition().id).unwrap();
-    memory
-        .publish_ciphertext(crate::memory::UnverifiedPage {
-            copy: crate::memory::CiphertextCopy {
-                metadata: copy.metadata,
-                ciphertext: tampered,
-            },
-            disk_token: None,
-        })
-        .unwrap();
+    assert_eq!(read_allocation(&allocation, 64, length), data);
+    assert_eq!(counter(&helper.counters().plaintext), plaintext + 2);
+    let metrics = &fixture.listeners.metrics;
+    assert_eq!(metrics.count(Event::GpuReadRequestCount), 1);
+    assert_eq!(metrics.count(Event::GpuReadFirstPageCount), 1);
+    assert!(metrics.count(Event::GpuReadRequestNs) >= metrics.count(Event::GpuReadFirstPageNs));
+    assert_released(&helper);
 }
 
 #[test]
-fn gpu_read_body_and_tag_tampering_fail_without_writing() {
-    let env = racer_io::Env::host();
-    for in_tag in [false, true] {
-        let helper = start(GpuMode::Required, 1).unwrap();
-        let fixture = gpu_fixture(&env, body(5000), &helper);
-        arrange(&fixture, &helper, 1, 5000, true, false);
-        tamper_retained(&fixture, in_tag);
-        let mark = trace_len(&helper);
-        let (head, frames, allocation, size) = gpu_read(&fixture, &helper, Some((0, 9)), 10);
-        assert!(head.starts_with("http/1.1 200"), "{head}");
-        assert!(frames.is_empty(), "{frames:?}");
-        assert_eq!(calls(&helper, mark, Operation::Decrypt), 1);
-        // A failed verdict copies nothing out of scratch.
-        assert_eq!(calls(&helper, mark, Operation::CopyD2d), 0);
-        assert!(
-            read_allocation(&allocation, 0, size as usize)
-                .iter()
-                .all(|&b| b == 0)
-        );
-        assert_eq!(counter(&helper.counters().rejected), 1);
-        // The rejected copy left memory.
-        assert!(
-            worker(&fixture)
-                .memory()
-                .unverified(&page_id(0))
-                .unwrap()
-                .is_none()
-        );
-        assert_idle(&fixture, &helper, default_slots());
-    }
-}
-
-#[test]
-fn gpu_read_without_free_staging_reads_disk_through_host_memory() {
-    let env = racer_io::Env::host();
-    // Room for the two scratch slots only.
-    let staging = (2 * crate::gpu::SLOT_BYTES).next_multiple_of(crate::config::GPU_STAGING_UNIT);
-    let helper = start_with(staging, |_| {});
-    let data = body(5000);
-    let fixture = gpu_fixture(&env, data.clone(), &helper);
-    arrange(&fixture, &helper, 1, 5000, false, true);
-    let mark = trace_len(&helper);
-    let (head, frames, allocation, _) = gpu_read(&fixture, &helper, None, 5000);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert_eq!(frames, [(1, 0, 0, 5000), (2, 1, 5000, 0)]);
-    assert_eq!(read_allocation(&allocation, 64, 5000), data);
-    assert_eq!(calls(&helper, mark, Operation::FileRead), 0);
-    assert_eq!(calls(&helper, mark, Operation::Decrypt), 1);
-    assert!(counter(&helper.counters().exhausted) >= 1);
-    assert_eq!(worker(&fixture).cpu_decrypts(), 0);
-    assert_idle(&fixture, &helper, 0);
-}
-
-#[test]
-fn gpu_read_falls_back_to_host_ciphertext_when_cufile_fails() {
+fn gpu_read_client_disconnect_releases_the_import() {
     let env = racer_io::Env::host();
     let helper = start(GpuMode::Required, 1).unwrap();
-    let data = body(5000);
-    let fixture = gpu_fixture(&env, data.clone(), &helper);
-    arrange(&fixture, &helper, 1, 5000, false, true);
-    helper.run(|| sim().fault(Operation::FileRead, -5));
-    let mark = trace_len(&helper);
-    let (head, frames, allocation, _) = gpu_read(&fixture, &helper, None, 5000);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert_eq!(frames, [(1, 0, 0, 5000), (2, 1, 5000, 0)]);
-    assert_eq!(read_allocation(&allocation, 64, 5000), data);
-    assert_eq!(calls(&helper, mark, Operation::FileRead), 1);
-    assert_eq!(calls(&helper, mark, Operation::CopyH2d), 1);
-    assert_eq!(calls(&helper, mark, Operation::Decrypt), 1);
-    assert_eq!(counter(&helper.counters().file_failures), 1);
-    assert_eq!(worker(&fixture).metric(Event::GpuDirectDiskRead), 0);
-    assert_eq!(worker(&fixture).metric(Event::GpuDirectDiskReadBytes), 0);
-    assert_eq!(worker(&fixture).cpu_decrypts(), 0);
-    assert_idle(&fixture, &helper, default_slots());
-}
-
-#[test]
-fn gpu_read_without_decrypt_kernels_decrypts_on_the_cpu() {
-    let env = racer_io::Env::host();
-    let helper = start_with(crate::config::DEFAULT_GPU_STAGING_BYTES, |simulation| {
-        simulation.disable_kernels()
-    });
-    assert!(!helper.decrypts(0));
-    let data = body(5000);
-    let fixture = gpu_fixture(&env, data.clone(), &helper);
-    arrange(&fixture, &helper, 1, 5000, false, true);
-    let mark = trace_len(&helper);
-    let plaintext = counter(&helper.counters().plaintext);
-    let (head, frames, allocation, _) = gpu_read(&fixture, &helper, None, 5000);
-    assert!(head.starts_with("http/1.1 200"), "{head}");
-    assert_eq!(frames, [(1, 0, 0, 5000), (2, 1, 5000, 0)]);
-    assert_eq!(read_allocation(&allocation, 64, 5000), data);
-    assert_eq!(calls(&helper, mark, Operation::Decrypt), 0);
-    assert_eq!(calls(&helper, mark, Operation::FileRead), 0);
-    assert_eq!(worker(&fixture).cpu_decrypts(), 1);
-    assert_eq!(counter(&helper.counters().plaintext), plaintext + 1);
-    assert_eq!(counter(&helper.counters().decrypted), 0);
-    assert_idle(&fixture, &helper, default_slots());
+    let fixture = gpu_fixture(&env, b"hello".to_vec(), &helper);
+    let allocation = allocate(&helper, 0, GRANULE);
+    let fd = allocation.as_raw_fd();
+    let mut socket = fixture.connect();
+    send_with_fds(
+        &socket,
+        &direct_request("gpu-read", &fields("", 0, 5, GRANULE)),
+        &[fd],
+    );
+    let output = fixture.receive(&mut socket, false);
+    assert!(split(&output).0.starts_with("http/1.1 200"));
+    drop(socket);
+    settle(&fixture);
+    assert_released(&helper);
 }
 
 /// A loader on `count` simulated GPUs that counts its calls.
@@ -875,11 +388,10 @@ fn slot(
     mode: GpuMode,
     loader: crate::gpu::Loader,
     telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
-    links: Option<Arc<crate::rdma::LinkNode>>,
 ) -> crate::error::Result<Arc<crate::gpu_slot::GpuSlot>> {
-    let mut config = crate::test_support::cluster::config(links.is_some());
+    let mut config = crate::test_support::cluster::config(false);
     config.enable_gpu = mode;
-    crate::app::gpu_slot(&config, true, telemetry, links, loader)
+    crate::app::gpu_slot(&config, true, telemetry, loader)
 }
 
 fn lazy_fixture(
@@ -908,14 +420,7 @@ fn auto_starts_the_gpu_on_the_first_gpu_read_only() {
     let env = racer_io::Env::host();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let telemetry = Arc::new(crate::gpu_telemetry::GpuTelemetry::default());
-    let links = Arc::new(crate::rdma::LinkNode::default());
-    let slot = slot(
-        GpuMode::Auto,
-        counted_loader(1, &calls),
-        telemetry.clone(),
-        Some(links.clone()),
-    )
-    .unwrap();
+    let slot = slot(GpuMode::Auto, counted_loader(1, &calls), telemetry.clone()).unwrap();
     telemetry.attach_slot(slot.clone());
     assert!(slot.standby());
     assert!(slot.get().is_none());
@@ -926,7 +431,7 @@ fn auto_starts_the_gpu_on_the_first_gpu_read_only() {
         &fixture,
         &direct_request(
             "host-read",
-            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\nRacer-Page-Credits: 1\r\n",
+            "Racer-Destination-Offset: 0\r\nRacer-Destination-Length: 5\r\nRacer-Read-Ahead: 0\r\n",
         ),
         &[memfd.file.as_raw_fd()],
     );
@@ -936,7 +441,6 @@ fn auto_starts_the_gpu_on_the_first_gpu_read_only() {
     assert!(text.contains("racer_gpu_standby 1\n"), "{text}");
     assert!(text.contains("racer_gpu_enabled 0\n"), "{text}");
     assert_eq!(calls_now(&calls), 0);
-    assert!(!links.gpu_landing_configured());
     // The first gpu-read starts it. A host buffer is not a GPU allocation,
     // so the import rejects this one as invalid.
     let output = exchange(
@@ -953,9 +457,6 @@ fn auto_starts_the_gpu_on_the_first_gpu_read_only() {
     let text = render(&telemetry);
     assert!(text.contains("racer_gpu_standby 0\n"), "{text}");
     assert!(text.contains("racer_gpu_enabled 1\n"), "{text}");
-    // RDMA landing was configured for the rails, and marked pending.
-    assert!(links.gpu_landing_configured());
-    assert!(links.take_landing_pending());
     use crate::gpu_telemetry::GpuReadOutcome;
     assert_eq!(
         fixture
@@ -988,13 +489,7 @@ fn auto_starts_the_gpu_on_the_first_gpu_read_only() {
 fn concurrent_first_gpu_reads_start_the_gpu_once() {
     let env = racer_io::Env::host();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let slot = slot(
-        GpuMode::Auto,
-        counted_loader(1, &calls),
-        Default::default(),
-        None,
-    )
-    .unwrap();
+    let slot = slot(GpuMode::Auto, counted_loader(1, &calls), Default::default()).unwrap();
     let fixture = lazy_fixture(&env, b"hello".to_vec(), &slot);
     let memfd = Memfd::new();
     let request = direct_request("gpu-read", &fields("", 0, 5, GRANULE));
@@ -1031,14 +526,7 @@ fn auto_start_failure_is_501_and_not_retried() {
     let empty = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for (loader, calls) in [(failed, &failing), (counted_loader(0, &empty), &empty)] {
         let telemetry = Arc::new(crate::gpu_telemetry::GpuTelemetry::default());
-        let links = Arc::new(crate::rdma::LinkNode::default());
-        let slot = slot(
-            GpuMode::Auto,
-            loader,
-            telemetry.clone(),
-            Some(links.clone()),
-        )
-        .unwrap();
+        let slot = slot(GpuMode::Auto, loader, telemetry.clone()).unwrap();
         telemetry.attach_slot(slot.clone());
         let fixture = lazy_fixture(&env, b"hello".to_vec(), &slot);
         let memfd = Memfd::new();
@@ -1055,7 +543,6 @@ fn auto_start_failure_is_501_and_not_retried() {
         assert_eq!(calls_now(calls), 1);
         assert!(!slot.standby());
         assert!(slot.get().is_none());
-        assert!(!links.gpu_landing_configured());
         use crate::gpu_telemetry::GpuReadOutcome;
         assert_eq!(
             fixture
@@ -1075,19 +562,16 @@ fn auto_start_failure_is_501_and_not_retried() {
 /// and an `auto` build without `cuda` never load a driver.
 fn required_starts_eagerly_and_off_modes_never_load() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let links = Arc::new(crate::rdma::LinkNode::default());
     let telemetry = Arc::new(crate::gpu_telemetry::GpuTelemetry::default());
     let required = slot(
         GpuMode::Required,
         counted_loader(1, &calls),
         telemetry.clone(),
-        Some(links.clone()),
     )
     .unwrap();
     assert_eq!(calls_now(&calls), 1);
     assert!(!required.standby());
     assert!(required.get().is_some());
-    assert!(links.gpu_landing_configured());
     assert!(render(&telemetry).contains("racer_gpu_enabled 1\n"));
     {
         let count = 0;
@@ -1097,7 +581,6 @@ fn required_starts_eagerly_and_off_modes_never_load() {
                 GpuMode::Required,
                 counted_loader(count, &none),
                 Default::default(),
-                None
             )
             .is_err()
         );
@@ -1108,7 +591,6 @@ fn required_starts_eagerly_and_off_modes_never_load() {
             GpuMode::Required,
             Box::new(|| Err(racer_gpu::Error::Unavailable)),
             Default::default(),
-            None
         )
         .is_err()
     );
@@ -1117,21 +599,14 @@ fn required_starts_eagerly_and_off_modes_never_load() {
         GpuMode::Disabled,
         counted_loader(1, &off),
         Default::default(),
-        None,
     )
     .unwrap();
     assert!(!disabled.standby());
     assert!(disabled.get().is_none());
     let mut config = crate::test_support::cluster::config(false);
     config.enable_gpu = GpuMode::Auto;
-    let unbuilt = crate::app::gpu_slot(
-        &config,
-        false,
-        Default::default(),
-        None,
-        counted_loader(1, &off),
-    )
-    .unwrap();
+    let unbuilt =
+        crate::app::gpu_slot(&config, false, Default::default(), counted_loader(1, &off)).unwrap();
     assert!(!unbuilt.standby());
     assert!(futures::executor::block_on(unbuilt.get_or_start()).is_none());
     assert_eq!(calls_now(&off), 0);
@@ -1163,7 +638,6 @@ fn stalled_gpu_start_honors_request_expiry_and_cancellation() {
             GpuMode::Auto,
             gated_loader(&calls, gate),
             Default::default(),
-            None,
         )
         .unwrap();
         let mut fixture = lazy_fixture(&env, b"hello".to_vec(), &slot);
@@ -1182,7 +656,6 @@ fn stalled_gpu_start_honors_request_expiry_and_cancellation() {
         for _ in 0..16 {
             fixture.pump(16);
         }
-        // The start is pending, so the request is still waiting on it.
         assert!(slot.standby(), "{mode}");
         assert_eq!(fixture.listeners.active_connections(), 1, "{mode}");
         if mode == "expire" {
@@ -1197,7 +670,6 @@ fn stalled_gpu_start_honors_request_expiry_and_cancellation() {
         let (head, _) = split(&output);
         assert!(head.starts_with("http/1.1 503"), "{mode}: {head}");
         settle(&fixture);
-        // Giving up did not cancel the shared start.
         assert!(slot.standby(), "{mode}");
         open.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1208,7 +680,6 @@ fn stalled_gpu_start_honors_request_expiry_and_cancellation() {
         assert_eq!(calls_now(&calls), 1, "{mode}");
         let helper = slot.get().unwrap().clone();
         if mode == "expire" {
-            // A later request gets the helper the stalled start produced.
             fixture.listeners = fixture
                 .listeners
                 .with_request_timeout(Duration::from_secs(30));

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Strict fixed-length HTTP/1.1 over an explicitly driven racer-io reactor"
+description = "Bounded HTTP/1.1 over an explicitly driven racer-io reactor"
 
 [features]
 test-util = []
@@ -15,7 +15,7 @@ racer-io = { path = "../io" }
 racer-wire = { path = "../wire" }
 zeroize = "1"
 libc = "0.2"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 
 [dev-dependencies]
 flow-control = { path = "../flow" }

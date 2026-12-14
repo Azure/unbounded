@@ -1,9 +1,9 @@
-//! Authenticate, replay-check, authorize, and admit before local dispatch or relay.
+//! Authenticate, replay-check, authorize, and admit before local dispatch.
 
-use super::Relay;
+use super::PeerNetwork;
+use super::protocol::AuthenticatedRequest;
+use super::protocol::AuthenticatedResponse;
 use super::protocol::PeerResponse;
-use super::protocol::SignedRequest;
-use super::protocol::SignedResponse;
 use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::error::Error;
@@ -17,8 +17,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 /// Implemented by the existing read coordinator, never a second acquisition graph.
-/// Ingress must be verified; the local result is unsigned until the server signs
-/// it with a retained clone of the request binding.
+/// Ingress must be verified; the local result is unsigned until the server
+/// authenticates it with a retained clone of the request binding.
 ///
 /// ```compile_fail
 /// use racer::{peer::{server::LocalPageService, protocol::PeerRequest},
@@ -50,23 +50,15 @@ pub(crate) struct Settings {
 }
 
 pub struct PeerServer {
-    /// This worker's detached driver queue for diagnostic samples.
-    drivers: std::rc::Rc<crate::drivers::DriverQueue>,
     tcp_nodelay: bool,
     metrics: crate::telemetry::Metrics,
-    send_tag: Option<(
-        crate::telemetry::Pair,
-        crate::telemetry::Samples,
-        Rc<crate::security::PageCrypto>,
-    )>,
-    subscriptions: std::sync::Arc<super::subscriptions::Subscriptions>,
     placement: crate::topology::Placement,
     accept: AcceptMode,
     io: Rc<crate::http::HttpIo>,
     forwarding: Rc<Forwarding>,
     admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
     local: Rc<dyn LocalPageService>,
-    relay: Rc<Relay>,
+    network: Rc<PeerNetwork>,
     wire: Rc<super::protocol::SecurityCodec>,
     signatures: Rc<crate::peer::protocol::Signatures>,
     transfers: Rc<super::transport::Transfers>,
@@ -148,70 +140,13 @@ impl PeerServer {
         self.metrics = metrics;
         self
     }
-    pub(crate) fn with_send_tag(
-        mut self,
-        pair: Option<crate::telemetry::Pair>,
-        samples: crate::telemetry::Samples,
-        crypto: Rc<crate::security::PageCrypto>,
-    ) -> Self {
-        self.send_tag = pair.map(|pair| (pair, samples, crypto));
-        self
-    }
-    fn begin_send_sample(
-        &self,
-        connection: &crate::http::ConnectionLease,
-        response: &SignedResponse,
-        scope: &RequestScope,
-    ) -> Option<crate::telemetry::Ticket> {
-        let (pair, samples, crypto) = self.send_tag.as_ref()?;
-        let ciphertext = match &response.response {
-            PeerResponse::Page { ciphertext, .. }
-            | PeerResponse::Selected { ciphertext, .. }
-            | PeerResponse::Bootstrap {
-                page_zero: Some(ciphertext),
-                ..
-            } => ciphertext,
-            _ => return None,
-        };
-        ciphertext.provenance?;
-        let receiver = connection.state().session.as_ref()?.peer();
-        let (ticket, sample) =
-            samples.begin(pair, self.signatures.node(), receiver, scope.clock().now())?;
-        let permit = match self.drivers.reserve().map_err(Error::from) {
-            Ok(p) => p,
-            Err(error) => {
-                sample.finish(Some(error));
-                return Some(ticket);
-            }
-        };
-        let deadline = scope
-            .deadline
-            .0
-            .min(scope.clock().now() + Duration::from_secs(2));
-        let diagnostic_scope = match scope.child(scope.request, deadline) {
-            Ok(s) => s,
-            Err(error) => {
-                sample.finish(Some(error));
-                return Some(ticket);
-            }
-        };
-        let crypto = crypto.clone();
-        let ciphertext = ciphertext.clone();
-        permit.submit_detached(Box::pin(async move {
-            crypto
-                .sample_send(ciphertext, &diagnostic_scope, sample)
-                .await;
-            Ok::<_, Error>(())
-        }));
-        Some(ticket)
-    }
     #[cfg(test)]
     pub(crate) fn for_test(
         io: Rc<crate::http::HttpIo>,
         forwarding: Rc<Forwarding>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
         local: Rc<dyn LocalPageService>,
-        relay: Rc<Relay>,
+        network: Rc<PeerNetwork>,
         wire: Rc<super::protocol::SecurityCodec>,
         signatures: Rc<crate::peer::protocol::Signatures>,
     ) -> Self {
@@ -231,12 +166,9 @@ impl PeerServer {
             forwarding,
             admission,
             local,
-            relay,
+            network,
             wire,
             signatures,
-            std::sync::Arc::new(
-                super::subscriptions::Subscriptions::new(Default::default()).unwrap(),
-            ),
             transfers,
             Settings {
                 tcp_nodelay: false,
@@ -245,12 +177,6 @@ impl PeerServer {
             },
             Rc::new(crate::drivers::DriverQueue::new(1024)),
         )
-    }
-    #[cfg(test)]
-    pub(crate) fn subscription_owner(
-        &self,
-    ) -> &std::sync::Arc<super::subscriptions::Subscriptions> {
-        &self.subscriptions
     }
     #[cfg(test)]
     pub(crate) fn transport_io(&self) -> &Rc<crate::http::HttpIo> {
@@ -279,50 +205,22 @@ impl PeerServer {
             loop {
                 scope.check()?;
                 if let AcceptMode::Distributed(ingress) = &self.accept {
-                    reactor
-                        .retry_overloaded(scope, || {
-                            reactor.readiness_with_lease(fd.clone(), libc::POLLIN as u32, (), scope)
-                        })
+                    let accepted = reactor
+                        .retry_overloaded(scope, || reactor.accept(fd.clone(), scope))
                         .await?;
                     scope.check()?;
-                    // With every worker's peer ingress in use, accept the connection only to
-                    // refuse it, rather than leave it in the kernel accept queue until the
-                    // sender's attempt times out (`refuse`).
-                    let offer = match ingress.reserve(futures::task::noop_waker_ref()) {
-                        Ok(offer) => offer,
-                        Err(Error::Overloaded) => {
-                            match fd.try_accept() {
-                                Ok(accepted) => self.refuse(&accepted),
-                                Err(error)
-                                    if matches!(
-                                        error.kind(),
-                                        std::io::ErrorKind::WouldBlock
-                                            | std::io::ErrorKind::Interrupted
-                                    ) => {}
-                                Err(_) => return Err(Error::Io),
-                            }
-                            continue;
-                        }
+                    // With every worker's peer ingress in use, refuse the connection
+                    // rather than leave the sender waiting until its attempt times out.
+                    match ingress.reserve(futures::task::noop_waker_ref()) {
+                        Ok(offer) => offer.deliver(
+                            self.configure_accepted(accepted)?
+                                .into_host()
+                                .map_err(|_| Error::InvalidConfiguration)?,
+                            crate::admission::Kind::Peer,
+                        )?,
+                        Err(Error::Overloaded) => self.refuse(&accepted),
                         Err(error) => return Err(error),
-                    };
-                    let accepted = match fd.try_accept() {
-                        Ok(fd) => fd,
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(_) => return Err(Error::Io),
-                    };
-                    offer.deliver(
-                        self.configure_accepted(accepted)?
-                            .into_host()
-                            .map_err(|_| Error::InvalidConfiguration)?,
-                        crate::admission::Kind::Peer,
-                    )?;
+                    }
                     continue;
                 }
                 if active.len() >= maximum {
@@ -362,27 +260,23 @@ impl PeerServer {
         forwarding: Rc<Forwarding>,
         admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
         local: Rc<dyn LocalPageService>,
-        relay: Rc<Relay>,
+        network: Rc<PeerNetwork>,
         wire: Rc<super::protocol::SecurityCodec>,
         signatures: Rc<crate::peer::protocol::Signatures>,
-        subscriptions: std::sync::Arc<super::subscriptions::Subscriptions>,
         transfers: Rc<super::transport::Transfers>,
         settings: Settings,
-        drivers: std::rc::Rc<crate::drivers::DriverQueue>,
+        _drivers: std::rc::Rc<crate::drivers::DriverQueue>,
     ) -> Self {
         Self {
-            drivers,
-            subscriptions,
             metrics: crate::telemetry::Metrics::default(),
             tcp_nodelay: settings.tcp_nodelay,
-            send_tag: None,
             placement: crate::topology::Placement::new(64),
             accept: settings.accept,
             io,
             forwarding,
             admission,
             local,
-            relay,
+            network,
             wire,
             signatures,
             transfers,
@@ -438,11 +332,10 @@ impl PeerServer {
 
     /// Whether to answer a page request with `Overloaded` because this node owns the page and is
     /// already writing `hot_page_threshold()` bodies of it to other requesters, at least half of
-    /// all the bodies it is writing. The page's other owners are never shed. This node's column
-    /// mates in the page's pool (the helpers shed readers ask) are shed only past
-    /// `hot_page_exempt_bodies`, so owner fan-in for one page stays near the threshold whatever
-    /// the column size. The ranking is only computed for a
-    /// page that is already hot, and stays in this server's placement cache.
+    /// all the bodies it is writing. The page's other owners are never shed. Other members of
+    /// this node's full-mesh pool are shed only past `hot_page_exempt_bodies`, so owner fan-in
+    /// stays near the threshold. The ranking is computed on demand only for a page that is
+    /// already hot.
     fn shed_hot_page(
         &self,
         page: &crate::model::PageId,
@@ -457,14 +350,14 @@ impl PeerServer {
         }
         let (object, number) = (&page.version.object, page.number);
         let owners = self.placement.rank(membership.clone(), object, number);
-        let local = &self.relay.network.local;
-        let column_mate = || membership.same_column(&object.cache, local, requester);
+        let local = &self.network.local;
+        // Every requester in a full-mesh pool is a pool mate.
         self.serve
             .borrow()
-            .shed(page, &owners.ordered, local, requester, column_mate)
+            .shed(page, &owners.ordered, local, requester, || true)
     }
     /// Bound incoming heads and the complete connection handshake, including writes.
-    /// Authenticated page dispatch and transfer retain their signed request deadline.
+    /// Authenticated page dispatch and transfer retain their authenticated request deadline.
     #[cfg(test)]
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
@@ -488,12 +381,12 @@ impl PeerServer {
         scope: &'a RequestScope,
     ) -> Operation<'a, crate::http::ConnectionLease> {
         Box::pin(async move {
-            use super::protocol::decode_envelope;
+            use peer_wire::decode_envelope;
             scope.check()?;
             let codec = &self.wire;
-            // One fixed budget for handshake reads, verification, signing, writes,
+            // One fixed budget for handshake reads, verification, authentication, writes,
             // and the incoming application head. Partial progress never renews it.
-            // Only application dispatch/response I/O use the signed deadline below.
+            // Only application dispatch/response I/O use the authenticated deadline below.
             let header_scope = header_scope(scope, self.request_timeout, scope.clock().now())?;
             let connection = self
                 .authenticate_connection(connection, &header_scope)
@@ -514,20 +407,20 @@ impl PeerServer {
             )?;
             let native_control = super::transport::detach(
                 &mut received.value,
-                crate::peer::protocol::chains(&received.connection)?,
+                crate::peer::protocol::carrier(&received.connection)?,
             )?;
             let (authentication, length) = decode_envelope(
                 received.value,
                 false,
-                crate::peer::protocol::chains(&received.connection)?,
+                crate::peer::protocol::carrier(&received.connection)?,
             )?;
             if length != 0 {
                 return Err(Error::InvalidRequest);
             }
-            if crate::peer::protocol::field(&authentication.original.head, "racer-kind")
+            if peer_wire::field(&authentication.original.head, "racer-kind")
                 .is_ok_and(|kind| kind == peer_wire::link::KIND)
             {
-                if native_control.is_some() || !authentication.hops.is_empty() {
+                if native_control.is_some() {
                     return Err(Error::InvalidRequest);
                 }
                 return self
@@ -535,13 +428,13 @@ impl PeerServer {
                     .serve_link(
                         received.connection,
                         authentication.original,
-                        self.relay.network.current_membership(),
+                        self.network.current_membership(),
                         &header_scope,
                     )
                     .await;
             }
             let request = codec.request(authentication, scope)?;
-            // Listener scopes bound connection lifetime, while the signed request
+            // Listener scopes bound connection lifetime, while the authenticated request
             // supplies correlation and can only shorten the deadline.
             let mut request_scope = scope.clone();
             request_scope.request = request.request.route.request;
@@ -555,13 +448,12 @@ impl PeerServer {
                     .admit_native(&request, control, &request_scope)?,
                 _ => None,
             };
-            let request = match self
-                .forwarding
-                .verify_request_async(request, &request_scope)
-                .await
+            let request = match request_scope
+                .check()
+                .and_then(|()| self.forwarding.verify_request(request))
             {
                 Ok(request) => request,
-                // Shed before verification (for example, the crypto queue is full): answer the
+                // Shed an unverified request when local admission refuses it: answer the
                 // unsigned overload head, which costs no key work and carries nothing from the
                 // request, so the sender asks elsewhere instead of reading a dead link.
                 Err(error)
@@ -583,10 +475,8 @@ impl PeerServer {
                 }
                 Err(error) => return Err(error),
             };
-            let membership = self
-                .relay
-                .network
-                .membership(request.request().route.membership);
+            request_scope.check()?;
+            let membership = self.network.membership(request.request().route.membership);
             let hop = self.decide_hop(&request, membership.is_ok());
             let response = match &membership {
                 Ok(membership) => {
@@ -611,7 +501,7 @@ impl PeerServer {
                 }
                 Err(Error::IncompatibleMembership) => self
                     .forwarding
-                    .sign_response(request.binding(), PeerResponse::StaleMembership)?,
+                    .authenticate_response(request.binding(), PeerResponse::StaleMembership)?,
                 Err(error) => return Err(*error),
             };
             let mut connection = received.connection;
@@ -658,8 +548,7 @@ impl PeerServer {
             1,
         )?);
         let mut connection =
-            crate::peer::protocol::accept(&self.io, connection, self.signatures.clone(), scope)
-                .await?;
+            peer_wire::accept(&self.io, connection, self.signatures.clone(), scope).await?;
         // Successful accept has fenced every control operation. On error or
         // abandonment the reactor-owned connection retains this charge.
         connection.state_mut().control_reservation.take();
@@ -669,47 +558,30 @@ impl PeerServer {
     pub(crate) async fn send_http_response(
         &self,
         connection: crate::http::ConnectionLease,
-        response: &SignedResponse,
+        response: &AuthenticatedResponse,
         scope: &RequestScope,
     ) -> crate::error::Result<crate::http::ConnectionLease> {
-        let ticket = self.begin_send_sample(&connection, response, scope);
-        let result = self
-            .send_http_response_inner(connection, response, scope)
-            .await;
-        if let Some(ticket) = &ticket {
-            ticket.finish(result.is_ok());
-        }
-        result
+        self.send_http_response_inner(connection, response, scope)
+            .await
     }
     async fn send_http_response_inner(
         &self,
         connection: crate::http::ConnectionLease,
-        response: &SignedResponse,
+        response: &AuthenticatedResponse,
         scope: &RequestScope,
     ) -> crate::error::Result<crate::http::ConnectionLease> {
         let body = match &response.response {
-            PeerResponse::Page { ciphertext, .. } | PeerResponse::Selected { ciphertext, .. } => {
-                ciphertext.bytes()
-            }
-            PeerResponse::Bootstrap {
-                page_zero: Some(ciphertext),
-                ..
-            } => ciphertext.bytes(),
+            PeerResponse::Page { ciphertext, .. } => ciphertext.bytes(),
             _ => &[],
         };
-        let head = super::protocol::encode_envelope(&response.authentication, true, body.len())?;
+        let head = peer_wire::encode_envelope(&response.authentication, true, body.len())?;
         // Counted from the head until the body is written or abandoned.
         let _streaming = self.page_streaming(&response.response);
         let sent = self.io.send_head(connection, head, scope).await?;
         let mut connection = sent.connection;
         if !body.is_empty() {
             let ciphertext = match &response.response {
-                PeerResponse::Page { ciphertext, .. }
-                | PeerResponse::Selected { ciphertext, .. }
-                | PeerResponse::Bootstrap {
-                    page_zero: Some(ciphertext),
-                    ..
-                } => ciphertext,
+                PeerResponse::Page { ciphertext, .. } => ciphertext,
                 _ => return Err(Error::InvalidRequest),
             };
             let sent = self
@@ -724,21 +596,18 @@ impl PeerServer {
         connection.finish_exchange()?;
         Ok(connection)
     }
-    /// Verify the complete ingress envelope before service or relay. Sign a local
-    /// result against its binding; return a relayed signed result without replacing
-    /// the responder's original signature or discarding forwarding headers.
+    /// Verify the complete ingress envelope before service. Authenticate the local result
+    /// against its binding.
     pub fn dispatch<'a>(
         &'a self,
-        request: SignedRequest,
+        request: AuthenticatedRequest,
         scope: &'a RequestScope,
-    ) -> Operation<'a, SignedResponse> {
+    ) -> Operation<'a, AuthenticatedResponse> {
         Box::pin(async move {
             scope.check()?;
-            let request = self.forwarding.verify_request_async(request, scope).await?;
-            let membership = self
-                .relay
-                .network
-                .membership(request.request().route.membership);
+            let request = self.forwarding.verify_request(request)?;
+            scope.check()?;
+            let membership = self.network.membership(request.request().route.membership);
             let membership = match membership {
                 Ok(membership) => Some(membership),
                 Err(Error::IncompatibleMembership) => None,
@@ -748,7 +617,7 @@ impl PeerServer {
             let Some(membership) = membership else {
                 return self
                     .forwarding
-                    .sign_response(request.binding(), PeerResponse::StaleMembership);
+                    .authenticate_response(request.binding(), PeerResponse::StaleMembership);
             };
             self.dispatch_verified(request, membership, hop, scope)
                 .await
@@ -761,12 +630,9 @@ impl PeerServer {
         request: &VerifiedRequest,
         membership_known: bool,
     ) -> racer_core::route::Hop {
-        let route = &request.request().route;
         racer_core::route::decide_hop(
-            &self.relay.network.local,
-            &route.visited,
-            &route.destination,
-            route.remaining_links,
+            &self.network.local,
+            &request.request().route.destination,
             membership_known,
         )
     }
@@ -777,51 +643,22 @@ impl PeerServer {
         membership: std::sync::Arc<crate::topology::Membership>,
         hop: racer_core::route::Hop,
         scope: &'a RequestScope,
-    ) -> Operation<'a, SignedResponse> {
+    ) -> Operation<'a, AuthenticatedResponse> {
         Box::pin(async move {
-            use racer_core::route::{self, Hop, RelayFailure};
+            use racer_core::route::{self, Hop};
             let scope = super::request_scope(request.request(), scope)?;
-            let network = &self.relay.network;
-            let previous = request
-                .forwarders()
-                .last()
-                .unwrap_or(request.origin())
-                .node();
-            network.endpoint(&membership, previous)?;
-            if let Hop::Relay(_) = hop {
-                let binding = request.binding().clone();
-                let ping = is_ping(&request);
-                let result = self.relay.forward(request, membership, &scope).await;
-                let result = self.admission.policy().observer().result(
-                    crate::telemetry::Stage::PeerRelay,
-                    &scope,
-                    result,
-                );
-                let error = match result {
-                    Ok(response) => return Ok(response),
-                    Err(error) => error,
-                };
-                return match route::relay_failure(error.fault(), ping) {
-                    RelayFailure::Respond(response) => self
-                        .forwarding
-                        .sign_response(&binding, peer_response(response)),
-                    RelayFailure::RespondIfLive(response) => {
-                        scope.check()?;
-                        self.forwarding
-                            .sign_response(&binding, peer_response(response))
-                    }
-                    RelayFailure::Propagate => Err(error),
-                };
+            self.network
+                .endpoint(&membership, request.origin().node())?;
+            if hop == Hop::Misdirected {
+                // Exchanges are direct; verification already requires this
+                // node to be the destination.
+                return Err(Error::Unauthorized);
             }
             let binding = request.binding().clone();
-            // A copy offer or a silence ping carries no body, so hot-page
-            // shedding does not apply.
+            // A silence ping carries no body, so hot-page shedding does not apply.
             let body = match &request.request().operation {
                 super::protocol::Operation::Page { page, mode }
-                    if !matches!(
-                        mode,
-                        super::protocol::FetchMode::Offer | super::protocol::FetchMode::Ping
-                    ) =>
+                    if !matches!(mode, super::protocol::FetchMode::Ping) =>
                 {
                     Some(page)
                 }
@@ -833,7 +670,7 @@ impl PeerServer {
                 self.metrics.record(crate::telemetry::Event::Overload, 1);
                 return self
                     .forwarding
-                    .sign_response(&binding, PeerResponse::Overloaded);
+                    .authenticate_response(&binding, PeerResponse::Overloaded);
             }
             // An admitted body request counts toward the page's hot-page fan-in while it waits
             // (for example on the running fill), not only once its body is written: otherwise
@@ -852,12 +689,12 @@ impl PeerServer {
                     return match route::waiter_failure(error.fault()) {
                         Some(response) => self
                             .forwarding
-                            .sign_response(&binding, peer_response(response)),
+                            .authenticate_response(&binding, peer_response(response)),
                         None => Err(error),
                     };
                 }
             };
-            let result = self.serve_selected(request, membership, &scope).await;
+            let result = self.local.serve_peer(request, membership, &scope).await;
             let result = self.admission.policy().observer().result(
                 crate::telemetry::Stage::PeerLocal,
                 &scope,
@@ -871,113 +708,7 @@ impl PeerServer {
                 },
             };
             scope.check()?;
-            self.forwarding.sign_response(&binding, response)
-        })
-    }
-    fn serve_selected<'a>(
-        &'a self,
-        request: VerifiedRequest,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, PeerResponse> {
-        Box::pin(async move {
-            use super::subscriptions::Selection;
-            use crate::peer::protocol::encode_deadline;
-            use crate::peer::protocol::millis;
-            let super::protocol::Operation::Subscribe { subscription, mode } =
-                &request.request().operation
-            else {
-                return self.local.serve_peer(request, membership, scope).await;
-            };
-            membership.member(request.origin().node())?;
-            let local = &self.relay.network.local;
-            let selection = if matches!(mode, super::protocol::FetchMode::CopyOnly) {
-                self.subscriptions.schedule(
-                    subscription.clone(),
-                    membership.version,
-                    request.origin().node().clone(),
-                    encode_deadline(scope.clock(), scope.deadline)?,
-                    millis(scope.clock().wall_now())?,
-                )?
-            } else {
-                self.subscriptions
-                    .schedule_scoped(
-                        subscription.clone(),
-                        membership.clone(),
-                        request.origin().node().clone(),
-                        local,
-                        &self.placement,
-                        scope,
-                    )
-                    .await?
-            };
-            let (mut work, mut waiter) = match selection {
-                Selection::Leader { work, waiter } => (Some(work), waiter),
-                Selection::Follower(waiter) => (None, waiter),
-            };
-            let mut request = Some(request);
-            let cancellation = scope.cancellation.subscribe()?;
-            loop {
-                if let Some(owner) = work.take() {
-                    let selected = request
-                        .take()
-                        .ok_or(Error::StaleFlight)?
-                        .select_page(owner.page().clone())?;
-                    match self
-                        .local
-                        .serve_peer(selected, membership.clone(), scope)
-                        .await
-                    {
-                        Ok(PeerResponse::Page {
-                            metadata,
-                            ciphertext,
-                        }) => {
-                            owner.complete(
-                                crate::memory::CiphertextCopy {
-                                    metadata,
-                                    ciphertext,
-                                },
-                                millis(scope.clock().wall_now())?,
-                            )?;
-                        }
-                        Ok(other) => {
-                            owner.fail(match other {
-                                PeerResponse::OriginRejected => Error::OriginRejected,
-                                PeerResponse::OriginForbidden => Error::OriginForbidden,
-                                _ => Error::Unavailable,
-                            });
-                            return Ok(other);
-                        }
-                        Err(error) => {
-                            owner.fail(error);
-                            return Err(error);
-                        }
-                    }
-                }
-                let completion = std::future::poll_fn(|cx| {
-                    cancellation.register(cx.waker());
-                    if let Err(error) = scope.check() {
-                        return std::task::Poll::Ready(Err(error));
-                    }
-                    let now = match millis(scope.clock().wall_now()) {
-                        Ok(now) => now,
-                        Err(error) => return std::task::Poll::Ready(Err(error)),
-                    };
-                    if let Some(promoted) = waiter.take_work(now) {
-                        work = Some(promoted);
-                        return std::task::Poll::Ready(Ok(None));
-                    }
-                    waiter.poll_result(cx, now).map(|result| result.map(Some))
-                })
-                .await?;
-                if let Some(completion) = completion {
-                    return Ok(PeerResponse::Selected {
-                        metadata: completion.metadata,
-                        ciphertext: completion.ciphertext,
-                        grant: completion.grant,
-                    });
-                }
-            }
+            self.forwarding.authenticate_response(&binding, response)
         })
     }
 }
@@ -1018,18 +749,7 @@ fn header_scope(
     );
     Ok(header)
 }
-/// Whether `request` is a silence ping (`route::relay_failure`).
-fn is_ping(request: &VerifiedRequest) -> bool {
-    matches!(
-        request.request().operation,
-        super::protocol::Operation::Page {
-            mode: super::protocol::FetchMode::Ping,
-            ..
-        }
-    )
-}
-
-/// Signed response for a failure class chosen by `racer_core::route`.
+/// Authenticated response for a failure class chosen by `racer_core::route`.
 fn peer_response(response: racer_core::route::Response) -> PeerResponse {
     use racer_core::route::Response;
     match response {
@@ -1149,7 +869,8 @@ mod tests {
                 let entered_body = Cell::new(false);
                 let completed = Cell::new(false);
                 let work = async {
-                    let _relay = admission.reserve(None, ResourceClass::Relay, 1)?;
+                    let _reservation =
+                        admission.reserve(None, ResourceClass::DirtyCiphertext, 1)?;
                     let result = async {
                         let received = io.receive_head(downstream_connection, &exchange).await?;
                         entered_body.set(true);
@@ -1160,7 +881,7 @@ mod tests {
                             connection = read.lease;
                             buffer = read.buffer;
                         }
-                        Ok(crate::peer::tests::signed_fixture_response(&env))
+                        Ok(crate::peer::tests::authenticated_fixture_response(&env))
                     }
                     .await;
                     completed.set(true);
@@ -1187,7 +908,7 @@ mod tests {
                         }
                     }),
                 );
-                assert_eq!(admission.used(ResourceClass::Relay), 1);
+                assert_eq!(admission.used(ResourceClass::DirtyCiphertext), 1);
                 let start = Instant::now();
                 if cancel_parent {
                     parent.cancel().unwrap();
@@ -1205,7 +926,7 @@ mod tests {
                     "downstream future must run through cleanup"
                 );
                 assert_eq!(reactor.in_flight(), 0, "both IO and watch must be fenced");
-                assert_eq!(admission.used(ResourceClass::Relay), 0);
+                assert_eq!(admission.used(ResourceClass::DirtyCiphertext), 0);
                 assert_eq!(parent.cancellation.is_canceled(), cancel_parent);
                 drop(work);
                 downstream
@@ -1245,21 +966,17 @@ mod tests {
             connection = received.connection;
             let exchange = RequestScope::host(RequestId([7; 16]), parent.deadline.0).unwrap();
             let mut pending_once = true;
-            let mut signed = Some(crate::peer::tests::signed_fixture_response(&env));
-            let signature = signed
-                .as_ref()
-                .unwrap()
-                .authentication
-                .original
-                .signature
-                .clone();
+            let mut authenticated = Some(crate::peer::tests::authenticated_fixture_response(&env));
+            let digest =
+                peer_wire::proof_digest(&authenticated.as_ref().unwrap().authentication.original)
+                    .unwrap();
             let work = std::future::poll_fn(|cx| {
                 if pending_once {
                     pending_once = false;
                     cx.waker().wake_by_ref();
                     Poll::Pending
                 } else {
-                    Poll::Ready(Ok(signed.take().unwrap()))
+                    Poll::Ready(Ok(authenticated.take().unwrap()))
                 }
             });
             let response = drive(
@@ -1268,7 +985,10 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(response.response, PeerResponse::Miss));
-            assert_eq!(response.authentication.original.signature, signature);
+            assert_eq!(
+                peer_wire::proof_digest(&response.authentication.original).unwrap(),
+                digest
+            );
             assert_eq!(reactor.in_flight(), 0);
             assert_eq!(exchange.check(), Ok(()));
             let head = Codec::new(4096)
@@ -1551,8 +1271,6 @@ mod tests {
         use crate::peer::protocol::tests::sessions::finish;
         use crate::peer::protocol::tests::sessions::hello;
         use crate::runtime::Reactor;
-        use crate::topology::LinkHealth;
-        use crate::topology::Paths;
 
         struct Never;
         impl LocalPageService for Never {
@@ -1633,45 +1351,22 @@ mod tests {
                     0,
                 ));
                 let forwarding = Rc::new(Forwarding::new(signers[1].clone()));
-                let outbound = crate::peer::tests::NoOutbound::new(
-                    &env,
-                    signers[1].clone(),
-                    Rc::new(
-                        super::super::PeerNetwork::new(
-                            signers[1].node().clone(),
-                            std::sync::Arc::new(crate::control::cell::PublicationCell::new(
-                                crate::control::Snapshot::retention(2),
-                            )),
-                            env.ctx.clock.clone(),
-                        )
-                        .unwrap(),
-                    ),
+                let network = Rc::new(
+                    super::super::PeerNetwork::new(
+                        signers[1].node().clone(),
+                        std::sync::Arc::new(crate::control::cell::PublicationCell::new(
+                            crate::control::Snapshot::retention(2),
+                        )),
+                        env.ctx.clock.clone(),
+                    )
+                    .unwrap(),
                 );
-                let relay = Rc::new(Relay::new(
-                    Rc::new(Paths::new(
-                        Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-                        4,
-                    )),
-                    forwarding.clone(),
-                    outbound.requester.clone(),
-                    admission.clone(),
-                    Rc::new(
-                        super::super::PeerNetwork::new(
-                            signers[1].node().clone(),
-                            std::sync::Arc::new(crate::control::cell::PublicationCell::new(
-                                crate::control::Snapshot::retention(2),
-                            )),
-                            env.ctx.clock.clone(),
-                        )
-                        .unwrap(),
-                    ),
-                ));
                 let server = PeerServer::for_test(
                     io,
                     forwarding,
                     admission.clone(),
                     Rc::new(Never),
-                    relay,
+                    network,
                     Rc::new(SecurityCodec::new(
                         admission.clone(),
                         BufferPool::new(admission.clone()),

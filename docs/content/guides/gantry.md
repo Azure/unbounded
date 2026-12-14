@@ -325,7 +325,14 @@ spec:
 Every Site that enables the cluster-wide feature must specify the same
 selector. The node configurator records the previous containerd configuration,
 does not restart containerd on a no-op, and restores its previous value on
-graceful removal only when no other writer changed the managed files.
+graceful removal only when no other writer changed the managed files. The
+setting that selects the Gantry snapshotter lives under `/run/gantry-overlaybd`,
+so a reboot, or a restart of an nspawn or container node stack, clears it.
+containerd then starts with its previous snapshotter, the snapshotter's pod
+starts, and the configurator selects the Gantry snapshotter again. If the
+snapshotter stops while containerd selects it, the configurator switches
+containerd back to its previous snapshotter so the snapshotter's replacement
+container can start, then selects the Gantry snapshotter again.
 
 To roll back, drain active streaming workloads first. Operator-managed installs
 then set `spec.components.gantry.artifactStreaming.enabled` to `false`; the
@@ -518,7 +525,7 @@ metrics:
 {{< callout type="warning" >}}
 Racer is pre-release. Its APIs, flags, and on-disk formats may change without a
 migration path. Cached data is disposable; Racer is not durable storage. Start
-with the [Azure Blob cache guide]({{< relref "guides/azure-blob-cache" >}}).
+with the [Azure Blob cache guide](https://unbounded-cloud.io/guides/azure-blob-cache/).
 {{< /callout >}}
 
 The installation and distribution flow above describe Gantry's default containerd
@@ -539,7 +546,7 @@ Racer mode gives image distribution the same benefits as other Racer caches:
   each cache's `spec.priority`.
 
 Racer mode needs the operator-managed Gantry install and the Racer
-[node requirements]({{< relref "reference/racer" >}}#node-requirements). The
+[node requirements](https://unbounded-cloud.io/reference/racer/#node-requirements). The
 standalone Helm chart does not support Racer mode.
 
 ### Turn On Racer Mode

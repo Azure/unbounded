@@ -38,13 +38,12 @@ type ClusterCacheSpec struct {
 	// +optional
 	Origin *ObjectOrigin `json:"origin,omitempty"`
 
-	// Priority is the relative weight used to share node cache capacity among
-	// ClusterCaches. Disk shares are weighted across published caches, plus any
-	// unpublished caches that still hold data on the node, which count at the
-	// default weight. Memory shares are weighted across caches that are
+	// Priority is the relative weight used to share node cache memory among
+	// ClusterCaches. Memory shares are weighted across caches that are
 	// actively using memory, and each cache also gets a bounded working
-	// allowance from shared memory. Eviction prefers data from caches that use
-	// more than their share, within bounded scans. A priority of 0 gets no
+	// allowance from shared memory. Memory-cache eviction prefers data from
+	// caches that use more than their share, within bounded scans. Disk space
+	// is not shared by priority. A priority of 0 gets no
 	// weighted share while caches with positive priority compete, but it keeps
 	// its working allowance. If every counted cache has priority 0, they share
 	// equally. When unset, the priority is 500. Priority may be changed at any
@@ -70,7 +69,11 @@ type ClusterCacheSpec struct {
 	// and read this cache. When unset or empty, every Racer node does.
 	// Changing it moves the cache to a new pool of nodes with no migration:
 	// pages are refilled from the origin. The Racer admission webhook
-	// restricts client pods that use this cache to matching nodes.
+	// restricts client pods that use this cache to matching nodes. A pool
+	// holds at most 256 Racer nodes, meaning Nodes that run a Racer dataplane
+	// pod: the dataplane leaves a cache whose pool is larger out, and the
+	// operator reports it as PoolTooLarge, so a cluster with more than 256
+	// Racer nodes needs a selector.
 	// +optional
 	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
 }
@@ -239,8 +242,11 @@ type AzureWorkloadIdentityCredential struct {
 	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
 	ClientID string `json:"clientID"`
 
-	// TenantID is the identity's Microsoft Entra tenant. When unset, it is
-	// discovered from the storage account's bearer challenge.
+	// TenantID is the identity's Microsoft Entra tenant. It is required to use
+	// workload identity, but stays optional in the schema so a ClusterCache
+	// created by an older release without it remains readable and updatable.
+	// The operator reports such a cache and the dataplane leaves it out of the
+	// catalog until TenantID is set.
 	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
 	// +optional
 	TenantID string `json:"tenantID,omitempty"`

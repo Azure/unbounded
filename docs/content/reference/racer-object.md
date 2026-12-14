@@ -7,20 +7,20 @@ description: "Flags, deployment requirements, supported requests, and the securi
 {{< callout type="warning" >}}
 Racer is pre-release. Its APIs, flags, and on-disk formats may change without a
 migration path. Cached data is disposable; Racer is not durable storage. Start
-with the [Azure Blob cache guide]({{< relref "guides/azure-blob-cache" >}}).
+with the [Azure Blob cache guide](https://unbounded-cloud.io/guides/azure-blob-cache/).
 {{< /callout >}}
 
 `racer-object` is a read-only object API sidecar for Racer. It serves an S3 or an
 Azure Blob API on pod loopback and reads through the Racer cache. For a working
 setup, start with
-[Cache Azure Blob Storage with Racer]({{< relref "guides/azure-blob-cache" >}}).
+[Cache Azure Blob Storage with Racer](https://unbounded-cloud.io/guides/azure-blob-cache/).
 
 The binary has one command, `sidecar`. It runs in the application pod. A webhook
 adds it to labeled pods. See [Automatic Injection](#automatic-injection).
 
 The read path is application -> sidecar -> Racer -> Azure Blob. The Racer
 dataplane reads the container set in the ClusterCache `spec.origin`. See
-[Azure origin]({{< relref "reference/racer" >}}#azure-origin). The sidecar
+[Azure origin](https://unbounded-cloud.io/reference/racer/#azure-origin). The sidecar
 keeps no cache and holds no upstream credentials, and it never falls back to the
 upstream when a cache read fails.
 
@@ -88,11 +88,10 @@ so the pod's namespace must allow hostPath volumes under Pod Security Admission.
 
 ### Automatic Injection
 
-Elected control seats in `racer` run a mutating admission webhook that
-adds the sidecar to opted-in pods. The unbounded operator installs the
-`MutatingWebhookConfiguration` named `racer-object-sidecar-injector`. The elected
-primary maintains its CA bundle and the `racer-webhook` Service's endpoints.
-The webhook:
+The unbounded operator runs a mutating admission webhook that adds the sidecar
+to opted-in pods. It installs the `MutatingWebhookConfiguration` named
+`racer-object-sidecar-injector`, serves it on every operator replica behind the
+`unbounded-operator-webhook` Service, and maintains its CA bundle. The webhook:
 
 - Handles only pod `CREATE`. Existing pods are not changed.
 - Matches only pods with the label

@@ -21,20 +21,20 @@ in sequence:
    conflict with kubelet (Docker, swap).
 2. **Rootfs preparation** (`rootfs`) -- detects host settings such as CPU
    architecture and GPU devices, creates a
-   [systemd-nspawn]({{< relref "reference/agent/nspawn" >}}) machine rootfs
+   [systemd-nspawn](https://unbounded-cloud.io/reference/agent/nspawn/) machine rootfs
    (from an OCI image), and downloads containerd, runc, CNI
    plugins, and Kubernetes binaries.
 3. **Node start** (`node-start`) -- boots the nspawn machine and starts
    containerd and kubelet inside it. Kubelet performs TLS bootstrapping against
    the API server using the configured bootstrap token.
 
-This describes the default `nspawn` [isolation mode]({{< relref "reference/agent/isolation" >}}).
+This describes the default `nspawn` [isolation mode](https://unbounded-cloud.io/reference/agent/isolation/).
 The agent always runs on the host, and the isolation mode decides only where the
 node stack runs, so phases 2 and 3 differ by mode. The mode pages describe how
-each one bootstraps: [nspawn]({{< relref "reference/agent/nspawn" >}}),
-[none]({{< relref "reference/agent/isolation-none" >}}) and
-[container]({{< relref "reference/agent/isolation-container" >}}) (experimental). To choose and
-select one, see [Isolation Modes]({{< relref "reference/agent/isolation" >}}).
+each one bootstraps: [nspawn](https://unbounded-cloud.io/reference/agent/nspawn/),
+[none](https://unbounded-cloud.io/reference/agent/isolation-none/) and
+[container](https://unbounded-cloud.io/reference/agent/isolation-container/) (experimental). To choose and
+select one, see [Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/).
 
 ## Retrying bootstrap and repairing the daemon
 
@@ -138,7 +138,7 @@ hand. A minimal example:
 ```
 
 See the
-[Configuration reference]({{< relref "reference/agent/configuration" >}}) for
+[Configuration reference](https://unbounded-cloud.io/reference/agent/configuration/) for
 the full field specification.
 
 ## Running the Agent
@@ -150,10 +150,10 @@ manually running the unbounded-agent on the target host.
 
 ### Prerequisites
 
-- The [`kubectl-unbounded` plugin]({{< relref "reference/cli" >}}) installed
+- The [`kubectl-unbounded` plugin](https://unbounded-cloud.io/reference/cli/) installed
   and on your `PATH`.
 - A site already created in the cluster. See the
-  [Getting Started]({{< relref "guides/getting-started" >}}) guide.
+  [Getting Started](https://unbounded-cloud.io/guides/getting-started/) guide.
 
 ### Steps
 
@@ -564,11 +564,11 @@ paths needed by Kubernetes device plugins:
 
 This describes `nspawn` mode. In `none` mode the node stack sees the host's
 devices natively. See the per-mode sections in the
-[NVIDIA]({{< relref "reference/gpu/nvidia#gpu-support-by-isolation-mode" >}}) and
-[AMD]({{< relref "reference/gpu/amd#gpu-support-by-isolation-mode" >}}) references.
+[NVIDIA](https://unbounded-cloud.io/reference/gpu/nvidia/#gpu-support-by-isolation-mode) and
+[AMD](https://unbounded-cloud.io/reference/gpu/amd/#gpu-support-by-isolation-mode) references.
 
 The agent does not deploy GPU device plugins. Install the vendor device plugin
-for Kubernetes resource advertisement. See the [GPU reference]({{< relref "reference/gpu" >}})
+for Kubernetes resource advertisement. See the [GPU reference](https://unbounded-cloud.io/reference/gpu/)
 for details.
 
 ## Troubleshooting
@@ -586,7 +586,7 @@ sudo unbounded-agent exec -- journalctl -u kubelet --no-pager -n 100
 ```
 
 `exec` and `logs` work in every isolation mode; see
-[Isolation Modes]({{< relref "reference/agent/isolation" >}}#running-commands-and-reading-logs).
+[Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/#running-commands-and-reading-logs).
 
 **GPU not detected** -- Confirm that the vendor driver is installed and loaded
 on the host. For NVIDIA, check `/dev/nvidia*`. For AMD, check `/dev/kfd`,
@@ -594,11 +594,11 @@ on the host. For NVIDIA, check `/dev/nvidia*`. For AMD, check `/dev/kfd`,
 
 ## See Also
 
-- **[Project Overview]({{< relref "concepts/overview" >}})** -- How the agent
+- **[Project Overview](https://unbounded-cloud.io/concepts/overview/)** -- How the agent
   fits into the broader system.
-- **[Architecture Reference]({{< relref "reference/architecture" >}})** -- Deep
+- **[Architecture Reference](https://unbounded-cloud.io/reference/architecture/)** -- Deep
   dive into component internals.
-- **[Isolation Modes]({{< relref "reference/agent/isolation" >}})** -- Where the
+- **[Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/)** -- Where the
   node stack runs, and how to choose between modes.
-- **[nspawn Mode]({{< relref "reference/agent/nspawn" >}})** -- How the
+- **[nspawn Mode](https://unbounded-cloud.io/reference/agent/nspawn/)** -- How the
   default mode uses systemd-nspawn to isolate worker node components.

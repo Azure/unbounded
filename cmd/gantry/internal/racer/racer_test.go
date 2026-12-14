@@ -92,7 +92,7 @@ func testConfig() *config.Config {
 	return &config.Config{UpstreamRegistries: []config.UpstreamRegistry{{Name: "registry.example", NSAlias: "alias.example"}}}
 }
 
-func TestGantryOriginEnablesOwnedRecoveryAfterDirectoryPreparation(t *testing.T) {
+func TestGantryOriginPreparesDirectoryBeforeServing(t *testing.T) {
 	root := t.TempDir()
 	want := errors.New("serve result")
 	called := false
@@ -100,10 +100,6 @@ func TestGantryOriginEnablesOwnedRecoveryAfterDirectoryPreparation(t *testing.T)
 	err := serveOriginAt(t.Context(), racersdk.OriginConfig{Cache: "gantry"}, nil, root,
 		func(_ context.Context, config racersdk.OriginConfig, _ racersdk.Origin) error {
 			called = true
-
-			if !config.RecoverStaleSocket {
-				t.Fatal("Gantry did not opt into crash recovery")
-			}
 
 			if info, err := os.Stat(filepath.Join(root, "gantry", "origin")); err != nil || !info.IsDir() {
 				t.Fatalf("directory not ready: %v", err)

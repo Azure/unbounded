@@ -225,12 +225,6 @@ pub struct Bytes {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct Coverage {
-    pub resident_bytes: u64,
-    pub observed_at_ms: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RefStatus {
     pub index: usize,
     pub key: String,
@@ -263,12 +257,7 @@ pub struct Status {
     pub refs_pending: u64,
     pub bytes: Bytes,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub coverage: Option<Coverage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub refs: Option<Vec<RefStatus>>,
-    /// Present (possibly `null`) only when `refs` is.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<Option<String>>,
 }
 
 /// One entry of `GET /v1/prefetches`.
@@ -288,26 +277,6 @@ pub struct Summary {
 #[derive(Serialize)]
 pub struct List {
     pub prefetches: Vec<Summary>,
-}
-
-/// A refs paging cursor bound to one `(generation, sequence)`.
-pub fn encode_cursor(generation: u64, sequence: u64, offset: usize) -> String {
-    format!("{generation}.{sequence}.{offset}")
-}
-
-/// Decode a cursor, rejecting one from another `(generation, sequence)`.
-pub fn decode_cursor(cursor: &str, generation: u64, sequence: u64) -> Result<usize, PrefetchError> {
-    let mut parts = cursor.split('.');
-    let mut next = || -> Option<u64> { parts.next()?.parse().ok() };
-    match (next(), next(), next()) {
-        (Some(g), Some(s), Some(offset)) if g == generation && s == sequence => {
-            usize::try_from(offset).map_err(|_| PrefetchError::invalid("invalid cursor"))
-        }
-        (Some(_), Some(_), Some(_)) => Err(PrefetchError::invalid(
-            "cursor belongs to another generation or sequence",
-        )),
-        _ => Err(PrefetchError::invalid("invalid cursor")),
-    }
 }
 
 #[cfg(test)]
@@ -432,15 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn cursors_bind_generation_and_sequence() {
-        let cursor = encode_cursor(2, 5, 256);
-        assert_eq!(decode_cursor(&cursor, 2, 5).unwrap(), 256);
-        assert!(decode_cursor(&cursor, 2, 6).is_err());
-        assert!(decode_cursor(&cursor, 3, 5).is_err());
-        assert!(decode_cursor("x", 2, 5).is_err());
-    }
-
-    #[test]
     fn status_serializes_optional_sections_only_when_requested() {
         let status = Status {
             id: "a".into(),
@@ -460,9 +420,7 @@ mod tests {
             refs_failed: 1,
             refs_pending: 0,
             bytes: Bytes::default(),
-            coverage: None,
             refs: None,
-            next_cursor: None,
         };
         let json = serde_json::to_string(&status).unwrap();
         assert!(json.contains(r#""state":"PARTIAL""#));
@@ -479,10 +437,8 @@ mod tests {
             outcome: RefOutcome::Failed,
             error: Some(RefError::VersionChanged),
         }]);
-        with_refs.next_cursor = Some(None);
         with_refs.reason = Some(Reason::CacheRemoved);
         let json = serde_json::to_string(&with_refs).unwrap();
-        assert!(json.contains(r#""next_cursor":null"#));
         assert!(json.contains(r#""error":"version_changed""#));
         assert!(json.contains(r#""etag":null"#));
         assert!(json.contains(r#""reason":"cache_removed""#));

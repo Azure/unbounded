@@ -8,7 +8,7 @@
 
 use crate::tls::TlsStream;
 use http1::{
-    Codec, StartLine,
+    Codec, Header, MessageHead, StartLine,
     small::{self, Decoder, Framing, Status},
 };
 use std::io;
@@ -274,33 +274,23 @@ fn convert(message: http1::MessageHead, request: bool) -> Result<Head, HttpError
 
 /// Serialize a response head with `Content-Length`.
 pub fn response_head(status: u16, headers: &[(&str, &str)], length: usize, close: bool) -> Vec<u8> {
-    let reason = match status {
-        200 => "OK",
-        204 => "No Content",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
-        426 => "Upgrade Required",
-        429 => "Too Many Requests",
-        _ => "Service Unavailable",
-    };
-    let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
-    for (k, v) in headers {
-        out.push_str(&format!("{k}: {v}\r\n"));
+    let mut fields = Vec::with_capacity(headers.len() + 2);
+    for (name, value) in headers {
+        fields.push(Header::new(*name, value.as_bytes()));
     }
     if status != 204 {
-        out.push_str(&format!("Content-Length: {length}\r\n"));
+        fields.push(Header::new("Content-Length", length.to_string()));
     }
     if close {
-        out.push_str("Connection: close\r\n");
+        fields.push(Header::new("Connection", "close"));
     }
-    out.push_str("\r\n");
-    out.into_bytes()
+    let head = MessageHead {
+        start: StartLine::Response { status },
+        headers: fields,
+    };
+    Codec::<()>::new(64 * 1024)
+        .encode_head(&head)
+        .expect("response head within the fixed bound")
 }
 
 /// Serialize a request.
@@ -311,15 +301,24 @@ pub fn request(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Vec<u8> {
-    let mut out = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\n");
-    for (k, v) in headers {
-        out.push_str(&format!("{k}: {v}\r\n"));
+    let mut fields = Vec::with_capacity(headers.len() + 2);
+    fields.push(Header::new("Host", host));
+    for (name, value) in headers {
+        fields.push(Header::new(*name, value.as_bytes()));
     }
     if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
-        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        fields.push(Header::new("Content-Length", body.len().to_string()));
     }
-    out.push_str("\r\n");
-    let mut out = out.into_bytes();
+    let head = MessageHead {
+        start: StartLine::Request {
+            method: method.to_owned(),
+            target: target.to_owned(),
+        },
+        headers: fields,
+    };
+    let mut out = Codec::<()>::new(64 * 1024)
+        .encode_head(&head)
+        .expect("request head within the fixed bound");
     out.extend_from_slice(body);
     out
 }
@@ -347,7 +346,7 @@ pub(crate) mod tests {
             .unwrap()
             .self_signed(&key)
             .unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()

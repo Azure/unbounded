@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Golden bytes shared with the dataplane.
 
-Sources: cmd/racer/wire/src/object/client.rs (RequestParser::parse,
-direct_head, frame) and wire/tests/direct.rs.
+Sources: the dataplane's client wire module (RequestParser::parse,
+get_head, direct_head, frame) and its tests.
 """
 
 import array
@@ -136,3 +136,42 @@ def test_direct_head_from_rust_is_accepted():
     seq.accept(wire.decode_frame(wire.encode_frame(1, 0, 3, 3)))
     seq.accept(wire.decode_frame(wire.encode_frame(2, 1, 3, 0)))
     assert seq.complete
+
+
+def test_get_request_bytes():
+    req = racer.Request(bytes.fromhex(KEY))
+    got = _capture("stream", lambda c: c.read(req, offset=1, length=3, if_match='"v1"'))
+    assert got["head"] == (
+        f"GET /v1/objects/{KEY} HTTP/1.1\r\nHost: racer\r\n" 'Range: bytes=1-3\r\nIf-Match: "v1"\r\n\r\n'
+    ).encode()
+    assert got["flags"] == []
+
+
+def test_get_heads_from_rust_are_accepted():
+    # get_head: 206 with Content-Range for a ranged read, 200 for the whole object.
+    length = 2 * wire.PAGE_SIZE + 5
+    ranged = (
+        'HTTP/1.1 206 Partial Content\r\nETag: "v1"\r\nRacer-Expires-At: 1700000000000\r\n'
+        "Content-Type: application/octet-stream\r\nContent-Range: bytes 3-5/%d\r\n"
+        "Content-Length: 3\r\nConnection: close\r\n\r\n" % length
+    ).encode()
+    import racer.client
+
+    meta, first, end = racer.client.Client._check_get(wire.parse_response_head(ranged), 3, 3, None)
+    assert (meta.size, first, end) == (length, 3, 6)
+    whole = (
+        'HTTP/1.1 200 OK\r\nETag: "v1"\r\nRacer-Expires-At: 1700000000000\r\n'
+        "Content-Type: application/octet-stream\r\nContent-Length: 7\r\nConnection: close\r\n\r\n"
+    ).encode()
+    meta, first, end = racer.client.Client._check_get(wire.parse_response_head(whole), 0, None, None)
+    assert (meta.size, first, end) == (7, 0, 7)
+    for bad, offset in [
+        (whole, 3),  # a 200 answers only an unranged read
+        (ranged, 0),  # a 206 answers only a ranged read
+        (ranged.replace(b"Content-Length: 3", b"Content-Length: 4"), 3),
+        (ranged.replace(b"bytes 3-5", b"bytes 2-5").replace(b"Length: 3", b"Length: 4"), 3),
+        (ranged.replace(b"Connection: close", b"Connection: keep-alive"), 3),
+        (ranged.replace(b"Connection: close", b"Racer-Delivery: host\r\nConnection: close"), 3),
+    ]:
+        with pytest.raises(racer.ProtocolError):
+            racer.client.Client._check_get(wire.parse_response_head(bad), offset, 3 if offset else None, None)

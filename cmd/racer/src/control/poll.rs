@@ -27,9 +27,6 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-/// Header carrying the canonical digest of the retained delta base.
-pub const DIGEST_HEADER: &str = "X-Racer-Delta-Base";
-
 /// The control documents a node follows, each with its own policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Doc {

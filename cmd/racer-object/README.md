@@ -8,10 +8,9 @@ See the [Azure Blob guide](../../docs/content/guides/azure-blob-cache.md) for se
 [reference](../../docs/content/reference/racer-object.md) for flags, deployment
 requirements, request limits, and the security model.
 
-This directory is a standalone Rust crate (its own Cargo workspace). The
-object identity (canonical JSON and its SHA-256 Racer key) matches the
-in-tree library [`internal/racerobject`](../../internal/racerobject) byte for
-byte, so both compute the same keys.
+This directory is a standalone Rust crate (its own Cargo workspace). Its
+object identity module defines the canonical JSON and SHA-256 Racer key that
+the dataplane and clients reproduce byte for byte.
 
 ## Example
 
@@ -46,7 +45,7 @@ Set `RACER_OBJECT_VERSION`, `RACER_OBJECT_GIT_COMMIT`, and
 `RACER_OBJECT_BUILD_TIME` at build time to fill in `--version`.
 
 Unit tests in each module cover the request rules, the Racer client socket
-protocol (request bytes, response heads, and page frames), and response
+protocol (request bytes, response heads, and body lengths), and response
 building. Integration tests in `tests/` run the server over TCP with no Racer
 listening, so they cover rejected requests, connection handling, workers, and
 shutdown. Reads through a real Racer are covered by the kind-based suite in
@@ -55,11 +54,12 @@ shutdown. Reads through a real Racer are covered by the kind-based suite in
 ## Design
 
 - `src/object.rs`: request rules. Paths, queries, headers, conditions, ranges,
-  error codes, and the object identity (canonical JSON, byte for byte the same
-  as `internal/racerobject`, and its SHA-256 key).
+  error codes, and the reference object identity (canonical JSON and its
+  SHA-256 key).
 - `src/racer.rs`: Racer client socket protocol. Metadata `HEAD` requests reuse
-  at most four idle connections in total, shared by all workers. Reads are credit-paced
-  subscriptions on their own connection, with frame checks.
+  at most four idle connections in total, shared by all workers. Reads are plain
+  `GET` requests on their own connection. Response heads are decoded and
+  validated with the protocol crate the dataplane uses (`cmd/racer/object-wire`).
 - `src/server.rs`: a small HTTP/1.1 server with keep-alive and pipelining, and
   the request flow.
 - `src/splice.rs`: the zero-copy body path.
@@ -67,7 +67,7 @@ shutdown. Reads through a real Racer are covered by the kind-based suite in
 
 Request flow:
 
-- An unconditional `GET` sends one subscription to Racer with the client's
+- An unconditional `GET` sends one `GET` to Racer with the client's
   range. It does not send a `HEAD` first. The sidecar checks that Racer chose
   the same bytes it would have chosen.
 - `HEAD` and conditional `GET` requests (`If-Match`, `If-None-Match`) ask Racer
@@ -78,10 +78,10 @@ Request flow:
   status.
 - Larger bodies move from the Racer socket to the client socket with
   `splice(2)` through a pipe (1 MiB when the kernel allows it). The data never
-  enters user space. The last byte is held back until Racer confirms the read
-  completed, so a cut-off read can never look complete. If the first Racer
-  frame is broken, the client gets `502`. If Racer fails after the head was
-  sent, the sidecar closes the connection early.
+  enters user space. Racer sends only bytes it has authenticated and states
+  the body length in its head, so the sidecar forwards bytes as they arrive.
+  If Racer fails after the head was sent, the sidecar closes the connection
+  early, so a cut-off read can never look complete.
 - Requests with a body get a response, then the connection closes.
 - Request heads over 36 KiB get `431` and malformed requests get `400`, both
   as the S3 or Azure XML error, then the connection closes.

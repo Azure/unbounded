@@ -15,14 +15,12 @@ use crate::topology::Membership;
 use racer_crypto::identity::BundleInstaller;
 use racer_crypto::identity::KeyPurpose;
 use racer_crypto::identity::Keyring;
+#[cfg(test)]
+use racer_io::fs::prelude::*;
+use racer_io::fs::secure;
+#[cfg(test)]
+use racer_io::fs::secure::{BENEATH, NO_MAGICLINKS, atomic_write, directory, read_at, read_path};
 use racer_io::ring::Descriptor;
-#[cfg(test)]
-use racer_io::scoped::fs::prelude::*;
-use racer_io::scoped::fs::secure;
-#[cfg(test)]
-use racer_io::scoped::fs::secure::{
-    BENEATH, NO_MAGICLINKS, atomic_write, directory, read_at, read_path,
-};
 use racer_wire::control as wire;
 #[cfg(test)]
 use racer_wire::control::BundleGeneration;
@@ -80,7 +78,7 @@ pub struct ControlEndpoint {
     /// Deployment-provided trust, independent of rotating peer trust roots.
     pub trust_bundle: PathBuf,
 
-    /// Elected, certificate-pinned endpoints that replace `url` and
+    /// Elected endpoints and their cluster CA that replace `url` and
     /// `trust_bundle` in managed mode. Discovery refreshes the shared set.
     pub discovered: Option<rest::DiscoveredEndpoints>,
 }
@@ -99,9 +97,6 @@ pub struct Managed {
 
     /// Background Pod report of capacity and discovered rails.
     pub report: Report,
-
-    /// Device selector from control bootstrap; preferred over the enrollment copy.
-    pub block_devices: Option<String>,
 }
 
 /// Reject overlapping owner-local operations without retaining a borrow.
@@ -148,8 +143,8 @@ pub struct Snapshot {
     /// reads them through `membership`.
     pub pools: Vec<racer_wire::control::Pool>,
 
-    /// Cluster-wide page size, fixed for the life of the process: a publication that
-    /// changes it is rejected.
+    /// Page size of every page this node cuts: the protocol's fixed size, smaller
+    /// only in tests.
     pub page_size: racer_wire::object::PageSize,
 
     content_hash: [u8; 32],
@@ -429,7 +424,6 @@ impl Availability {
                     site: String::new(),
                 }],
                 caches,
-                page_size: racer_wire::object::PageSize::DEFAULT,
             }
             .with_default_pool(),
         )
@@ -479,7 +473,7 @@ impl secure::Host for ReactorControlIo {
 impl rest::Io for ReactorControlIo {
     type Reactor = crate::runtime::Reactor;
 
-    type Charge = flow_control::Charge<crate::admission::AdmissionPolicy>;
+    type Charge = crate::admission::Charge;
 
     fn reactor(&self) -> Rc<crate::runtime::Reactor> {
         self.reactor.clone()
@@ -500,7 +494,7 @@ impl rest::Io for ReactorControlIo {
         self.reactor.sim_os()
     }
 
-    type FileBytes = racer_io::scoped::fs::ReadBuffer;
+    type FileBytes = racer_io::fs::ReadBuffer;
 
     type Error = Error;
 
@@ -595,7 +589,7 @@ fn verifier(roots: &[Vec<u8>]) -> Result<Arc<dyn rustls::server::danger::ClientC
     }
     rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(store),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .map_err(|_| Error::Unauthorized)
@@ -1425,33 +1419,13 @@ pub(crate) mod tests {
             }
         }
         #[test]
-        fn page_size_is_adopted_once_and_never_changed() {
+        fn snapshots_use_the_target_page_size() {
             let env = racer_io::Env::host();
             let store = store(&env, 2);
-            let mut first = publication(1);
-            first.page_size = racer_wire::object::PageSize::new(64 << 10).unwrap();
-            assert_eq!(store.apply(first).unwrap().page_size.get(), 64 << 10);
-            assert!(matches!(
-                store.apply(publication(2)),
-                Err(Error::InvalidConfiguration)
-            ));
-            let mut same = publication(3);
-            same.page_size = racer_wire::object::PageSize::new(64 << 10).unwrap();
-            assert_eq!(store.apply(same).unwrap().page_size.get(), 64 << 10);
-        }
-        /// A projection prepared before the first acceptance cannot commit a
-        /// page size that differs from the one accepted meanwhile.
-        #[test]
-        fn page_size_is_rechecked_at_commit() {
-            let env = racer_io::Env::host();
-            let store = store(&env, 2);
-            let mut small = publication(1);
-            small.page_size = racer_wire::object::PageSize::new(64 << 10).unwrap();
-            let small = store.project(small).unwrap();
-            let large = store.project(membership(2, 2)).unwrap();
-            store.accept(small, None).unwrap();
-            let r = store.accept(large, None);
-            assert_eq!(r.err(), Some(Error::InvalidConfiguration));
+            assert_eq!(
+                store.apply(publication(1)).unwrap().page_size,
+                racer_wire::object::PageSize::DEFAULT
+            );
         }
         #[test]
         fn cache_only_history_uses_one_slot_and_weak_registry_stays_bounded() {
@@ -1688,7 +1662,7 @@ pub(crate) mod tests {
             let cert = params.signed_by(&key, ca, ca_key).unwrap();
             let mut roots = rustls::RootCertStore::empty();
             roots.add(ca.der().clone()).unwrap();
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(roots),
                 provider.clone(),

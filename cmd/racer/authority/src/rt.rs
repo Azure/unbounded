@@ -110,7 +110,9 @@ impl Executor {
 
     /// A simulated executor: `os` is the simulated disk and network, shared
     /// by every node of one world, and `clock` is this node's clock. Nothing
-    /// blocks and time moves only through the clock.
+    /// blocks and time moves only through the clock. Available in test and
+    /// simulation builds.
+    #[cfg(any(test, feature = "dst"))]
     pub fn simulated(
         os: racer_io::sim::SimOs,
         clock: &racer_io::ctx::VirtualClock,
@@ -314,7 +316,7 @@ impl rustls::time_provider::TimeProvider for WallTime {
 }
 
 /// The simulated OS of the current runtime, if it is simulated.
-#[cfg(any(test, feature = "sim"))]
+#[cfg(any(test, feature = "dst"))]
 pub fn sim_os() -> Option<racer_io::sim::SimOs> {
     try_current().and_then(|c| c.reactor.sim_os())
 }
@@ -489,7 +491,6 @@ impl Listener {
             });
         }
         let listener = std::net::TcpListener::bind(address)?;
-        listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         Ok(Self {
             fd: Rc::new(Descriptor::from(listener)),

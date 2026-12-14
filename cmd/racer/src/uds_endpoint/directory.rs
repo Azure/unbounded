@@ -60,21 +60,6 @@ impl Dir<'_> {
         status(unsafe { libc::mkdirat(self.0.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) })
     }
 
-    pub(crate) fn link(&self, from: &str, to: &str) -> io::Result<()> {
-        let from = component(from.as_bytes())?;
-        let to = component(to.as_bytes())?;
-        // SAFETY: both terminated names are relative to the retained directory.
-        status(unsafe {
-            libc::linkat(
-                self.0.as_raw_fd(),
-                from.as_ptr(),
-                self.0.as_raw_fd(),
-                to.as_ptr(),
-                0,
-            )
-        })
-    }
-
     pub(crate) fn rename(&self, from: &str, to: &str, flags: u32) -> io::Result<()> {
         let from = component(from.as_bytes())?;
         let to = component(to.as_bytes())?;

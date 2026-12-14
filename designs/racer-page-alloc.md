@@ -6,14 +6,13 @@
 `cmd/racer/alloc/`. It gives one worker thread three things:
 
 1. Memory buffers aligned for direct I/O, with caller-selected wiping rules.
-2. A table of fixed-size segments in a sparse cache file or caller-opened files
-   or devices, with leases that stop reuse while I/O still points at a segment.
+2. A table of fixed-size segments in a preallocated cache file, with leases that stop reuse while I/O still points at a segment.
 3. Async read and write of that storage through the `racer-io` reactor.
 
-The crate stores bytes and payload-agnostic index state. It does not know
-record headers, encryption, checksums, or object versions. Pages are known only
-as caller-interned `PageSlot` numbers in `disk_index::DiskIndex`; the caller
-maps its page identities to slots and owns every per-page payload field.
+The crate stores bytes and segment state. It does not know pages, record
+headers, encryption, checksums, or object versions. The racer store's page
+table maps pages to record locations, counts per-cache bytes, and runs the
+segment clock that decides which segments to evict.
 
 ## Goals and non-goals
 
@@ -35,19 +34,19 @@ Non-goals:
 ## Threading model
 
 Disk allocation and I/O authority is worker-local. `Segments`, `Slab`,
-`SegmentLease`, `FreezeGuard`, `SegmentClock`, and `AlignedBuffer` use
+`SegmentLease`, and `SegmentClock` use
 worker-local state and cannot move to another worker. See `alloc/src/segments.rs`,
 `alloc/src/slab.rs`, and `alloc/src/lib.rs`.
 
 `buf::Pool` (`alloc/src/buf.rs`) is owned by one worker, but its `Buf`
 buffers are `Send` and may be filled or dropped on any thread, such as a crypto
 thread. A dropped `Buf` returns to its pool through a lock-free per-class
-return stack that only the owner drains. `Arc<Buf<C>>` is the shared immutable
+return queue that only the owner drains. `Arc<Buf<C>>` is the shared immutable
 form. This does not transfer disk allocation or I/O authority.
 
 ## Buffers
 
-Buffers have the alignment that the file needs (see `Alignment::allocate` and
+Buffers have the alignment that the file needs (see `Pool::take` and
 `allocate_zeroed` in `alloc/src/lib.rs`). On Linux, allocations of at least
 2 MiB use anonymous mappings aligned to at least 2 MiB, with a huge-page hint.
 Smaller allocations and other targets use `alloc_zeroed`. Lengths are
@@ -60,33 +59,18 @@ Each buffer holds a caller-supplied `Charge`, so the caller can account for
 memory against its own budget. The charge must cover the backing capacity,
 not just the requested bytes.
 
-### Worker-local slab pool
+### Disk write staging
 
-The slab keeps a small list of idle buffers,
-oldest first, grouped in 64 KiB size classes and bounded by 128 MiB. After
-checking charge coverage, allocation reuses an idle buffer of the same size
-class and leaves mismatches pooled (see `Slab::allocate` in
-`alloc/src/slab.rs`). On drop, a buffer joins the pool only if the pool still
-exists, can be mutably borrowed, and admits it; otherwise its storage is freed
-(see the `Drop` implementations for `AlignedBuffer` and `Allocation` in
-`alloc/src/lib.rs`).
-
-The pool is sized by a `Provision` controller (`alloc/src/demand.rs`, see
-`designs/racer-pool-control.md`) over 64 KiB granules of checked-out plus idle
-storage. Returns are kept while idle storage fits the 128 MiB budget.
-`Slab::maintain_idle` ticks the controller and frees surplus idle buffers,
-oldest first, once demand has stayed below them for the hold time. Only whole
-buffers are freed; without pressure a buffer stays while freeing it would leave
-less than the target, and under pressure it goes anyway.
-`Slab::set_idle_pressure` caps idle storage under memory pressure: at
-`Elevated` one granule above what is in use, at `Critical` none, and then
-returns are refused. Workers drive it from `poll_services`. Idle slab buffers
-keep their admission charges.
+Disk write staging comes from the worker's `buf::Pool`, like disk reads, so
+there is one host buffer pool per worker. The staging `Buf` carries the
+write's staging charge and the queued page's dirty charge until the write
+completes.
 
 ### Cross-thread buffer pool
 
 `buf::Pool` groups storage into capacity classes and serves aligned
-ciphertext, pooled plaintext, copied ciphertext, and peer receives. Idle bytes
+ciphertext, pooled plaintext, copied ciphertext, disk reads and write staging,
+and peer receives. Idle bytes
 are charged to a dedicated admission class through `PoolAccount`
 (`flow_control::QuotaPoolAccount`), so admission sees them; a failed idle
 charge frees the storage instead. `Pool::maintain` sizes each capacity class
@@ -95,7 +79,7 @@ releases idle storage at once under memory pressure. A checkout must bring a cha
 and the charge rides in the `Buf`.
 
 Capacities round up to 4 KiB (or the alignment, if larger). A pool keeps up to
-`MAX_CLASSES` (16) capacities at once. Each class has a lock-free return stack
+`MAX_CLASSES` (16) capacities at once. Each class has a lock-free return queue
 that any thread pushes to and only the owner drains. When a new capacity
 arrives and every class is assigned, it takes over the least recently used
 class that holds no idle storage. Buffers of the old capacity that return
@@ -118,8 +102,7 @@ drop securely wipes the full dirty allocation, including padding, before
 pooling or freeing it. Clean allocations skip the wipe. See
 `Allocation::wipe` and the buffer `Drop` implementations in `alloc/src/lib.rs`.
 
-The worker-local slab pool also clears non-secret storage before reuse, using
-`MADV_DONTNEED` for mappings when possible and zero filling otherwise. `buf::Pool`
+`buf::Pool`
 deliberately does not clear non-secret storage. Its producers must overwrite
 every requested byte. Storage taken with the `wipe` flag is erased before it
 is pooled or freed. This rule allows ciphertext reuse without weakening
@@ -128,7 +111,7 @@ plaintext wiping.
 ## Segments
 
 Storage is split into fixed-size logical segments. Segment `n` starts at
-`n * segment_bytes`; device placements map it to a caller-supplied physical range.
+`n * segment_bytes` in the slab file.
 Each segment has a state and a generation number:
 
 ```
@@ -150,10 +133,11 @@ Append reserves space without writing or initializing disk bytes. Neither a
 current generation. Recycled storage may still hold bytes from an earlier
 generation or a different cache. Before exposing bytes as a valid record, the
 caller must check record integrity, authentication, and cache identity (see
-`SegmentLease` and `Segments::append` in `alloc/src/segments.rs`, and `Slab::read`
+`SegmentLease` and `Segments::append` in `alloc/src/segments.rs`, and `Slab::read_buf`
 in `alloc/src/slab.rs`).
 
-`freeze`, `snapshot`, and `restore` support restart. Restore checks the whole
+`snapshot` and `restore` support restart. A snapshot is taken while writes and
+reuse continue, so callers must treat it as a hint. Restore checks the whole
 image before it changes anything, requires that no leases are live, and seals
 any segment that was open before the restart. It also checks generations: an
 image with any slot generation below the live table returns `Stale`. An image
@@ -217,21 +201,8 @@ For this file-backed mode, it:
 See `Slab::open_file`, `Slab::validate_layout`, `open_private_file`,
 `validate_file`, and `probe_fd` in `alloc/src/slab.rs` for these checks.
 
-`Slab::from_devices` instead owns caller-opened file or block-device placements,
-one per logical segment, without creating, sizing, or locking them. Files must
-be read/write with `O_DIRECT` and without `O_APPEND`. The constructor checks
-geometry, offset alignment, regular-file length, and block-device capacity from
-`BLKGETSIZE64`. Overlap checks only compare the same inode or device identity
-within the slab; they cannot detect whole-disk, partition, or device-mapper
-aliases. The caller must guarantee disjoint physical storage across aliases and
-slabs, keep exclusive ownership, supply suitable alignment, and keep file flags
-and sizes unchanged while in use (see `Slab::from_devices` in `alloc/src/slab.rs`).
-
-For device placements, `open_configured` duplicates the owned files into
-worker-local descriptors and releases the original placement references
-(see `Slab::open_file` in `alloc/src/slab.rs`). In both modes, it then binds the
-slab to one segment table. I/O is refused until binding succeeds, and a slab cannot be
-rebound to a different table (see `Slab::bind` and `Slab::submission` in
+`open_configured` then binds the slab to one segment table. I/O is refused until binding succeeds, and a slab cannot be
+rebound to a different table (see `Slab::bind` and `Slab::locate` in
 `alloc/src/slab.rs`).
 
 `read` and `write` check the extent, alignment, and lease, then pass the buffer
@@ -259,9 +230,10 @@ and it does not flush to disk.
 
 ## Simulation
 
-For file-backed slabs, `Slab::simulate_in` routes open, lock, stat, and sizing to the
+For file-backed slabs, `Slab::in_os` with a `SimOs` routes open, lock, stat, and sizing to the
 `racer-io` simulated filesystem (`SimOs`). Buffers, leases, and segment rules do not
-change, so the same workflow tests run in both modes.
+change, so the same workflow tests run in both modes. The application always passes its
+reactor's OS, so production and the simulation select the backing the same way.
 
 ## Testing
 
@@ -271,7 +243,7 @@ change, so the same workflow tests run in both modes.
   stale non-secret bytes, zero padding, and secure wiping. Demand-controller
   tests cover growth, decay, and pressure constraints.
 - `alloc/tests/dst.rs` is a deterministic simulation test suite. One generator
-  drives appends, simulated I/O with injected faults, leases, freezes,
+  drives appends, simulated I/O with injected faults, leases,
   snapshots, historical and edited restores, reclaim, and restart. After every
   step it checks the allocator against an independent record model. The checks
   cover aliasing, generation monotonicity, mapping fencing, atomic restore

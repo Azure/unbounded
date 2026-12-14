@@ -36,9 +36,9 @@ pub(crate) use host_map::HostMapping;
 pub(crate) use host_map::Locality;
 pub(crate) use host_map::MappingCache;
 
-/// The fewest pages the dataplane fetches ahead for one direct read. Clients
-/// send no credits, so this window, or `range_window_pages` when larger, alone
-/// bounds the pages a direct read pins.
+/// The fewest pages the dataplane fetches ahead for one direct read. Direct
+/// reads ignore `Racer-Read-Ahead`, so this window, or `range_window_pages`
+/// when larger, alone bounds the pages a direct read pins.
 pub const DIRECT_WINDOW_PAGES: usize = 4;
 
 /// One page handed to a [`DirectSink`].

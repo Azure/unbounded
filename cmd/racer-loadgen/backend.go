@@ -64,7 +64,7 @@ func sdkClientConfig(opts pullOptions, capacity int) racersdk.ClientConfig {
 	// each holding its own connection.
 	limit := max(1, capacity*opts.BlobConcurrency*rangeFanout(opts))
 
-	return racersdk.ClientConfig{Cache: opts.Cache, MaxConnections: limit, PageCredits: opts.PageCredits}
+	return racersdk.ClientConfig{Cache: opts.Cache, MaxConnections: limit, ReadAheadPages: opts.ReadAheadPages}
 }
 
 func (p *puller) configureUDS(capacity int) error {

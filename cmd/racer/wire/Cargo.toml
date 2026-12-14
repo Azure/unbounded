@@ -4,16 +4,16 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Pure Racer control records, object protocol values, HTTP/1.1 head codec, and bounded binary codecs"
+description = "Pure Racer control records, prefetch routes, and bounded binary codecs; re-exports the shared object protocol"
 
 [features]
 default = []
 # Strong-tag/time fixture constructors and a controllable Unix-socket origin.
-test-util = []
+test-util = ["racer-object-wire/test-util"]
 
 [dependencies]
+racer-object-wire = { path = "../object-wire" }
 base64 = "0.22"
-httparse = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.10", features = ["asm"] }

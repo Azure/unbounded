@@ -4,57 +4,25 @@
 //! moves reference time only when nothing is runnable. No real sockets,
 //! threads, or sleeps.
 
-use super::{NS, SECRET_UID, call, node_uid, seed, token};
+use super::{NS, SECRET_UID, call, node_uid, token, token_exp};
+use crate::simulation::{FakeKube, api_endpoint, lease_path, pod_config, pod_endpoint, state_path};
 use crate::{
     Authority, Config, Next, Role, SeatPolicy, annotations,
-    config::Rotation,
-    kube::{KubeConfig, fake, str_at},
-    rt::{self, Executor},
+    kube::{fake, str_at},
+    rt::{self},
     rules::state::Term,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use racer_io::{ctx::VirtualClock, ring::SocketAddress, sim::SimOs};
+use racer_io::{ctx::VirtualClock, sim::SimOs};
 use racer_wire::control as wire;
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
     future::Future,
-    net::SocketAddr,
-    path::Path,
     rc::Rc,
     sync::{Arc, atomic::AtomicU64},
     time::{Duration, Instant, SystemTime},
 };
-
-/// Fake API server address on the simulated network.
-const API: &str = "10.0.0.1:443";
-
-/// Control API port of every Pod.
-const CONTROL_PORT: u16 = 8443;
-
-/// Webhook port of every Pod.
-const WEBHOOK_PORT: u16 = 9443;
-
-fn pod_ip(i: usize) -> std::net::IpAddr {
-    format!("10.0.1.{i}").parse().unwrap()
-}
-
-/// The endpoint label of Pod `i`, for partitions.
-fn pod_endpoint(i: usize) -> SocketAddress {
-    SocketAddress::Inet(SocketAddr::new(pod_ip(i), CONTROL_PORT))
-}
-
-fn api_endpoint() -> SocketAddress {
-    SocketAddress::Inet(API.parse().unwrap())
-}
-
-fn state_path() -> String {
-    format!("/api/v1/namespaces/{NS}/secrets/racer-state")
-}
-
-fn lease_path(name: &str) -> String {
-    format!("/apis/coordination.k8s.io/v1/namespaces/{NS}/leases/{name}")
-}
 
 struct Node {
     clock: VirtualClock,
@@ -66,9 +34,8 @@ struct Node {
 pub(super) struct World {
     os: SimOs,
     api_clock: VirtualClock,
-    api_ex: Executor,
+    kube: FakeKube,
     pub api: fake::FakeApi,
-    kube: KubeConfig,
     /// Pod `i` is `nodes[i - 1]`.
     nodes: Vec<Node>,
     seed: u64,
@@ -94,14 +61,9 @@ impl World {
         // Near real wall time, so test tokens (`exp` one hour out) hold.
         let wall = SystemTime::now();
         let api_clock = VirtualClock::new_at(origin, wall);
-        let api_ex = Executor::simulated(os.clone(), &api_clock, seed_value, 4096).unwrap();
-        let (api, kube) = api_ex.enter(|| {
-            let api = fake::FakeApi::new();
-            seed(&api, pods);
-            setup(&api);
-            let kube = fake::serve_at(api.clone(), Path::new("/api"), API.parse().unwrap());
-            (api, kube)
-        });
+        let kube = FakeKube::new(os.clone(), &api_clock, seed_value, pods).unwrap();
+        let api = kube.api().clone();
+        setup(&api);
         let nodes = (0..pods)
             .map(|_| Node {
                 clock: VirtualClock::new_at(origin, wall),
@@ -111,9 +73,8 @@ impl World {
         Self {
             os,
             api_clock,
-            api_ex,
-            api,
             kube,
+            api,
             nodes,
             seed: seed_value,
             terms: Vec::new(),
@@ -123,31 +84,7 @@ impl World {
 
     /// Configuration of Pod `i`, with its control token on the simulated disk.
     pub fn config(&self, i: usize) -> Config {
-        let token_path = format!("/pods/{i}/control-token");
-        self.os
-            .write_file(Path::new(&token_path), token(i).as_bytes())
-            .unwrap();
-        Config {
-            namespace: NS.into(),
-            pod_name: format!("p{i}"),
-            pod_uid: super::pod_uid(i),
-            node_name: format!("n{i}"),
-            pod_ip: pod_ip(i),
-            seats: SeatPolicy::Auto,
-            control_listen: SocketAddr::new(pod_ip(i), CONTROL_PORT),
-            webhook_listen: SocketAddr::new(pod_ip(i), WEBHOOK_PORT),
-            webhook_alternate: None,
-            object_image: Some("example.com/racer-object:1".into()),
-            api_server: self.kube.server.clone(),
-            api_ca: self.kube.ca.clone(),
-            api_token: self.kube.token.clone(),
-            control_token: token_path.into(),
-            daemonset: "racer".into(),
-            service_account: "racer".into(),
-            peer_port: 8082,
-            page_size: racer_wire::object::PageSize::DEFAULT,
-            rotation: Rotation::default(),
-        }
+        pod_config(&self.os, i, token_exp()).unwrap()
     }
 
     /// Pod `i`'s clock. Its rate may be changed to skew it.
@@ -261,8 +198,8 @@ impl World {
     /// when nothing could ever run again.
     pub fn step(&mut self) -> bool {
         let mut stepped = false;
-        if Self::runnable(&self.api_ex.next(), self.api_clock.now()) {
-            let _ = self.api_ex.turn();
+        if Self::runnable(&self.kube.next(), self.api_clock.now()) {
+            let _ = self.kube.turn();
             stepped = true;
         }
         for n in 0..self.nodes.len() {
@@ -294,7 +231,7 @@ impl World {
                 panic!(
                     "livelock at {:?}: api {:?}, pods {nexts:?}",
                     self.now(),
-                    self.api_ex.next()
+                    self.kube.next()
                 );
             }
             return true;
@@ -308,7 +245,7 @@ impl World {
                 wake = Some(wake.map_or(r, |w: Duration| w.min(r)));
             }
         };
-        consider(self.api_ex.next(), &self.api_clock);
+        consider(self.kube.next(), &self.api_clock);
         for node in &self.nodes {
             if let Some(a) = &node.authority {
                 consider(a.next(), &node.clock);
@@ -348,7 +285,7 @@ impl World {
     pub fn client<T: 'static>(&mut self, future: impl Future<Output = T> + 'static) -> T {
         let out = Rc::new(RefCell::new(None));
         let o = out.clone();
-        self.api_ex
+        self.kube
             .enter(|| {
                 rt::spawn(async move {
                     *o.borrow_mut() = Some(future.await);
@@ -416,7 +353,6 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
     }));
     let b = w.authority(1).bootstrap().unwrap().unwrap();
     assert_eq!(b.cluster.0, SECRET_UID);
-    assert_eq!(b.block_devices.as_deref(), Some("nvme-.*"));
 
     // Both Pods take seats on distinct Nodes; one becomes primary; both get
     // ready and are published as endpoints.
@@ -435,7 +371,7 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
     let record = w.record();
     assert_eq!(record["cluster"], SECRET_UID);
     assert_eq!(record["sequence"], 1);
-    assert!(record["keyring"]["roots"].as_array().unwrap().len() >= 2);
+    assert!(record["keyring"]["ca"]["certificate"].is_string());
     let primary = w
         .api
         .object(&lease_path(annotations::PRIMARY_LEASE))
@@ -464,13 +400,12 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
         };
         let body = wire::encode_enrollment_request(&request).unwrap();
         let bearer = format!("Bearer {}", token(1));
-        let (url, pin) = (&endpoint.url, &endpoint.certificate);
+        let (url, pin) = (&endpoint.url, &endpoint.ca);
         let auth = [("Authorization", bearer.as_str())];
         let (status, out) = call(url, pin, None, "POST", wire::BOOTSTRAP_PATH, &auth, &body).await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
         let response = wire::decode_enrollment_response(&out).unwrap();
         assert_eq!(response.node.0, node_uid(1));
-        assert_eq!(response.block_devices.as_deref(), Some("nvme-.*"));
 
         // Bad token: unauthenticated.
         let bad = [("Authorization", "Bearer x")];
@@ -489,7 +424,7 @@ fn cold_start_elects_commits_serves_and_fails_closed() {
         let (status, out) = call(url, pin, cert.clone(), "GET", wire::KEYRING_PATH, &[], &[]).await;
         assert_eq!(status, 200);
         let bundle = wire::decode_bundle(&out).unwrap();
-        assert!(bundle.peer_trust_roots.len() >= 2);
+        assert_eq!(bundle.peer_trust_roots, std::slice::from_ref(&endpoint.ca));
         let (status, _) = call(url, pin, None, "GET", wire::KEYRING_PATH, &auth, &[]).await;
         assert_eq!(status, 200);
         let (status, _) = call(
@@ -688,6 +623,79 @@ fn recreated_primary_lease_takes_over_state() {
     let after = w.record();
     assert!(after["sequence"].as_u64() >= before["sequence"].as_u64());
     assert!(after["keyring"]["generation"].as_u64() >= before["keyring"]["generation"].as_u64());
+}
+
+/// Upgrade from v0.27.0: the state Secret holds a version 1 record and the
+/// seat and primary Leases carry the old annotations (per-seat serving and
+/// issuer certificates, endpoints with certificates, no cluster CA) under
+/// holders that stopped renewing. The new Pods wait for those Leases to
+/// expire, take them over, reset the state with a fresh keyring and cluster
+/// CA under the new term, and become ready.
+#[test]
+fn upgrade_from_v1_state_and_old_leases_resets() {
+    const V1: &str = r#"{"version":1,"cluster":"CLUSTER","term":{"lease_uid":"0d6f6c1e-1d1e-4c1b-9f53-3b1b8a1b2c3d","transitions":7,"holder":"racer-old/5f0e9c2b"},"writer_pod_uid":"8a7b6c5d-4e3f-4a1b-9c8d-7e6f5a4b3c2d","sequence":41,"membership_version":12,"content_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","membership_hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","publication_bytes":2048,"desired_seats":2,"keyring":{"generation":9,"keys":[],"next_rotation":1800000000,"activate_at":0,"roots":[{"der":"MIIBAA==","seat":0,"holder":"8a7b6c5d-4e3f-4a1b-9c8d-7e6f5a4b3c2d","not_after":1800000000,"retain_until":1800000000}],"retired":[]},"committed_at":1790000000,"page_bytes":1048576}"#;
+    let mut w = World::with(2, 1, |api| {
+        let path = state_path();
+        let mut s = api.object(&path).unwrap();
+        s["metadata"]["annotations"] = json!({
+            annotations::INITIALIZED: SECRET_UID,
+            annotations::CLUSTER_ID: SECRET_UID,
+        });
+        s["data"] = json!({
+            annotations::CLUSTER_KEY: STANDARD.encode(SECRET_UID),
+            annotations::STATE_KEY: STANDARD.encode(V1.replace("CLUSTER", SECRET_UID)),
+        });
+        api.put_object(&path, s);
+        let old = json!({
+            annotations::ENDPOINT: "https://10.0.0.9:8443",
+            "racer.unbounded-cloud.io/serving-certificate": "MIIBAA==",
+            "racer.unbounded-cloud.io/issuer-certificate": "MIIBAA==",
+            "racer.unbounded-cloud.io/webhook-certificate": "MIIBAA==",
+            annotations::ENDPOINTS: r#"[{"url":"https://10.0.0.9:8443","certificate":"MIIBAA==","generation":"9"}]"#,
+            annotations::CLUSTER_ID: SECRET_UID,
+            annotations::HOLDER_UID: "8a7b6c5d-4e3f-4a1b-9c8d-7e6f5a4b3c2d",
+            annotations::READY: "41",
+        });
+        for name in [
+            annotations::seat_lease(0),
+            annotations::seat_lease(1),
+            annotations::PRIMARY_LEASE.into(),
+        ] {
+            let path = lease_path(&name);
+            let mut l = api.object(&path).unwrap();
+            l["metadata"]["annotations"] = old.clone();
+            l["spec"] = json!({
+                "holderIdentity": "racer-old/5f0e9c2b",
+                "leaseDurationSeconds": 30,
+                "leaseTransitions": 7,
+                "renewTime": "2026-01-01T00:00:00.000000Z",
+            });
+            api.put_object(&path, l);
+        }
+    });
+    w.start(1);
+    w.start(2);
+    assert!(w.run_until(Duration::from_secs(180), |w| w.ready(1)
+        && w.ready(2)
+        && w.endpoints(1) == 2
+        && w.endpoints(2) == 2));
+    let record = w.record();
+    assert_eq!(record["version"], crate::rules::state::VERSION);
+    assert_eq!(record["cluster"], SECRET_UID);
+    assert!(record["keyring"]["ca"]["certificate"].is_string());
+    let primary = w
+        .api
+        .object(&lease_path(annotations::PRIMARY_LEASE))
+        .unwrap();
+    assert_eq!(record["term"]["lease_uid"], primary["metadata"]["uid"]);
+    assert!(record["term"]["transitions"].as_u64().unwrap() > 7);
+    assert!(
+        !str_at(
+            &primary,
+            &["metadata", "annotations", annotations::CLUSTER_CA]
+        )
+        .is_empty()
+    );
 }
 
 #[test]

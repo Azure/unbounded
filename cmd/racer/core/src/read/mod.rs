@@ -7,8 +7,6 @@ use racer_wire::object::model::{
     MetadataSelector, ObjectId, ObjectMetadata, PageNumber, StrongEtag, WorkerId,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
-use std::ops::Range;
 use std::time::{Duration, Instant};
 
 pub mod acquisition;
@@ -16,12 +14,9 @@ pub mod budget;
 pub mod cohort;
 pub mod effect;
 pub mod errors;
-pub mod flight;
-pub mod hints;
 pub mod serve;
 pub mod walk;
 pub mod window;
-pub mod worker;
 
 // Read-path decision errors: a subset of the dataplane's, so core decisions never widen what the
 // dataplane can observe.
@@ -141,16 +136,7 @@ mod worker_tests {
 // Peer responses generic over their page payload.
 
 /// Unsigned local result. Transport must sign it against the admitted request.
-pub enum PeerResponse<P, G> {
-    Selected {
-        metadata: ObjectMetadata,
-        ciphertext: P,
-        grant: G,
-    },
-    Bootstrap {
-        metadata: ObjectMetadata,
-        page_zero: Option<P>,
-    },
+pub enum PeerResponse<P> {
     Page {
         metadata: ObjectMetadata,
         ciphertext: P,
@@ -172,12 +158,10 @@ pub enum PeerResponse<P, G> {
     Prefetch(Vec<crate::prefetch::PageResult>),
 }
 
-impl<P, G> PeerResponse<P, G> {
+impl<P> PeerResponse<P> {
     /// Payload-free shape used by racer-core decisions.
     pub fn kind(&self) -> ResponseKind {
         match self {
-            Self::Selected { .. } => ResponseKind::Selected,
-            Self::Bootstrap { .. } => ResponseKind::Bootstrap,
             Self::Page { .. } => ResponseKind::Page,
             Self::Metadata(_) => ResponseKind::Metadata,
             Self::Miss => ResponseKind::Miss,
@@ -200,9 +184,9 @@ mod response_tests {
 
     #[test]
     fn kind_matches_variant() {
-        let miss: PeerResponse<(), ()> = PeerResponse::Miss;
+        let miss: PeerResponse<()> = PeerResponse::Miss;
         assert_eq!(miss.kind(), ResponseKind::Miss);
-        let prefetch: PeerResponse<(), ()> =
+        let prefetch: PeerResponse<()> =
             PeerResponse::Prefetch(vec![crate::prefetch::PageResult::Resident]);
         assert_eq!(prefetch.kind(), ResponseKind::Prefetch);
     }
@@ -216,15 +200,13 @@ pub const MAX_WAITERS: usize = 64;
 /// Leader elections per cohort before broadcasting exhaustion.
 pub const MAX_REFRESH_ATTEMPTS: usize = 8;
 
-/// The work a refresh cohort may perform. A pin never bootstraps a current body.
+/// The work a refresh cohort may perform. A pin never shares a current observation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum RefreshPurpose {
     /// Observe the current version without requesting its body (including HEAD).
     Current,
     /// Resolve immutable metadata for exactly this version, even after expiry.
     Pinned(StrongEtag),
-    /// Observe the current version and allow acquisition of page zero.
-    Bootstrap,
 }
 
 impl From<MetadataSelector> for RefreshPurpose {
@@ -241,14 +223,9 @@ impl RefreshPurpose {
     /// Select metadata without changing whether the cohort may fetch a body.
     pub fn selector(&self) -> MetadataSelector {
         match self {
-            Self::Current | Self::Bootstrap => MetadataSelector::Fresh,
+            Self::Current => MetadataSelector::Fresh,
             Self::Pinned(etag) => MetadataSelector::Pinned(etag.clone()),
         }
-    }
-
-    /// Whether this purpose may acquire page zero (a bootstrap operation).
-    pub fn bootstrap(&self) -> bool {
-        matches!(self, Self::Bootstrap)
     }
 }
 
@@ -307,15 +284,9 @@ mod metadata_tests {
             RefreshPurpose::Pinned(etag.clone())
         );
         assert!(matches!(
-            RefreshPurpose::Bootstrap.selector(),
-            MetadataSelector::Fresh
-        ));
-        assert!(matches!(
             RefreshPurpose::Pinned(etag).selector(),
             MetadataSelector::Pinned(_)
         ));
-        assert!(RefreshPurpose::Bootstrap.bootstrap());
-        assert!(!RefreshPurpose::Current.bootstrap());
     }
 }
 
@@ -327,7 +298,7 @@ pub struct ServeFacts {
     pub operation: OperationKind,
     /// The request's fetch mode is CopyOnly.
     pub copy_only: bool,
-    /// The operation's object equals the signed origin context's object.
+    /// The operation's object equals the authenticated origin context's object.
     pub object_matches: bool,
     /// The cache is configured locally and its metadata is available.
     pub cache_available: bool,
@@ -345,11 +316,8 @@ pub enum ServeAction {
     Acquire,
 }
 
-/// Dispatch rule. Subscriptions never arrive here; prefetch fills always acquire.
+/// Dispatch rule. Prefetch fills always acquire.
 pub fn serve_action(facts: ServeFacts) -> ServeAction {
-    if facts.operation == OperationKind::Subscribe {
-        return ServeAction::Reject(Error::InvalidRequest);
-    }
     if !facts.object_matches {
         return ServeAction::Reject(Error::InvalidRequest);
     }
@@ -363,7 +331,7 @@ pub fn serve_action(facts: ServeFacts) -> ServeAction {
     }
 }
 
-/// Effective serve deadline: never later than the route's signed deadline.
+/// Effective serve deadline: never later than the route's authenticated deadline.
 pub fn serve_deadline(scope: Instant, route: Instant) -> Instant {
     scope.min(route)
 }
@@ -401,20 +369,12 @@ mod serve_tests {
     #[test]
     fn dispatch_table() {
         assert_eq!(
-            serve_action(facts(OperationKind::Subscribe, false)),
-            ServeAction::Reject(Error::InvalidRequest)
-        );
-        assert_eq!(
             serve_action(facts(OperationKind::Page, true)),
             ServeAction::CopyOnly
         );
         assert_eq!(
             serve_action(facts(OperationKind::Page, false)),
             ServeAction::Acquire
-        );
-        assert_eq!(
-            serve_action(facts(OperationKind::Bootstrap, true)),
-            ServeAction::CopyOnly
         );
         assert_eq!(
             serve_action(facts(OperationKind::Metadata { fresh: true }, true)),
@@ -511,11 +471,6 @@ pub fn optional_ceiling(limit: usize, one_page: usize) -> usize {
 /// retention is enabled and the page was seen before.
 pub fn retention_eligible(owned: bool, enabled: bool, seen: bool) -> bool {
     owned || (enabled && seen)
-}
-
-/// Resident retention score: exact heat plus one for owned pages, zero when retention is disabled.
-pub fn retention_score(heat: u8, owned: bool, enabled: bool) -> u8 {
-    if enabled { heat + u8::from(owned) } else { 0 }
 }
 
 /// Why a verified page is or is not persisted to local disk.
@@ -630,8 +585,6 @@ mod policy_tests {
         assert!(!retention_eligible(false, false, true));
         assert!(retention_eligible(false, true, true));
         assert!(!retention_eligible(false, true, false));
-        assert_eq!(retention_score(2, true, true), 3);
-        assert_eq!(retention_score(2, true, false), 0);
     }
 
     #[test]
@@ -686,61 +639,41 @@ mod policy_tests {
     }
 }
 
-// Sans-IO range stream scheduling: which window slots to fill directly, whether to start another
-// provider selection, how many holes it demands, and the per-page acquisition budget.
+// Sans-IO range stream scheduling: which window slots to fill directly and the per-page
+// acquisition budget.
 
-/// Direct fills a read keeps in flight beyond its head page.
+/// Direct fills a read keeps in flight beyond its head page, at least.
 pub const DIRECT_AHEAD: usize = 1;
 
-/// Provider selections a read keeps in flight. Beyond the first, a read only starts another while
-/// some contract of its version has an unused granted flight. Each selection demands a disjoint
-/// share of the selectable holes.
-pub const SELECTIONS: usize = 4;
-
-/// Attempts and links each independently admitted page receives.
+/// Attempts each independently admitted page receives.
 pub const PAGE_ATTEMPTS: u32 = 8;
-pub const PAGE_LINKS: u8 = 16;
 
 /// Scheduling-relevant state of one window slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SlotKind {
     Probing,
-    /// Not in memory and not requested; `select` is false once a selection
-    /// covering the page failed.
-    Missing {
-        select: bool,
-    },
+    /// Not in memory and not requested.
+    Missing,
     Fetching,
-    Selecting,
     Ready,
     Failed,
 }
 
-/// Slots to start direct fills for, in order: the head when it is a hole or only selected, then up
-/// to `direct_ahead` (normally [`DIRECT_AHEAD`]) more missing holes that no other window is busy
-/// with. Nothing at or after the first failed slot is planned; the driver stops at the first fill
-/// the budget refuses.
-pub fn direct_fills(
-    slots: &[SlotKind],
-    direct_ahead: usize,
-    elsewhere: impl Fn(usize) -> bool,
-) -> Vec<usize> {
+/// Slots to start direct fills for, in order: the head when it is missing, then up to
+/// `direct_ahead` (at least [`DIRECT_AHEAD`]) more missing pages. Nothing at or after the first
+/// failed slot is planned; the driver stops at the first fill the budget refuses.
+pub fn direct_fills(slots: &[SlotKind], direct_ahead: usize) -> Vec<usize> {
     let mut plan = Vec::new();
-    direct_fills_into(slots, direct_ahead, elsewhere, &mut plan);
+    direct_fills_into(slots, direct_ahead, &mut plan);
     plan
 }
 
 /// [`direct_fills`] into a caller-owned buffer, which is cleared first, so a hot caller can reuse
 /// its allocation.
-pub fn direct_fills_into(
-    slots: &[SlotKind],
-    direct_ahead: usize,
-    elsewhere: impl Fn(usize) -> bool,
-    plan: &mut Vec<usize>,
-) {
+pub fn direct_fills_into(slots: &[SlotKind], direct_ahead: usize, plan: &mut Vec<usize>) {
     plan.clear();
     let limit = first_failure(slots).unwrap_or(slots.len());
-    if limit > 0 && matches!(slots[0], SlotKind::Missing { .. } | SlotKind::Selecting) {
+    if limit > 0 && slots[0] == SlotKind::Missing {
         plan.push(0);
     }
     let mut ahead = slots
@@ -750,7 +683,7 @@ pub fn direct_fills_into(
         .count();
     let mut index = 1;
     while ahead < direct_ahead && index < limit {
-        if matches!(slots[index], SlotKind::Missing { .. }) && !elsewhere(index) {
+        if slots[index] == SlotKind::Missing {
             plan.push(index);
             ahead += 1;
         }
@@ -763,80 +696,32 @@ pub fn first_failure(slots: &[SlotKind]) -> Option<usize> {
     slots.iter().position(|slot| *slot == SlotKind::Failed)
 }
 
-/// Whether a read may start another selection: its first always, more only
-/// while a contract of the version has an unused granted flight.
-pub fn may_select(selections: usize, spare: usize) -> bool {
-    selections < SELECTIONS && (selections == 0 || spare > 0)
-}
-
-/// Holes the next selection may demand: an even share of the selectable holes
-/// over the selections the read can start now.
-pub fn share(holes: usize, selections: usize, spare: usize) -> usize {
-    let free = SELECTIONS.saturating_sub(selections);
-    // The read's first selection may run before any spare flight exists.
-    let startable = if selections == 0 {
-        free.min(spare + 1)
-    } else {
-        free.min(spare)
-    };
-    holes.div_ceil(startable.max(1)).max(1)
-}
-
-/// Up to `limit` selectable holes starting at page `next`, excluding pages another window is busy
-/// with, as at most `max_intervals - 1` contiguous page intervals plus the page set.
-pub fn selection_demand(
-    slots: &[SlotKind],
-    next: u64,
-    elsewhere: impl Fn(u64) -> bool,
-    limit: usize,
-    max_intervals: usize,
-) -> Option<(Vec<Range<u64>>, BTreeSet<u64>)> {
-    let mut intervals: Vec<Range<u64>> = Vec::new();
-    let mut pages = BTreeSet::new();
-    for (index, slot) in slots.iter().enumerate() {
-        if pages.len() >= limit {
-            break;
-        }
-        let number = next + index as u64;
-        if *slot != (SlotKind::Missing { select: true }) || elsewhere(number) {
-            continue;
-        }
-        let full = intervals.len() == max_intervals - 1;
-        match intervals.last_mut() {
-            Some(last) if last.end == number => last.end += 1,
-            _ if full => break,
-            _ => intervals.push(number..number + 1),
-        }
-        pages.insert(number);
-    }
-    (!pages.is_empty()).then_some((intervals, pages))
-}
-
-/// How each admitted page of a range is budgeted.
+/// How each admitted page of a range gets its deadline. Every page gets [`PAGE_ATTEMPTS`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PageBudget {
+pub enum PageDeadline {
     /// Client range: every page shares the client's deadline.
     Client { deadline: Instant },
     /// Progress-bounded stream: each page gets `timeout` from its start.
     Progressing { timeout: Duration },
 }
 
-impl PageBudget {
-    /// Budget for the next independently admitted page at `now`.
-    pub fn next_page(&self, now: Instant) -> Result<AcquisitionBudget> {
+impl PageDeadline {
+    /// Deadline of the next independently admitted page at `now`.
+    pub fn next_page(&self, now: Instant) -> Result<Instant> {
         match *self {
-            Self::Progressing { timeout } => Ok(AcquisitionBudget::new(
-                now + timeout,
-                PAGE_ATTEMPTS,
-                PAGE_LINKS,
-            )),
+            Self::Progressing { timeout } => Ok(now + timeout),
             Self::Client { deadline } => {
                 if now >= deadline {
                     return Err(Error::DeadlineExceeded);
                 }
-                Ok(AcquisitionBudget::new(deadline, PAGE_ATTEMPTS, PAGE_LINKS))
+                Ok(deadline)
             }
         }
+    }
+
+    /// Budget of the next independently admitted page at `now`.
+    pub fn page_budget(&self, now: Instant) -> Result<AcquisitionBudget> {
+        Ok(AcquisitionBudget::new(self.next_page(now)?, PAGE_ATTEMPTS))
     }
 }
 
@@ -846,120 +731,58 @@ mod range_tests {
     use super::*;
     use SlotKind::*;
 
-    const HOLE: SlotKind = Missing { select: true };
+    const HOLE: SlotKind = Missing;
 
     #[test]
-    fn head_and_one_ahead() {
-        assert_eq!(
-            direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, |_| false),
-            [0, 1]
-        );
-        assert_eq!(
-            direct_fills(&[Selecting, HOLE], DIRECT_AHEAD, |_| false),
-            [0, 1]
-        );
-        assert_eq!(
-            direct_fills(&[Ready, HOLE, HOLE], DIRECT_AHEAD, |_| false),
-            [1]
-        );
-        assert_eq!(
-            direct_fills(&[HOLE, Fetching, HOLE], DIRECT_AHEAD, |_| false),
-            [0]
-        );
-        assert_eq!(
-            direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, |i| i == 1),
-            [0, 2]
-        );
-        assert_eq!(
-            direct_fills(&[Probing, Missing { select: false }], DIRECT_AHEAD, |_| {
-                false
-            }),
-            [1]
-        );
-        assert!(direct_fills(&[], DIRECT_AHEAD, |_| false).is_empty());
+    fn head_and_ahead() {
+        assert_eq!(direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD), [0, 1]);
+        assert_eq!(direct_fills(&[Ready, HOLE, HOLE], DIRECT_AHEAD), [1]);
+        assert_eq!(direct_fills(&[HOLE, Fetching, HOLE], DIRECT_AHEAD), [0]);
+        assert_eq!(direct_fills(&[Probing, HOLE], DIRECT_AHEAD), [1]);
+        assert!(direct_fills(&[], DIRECT_AHEAD).is_empty());
         // The buffer form clears stale contents and matches the allocating form.
         let mut plan = vec![7, 8, 9];
-        direct_fills_into(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, |i| i == 1, &mut plan);
-        assert_eq!(
-            plan,
-            direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, |i| i == 1)
-        );
-        assert_eq!(direct_fills(&[HOLE, HOLE, HOLE], 2, |_| false), [0, 1, 2]);
+        direct_fills_into(&[HOLE, HOLE, HOLE], DIRECT_AHEAD, &mut plan);
+        assert_eq!(plan, direct_fills(&[HOLE, HOLE, HOLE], DIRECT_AHEAD));
+        assert_eq!(direct_fills(&[HOLE, HOLE, HOLE], 2), [0, 1, 2]);
     }
 
     #[test]
     fn failure_stops_admission() {
-        assert_eq!(
-            direct_fills(&[HOLE, Failed, HOLE], DIRECT_AHEAD, |_| false),
-            [0]
-        );
-        assert!(direct_fills(&[Failed, HOLE], DIRECT_AHEAD, |_| false).is_empty());
+        assert_eq!(direct_fills(&[HOLE, Failed, HOLE], DIRECT_AHEAD), [0]);
+        assert!(direct_fills(&[Failed, HOLE], DIRECT_AHEAD).is_empty());
         assert_eq!(first_failure(&[Ready, Failed]), Some(1));
-    }
-
-    #[test]
-    fn selection_counts() {
-        assert!(may_select(0, 0));
-        assert!(!may_select(1, 0));
-        assert!(may_select(1, 1));
-        assert!(!may_select(SELECTIONS, 9));
-        assert_eq!(share(10, 0, 0), 10);
-        assert_eq!(share(10, 0, 9), 3);
-        assert_eq!(share(10, 1, 1), 10);
-        assert_eq!(share(10, 1, 3), 4);
-        assert_eq!(share(0, 0, 0), 1);
-        assert_eq!(share(5, 4, 9), 5);
-    }
-
-    #[test]
-    fn demand_intervals() {
-        let slots = [HOLE, HOLE, Fetching, HOLE, Missing { select: false }, HOLE];
-        let (intervals, pages) = selection_demand(&slots, 10, |_| false, 99, 64).unwrap();
-        assert_eq!(intervals, [10..12, 13..14, 15..16]);
-        assert_eq!(pages.into_iter().collect::<Vec<_>>(), [10, 11, 13, 15]);
-        let (intervals, _) = selection_demand(&slots, 10, |n| n == 11, 2, 64).unwrap();
-        assert_eq!(intervals, [10..11, 13..14]);
-        let (intervals, _) = selection_demand(&slots, 10, |_| false, 99, 2).unwrap();
-        assert_eq!(intervals.len(), 1);
-        assert_eq!(intervals[0], 10..12);
-        assert!(selection_demand(&[Ready], 0, |_| false, 9, 64).is_none());
     }
 
     #[test]
     fn page_budgets() {
         let now = Instant::now();
-        let budget = PageBudget::Progressing {
+        let budget = PageDeadline::Progressing {
             timeout: Duration::from_secs(3),
         }
-        .next_page(now)
+        .page_budget(now)
         .unwrap();
         assert_eq!(budget.deadline(), now + Duration::from_secs(3));
-        assert_eq!(
-            (budget.remaining_attempts(), budget.remaining_links()),
-            (8, 16)
-        );
-        let client = PageBudget::Client { deadline: now };
+        assert_eq!(budget.remaining_attempts(), 8);
+        let client = PageDeadline::Client { deadline: now };
         assert!(matches!(
-            client.next_page(now),
+            client.page_budget(now),
             Err(Error::DeadlineExceeded)
         ));
-        let client = PageBudget::Client {
+        let client = PageDeadline::Client {
             deadline: now + Duration::from_secs(1),
         };
-        assert_eq!(
-            client.next_page(now).unwrap().deadline(),
-            now + Duration::from_secs(1)
-        );
+        assert_eq!(client.next_page(now).unwrap(), now + Duration::from_secs(1));
     }
 }
 
 // Leader rules around a page fill (the fill itself is [`crate::read::walk::Fill`]): production
-// calls [`leader_source`], [`acquisition_failure`], and [`ciphertext_publish_tolerated`].
+// calls [`leader_source`], [`leader_failure`], and [`ciphertext_publish_tolerated`].
 
 /// Which local source an elected leader tries before network acquisition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LeaderSource {
-    /// Ciphertext retained by the flight from an earlier partial publication.
+    /// Ciphertext an earlier flight shared with this plaintext caller.
     Retained,
     /// Join the shared local plaintext decrypt job.
     SharedLocal,
@@ -967,7 +790,7 @@ pub enum LeaderSource {
     Cached,
 }
 
-/// Order of local sources for an elected leader. `retained` is the flight's partial ciphertext;
+/// Order of local sources for an elected leader. `retained` is ciphertext an earlier flight shared;
 /// `local_job` is an existing shared plaintext job; `unverified` is cached ciphertext in memory.
 pub fn leader_source(
     retained: bool,
@@ -984,25 +807,14 @@ pub fn leader_source(
     }
 }
 
-/// How a failed leader settles its flight. `E` is the driver's error type
-/// (production `AcquisitionFailure` is `FailureKind<racer::Error>`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FailureKind<E = Error> {
-    /// A validated credential-specific origin rejection.
-    OriginRejected,
-    /// Credential-specific origin 403; retry with independent credentials.
-    OriginForbidden,
-    /// Terminal only for this cohort; never negative-cache a page here.
-    Terminal(E),
-}
-
-/// Map a leader's acquisition error to its flight failure.
-pub fn acquisition_failure(error: Error) -> FailureKind {
-    match error {
-        Error::OriginRejected => FailureKind::OriginRejected,
-        Error::OriginForbidden => FailureKind::OriginForbidden,
-        error => FailureKind::Terminal(error),
-    }
+/// Whether a flight failed for its leader's own reasons (its credentials, cancellation, or
+/// deadline) rather than the page's, so a waiter that did not lead may retry with its own rights.
+/// Other failures are final for every waiter; never negative-cache a page on them.
+pub fn leader_failure(error: Error) -> bool {
+    matches!(
+        error,
+        Error::OriginRejected | Error::OriginForbidden | Error::Canceled | Error::DeadlineExceeded
+    )
 }
 
 /// Errors from publishing an acquired ciphertext copy to memory that do not
@@ -1018,7 +830,6 @@ pub fn ciphertext_publish_tolerated(error: Error) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Source {
     Local,
-    Hedge,
     Peer,
     Origin,
 }
@@ -1049,18 +860,17 @@ mod leader_tests {
             leader_source(false, true, false, false),
             LeaderSource::Cached
         );
-        assert_eq!(
-            acquisition_failure(Error::OriginRejected),
-            FailureKind::OriginRejected
-        );
-        assert_eq!(
-            acquisition_failure(Error::OriginForbidden),
-            FailureKind::OriginForbidden
-        );
-        assert_eq!(
-            acquisition_failure(Error::Unavailable),
-            FailureKind::Terminal(Error::Unavailable)
-        );
+        for error in [
+            Error::OriginRejected,
+            Error::OriginForbidden,
+            Error::Canceled,
+            Error::DeadlineExceeded,
+        ] {
+            assert!(leader_failure(error), "{error:?}");
+        }
+        for error in [Error::Unavailable, Error::Unauthorized, Error::NotFound] {
+            assert!(!leader_failure(error), "{error:?}");
+        }
         assert!(ciphertext_publish_tolerated(Error::MissingKey));
         assert!(!ciphertext_publish_tolerated(Error::CorruptRecord));
     }
@@ -1084,7 +894,7 @@ pub enum ReplicaSelection {
     /// Visit owners in canonical rank order, so every remote read of a page
     /// lands on the primary owner first.
     Primary,
-    /// Visit owners that are direct overlay neighbors before owners that need a relay hop. Among
+    /// Visit owners that share a direct pool link before owners that do not. Among
     /// equally preferred owners, a rendezvous hash of requester and page picks a stable order, so
     /// one requester reuses a replica while different requesters spread the load.
     #[default]
@@ -1144,8 +954,8 @@ pub fn visit_order(
     order
 }
 
-/// When the owner a non-owner would visit first arrived after a later owner (`since`, see
-/// `crate::read::walk::lineage_targets`), visit that later owner first: it outranked the first
+/// When the owner a non-owner would visit first arrived after a later owner (`since`, when each
+/// arrived in this node's membership chain), visit that later owner first: it outranked the first
 /// one before that arrived and may hold a copy. Members with equal or unknown arrival never move,
 /// and a non-neighbor never moves ahead of a direct `neighbor` visited first (its route would
 /// spend most of the reader's links).
@@ -1183,10 +993,10 @@ pub enum Answering {
     /// Nothing against it.
     Answers,
     /// It left one of this node's requests unanswered and has answered
-    /// nothing since ([`crate::liveness::Silence::unanswered`]).
+    /// nothing since ([`crate::peer_health::PeerHealth::unanswered`]).
     Unanswered,
     /// It left a ping unanswered: requests for it fail at once
-    /// ([`crate::liveness::Silence::silent`]).
+    /// ([`crate::peer_health::PeerHealth::silent`]).
     Silent,
 }
 
@@ -1233,21 +1043,17 @@ pub fn replica_score(
 /// Payload-free shape of a peer operation, as far as classification cares.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OperationKind {
-    Subscribe,
     Page,
     /// `fresh` is true for `MetadataSelector::Fresh`.
     Metadata {
         fresh: bool,
     },
-    Bootstrap,
     Prefetch,
 }
 
 /// Payload-free shape of a peer response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResponseKind {
-    Selected,
-    Bootstrap,
     Page,
     Metadata,
     Miss,
@@ -1266,20 +1072,14 @@ pub enum ResponseKind {
 impl ResponseKind {
     /// Whether this response carries a page or metadata payload.
     pub fn has_payload(self) -> bool {
-        matches!(
-            self,
-            Self::Selected | Self::Bootstrap | Self::Page | Self::Metadata
-        )
+        matches!(self, Self::Page | Self::Metadata)
     }
 
     /// The operation a payload response must answer, if any.
     fn answers(self, operation: OperationKind) -> bool {
         matches!(
             (self, operation),
-            (Self::Selected, OperationKind::Subscribe)
-                | (Self::Bootstrap, OperationKind::Bootstrap)
-                | (Self::Page, OperationKind::Page)
-                | (Self::Metadata, OperationKind::Metadata { .. })
+            (Self::Page, OperationKind::Page) | (Self::Metadata, OperationKind::Metadata { .. })
         )
     }
 }
@@ -1304,9 +1104,7 @@ pub fn classify<E: From<Error>>(
         ResponseKind::Miss => ProbeOutcome::CopyMiss,
         ResponseKind::NotFound => {
             return Err(match operation {
-                OperationKind::Bootstrap | OperationKind::Metadata { fresh: true } if acquire => {
-                    Error::NotFound
-                }
+                OperationKind::Metadata { fresh: true } if acquire => Error::NotFound,
                 _ => Error::Unauthorized,
             }
             .into());
@@ -1327,7 +1125,7 @@ pub fn classify<E: From<Error>>(
 /// recoverable; `Unauthorized` remains terminal.
 pub fn unusable_copy(error: Error, operation: OperationKind) -> Option<ProbeOutcome> {
     (matches!(error, Error::CorruptRecord | Error::MissingKey)
-        && matches!(operation, OperationKind::Page | OperationKind::Bootstrap))
+        && matches!(operation, OperationKind::Page))
     .then_some(ProbeOutcome::UnusableCopy)
 }
 
@@ -1380,25 +1178,9 @@ pub fn validate_origin_authority(
     Ok(())
 }
 
-/// Bytes one hedge duplicate holds: two pages plus a tag.
-pub const fn duplicate_bytes(page_bytes: usize) -> usize {
-    page_bytes * 2 + 16
-}
-
-/// Plaintext and ciphertext bytes a hedge reserves for `pages` pages.
-pub const fn hedge_page_charges(page_bytes: usize, pages: usize) -> (usize, usize) {
-    (page_bytes * pages, (page_bytes + 16) * pages)
-}
-
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // Tests build instants to feed the API.
 mod candidates_tests {
-    #[test]
-    fn hedge_sizes() {
-        assert_eq!(super::duplicate_bytes(1 << 20), (2 << 20) + 16);
-        assert_eq!(super::hedge_page_charges(100, 2), (200, 232));
-    }
-
     use super::*;
     use racer_wire::control::CacheId;
     use racer_wire::object::model::CacheKey;
@@ -1568,7 +1350,7 @@ mod candidates_tests {
             ranks(lineage_first(order(0), &since, |r| r != 1)),
             [2, 0, 1]
         );
-        // No neighbor first (all relayed): any older one may move.
+        // No neighbor first (no direct neighbors): any older one may move.
         assert_eq!(ranks(lineage_first(order(0), &since, |_| false)), [1, 0, 2]);
     }
 
@@ -1605,27 +1387,13 @@ mod candidates_tests {
             Ok(Some(ProbeOutcome::VersionUnavailable))
         );
         assert_eq!(classify(R::Page, O::Page, true, ok), Ok(None));
-        assert_eq!(classify(R::Selected, O::Subscribe, false, ok), Ok(None));
         assert_eq!(
             classify(R::Metadata, O::Metadata { fresh: false }, false, ok),
             Ok(None)
         );
-        assert_eq!(classify(R::Bootstrap, O::Bootstrap, false, ok), Ok(None));
-        assert_eq!(
-            classify(R::Page, O::Bootstrap, true, ok),
-            Err(Error::CorruptRecord)
-        );
         assert_eq!(
             classify(R::Page, O::Page, true, || Err(Error::MissingKey)),
             Err(Error::MissingKey)
-        );
-        assert_eq!(
-            classify(R::NotFound, O::Bootstrap, true, ok),
-            Err(Error::NotFound)
-        );
-        assert_eq!(
-            classify(R::NotFound, O::Bootstrap, false, ok),
-            Err(Error::Unauthorized)
         );
         assert_eq!(
             classify(R::NotFound, O::Metadata { fresh: true }, true, ok),
@@ -1666,15 +1434,11 @@ mod candidates_tests {
             Some(ProbeOutcome::UnusableCopy)
         );
         assert_eq!(
-            unusable_copy(Error::MissingKey, OperationKind::Bootstrap),
-            Some(ProbeOutcome::UnusableCopy)
-        );
-        assert_eq!(
             unusable_copy(Error::Unauthorized, OperationKind::Page),
             None
         );
         assert_eq!(
-            unusable_copy(Error::CorruptRecord, OperationKind::Subscribe),
+            unusable_copy(Error::CorruptRecord, OperationKind::Prefetch),
             None
         );
     }

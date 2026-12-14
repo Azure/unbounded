@@ -220,16 +220,7 @@ pub struct RdmaPort {
 /// Racer's own view of the hardware it uses.
 #[derive(Debug, Default, Serialize)]
 pub struct Racer {
-    pub block_device_selector: Option<String>,
-    pub claimed_disks: Vec<ClaimedDisk>,
     pub rdma_rails: Option<Rails>,
-}
-
-/// A block device claimed for the disk tier.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-pub struct ClaimedDisk {
-    pub id: String,
-    pub dev: Option<String>,
 }
 
 /// The process-wide RDMA rail inventory snapshot.
@@ -249,26 +240,17 @@ pub struct Rail {
     pub numa_node: Option<usize>,
 }
 
-/// Startup-fixed inputs for the Racer section of the report.
-#[derive(Clone, Debug, Default)]
-pub struct Context {
-    pub block_device_selector: Option<String>,
-    pub claimed_disks: Vec<ClaimedDisk>,
-}
-
-/// Build the full report, including Racer's selector, claimed disks, and rails.
+/// Build the full report, including Racer's rails.
 pub fn report(
     walk: &Walk,
     sys_root: &Path,
     dev_root: &Path,
-    context: &Context,
     inventory: &crate::rdma::Inventory,
 ) -> Result<Report, Abort> {
     report_with_snapshot(
         walk,
         sys_root,
         dev_root,
-        context,
         inventory.snapshot().map_err(|error| format!("{error:?}")),
     )
 }
@@ -279,7 +261,6 @@ pub fn report_with_snapshot(
     walk: &Walk,
     sys_root: &Path,
     dev_root: &Path,
-    context: &Context,
     snapshot: Result<crate::rdma::Snapshot, String>,
 ) -> Result<Report, Abort> {
     let mut report = discover(walk, sys_root, dev_root)?;
@@ -314,22 +295,7 @@ pub fn report_with_snapshot(
             None
         }
     };
-    for value in context.block_device_selector.iter() {
-        walk.charge_string(value)?;
-    }
-    // `Vec::clone` allocates exactly `len` slots.
-    walk.charge_slots::<ClaimedDisk>(context.claimed_disks.len())?;
-    for disk in &context.claimed_disks {
-        walk.charge_string(&disk.id)?;
-        if let Some(dev) = &disk.dev {
-            walk.charge_string(dev)?;
-        }
-    }
-    report.racer = Some(Racer {
-        block_device_selector: context.block_device_selector.clone(),
-        claimed_disks: context.claimed_disks.clone(),
-        rdma_rails,
-    });
+    report.racer = Some(Racer { rdma_rails });
     Ok(report)
 }
 
@@ -1056,57 +1022,12 @@ mod tests {
     }
 
     #[test]
-    fn shared_context_is_not_copied_and_report_copy_is_charged() {
-        let f = Fixture::new();
-        let context = Arc::new(Context {
-            block_device_selector: Some("^nvme-".into()),
-            claimed_disks: (0..4)
-                .map(|i| ClaimedDisk {
-                    id: format!("nvme-disk-{i}"),
-                    dev: Some(format!("259:{i}")),
-                })
-                .collect(),
-        });
-        // Each request clones the pointer, so repeated requests share one context.
-        let request = Arc::clone(&context);
-        assert!(Arc::ptr_eq(&request, &context));
-        let snapshot = || Ok(crate::rdma::Inventory::default().snapshot().unwrap());
-        let ok = report_with_snapshot(&walk(), &f.sys(), &f.dev(), &request, snapshot()).unwrap();
-        assert_eq!(ok.racer.unwrap().claimed_disks.len(), 4);
-        assert_eq!(Arc::strong_count(&context), 2);
-
-        // A context larger than the walk budget still aborts as too large.
-        let big = Arc::new(Context {
-            block_device_selector: None,
-            claimed_disks: vec![
-                ClaimedDisk {
-                    id: "x".repeat(WORKING_BYTES),
-                    dev: None,
-                };
-                1
-            ],
-        });
-        let shared = Arc::clone(&big);
-        assert!(matches!(
-            report_with_snapshot(&walk(), &f.sys(), &f.dev(), &shared, snapshot()),
-            Err(Abort::TooLarge)
-        ));
-    }
-
-    #[test]
     fn json_shape_has_stable_keys() {
         let f = Fixture::new();
         block_tree(&f);
         rdma_tree(&f);
         let inventory = crate::rdma::Inventory::default();
-        let context = Context {
-            block_device_selector: Some("^nvme-".into()),
-            claimed_disks: vec![ClaimedDisk {
-                id: "nvme-Microsoft_NVMe_SN123".into(),
-                dev: Some("259:0".into()),
-            }],
-        };
-        let report = report(&walk(), &f.sys(), &f.dev(), &context, &inventory).unwrap();
+        let report = report(&walk(), &f.sys(), &f.dev(), &inventory).unwrap();
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string_pretty(&report).unwrap()).unwrap();
         let keys = |v: &serde_json::Value| {
@@ -1154,11 +1075,7 @@ mod tests {
                 "state"
             ]
         );
-        assert_eq!(
-            keys(&value["racer"]),
-            ["block_device_selector", "claimed_disks", "rdma_rails"]
-        );
-        assert_eq!(value["racer"]["claimed_disks"][0]["dev"], "259:0");
+        assert_eq!(keys(&value["racer"]), ["rdma_rails"]);
         assert_eq!(value["racer"]["rdma_rails"]["generation"], 0);
         assert!(value["block_devices"][0]["size_bytes"].is_null());
     }
@@ -1180,7 +1097,7 @@ mod tests {
             }])
             .unwrap();
         let f = Fixture::new();
-        let report = report(&walk(), &f.sys(), &f.dev(), &Context::default(), &inventory).unwrap();
+        let report = report(&walk(), &f.sys(), &f.dev(), &inventory).unwrap();
         let rails = report.racer.unwrap().rdma_rails.unwrap();
         assert_eq!(rails.rails.len(), 1);
         assert_eq!(rails.rails[0].device, "mlx5_0");

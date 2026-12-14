@@ -1,21 +1,15 @@
-//! Prometheus metrics for `gpu-read`, cuFile, and GPU RDMA landing.
+//! Prometheus metrics for `gpu-read`.
 //!
-//! The GPU helper and the RDMA link node keep their own counters and state.
-//! [`GpuTelemetry`] holds handles to both, attached once at startup, and reads
-//! them when `/metrics` renders. Request outcomes are counted here because the
-//! client listener sees them, including on nodes with no GPU helper.
-//!
-//! Labels are bounded: request outcomes and cuFile reasons are fixed sets, GPU
-//! labels come from the GPUs found at startup, and rail labels from the active
-//! RDMA rails.
+//! The GPU helper keeps its own counters and state. [`GpuTelemetry`] holds a
+//! handle to it, attached once at startup, and reads it when `/metrics`
+//! renders. Request outcomes are counted by the client listener, including
+//! on nodes with no GPU helper.
 
 use crate::error::Error;
-use crate::gpu::CufileDisable;
 use crate::gpu::GpuHelper;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 /// How the dataplane answered a `gpu-read` request head.
@@ -81,7 +75,6 @@ pub const BASE_SERIES: usize = 2;
 pub struct GpuTelemetry {
     helper: OnceLock<Arc<GpuHelper>>,
     slot: OnceLock<Arc<crate::gpu_slot::GpuSlot>>,
-    landing: OnceLock<Arc<crate::gpu_landing::GpuLandingRegistry>>,
 }
 
 impl GpuTelemetry {
@@ -97,13 +90,15 @@ impl GpuTelemetry {
         let _ = self.slot.set(slot);
     }
 
-    /// Report GPU landing state from this registry. Later calls are ignored.
-    pub fn attach_landing(&self, landing: Arc<crate::gpu_landing::GpuLandingRegistry>) {
-        let _ = self.landing.set(landing);
-    }
-
     /// Write every GPU series in Prometheus text format.
     pub fn write(&self, out: &mut impl Write) -> std::fmt::Result {
+        let mut raw = String::new();
+        self.write_raw(&mut raw)?;
+        out.write_str(&crate::telemetry::prometheus::render_text(&raw))
+    }
+
+    /// Fixed-schema snapshot consumed by the `prometheus-client` collector.
+    pub(crate) fn write_raw(&self, out: &mut impl Write) -> std::fmt::Result {
         let slot = self.slot.get();
         let helper = self
             .helper
@@ -124,25 +119,6 @@ impl GpuTelemetry {
         let Some(helper) = helper else {
             return Ok(());
         };
-        writeln!(out, "# TYPE racer_gpu_decrypt_available gauge")?;
-        for device in helper.devices() {
-            writeln!(
-                out,
-                "racer_gpu_decrypt_available{{ordinal=\"{}\",uuid=\"{}\"}} {}",
-                device.ordinal,
-                device.display_id(),
-                u8::from(helper.decrypts(device.ordinal))
-            )?;
-        }
-        writeln!(out, "# TYPE racer_gpu_staging_slots_free gauge")?;
-        for device in helper.devices() {
-            writeln!(
-                out,
-                "racer_gpu_staging_slots_free{{ordinal=\"{}\"}} {}",
-                device.ordinal,
-                helper.free_slots(device.ordinal)
-            )?;
-        }
         writeln!(out, "# TYPE racer_gpu_executor_queued gauge")?;
         for device in helper.devices() {
             writeln!(
@@ -153,86 +129,16 @@ impl GpuTelemetry {
             )?;
         }
         let counters = helper.counters();
-        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        writeln!(
-            out,
-            "# TYPE racer_gpu_cufile_enabled gauge\nracer_gpu_cufile_enabled {}",
-            u8::from(helper.cufile())
-        )?;
-        writeln!(out, "# TYPE racer_gpu_cufile_disabled_total counter")?;
-        for reason in CufileDisable::ALL {
-            writeln!(
-                out,
-                "racer_gpu_cufile_disabled_total{{reason=\"{}\"}} {}",
-                reason.label(),
-                load(&counters.cufile_disabled[reason as usize])
-            )?;
-        }
-        writeln!(out, "# TYPE racer_gpu_read_pages_total counter")?;
-        for (decrypt, value) in [
-            ("gpu", load(&counters.decrypted)),
-            ("cpu", load(&counters.plaintext)),
-        ] {
-            writeln!(
-                out,
-                "racer_gpu_read_pages_total{{decrypt=\"{decrypt}\"}} {value}"
-            )?;
-        }
         for (name, kind, value) in [
             (
-                "racer_gpu_pages_rejected_total",
+                "racer_gpu_read_pages_total",
                 "counter",
-                load(&counters.rejected),
-            ),
-            (
-                "racer_gpu_cufile_staged_pages_total",
-                "counter",
-                load(&counters.staged),
-            ),
-            (
-                "racer_gpu_cufile_failures_total",
-                "counter",
-                load(&counters.file_failures),
-            ),
-            (
-                "racer_gpu_staging_exhausted_total",
-                "counter",
-                load(&counters.exhausted),
-            ),
-            (
-                "racer_gpu_landed_pages_decrypted_total",
-                "counter",
-                load(&counters.landed),
-            ),
-            (
-                "racer_gpu_cufile_unsupported_total",
-                "counter",
-                load(&counters.cufile_unsupported),
-            ),
-            (
-                "racer_gpu_peer_copies_total",
-                "counter",
-                load(&counters.peer_copies),
-            ),
-            (
-                "racer_gpu_peer_copy_bytes_total",
-                "counter",
-                load(&counters.peer_copy_bytes),
-            ),
-            (
-                "racer_gpu_peer_failures_total",
-                "counter",
-                load(&counters.peer_failures),
-            ),
-            (
-                "racer_gpu_peer_bounces_total",
-                "counter",
-                load(&counters.peer_bounces),
+                counters.plaintext.load(Ordering::Relaxed),
             ),
             (
                 "racer_gpu_executor_queue_full_total",
                 "counter",
-                load(&counters.queue_full),
+                counters.queue_full.load(Ordering::Relaxed),
             ),
             (
                 "racer_gpu_open_requests",
@@ -242,35 +148,6 @@ impl GpuTelemetry {
             ("racer_gpu_leaked_resources", "gauge", helper.leaked()),
         ] {
             writeln!(out, "# TYPE {name} {kind}\n{name} {value}")?;
-        }
-        if let Some(landing) = self.landing.get()
-            && landing.configured()
-        {
-            let rails = landing.state();
-            writeln!(out, "# TYPE racer_gpu_landing_enabled gauge")?;
-            for (rail, state) in &rails {
-                writeln!(
-                    out,
-                    "racer_gpu_landing_enabled{{rail=\"{rail}\"}} {}",
-                    u8::from(!state.is_empty())
-                )?;
-            }
-            writeln!(out, "# TYPE racer_gpu_landing_slots gauge")?;
-            for (rail, state) in &rails {
-                for (ordinal, slots) in state {
-                    writeln!(
-                        out,
-                        "racer_gpu_landing_slots{{rail=\"{rail}\",ordinal=\"{ordinal}\"}} {slots}"
-                    )?;
-                }
-            }
-            writeln!(out, "# TYPE racer_gpu_landing_exhausted_total counter")?;
-            for ((rail, ordinal), count) in landing.exhausted() {
-                writeln!(
-                    out,
-                    "racer_gpu_landing_exhausted_total{{rail=\"{rail}\",ordinal=\"{ordinal}\"}} {count}"
-                )?;
-            }
         }
         Ok(())
     }
@@ -311,8 +188,6 @@ mod tests {
         assert!(!text.contains("racer_gpu_read_requests_total"));
         assert!(text.contains("racer_gpu_enabled 0\n"));
         assert!(text.contains("racer_gpu_standby 0\n"));
-        assert!(!text.contains("racer_gpu_cufile_enabled"));
-        assert!(!text.contains("racer_gpu_landing"));
         assert_eq!(text.matches("# TYPE").count(), 2);
         assert_eq!(
             text.lines().filter(|l| !l.starts_with('#')).count(),
@@ -339,16 +214,12 @@ mod tests {
         let text = render(&telemetry);
         assert!(text.contains("racer_gpu_enabled 0\n"));
         assert!(text.contains("racer_gpu_standby 1\n"));
-        assert_eq!(
-            text.lines().filter(|l| !l.starts_with('#')).count(),
-            BASE_SERIES
-        );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert!(futures::executor::block_on(slot.get_or_start()).is_some());
         let text = render(&telemetry);
         assert!(text.contains("racer_gpu_enabled 1\n"));
         assert!(text.contains("racer_gpu_standby 0\n"));
-        assert!(text.contains("racer_gpu_cufile_enabled"));
+        assert!(text.contains("racer_gpu_read_pages_total"));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
@@ -382,69 +253,24 @@ mod tests {
     #[test]
     fn with_a_helper_every_gpu_series_renders() {
         let helper = crate::gpu::testing::helper(&[None]);
-        helper.counters().decrypted.fetch_add(3, Ordering::Relaxed);
         helper.counters().plaintext.fetch_add(2, Ordering::Relaxed);
-        helper.counters().cufile_disabled(CufileDisable::FileOpen);
+        helper.counters().queue_full.fetch_add(1, Ordering::Relaxed);
         let telemetry = GpuTelemetry::default();
-        telemetry.attach_helper(helper.clone());
-        let links = Arc::new(crate::rdma::LinkNode::default());
-        telemetry.attach_landing(links.gpu_landing().clone());
+        telemetry.attach_helper(helper);
         let text = render(&telemetry);
         for name in [
             "racer_gpu_enabled",
             "racer_gpu_standby",
-            "racer_gpu_decrypt_available",
-            "racer_gpu_staging_slots_free",
             "racer_gpu_executor_queued",
-            "racer_gpu_executor_queue_full_total",
-            "racer_gpu_cufile_enabled",
-            "racer_gpu_cufile_disabled_total",
             "racer_gpu_read_pages_total",
-            "racer_gpu_pages_rejected_total",
-            "racer_gpu_cufile_staged_pages_total",
-            "racer_gpu_cufile_failures_total",
-            "racer_gpu_staging_exhausted_total",
-            "racer_gpu_landed_pages_decrypted_total",
-            "racer_gpu_cufile_unsupported_total",
-            "racer_gpu_peer_copies_total",
-            "racer_gpu_peer_copy_bytes_total",
-            "racer_gpu_peer_failures_total",
-            "racer_gpu_peer_bounces_total",
+            "racer_gpu_executor_queue_full_total",
             "racer_gpu_open_requests",
             "racer_gpu_leaked_resources",
         ] {
             assert!(text.contains(&format!("# TYPE {name} ")), "{name}\n{text}");
         }
         assert!(text.contains("racer_gpu_enabled 1\n"));
-        assert!(text.contains("racer_gpu_read_pages_total{decrypt=\"gpu\"} 3\n"));
-        assert!(text.contains("racer_gpu_read_pages_total{decrypt=\"cpu\"} 2\n"));
-        assert!(text.contains("racer_gpu_cufile_disabled_total{reason=\"file_open\"} 1\n"));
-        assert!(text.contains("racer_gpu_cufile_disabled_total{reason=\"driver_open\"} 0\n"));
-        // Peer counters export once; `joined` exports only through
-        // racer_gpu_direct_joined_total.
-        assert_eq!(
-            text.matches("# TYPE racer_gpu_peer_copies_total ").count(),
-            1
-        );
-        assert!(!text.contains("racer_gpu_joined"));
-        let uuid = helper.devices()[0].display_id();
-        assert!(text.contains(&format!(
-            "racer_gpu_decrypt_available{{ordinal=\"0\",uuid=\"{uuid}\"}} 1\n"
-        )));
-        // Landing is not configured on this link node.
-        assert!(!text.contains("racer_gpu_landing_enabled"));
-        links.set_gpu_landing(helper, 1 << 30);
-        let text = render(&telemetry);
-        assert!(text.contains("# TYPE racer_gpu_landing_enabled gauge\n"));
-        assert!(text.contains("# TYPE racer_gpu_landing_slots gauge\n"));
-        assert!(text.contains("# TYPE racer_gpu_landing_exhausted_total counter\n"));
-        links.count_landing_exhausted(racer_wire::control::RailId(2), 0);
-        links.count_landing_exhausted(racer_wire::control::RailId(2), 0);
-        links.count_landing_exhausted(racer_wire::control::RailId(1), 3);
-        let text = render(&telemetry);
-        assert!(text.contains(
-            "racer_gpu_landing_exhausted_total{rail=\"1\",ordinal=\"3\"} 1\n\
-             racer_gpu_landing_exhausted_total{rail=\"2\",ordinal=\"0\"} 2\n"
-        ));
+        assert!(text.contains("racer_gpu_read_pages_total 2\n"));
+        assert!(text.contains("racer_gpu_executor_queue_full_total 1\n"));
     }
 }

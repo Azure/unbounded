@@ -17,17 +17,6 @@ pub(crate) fn node(n: usize) -> NodeId {
     NodeId(format!("{n:08x}-1111-4111-8111-111111111111"))
 }
 
-struct NoMac;
-impl RequestMac for NoMac {
-    fn sign(&self, _: &Keyring, _: &mut MessageHead) -> Result<()> {
-        Ok(())
-    }
-
-    fn verify(&self, _: &Keyring, _: &MessageHead) -> Result<()> {
-        Ok(())
-    }
-}
-
 /// Independent certificate network without application credential policy.
 /// Signing identities whose wall clocks and signatures read `ctx`.
 pub(crate) fn network(count: usize, ctx: &racer_io::WorkerCtx) -> Vec<Rc<Signatures>> {
@@ -62,12 +51,7 @@ pub(crate) fn network(count: usize, ctx: &racer_io::WorkerCtx) -> Vec<Rc<Signatu
             .unwrap();
             keys.install_signing_identity(Arc::new(identity)).unwrap();
             let certificates = Rc::new(Certificates::new(cluster.clone(), keys.clone()));
-            Rc::new(Signatures::new(
-                keys,
-                certificates,
-                Rc::new(NoMac),
-                ctx.clone(),
-            ))
+            Rc::new(Signatures::new(keys, certificates, ctx.clone()))
         })
         .collect()
 }
@@ -117,12 +101,9 @@ fn auth_field_recognizes_reserved_names_in_any_ascii_case() {
         "racer-signer",
         "racer-receiver",
         "racer-certificates",
-        "racer-session",
-        "racer-direction",
         "racer-sequence",
+        "racer-mac",
         "racer-timestamp",
-        "racer-mac-key",
-        "racer-request-mac",
     ] {
         let mixed: String = name
             .chars()
@@ -277,7 +258,7 @@ fn object_context_signature_base_vector_and_proof_preserve_opaque_bytes() {
 
     push(&mut head, "racer-timestamp", "1700000000123");
     push(&mut head, "racer-signer", node(0).0);
-    let params = "(\"@method\" \"@request-target\" \"authorization\" \"content-length\" \"host\" \"racer-metadata\" \"racer-signer\" \"racer-timestamp\");created=1700000000;keyid=\"00000000-1111-4111-8111-111111111111\";alg=\"ed25519\";tag=\"racer-peer-v2\"";
+    let params = "(\"@method\" \"@request-target\" \"authorization\" \"content-length\" \"host\" \"racer-metadata\" \"racer-signer\" \"racer-timestamp\");created=1700000000;keyid=\"00000000-1111-4111-8111-111111111111\";alg=\"ed25519\";tag=\"racer-peer-v3\"";
     push(&mut head, "signature-input", format!("racer={params}"));
     let mut expected = b"\"@method\": GET\n\"@request-target\": /v1/objects/abababababababababababababababababababababababababababababababab\n\"authorization\": Bearer \xff\n\"content-length\": 0\n\"host\": racer\n\"racer-metadata\": a,\\b\x80\n\"racer-signer\": 00000000-1111-4111-8111-111111111111\n\"racer-timestamp\": 1700000000123\n\"@signature-params\": ".to_vec();
     expected.extend_from_slice(params.as_bytes());
@@ -286,28 +267,36 @@ fn object_context_signature_base_vector_and_proof_preserve_opaque_bytes() {
     head.headers.retain(|h| !is_auth_field(&h.name));
     push(&mut head, "racer-receiver", node(1).0);
     let n = network(2, &racer_io::WorkerCtx::host());
-    let signed = n[0].sign(head).unwrap();
-    let digest = signed_digest(&signed).unwrap();
-    let encoded = encode_signed(&signed).unwrap();
-    let mut decoded = decode_signed(&encoded).unwrap();
+    let signed = n[0].authenticate(head).unwrap();
+    let digest = proof_digest(&signed).unwrap();
+    let encoded = encode_proof(&signed).unwrap();
+    let mut decoded = decode_proof(&encoded).unwrap();
     assert!(
-        n[1].verify_proof(decode_signed(&encoded).unwrap()).is_err(),
-        "unresolved chain"
+        n[1].verify_proof(decode_proof(&encoded).unwrap()).is_err(),
+        "unattributed proof"
     );
-    resolve(&mut decoded, &test_util::AnyChain).unwrap();
-    assert_eq!(signed_digest(&decoded).unwrap(), digest);
+    resolve(&mut decoded, &test_util::AnyPeer).unwrap();
+    assert_eq!(proof_digest(&decoded).unwrap(), digest);
     let verified = n[1].verify_proof(decoded).unwrap();
     assert_eq!(
-        verified.signed().head.unique("racer-metadata").unwrap(),
+        verified
+            .authenticated()
+            .head
+            .unique("racer-metadata")
+            .unwrap(),
         Some(metadata.as_slice())
     );
     assert_eq!(
-        verified.signed().head.unique("authorization").unwrap(),
+        verified
+            .authenticated()
+            .head
+            .unique("authorization")
+            .unwrap(),
         Some(authorization.as_slice())
     );
     for name in ["racer-metadata", "authorization"] {
-        let mut tampered = decode_signed(&encoded).unwrap();
-        resolve(&mut tampered, &test_util::AnyChain).unwrap();
+        let mut tampered = decode_proof(&encoded).unwrap();
+        resolve(&mut tampered, &test_util::AnyPeer).unwrap();
         let value = &mut tampered
             .head
             .headers
@@ -316,8 +305,7 @@ fn object_context_signature_base_vector_and_proof_preserve_opaque_bytes() {
             .unwrap()
             .value;
         *value.last_mut().unwrap() ^= 1;
-        assert_ne!(signed_digest(&tampered).unwrap(), digest);
-        assert!(n[1].verify_proof(tampered).is_err());
+        assert_ne!(proof_digest(&tampered).unwrap(), digest);
     }
 }
 
@@ -334,62 +322,117 @@ fn rfc9421_exact_request_and_response_signature_base_vectors() {
     push(&mut request, "racer-timestamp", "1700000000123");
     push(&mut request, "racer-signer", node(0).0);
     push(&mut request, "content-length", "0");
-    let params = "(\"@method\" \"@request-target\" \"content-length\" \"host\" \"racer-signer\" \"racer-timestamp\");created=1700000000;keyid=\"00000000-1111-4111-8111-111111111111\";alg=\"ed25519\";tag=\"racer-peer-v2\"";
+    let params = "(\"@method\" \"@request-target\" \"content-length\" \"host\" \"racer-signer\" \"racer-timestamp\");created=1700000000;keyid=\"00000000-1111-4111-8111-111111111111\";alg=\"ed25519\";tag=\"racer-peer-v3\"";
     push(&mut request, "signature-input", format!("racer={params}"));
     assert_eq!(signature_base(&request).unwrap(), format!("\"@method\": POST\n\"@request-target\": /racer/peer/v1?attempt=1\n\"content-length\": 0\n\"host\": \n\"racer-signer\": 00000000-1111-4111-8111-111111111111\n\"racer-timestamp\": 1700000000123\n\"@signature-params\": {params}").as_bytes());
     request.start = StartLine::Response { status: 200 };
     request
         .headers
         .retain(|h| h.name != "signature-input" && h.name != "host");
-    let params = "(\"@status\" \"content-length\" \"racer-signer\" \"racer-timestamp\");created=1700000000;keyid=\"00000000-1111-4111-8111-111111111111\";alg=\"ed25519\";tag=\"racer-peer-v2\"";
+    let params = "(\"@status\" \"content-length\" \"racer-signer\" \"racer-timestamp\");created=1700000000;keyid=\"00000000-1111-4111-8111-111111111111\";alg=\"ed25519\";tag=\"racer-peer-v3\"";
     push(&mut request, "signature-input", format!("racer={params}"));
     assert_eq!(signature_base(&request).unwrap(), format!("\"@status\": 200\n\"content-length\": 0\n\"racer-signer\": 00000000-1111-4111-8111-111111111111\n\"racer-timestamp\": 1700000000123\n\"@signature-params\": {params}").as_bytes());
 }
 
 #[test]
-fn ed25519_rfc9421_base_tamper_replay_and_receiver_challenge() {
+fn handshake_signature_rejects_any_field_mutation() {
     let n = network(3, &racer_io::WorkerCtx::host());
-    let original = n[0].sign(head()).unwrap();
-    let clone = || {
-        let mut copy = decode_signed(&encode_signed(&original).unwrap()).unwrap();
-        resolve(&mut copy, &test_util::AnyChain).unwrap();
-        copy
+    let mut unsigned = head();
+    unsigned.headers.retain(|h| h.name != "racer-receiver");
+    push(&mut unsigned, "racer-receiver", &n[1].node().0);
+    let signed = n[0].sign_handshake(unsigned).unwrap();
+    let chain = |h: &MessageHead| {
+        Chain::decode(&decode_binary(field(h, "racer-certificates").unwrap().as_bytes()).unwrap())
+            .unwrap()
     };
-    let base = String::from_utf8(signature_base(&original.head).unwrap()).unwrap();
+    let signature = |h: &MessageHead| {
+        let value = field(h, "signature").unwrap();
+        decode_binary(
+            value
+                .strip_prefix("racer=:")
+                .and_then(|v| v.strip_suffix(':'))
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap()
+    };
+    let verify = |h: &MessageHead| n[1].verify_handshake(h, &signature(&signed), &chain(&signed));
+    assert_eq!(verify(&signed).unwrap().node(), n[0].node());
+    let base = String::from_utf8(signature_base(&signed).unwrap()).unwrap();
     assert!(base.starts_with(
         "\"@method\": POST\n\"@request-target\": /racer/peer/v1\n\"content-length\": 0\n"
     ));
-    assert!(base.ends_with(";alg=\"ed25519\";tag=\"racer-peer-v2\""));
-    for h in &original.head.headers {
-        let mut tamper = clone();
+    assert!(base.ends_with(";alg=\"ed25519\";tag=\"racer-peer-v3\""));
+    for h in &signed.headers {
+        if matches!(h.name.as_str(), "signature" | "racer-certificates") {
+            continue;
+        }
+        let mut tamper = copy(&signed);
         tamper
-            .head
             .headers
             .iter_mut()
             .find(|v| v.name == h.name)
             .unwrap()
             .value
             .push(b'x');
-        assert!(
-            n[1].verify_historical(&tamper).is_err(),
-            "accepted {} mutation",
-            h.name
-        );
+        assert!(verify(&tamper).is_err(), "accepted {} mutation", h.name);
     }
-    let mut target = clone();
-    target.head.start = StartLine::Request {
+    let mut target = copy(&signed);
+    target.start = StartLine::Request {
         method: "GET".into(),
         target: "/racer/peer/v1".into(),
     };
-    assert!(n[1].verify_historical(&target).is_err());
-    assert!(n[2].verify_proof(clone()).is_err());
-    n[1].verify_proof(clone()).unwrap();
-    n[1].verify_proof(clone()).unwrap();
-    n[2].verify_historical(&original).unwrap();
+    assert!(verify(&target).is_err());
+    // The certificate verifies only its own signer.
+    let mut other = copy(&signed);
+    other.headers.retain(|h| h.name != "racer-signer");
+    push(&mut other, "racer-signer", &n[2].node().0);
+    assert!(verify(&other).is_err());
 }
 
 #[test]
-fn timestamp_window_and_retained_deadline_revalidate_authority() {
+fn proofs_are_attributed_to_their_carrier_and_addressed_receiver() {
+    struct Only(NodeId);
+    impl Carrier for Only {
+        fn attribute(&self, signer: &NodeId) -> Option<Peer> {
+            (signer == &self.0).then(|| Peer::new(signer.clone()))
+        }
+    }
+    let n = network(3, &racer_io::WorkerCtx::host());
+    let original = n[0].authenticate(head()).unwrap();
+    assert_eq!(original.peer.as_ref().unwrap().node(), n[0].node());
+    let encoded = encode_proof(&original).unwrap();
+    let decode = || decode_proof(&encoded).unwrap();
+    // A carrier whose peer is not the proof's signer rejects it.
+    assert_eq!(
+        resolve(&mut decode(), &Only(n[2].node().clone())),
+        Err(Error::Unauthorized)
+    );
+    let clone = || {
+        let mut copy = decode();
+        resolve(&mut copy, &Only(n[0].node().clone())).unwrap();
+        copy
+    };
+    // A proof whose signer field differs from its attribution is rejected.
+    let mut renamed = clone();
+    renamed.head.headers.retain(|h| h.name != "racer-signer");
+    push(&mut renamed.head, "racer-signer", &n[2].node().0);
+    assert!(n[1].verify_historical(&renamed).is_err());
+    assert!(n[1].verify_historical(&decode()).is_err(), "unattributed");
+    assert!(n[2].verify_proof(clone()).is_err(), "wrong receiver");
+    assert_eq!(
+        n[1].verify_proof(clone()).unwrap().peer().node(),
+        n[0].node()
+    );
+    n[2].verify_historical(&original).unwrap();
+    // Callers may not stamp authentication fields themselves.
+    let mut forged = head();
+    push(&mut forged, "racer-signer", &n[2].node().0);
+    assert_eq!(n[0].authenticate(forged).err(), Some(Error::InvalidRequest));
+}
+
+#[test]
+fn retained_request_deadline_bounds_authority() {
     let clock = racer_io::SimClock::new_at(87, std::time::Instant::now(), SystemTime::now());
     let sim_ctx = clock.ctx(0);
     let n = network(2, &sim_ctx);
@@ -398,12 +441,8 @@ fn timestamp_window_and_retained_deadline_revalidate_authority() {
     push(&mut head, "racer-kind", "request");
     let deadline = millis(sim_ctx.clock.wall_now()).unwrap() + 120_000;
     push(&mut head, "racer-route-deadline", deadline);
-    let signed = n[0].sign(head).unwrap();
+    let signed = n[0].authenticate(head).unwrap();
     clock.advance(Duration::from_secs(60));
-    assert!(matches!(
-        n[1].verify_historical(&signed),
-        Err(Error::Replay)
-    ));
     n[1].verify_retained_request(&signed, deadline).unwrap();
     assert!(matches!(
         n[1].verify_retained_request(&signed, deadline + 1),
@@ -419,21 +458,20 @@ fn timestamp_window_and_retained_deadline_revalidate_authority() {
 #[test]
 fn envelope_limits_and_canonical_fields_preserve_exact_bytes() {
     let n = network(2, &racer_io::WorkerCtx::host());
-    let signed = n[0].sign(head()).unwrap();
-    let encoded = encode_signed(&signed).unwrap();
+    let signed = n[0].authenticate(head()).unwrap();
+    let encoded = encode_proof(&signed).unwrap();
     let auth = ForwardedHead {
         original: Arc::new(signed),
-        hops: vec![],
     };
     for length in [0, MAX_BODY] {
         let (decoded, actual) = decode_envelope(
             encode_envelope(&auth, true, length).unwrap(),
             true,
-            &test_util::AnyChain,
+            &test_util::AnyPeer,
         )
         .unwrap();
         assert_eq!(actual, length);
-        assert_eq!(encode_signed(&decoded.original).unwrap(), encoded);
+        assert_eq!(encode_proof(&decoded.original).unwrap(), encoded);
     }
     assert!(encode_envelope(&auth, true, MAX_BODY + 1).is_err());
     assert!(encode_envelope(&auth, false, 1).is_err());
@@ -445,14 +483,14 @@ fn envelope_limits_and_canonical_fields_preserve_exact_bytes() {
         let mut bad = encode_envelope(&auth, false, 0).unwrap();
         bad.headers.retain(|h| h.name != name);
         push(&mut bad, name, value);
-        assert!(decode_envelope(bad, false, &test_util::AnyChain).is_err());
+        assert!(decode_envelope(bad, false, &test_util::AnyPeer).is_err());
     }
     let mut duplicate = encode_envelope(&auth, false, 0).unwrap();
     push(&mut duplicate, "Content-Length", 0);
-    assert!(decode_envelope(duplicate, false, &test_util::AnyChain).is_err());
+    assert!(decode_envelope(duplicate, false, &test_util::AnyPeer).is_err());
     let mut trailing = STANDARD.decode(&encoded).unwrap();
     trailing.extend_from_slice(b"extra");
-    assert!(decode_signed(STANDARD.encode(trailing).as_bytes()).is_err());
+    assert!(decode_proof(STANDARD.encode(trailing).as_bytes()).is_err());
     for value in [b"YQ".as_slice(), b"YR=="] {
         assert_eq!(decode_binary(value), Err(Error::Unauthorized));
     }
@@ -466,7 +504,7 @@ fn envelope_limits_and_canonical_fields_preserve_exact_bytes() {
 
 #[test]
 fn unique_node_lists_roundtrip_preserving_order_and_framing() {
-    for length in [0, 1, 3, MAX_HOPS + 1] {
+    for length in [0, 1, MAX_PATH] {
         let input: Vec<_> = (0..length).rev().map(node).collect();
         let encoded = nodes(&input).unwrap();
         let mut expected = Vec::new();
@@ -508,17 +546,10 @@ fn node_list_decoding_rejects_truncated_and_empty_entries() {
 
 #[test]
 fn node_list_encoding_rejects_duplicates_invalid_ids_and_excess_hops() {
-    let mut maximum_duplicate: Vec<_> = (0..=MAX_HOPS).map(node).collect();
-    maximum_duplicate[MAX_HOPS] = node(0);
-    for input in [
-        vec![node(1), node(1)],
-        vec![node(1), node(2), node(1)],
-        maximum_duplicate,
-        vec![NodeId("not-a-uuid".into())],
-    ] {
+    for input in [vec![node(1), node(1)], vec![NodeId("not-a-uuid".into())]] {
         assert_eq!(nodes(&input), Err(Error::InvalidRequest));
     }
-    let too_many: Vec<_> = (0..MAX_HOPS + 2).map(node).collect();
+    let too_many: Vec<_> = (0..MAX_PATH + 1).map(node).collect();
     assert_eq!(nodes(&too_many), Err(Error::HopBudgetExhausted));
 }
 
@@ -546,21 +577,21 @@ fn control_chain_rejects_phase_previous_identity_and_extension_substitution() {
     };
     assert!(
         binding
-            .sign(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, vec![])
+            .authenticate(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, vec![])
             .is_err(),
         "accept names a grant"
     );
     let accept = binding
-        .sign(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, grant())
+        .authenticate(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, grant())
         .unwrap();
     assert_eq!(Binding::parse_accept(&accept).unwrap(), binding);
-    let previous = signed_digest(&accept).unwrap();
+    let previous = proof_digest(&accept).unwrap();
     binding
         .verify(&n[1], n[0].node(), accept, &[Phase::Accept], &[0; 32], 0)
         .unwrap();
     for fault in 0..4 {
         let signed = binding
-            .sign(&n[0], n[1].node(), Phase::Finish, &previous, 0, vec![])
+            .authenticate(&n[0], n[1].node(), Phase::Finish, &previous, 0, vec![])
             .unwrap();
         let allowed = if fault == 0 {
             Phase::Complete
@@ -612,52 +643,16 @@ fn control_chain_rejects_phase_previous_identity_and_extension_substitution() {
 }
 
 #[test]
-fn route_transition_consumes_one_link_without_refilling_authority() {
-    use crate::forwarding::RouteState;
-    let route = |links, attempts, deadline, visited: &[NodeId]| {
-        let mut h = head();
-        push(&mut h, "racer-route-membership", 1);
-        push_binary(&mut h, "racer-route-request", &[1; 16]);
-        push_binary(&mut h, "racer-route-attempt", &[2; 16]);
-        push(&mut h, "racer-route-destination", node(3).0);
-        push(&mut h, "racer-route-visited", nodes(visited).unwrap());
-        push(&mut h, "racer-route-links", links);
-        push(&mut h, "racer-route-attempts", attempts);
-        push(&mut h, "racer-route-deadline", deadline);
-        RouteState::from_head(&h).unwrap()
-    };
-    let old = route(4, 7, 100, &[node(0)]);
-    old.transition(&route(3, 4, 99, &[node(0), node(1)]), &node(1))
-        .unwrap();
-    for bad in [
-        route(4, 4, 99, &[node(0), node(1)]),
-        route(3, 8, 99, &[node(0), node(1)]),
-        route(3, 4, 101, &[node(0), node(1)]),
-        route(3, 4, 99, &[node(0), node(2)]),
-    ] {
-        assert_eq!(
-            old.transition(&bad, &node(1)),
-            Err(Error::HopBudgetExhausted)
-        );
-    }
-}
-
-#[test]
 fn request_builders_supply_host_for_strict_http_codec() {
     use crate::control::{Binding, Phase};
     let n = network(2, &racer_io::WorkerCtx::host());
-    let original = n[0].sign(head()).unwrap();
-    let hop = forwarding::hop_head("request-hop", &original, &original).unwrap();
-    assert_eq!(hop.unique("host").unwrap(), Some(b"".as_slice()));
-    Codec::new(MAX_HEAD).encode_head(&hop).unwrap();
-
+    let original = n[0].authenticate(head()).unwrap();
     let auth = ForwardedHead {
         original: Arc::new(original),
-        hops: vec![],
     };
     let envelope = encode_envelope(&auth, false, 0).unwrap();
     assert_eq!(envelope.unique("host").unwrap(), Some(b"".as_slice()));
-    decode_envelope(envelope, false, &test_util::AnyChain).unwrap();
+    decode_envelope(envelope, false, &test_util::AnyPeer).unwrap();
     let binding = Binding {
         request: [1; 32],
         response: [2; 32],
@@ -683,52 +678,7 @@ fn request_builders_supply_host_for_strict_http_codec() {
 
     let mut duplicate = head();
     push(&mut duplicate, "Host", "");
-    assert!(n[0].sign(duplicate).is_err());
-}
-
-#[test]
-fn credential_policy_runs_after_profile_checks_before_signature_verification() {
-    struct Reject(std::cell::Cell<usize>);
-
-    impl RequestMac for Reject {
-        fn sign(&self, _: &Keyring, _: &mut MessageHead) -> Result<()> {
-            Err(Error::Unavailable)
-        }
-
-        fn verify(&self, _: &Keyring, _: &MessageHead) -> Result<()> {
-            self.0.set(self.0.get() + 1);
-            Err(Error::Unavailable)
-        }
-    }
-
-    let n = network(2, &racer_io::WorkerCtx::host());
-    let policy = Rc::new(Reject(std::cell::Cell::new(0)));
-    let verifier = Signatures::new(
-        n[1].keys.clone(),
-        n[1].certificates.clone(),
-        policy.clone(),
-        racer_io::WorkerCtx::host(),
-    );
-    let mut signed = n[0].sign(head()).unwrap();
-    signed.signature[0] ^= 1;
-    assert!(matches!(
-        verifier.verify_historical(&signed),
-        Err(Error::Unavailable)
-    ));
-    assert_eq!(policy.0.get(), 1);
-    signed
-        .head
-        .headers
-        .iter_mut()
-        .find(|h| h.name == "racer-profile")
-        .unwrap()
-        .value = b"other-profile".to_vec();
-    assert!(matches!(
-        verifier.verify_historical(&signed),
-        Err(Error::Unauthorized)
-    ));
-    assert_eq!(policy.0.get(), 1);
-    assert!(matches!(verifier.sign(head()), Err(Error::Unavailable)));
+    assert!(n[0].authenticate(duplicate).is_err());
 }
 
 #[test]
@@ -755,52 +705,35 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
     ));
 
     // Success: both directions, with and without a known signer.
-    let signed = request.sign(&n[0], n[1].node()).unwrap();
+    let signed = request.authenticate(&n[0], n[1].node()).unwrap();
     let (verified, parsed) = RdmaLink::verify(
         &n[1],
         None,
-        request.sign(&n[0], n[1].node()).unwrap(),
+        request.authenticate(&n[0], n[1].node()).unwrap(),
         false,
     )
     .unwrap();
     assert_eq!(parsed, request);
     assert_eq!(verified.peer().node(), n[0].node());
-    let input = String::from_utf8(
-        signed
-            .head
-            .unique("signature-input")
-            .unwrap()
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(input.contains(&format!("\"{SETUP_FIELD}\"")));
-    let signed = response.sign(&n[1], n[0].node()).unwrap();
+    assert!(signed.head.unique(SETUP_FIELD).unwrap().is_some());
+    let signed = response.authenticate(&n[1], n[0].node()).unwrap();
     let (_, parsed) = RdmaLink::verify(
         &n[0],
         Some(n[1].node()),
-        response.sign(&n[1], n[0].node()).unwrap(),
+        response.authenticate(&n[1], n[0].node()).unwrap(),
         true,
     )
     .unwrap();
     assert_eq!(parsed, response);
-    let input = String::from_utf8(
-        signed
-            .head
-            .unique("signature-input")
-            .unwrap()
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(input.contains(&format!("\"{BINDING_FIELD}\"")));
+    assert!(signed.head.unique(BINDING_FIELD).unwrap().is_some());
 
-    // Failure: wrong direction, signer, receiver, or tampered setup.
+    // Failure: wrong direction, signer, or receiver. The carrying session MAC
+    // protects the setup bytes.
     assert!(
         RdmaLink::verify(
             &n[0],
             None,
-            response.sign(&n[1], n[0].node()).unwrap(),
+            response.authenticate(&n[1], n[0].node()).unwrap(),
             false
         )
         .is_err()
@@ -809,7 +742,7 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
         RdmaLink::verify(
             &n[0],
             Some(n[2].node()),
-            response.sign(&n[1], n[0].node()).unwrap(),
+            response.authenticate(&n[1], n[0].node()).unwrap(),
             true
         )
         .is_err()
@@ -818,18 +751,11 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
         RdmaLink::verify(
             &n[2],
             None,
-            response.sign(&n[1], n[0].node()).unwrap(),
+            response.authenticate(&n[1], n[0].node()).unwrap(),
             true
         )
         .is_err()
     );
-    let mut tampered = response.sign(&n[1], n[0].node()).unwrap();
-    for h in &mut tampered.head.headers {
-        if h.name == SETUP_FIELD {
-            h.value = binary(&[8; 74]).into_bytes();
-        }
-    }
-    assert!(RdmaLink::verify(&n[0], None, tampered, true).is_err());
 
     // Edge: setup bounds, malformed binding, wrong kind, extra fields.
     for setup in [vec![], vec![1; MAX_SETUP + 1]] {
@@ -877,38 +803,28 @@ fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
     let mut extra = request.head().unwrap();
     push(&mut extra, "racer-extra", "1");
     push(&mut extra, "racer-receiver", &n[1].node().0);
-    let signed = n[0].sign(extra).unwrap();
+    let signed = n[0].authenticate(extra).unwrap();
     assert!(RdmaLink::verify(&n[1], None, signed, false).is_err());
 }
 
 #[test]
-fn route_state_accepts_eight_links_and_rejects_nine() {
+fn route_state_parses_direct_fields_and_rejects_bad_identifiers() {
     use crate::forwarding::RouteState;
-    let route = |links: u64, visited: usize| {
+    let route = |membership: u64, request: &[u8]| {
         let mut h = head();
-        push(&mut h, "racer-route-membership", 1);
-        push_binary(&mut h, "racer-route-request", &[1; 16]);
+        push(&mut h, "racer-route-membership", membership);
+        push_binary(&mut h, "racer-route-request", request);
         push_binary(&mut h, "racer-route-attempt", &[2; 16]);
         push(&mut h, "racer-route-destination", node(20).0);
-        let nodes_list: Vec<_> = (0..visited).map(node).collect();
-        push(&mut h, "racer-route-visited", nodes(&nodes_list).unwrap());
-        push(&mut h, "racer-route-links", links);
         push(&mut h, "racer-route-attempts", 1);
         push(&mut h, "racer-route-deadline", 100);
         RouteState::from_head(&h)
     };
-    // Eight links: the origin alone in `visited` with eight to spend, or eight
-    // nodes already visited with the final link left.
-    assert!(route(8, 1).is_ok());
-    assert!(route(1, 8).is_ok());
-    // Nine links, however split, and links beyond the per-route cap.
-    for (links, visited) in [(9, 1), (8, 2), (1, 9), (2, 8)] {
-        assert_eq!(
-            route(links, visited).err(),
-            Some(Error::HopBudgetExhausted),
-            "{links} links, {visited} visited"
-        );
-    }
+    let state = route(1, &[1; 16]).unwrap();
+    assert_eq!(state.destination(), &node(20));
+    assert_eq!((state.attempts, state.deadline), (1, 100));
+    assert_eq!(route(0, &[1; 16]).err(), Some(Error::Unauthorized));
+    assert_eq!(route(1, &[1; 15]).err(), Some(Error::Unauthorized));
 }
 
 #[test]
@@ -934,7 +850,7 @@ fn overloaded_head_is_exact_and_bodiless() {
     });
     assert!(!is_overloaded(&extra));
     // A signed envelope is never mistaken for it, and it never decodes as one.
-    assert!(decode_envelope(overloaded_head(), true, &test_util::AnyChain).is_err());
+    assert!(decode_envelope(overloaded_head(), true, &test_util::AnyPeer).is_err());
 }
 
 /// Previous allocation-heavy implementation, kept as a byte-for-byte oracle.
@@ -1005,29 +921,6 @@ mod legacy {
         base.extend_from_slice(format!("\"@signature-params\": {input}").as_bytes());
         Ok(base)
     }
-
-    pub(super) fn mac_base(head: &MessageHead) -> Result<Vec<u8>> {
-        fn append(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
-            let length = u32::try_from(value.len()).map_err(|_| Error::InvalidRequest)?;
-            out.extend_from_slice(&length.to_be_bytes());
-            out.extend_from_slice(value);
-            Ok(())
-        }
-        let mut out = b"racer/request-mac/message/v1\0".to_vec();
-        let start = match &head.start {
-            StartLine::Request { method, target } => format!("{method} {target}"),
-            _ => return Err(Error::Unauthorized),
-        };
-        append(&mut out, start.as_bytes())?;
-        for name in components(head)? {
-            if name.starts_with('@') || name == "racer-request-mac" {
-                continue;
-            }
-            append(&mut out, name.as_bytes())?;
-            append(&mut out, head.unique(&name)?.ok_or(Error::Unauthorized)?)?;
-        }
-        Ok(out)
-    }
 }
 
 fn copy(head: &MessageHead) -> MessageHead {
@@ -1051,11 +944,10 @@ fn copy(head: &MessageHead) -> MessageHead {
 }
 
 #[test]
-fn signature_and_mac_bases_match_legacy_implementation_bytes() {
+fn signature_bases_match_legacy_implementation_bytes() {
     for response in [false, true] {
         for (fields, value_bytes) in [(0, 0), (1, 1), (8, 16), (40, 3)] {
             let mut head = canonical_fixture(response, fields, value_bytes);
-            push(&mut head, "Racer-Request-Mac", "racer=:abc:");
             head.headers.push(Header {
                 name: "X-Obs".into(),
                 value: vec![b'a', 0x80, b'z'],
@@ -1078,22 +970,10 @@ fn signature_and_mac_bases_match_legacy_implementation_bytes() {
                     signature_base(&head).unwrap(),
                     legacy::signature_base(&head).unwrap()
                 );
-                assert_eq!(mac_base(&head).is_ok(), legacy::mac_base(&head).is_ok());
-                if !response {
-                    assert_eq!(mac_base(&head).unwrap(), legacy::mac_base(&head).unwrap());
-                }
             }
             let mut dup = copy(&head);
             push(&mut dup, "x-obs", "again");
             assert!(signature_base(&dup).is_err() && legacy::signature_base(&dup).is_err());
-            assert!(mac_base(&dup).is_err() && legacy::mac_base(&dup).is_err());
         }
-    }
-}
-
-#[test]
-fn hop_field_table_matches_hop_names() {
-    for (i, name) in HOP_FIELDS.iter().enumerate() {
-        assert_eq!(*name, format!("racer-hop-{i}"));
     }
 }

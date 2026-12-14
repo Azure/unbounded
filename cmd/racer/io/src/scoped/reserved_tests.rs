@@ -1,9 +1,5 @@
 //! Prepaid capacity and unread reply ownership through public operations.
-use crate::{
-    Error, Operation, Result, Scope,
-    scoped::{Reactor, fs::prelude::*},
-    sim::SimOs,
-};
+use crate::{Error, Operation, Result, Scope, fs::prelude::*, scoped::Reactor, sim::SimOs};
 use std::{
     rc::Rc,
     task::{Context, Poll},

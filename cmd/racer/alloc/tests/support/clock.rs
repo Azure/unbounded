@@ -1,6 +1,6 @@
 //! Scored segment clock over caller-owned page mappings: a test driver that
 //! reclaims through the public `Segments` API. Production evicts through
-//! `page_alloc::disk_index::DiskIndex`; `alloc_dst.rs` keeps this clock as an
+//! the racer page table; `alloc_dst.rs` keeps this clock as an
 //! independent reclaim policy for its allocator lifecycle traces.
 use page_alloc::{Error, Result, SegmentId, SegmentState, Segments};
 use std::cell::{Cell, RefCell};
@@ -334,18 +334,14 @@ mod clock_tests {
         }
     }
 
-    /// Freeze checks precede index side effects, and leases precede physical reuse.
+    /// Leases precede physical reuse.
     #[test]
-    fn busy_lease_and_frozen_table_preserve_reclaim_side_effect_order() {
+    fn busy_lease_preserves_reclaim_side_effect_order() {
         let segments = segments(2);
         let held = segments.append(1024).unwrap();
         drop(segments.append(1024).unwrap());
         let clock = SegmentClock::new(segments.clone());
         let entries = Entries::new(vec![1, 1]);
-        let frozen = segments.freeze().unwrap();
-        assert_eq!(reclaim(&clock, &entries, 2, 64, 256), Err(Error::Busy));
-        assert!(entries.calls.borrow().is_empty());
-        drop(frozen);
         assert_eq!(reclaim(&clock, &entries, 2, 64, 256), Err(Error::Busy));
         assert_eq!(segments.state(SegmentId(0)), Ok(SegmentState::Evicting));
         assert_eq!(segments.free_count(), 1);
@@ -420,7 +416,7 @@ mod clock_tests {
         assert!(entries.calls.borrow().is_empty());
     }
 
-    /// Scoring completes before mutation; mapping budgets, freeze, leases and
+    /// Scoring completes before mutation; mapping budgets, leases and
     /// generation authority remain enforced even when the cheapest slot is busy.
     #[test]
     fn scored_eviction_preserves_fences_and_partial_progress() {
@@ -431,13 +427,6 @@ mod clock_tests {
         let clock = SegmentClock::new(segments.clone());
         let entries = Entries::new(vec![1, 2, 1]);
         let scores = [30, 0, 10];
-        let frozen = segments.freeze().unwrap();
-        assert_eq!(
-            clock.reclaim_scored(&entries, 1, 64, 1, |id| scores[id.0 as usize]),
-            Err(Error::Busy)
-        );
-        assert!(entries.calls.borrow().is_empty());
-        drop(frozen);
         assert_eq!(
             clock.reclaim_scored(&entries, 1, 64, 1, |id| {
                 assert_eq!(segments.state(id), Ok(SegmentState::Sealed));

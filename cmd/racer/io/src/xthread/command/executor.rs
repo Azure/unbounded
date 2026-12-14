@@ -1,12 +1,14 @@
-//! Explicit mailbox execution. Cancellation requests never release accepted work.
+//! Mailbox commands run as tasks on a nested [`LocalExecutor`] in wake order.
+//! Cancellation requests never release accepted work.
 
-use super::{Command, Completion, Mailbox, Reply};
-use crate::{CancelWait, Error, Operation, Result, Scope, exec::Runnable};
+use super::{Command, Completion, Mailbox};
+use crate::{Error, Operation, Result, Scope, exec::LocalExecutor};
 use std::{
-    collections::VecDeque,
+    cell::RefCell,
+    collections::{BTreeSet, HashMap},
+    mem::ManuallyDrop,
     rc::Rc,
-    sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Instant,
 };
 
@@ -36,42 +38,62 @@ pub trait ExecutionScope: Scope {
     fn stale_completion() -> Self::Error;
 }
 
-/// Worker-owned accepted futures, retained through completion even after detachment.
+/// Worker-owned accepted commands, retained through completion even after detachment.
 pub struct Executor<V, B, S: ExecutionScope> {
-    active: VecDeque<Active<V, B, S>>,
+    tasks: ManuallyDrop<LocalExecutor>,
+
+    active: Rc<RefCell<Active<S>>>,
+
+    /// The first error a finished task reported, surfaced by the next poll.
+    failure: Rc<RefCell<Option<S::Error>>>,
+
+    value: std::marker::PhantomData<fn() -> (V, B)>,
 }
 
-/// One accepted command's execution and independent cancellation registration.
-struct Active<V, B, S: ExecutionScope> {
-    cancellation: Result<Option<CancelWait>>,
+/// Caller deadline, scopes and latest task waker of each started command.
+struct Active<S> {
+    next: u64,
 
-    runnable: Arc<Runnable>,
+    entries: HashMap<u64, Entry<S>>,
 
-    future: Operation<'static, (), S::Error>,
+    /// Started commands whose caller has not yet been seen expired, by
+    /// caller deadline.
+    pending: BTreeSet<(Instant, u64)>,
+}
 
-    scope: S,
+struct Entry<S> {
+    deadline: Instant,
 
     caller: S,
 
-    reply: Arc<Reply<Result<V, S::Error>, B>>,
+    scope: S,
+
+    waker: Option<Waker>,
 }
 
 impl<V, B, S: ExecutionScope> Default for Executor<V, B, S> {
     /// Start with no accepted operations.
     fn default() -> Self {
         Self {
-            active: VecDeque::new(),
+            tasks: ManuallyDrop::new(LocalExecutor::new(None)),
+            active: Rc::new(RefCell::new(Active {
+                next: 0,
+                entries: HashMap::new(),
+                pending: BTreeSet::new(),
+            })),
+            failure: Rc::new(RefCell::new(None)),
+            value: std::marker::PhantomData,
         }
     }
 }
 
-impl<V: 'static, B: 'static, S: ExecutionScope> Executor<V, B, S> {
+impl<V: 'static, B: 'static, S: ExecutionScope + 'static> Executor<V, B, S> {
     /// Whether all started commands have actually completed.
     pub fn is_empty(&self) -> bool {
-        self.active.is_empty()
+        self.tasks.is_empty()
     }
 
-    /// Poll a bounded round-robin turn, registering before observing queued work.
+    /// Start up to `budget` queued commands and poll up to `budget` woken tasks.
     pub fn poll<W: 'static>(
         &mut self,
         mailbox: &Mailbox<W, Result<V, S::Error>, B, S>,
@@ -80,77 +102,98 @@ impl<V: 'static, B: 'static, S: ExecutionScope> Executor<V, B, S> {
         handler: Rc<impl Handler<W, V, B, S>>,
     ) -> Result<(), S::Error> {
         mailbox.register(cx.waker());
-        let mut remaining = self.active.len();
         for _ in 0..budget {
-            if let Some(command) = mailbox.pop() {
-                remaining += 1;
-                let caller = command.scope.clone();
-                let scope = caller.detached()?;
-                let reply = command.reply.clone();
-                let active_scope = scope.clone();
-                let handler = handler.clone();
-                self.active.push_back(Active {
-                    cancellation: Ok(caller.cancel_wait()),
-                    runnable: Runnable::new(),
-                    scope: active_scope,
-                    caller,
-                    reply,
-                    future: Box::pin(async move {
-                        let Command {
-                            generation,
-                            work,
-                            mut budget,
-                            reply,
-                            permit,
-                            ..
-                        } = command;
-                        let value = if reply.is_abandoned() {
-                            Err(Error::Canceled.into())
-                        } else {
-                            handler.execute(work, &scope, budget.as_mut()).await
-                        };
-                        let completed = reply.complete(generation, Completion { value, budget });
-                        drop(permit);
-                        completed.map_err(|_| S::stale_completion())
-                    }),
-                });
-            }
-            if remaining != 0
-                && let Some(mut active) = self.active.pop_front()
-            {
-                remaining -= 1;
-                if let Ok(Some(cancellation)) = &active.cancellation {
-                    cancellation.register(cx.waker());
-                }
-                if active.cancellation.is_err()
-                    || active.reply.is_abandoned()
-                    || active.caller.check().is_err()
-                {
-                    let _ = active.scope.cancel();
-                }
-                let force = active.scope.check().is_err();
-                match active
-                    .runnable
-                    .poll(std::pin::Pin::new(&mut active.future), cx, force)
-                {
-                    Poll::Pending => self.active.push_back(active),
-                    Poll::Ready(result) => result?,
-                }
-            }
+            let Some(command) = mailbox.pop() else {
+                break;
+            };
+            self.start(command, handler.clone())?;
         }
-        // Entries left unvisited this turn sit at the front of the queue. A
-        // wake they received earlier was already consumed by this lane, so
-        // re-wake when any of them still needs a poll.
-        let unvisited = self.active.iter().take(remaining).any(|active| {
-            active.runnable.is_ready()
-                || (active.scope.check().is_ok()
-                    && (active.cancellation.is_err()
-                        || active.reply.is_abandoned()
-                        || active.caller.check().is_err()))
-        });
-        if budget != 0 && (unvisited || mailbox.has_queued()) {
+        self.wake_expired();
+        self.tasks.run_ready(budget);
+        // Registered after this turn's spawns and polls so they do not wake
+        // the lane again; anything queued meanwhile is caught below.
+        self.tasks.set_poll_owner(cx.waker());
+        if let Some(error) = self.failure.borrow_mut().take() {
+            return Err(error);
+        }
+        if budget != 0 && (self.tasks.has_ready() || mailbox.has_queued()) {
             cx.waker().wake_by_ref();
         }
+        Ok(())
+    }
+
+    /// Spawn one accepted command. The task cancels its detached scope when
+    /// the caller cancels or abandons delivery, and always publishes completion.
+    fn start<W: 'static>(
+        &self,
+        command: Command<W, Result<V, S::Error>, B, S>,
+        handler: Rc<impl Handler<W, V, B, S>>,
+    ) -> Result<(), S::Error> {
+        let scope = command.scope.detached()?;
+        let key = {
+            let mut active = self.active.borrow_mut();
+            let key = active.next;
+            active.next += 1;
+            let deadline = command.scope.deadline();
+            active.entries.insert(
+                key,
+                Entry {
+                    deadline,
+                    caller: command.scope.clone(),
+                    scope: scope.clone(),
+                    waker: None,
+                },
+            );
+            active.pending.insert((deadline, key));
+            key
+        };
+        let active = self.active.clone();
+        let failure = self.failure.clone();
+        self.tasks.spawn_detached(async move {
+            let Command {
+                generation,
+                work,
+                scope: caller,
+                mut budget,
+                reply,
+                permit,
+            } = command;
+            let cancellation = caller.cancel_wait();
+            let value = if reply.is_abandoned() {
+                Err(Error::Canceled.into())
+            } else {
+                let mut operation = handler.execute(work, &scope, budget.as_mut());
+                std::future::poll_fn(|cx| {
+                    if let Some(entry) = active.borrow_mut().entries.get_mut(&key)
+                        && !entry
+                            .waker
+                            .as_ref()
+                            .is_some_and(|w| w.will_wake(cx.waker()))
+                    {
+                        entry.waker = Some(cx.waker().clone());
+                    }
+                    if let Some(cancellation) = &cancellation {
+                        cancellation.register(cx.waker());
+                    }
+                    reply.register_producer(cx.waker());
+                    if reply.is_abandoned() || caller.check().is_err() {
+                        let _ = scope.cancel();
+                    }
+                    operation.as_mut().poll(cx)
+                })
+                .await
+            };
+            let completed = reply.complete(generation, Completion { value, budget });
+            drop(permit);
+            let mut active = active.borrow_mut();
+            if let Some(entry) = active.entries.remove(&key) {
+                active.pending.remove(&(entry.deadline, key));
+            }
+            drop(active);
+            if completed.is_err() {
+                failure.borrow_mut().get_or_insert_with(S::stale_completion);
+            }
+        });
         Ok(())
     }
 
@@ -176,8 +219,19 @@ impl<V: 'static, B: 'static, S: ExecutionScope> Executor<V, B, S> {
 
     /// Cancel started work and explicitly complete unstarted commands on expired drain.
     fn cancel<W>(&self, mailbox: &Mailbox<W, Result<V, S::Error>, B, S>) {
-        for active in &self.active {
-            let _ = active.scope.cancel();
+        // Cancellation alone may not wake an operation, so wake every task.
+        let started: Vec<(S, Option<Waker>)> = self
+            .active
+            .borrow()
+            .entries
+            .values()
+            .map(|entry| (entry.scope.clone(), entry.waker.clone()))
+            .collect();
+        for (scope, waker) in started {
+            let _ = scope.cancel();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
         }
         Self::reject_queued(mailbox, Error::Canceled.into());
     }
@@ -195,31 +249,59 @@ impl<V: 'static, B: 'static, S: ExecutionScope> Executor<V, B, S> {
         }
     }
 
-    /// Earliest caller deadline across accepted and queued operations.
-    pub fn next_deadline<W>(
-        &self,
-        mailbox: &Mailbox<W, Result<V, S::Error>, B, S>,
-    ) -> Option<Instant> {
+    /// Wake started tasks whose caller expired, earliest deadline first, so
+    /// they cancel their detached scope even when nothing else wakes them.
+    /// Each is woken once and then leaves [`Self::next_deadline`].
+    fn wake_expired(&self) {
+        let mut wakers = Vec::new();
+        {
+            let mut active = self.active.borrow_mut();
+            while let Some(&(deadline, key)) = active.pending.first() {
+                let Some(entry) = active.entries.get(&key) else {
+                    active.pending.remove(&(deadline, key));
+                    continue;
+                };
+                if entry.caller.check().is_ok() {
+                    break;
+                }
+                wakers.extend(entry.waker.clone());
+                active.pending.remove(&(deadline, key));
+            }
+        }
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Earliest caller deadline across started commands whose expiry has not
+    /// yet woken them. Queued commands wake the driver on submission, so they
+    /// start before their deadlines matter.
+    pub fn next_deadline(&self) -> Option<Instant> {
         self.active
-            .iter()
-            .map(|a| a.caller.deadline())
-            .chain(mailbox.queued_min(S::deadline))
-            .min()
+            .borrow()
+            .pending
+            .first()
+            .map(|&(deadline, _)| deadline)
     }
 
     /// Drop accepted tasks only after the simulated operating system's crash cut.
     /// Test-only: production never discards accepted work.
     #[doc(hidden)]
     pub fn simulation_crash(&mut self) {
-        self.active.clear();
+        self.tasks.abandon();
+        let mut active = self.active.borrow_mut();
+        active.entries.clear();
+        active.pending.clear();
     }
 }
 
 impl<V, B, S: ExecutionScope> Drop for Executor<V, B, S> {
-    /// Fail closed on teardown misuse: cancellation cannot free live I/O owners.
+    /// Fail closed on teardown misuse: cancellation cannot free live I/O owners,
+    /// so unfinished tasks are leaked rather than dropped.
     fn drop(&mut self) {
-        if !self.active.is_empty() {
-            std::mem::forget(std::mem::take(&mut self.active));
+        if self.tasks.is_empty() {
+            // SAFETY: `tasks` is never used again after this drop.
+            unsafe { ManuallyDrop::drop(&mut self.tasks) };
         }
     }
 }
@@ -229,11 +311,19 @@ impl<V, B, S: ExecutionScope> Drop for Executor<V, B, S> {
 mod tests {
     use super::*;
     use crate::{cancel::Cancellation, xthread::tests::WakeCounter};
-    use std::{cell::RefCell, task::Waker};
+    use std::{
+        cell::RefCell,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::Waker,
+    };
 
-    /// Cancellation-only execution policy with independent accepted scopes.
+    /// Execution policy with independent accepted cancellation and a deadline
+    /// the test expires by hand, which wakes nothing.
     #[derive(Clone)]
-    struct TestScope(Cancellation);
+    struct TestScope(Cancellation, Arc<AtomicBool>);
     impl Scope for TestScope {
         /// Use portable runtime failures in ownership fixtures.
         type Error = Error;
@@ -242,6 +332,8 @@ mod tests {
         fn check(&self) -> Result<()> {
             if self.0.is_canceled() {
                 Err(Error::Canceled)
+            } else if self.1.load(Ordering::Relaxed) {
+                Err(Error::DeadlineExceeded)
             } else {
                 Ok(())
             }
@@ -255,7 +347,7 @@ mod tests {
     impl ExecutionScope for TestScope {
         /// Give accepted work independent cancellation ownership.
         fn detached(&self) -> Result<Self> {
-            Ok(Self(Cancellation::new()?))
+            Ok(Self(Cancellation::new()?, self.1.clone()))
         }
 
         /// Notify the accepted scope.
@@ -274,23 +366,9 @@ mod tests {
         }
     }
 
-    /// Reject unexpected queued work in fixtures that inject accepted futures.
-    struct Unused;
-    impl Handler<(), (), (), TestScope> for Unused {
-        /// These injected-future fixtures never execute queued work.
-        fn execute<'a>(
-            &'a self,
-            _: (),
-            _: &'a TestScope,
-            _: Option<&'a mut ()>,
-        ) -> Operation<'a, ()> {
-            unreachable!()
-        }
-    }
-
     /// Construct independent cancellation without any application resources.
     fn scope() -> TestScope {
-        TestScope(Cancellation::new().unwrap())
+        TestScope(Cancellation::new().unwrap(), Arc::default())
     }
 
     /// Returns application failures without acquiring completion authority.
@@ -308,6 +386,61 @@ mod tests {
                 work
             })
         }
+    }
+
+    /// Records each poll and the detached scope, finishing only once released.
+    #[derive(Default)]
+    struct Gate {
+        polls: RefCell<Vec<usize>>,
+        scopes: RefCell<Vec<TestScope>>,
+        wakers: RefCell<Vec<Option<Waker>>>,
+        released: RefCell<Vec<bool>>,
+    }
+    impl Handler<usize, (), (), TestScope> for Gate {
+        /// Pend until the test releases this id, recording every poll.
+        fn execute<'a>(
+            &'a self,
+            id: usize,
+            scope: &'a TestScope,
+            _: Option<&'a mut ()>,
+        ) -> Operation<'a, ()> {
+            self.scopes.borrow_mut().push(scope.clone());
+            if self.released.borrow().len() <= id {
+                self.released.borrow_mut().resize(id + 1, false);
+                self.wakers.borrow_mut().resize(id + 1, None);
+            }
+            Box::pin(std::future::poll_fn(move |cx| {
+                self.polls.borrow_mut().push(id);
+                if self.released.borrow()[id] {
+                    return Poll::Ready(Ok(()));
+                }
+                self.wakers.borrow_mut()[id] = Some(cx.waker().clone());
+                Poll::Pending
+            }))
+        }
+    }
+    impl Gate {
+        /// Let `id` finish and wake its task.
+        fn release(&self, id: usize) {
+            self.released.borrow_mut()[id] = true;
+            self.wake(id);
+        }
+
+        /// Wake `id` without letting it finish.
+        fn wake(&self, id: usize) {
+            if let Some(waker) = self.wakers.borrow()[id].clone() {
+                waker.wake();
+            }
+        }
+    }
+
+    type GateMailbox = Mailbox<usize, Result<()>, (), TestScope>;
+
+    /// An installed mailbox with room for `capacity` commands.
+    fn gate_mailbox(capacity: usize) -> Arc<GateMailbox> {
+        let mailbox = Arc::new(Mailbox::new(capacity).unwrap());
+        mailbox.install().unwrap();
+        mailbox
     }
 
     /// Success, application failure, and queued abandonment retain the exact budget.
@@ -353,92 +486,56 @@ mod tests {
     /// Misordered owner drop never releases the live command's producer credit.
     #[test]
     fn executor_drop_fails_closed_for_unfenced_operations() {
-        let mailbox = Arc::new(Mailbox::new(1).unwrap());
-        mailbox.install().unwrap();
-        let caller = scope();
-        let receipt = mailbox.submit(1, (), &caller, None).unwrap();
-        let command = mailbox.pop().unwrap();
-        let mut executor = Executor::<(), (), TestScope>::default();
-        executor.active.push_back(Active {
-            cancellation: Ok(None),
-            runnable: Runnable::new(),
-            scope: scope(),
-            caller,
-            reply: command.reply.clone(),
-            future: Box::pin(async move {
-                std::future::pending::<()>().await;
-                drop(command);
-                Ok(())
-            }),
-        });
+        let mailbox = gate_mailbox(1);
+        let receipt = mailbox.submit(0, 0, &scope(), None).unwrap();
+        let mut executor = Executor::default();
+        let mut cx = Context::from_waker(Waker::noop());
+        executor
+            .poll(&mailbox, &mut cx, 1, Rc::new(Gate::default()))
+            .unwrap();
+        assert!(!executor.is_empty());
         drop(executor);
-        assert!(
-            receipt
-                .poll_completion(&mut Context::from_waker(std::task::Waker::noop()))
-                .is_pending()
-        );
+        assert!(receipt.poll_completion(&mut cx).is_pending());
         drop(receipt);
         assert_eq!(mailbox.outstanding(), 1);
         assert_eq!(mailbox.uninstall(), Err(Error::Unavailable));
         assert_eq!(mailbox.install(), Err(Error::InvalidConfiguration));
     }
 
-    /// Expired shutdown notifies active work, but detached receipts cannot release it.
+    /// Expired shutdown cancels and wakes active work, but detached receipts cannot release it.
     #[test]
     fn expired_drain_keeps_active_work_until_its_completion_fence() {
-        let mailbox = Arc::new(Mailbox::new(1).unwrap());
-        mailbox.install().unwrap();
+        let mailbox = gate_mailbox(1);
+        let gate = Rc::new(Gate::default());
         let mut executor = Executor::default();
-        let caller = scope();
-        let receipt = mailbox.submit(1, (), &caller, None).unwrap();
-        let command = mailbox.pop().unwrap();
-        let active_scope = scope();
-        let (finish, fence) = futures::channel::oneshot::channel::<()>();
-        executor.active.push_back(Active {
-            cancellation: Ok(caller.cancel_wait()),
-            runnable: Runnable::new(),
-            scope: active_scope.clone(),
-            caller,
-            reply: command.reply.clone(),
-            future: Box::pin(async move {
-                fence.await.map_err(|_| Error::Unavailable)?;
-                command
-                    .reply
-                    .complete(
-                        command.generation,
-                        Completion {
-                            value: Err(Error::Canceled),
-                            budget: None,
-                        },
-                    )
-                    .map_err(|_| Error::InvalidInput)?;
-                drop(command);
-                Ok(())
-            }),
-        });
+        let receipt = mailbox.submit(0, 0, &scope(), None).unwrap();
         let mut cx = Context::from_waker(Waker::noop());
-        executor
-            .poll(&mailbox, &mut cx, 1, Rc::new(Unused))
-            .unwrap();
+        executor.poll(&mailbox, &mut cx, 1, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0]);
         let shutdown = scope();
         shutdown.cancel().unwrap();
         assert!(
             executor
-                .poll_drain(&mailbox, &shutdown, &mut cx, Rc::new(Unused))
+                .poll_drain(&mailbox, &shutdown, &mut cx, gate.clone())
                 .is_pending()
         );
-        assert_eq!(active_scope.check(), Err(Error::Canceled));
+        assert_eq!(gate.scopes.borrow()[0].check(), Err(Error::Canceled));
+        assert_eq!(
+            &*gate.polls.borrow(),
+            &[0, 0],
+            "cancellation wakes the task"
+        );
         assert!(receipt.poll_completion(&mut cx).is_pending());
         drop(receipt);
         assert_eq!(mailbox.outstanding(), 1);
         assert!(
             executor
-                .poll_drain(&mailbox, &shutdown, &mut cx, Rc::new(Unused))
+                .poll_drain(&mailbox, &shutdown, &mut cx, gate.clone())
                 .is_pending()
         );
-        finish.send(()).unwrap();
+        gate.release(0);
         assert_eq!(
-            executor.poll_drain(&mailbox, &shutdown, &mut cx, Rc::new(Unused)),
+            executor.poll_drain(&mailbox, &shutdown, &mut cx, gate.clone()),
             Poll::Ready(Ok(()))
         );
         assert!(executor.is_empty());
@@ -446,111 +543,136 @@ mod tests {
         mailbox.uninstall().unwrap();
     }
 
-    /// Blocked accepted futures do not self-wake or exceed a round-robin work budget.
+    /// Caller cancellation and abandoned delivery wake the task, which cancels
+    /// its detached scope but still waits for the operation to finish.
     #[test]
-    fn blocked_endpoint_is_quiet_and_round_robin_is_budgeted() {
-        let mailbox = Mailbox::new(4).unwrap();
-        let mut executor = Executor::default();
-        let count = Arc::new(WakeCounter::default());
-        let waker = Waker::from(count.clone());
-        let mut cx = Context::from_waker(&waker);
-        let order = Rc::new(RefCell::new(Vec::new()));
-        for id in 0..3 {
-            let order = order.clone();
+    fn caller_cancel_and_abandonment_cancel_the_detached_scope() {
+        for abandon in [false, true] {
+            let mailbox = gate_mailbox(1);
+            let gate = Rc::new(Gate::default());
+            let mut executor = Executor::default();
             let caller = scope();
-            executor.active.push_back(Active {
-                cancellation: Ok(caller.cancel_wait()),
-                runnable: Runnable::new(),
-                scope: scope(),
-                caller,
-                reply: Arc::new(Reply::new(id)),
-                future: Box::pin(std::future::poll_fn(move |_| {
-                    order.borrow_mut().push(id);
-                    Poll::Pending
-                })),
-            });
+            let receipt = mailbox.submit(0, 0, &caller, None).unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            executor.poll(&mailbox, &mut cx, 1, gate.clone()).unwrap();
+            assert!(gate.scopes.borrow()[0].check().is_ok());
+            if abandon {
+                drop(receipt);
+            } else {
+                caller.cancel().unwrap();
+                drop(receipt);
+            }
+            executor.poll(&mailbox, &mut cx, 1, gate.clone()).unwrap();
+            assert_eq!(&*gate.polls.borrow(), &[0, 0]);
+            assert_eq!(gate.scopes.borrow()[0].check(), Err(Error::Canceled));
+            assert_eq!(mailbox.outstanding(), 1);
+            gate.release(0);
+            executor.poll(&mailbox, &mut cx, 1, gate.clone()).unwrap();
+            assert!(executor.is_empty());
+            assert_eq!(mailbox.outstanding(), 0);
         }
-        executor
-            .poll(&mailbox, &mut cx, 0, Rc::new(Unused))
-            .unwrap();
-        assert!(order.borrow().is_empty());
-        for _ in 0..3 {
-            executor
-                .poll(&mailbox, &mut cx, 1, Rc::new(Unused))
-                .unwrap();
-        }
-        assert_eq!(&*order.borrow(), &[0, 1, 2]);
-        // Unpolled entries were ready, so the first window re-woke the lane;
-        // once every entry has been polled, the lane stays quiet.
-        let initial = count.count();
-        for _ in 0..3 {
-            executor
-                .poll(&mailbox, &mut cx, 1, Rc::new(Unused))
-                .unwrap();
-        }
-        assert_eq!(&*order.borrow(), &[0, 1, 2]);
-        assert_eq!(
-            count.count(),
-            initial,
-            "active length does not imply runnable work"
-        );
-        for active in &executor.active {
-            std::task::Wake::wake_by_ref(&active.runnable);
-        }
-        executor
-            .poll(&mailbox, &mut cx, 64, Rc::new(Unused))
-            .unwrap();
-        assert_eq!(&*order.borrow(), &[0, 1, 2, 0, 1, 2]);
-        executor.active.clear(); // These fixture futures never submitted I/O.
     }
 
-    /// A woken entry beyond the budgeted window re-wakes the lane so it is
-    /// polled on the next turn instead of waiting for an unrelated wake.
+    /// A caller deadline that passes without any wake still wakes the task
+    /// once, which cancels its detached scope, and then stops bounding the
+    /// lane's park while the operation finishes.
     #[test]
-    fn ready_entry_beyond_budget_rewakes_lane() {
-        let mailbox = Mailbox::new(4).unwrap();
+    fn expired_caller_wakes_its_task_once() {
+        let mailbox = gate_mailbox(2);
+        let gate = Rc::new(Gate::default());
+        let mut executor = Executor::default();
+        let caller = scope();
+        let other = scope();
+        let receipts = [
+            mailbox.submit(0, 0, &caller, None).unwrap(),
+            mailbox.submit(1, 1, &other, None).unwrap(),
+        ];
+        let mut cx = Context::from_waker(Waker::noop());
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1]);
+        assert!(executor.next_deadline().is_some());
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1], "live callers stay quiet");
+        caller.1.store(true, Ordering::Relaxed);
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1, 0]);
+        assert_eq!(gate.scopes.borrow()[0].check(), Err(Error::Canceled));
+        assert!(gate.scopes.borrow()[1].check().is_ok());
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1, 0], "woken only once");
+        other.1.store(true, Ordering::Relaxed);
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1, 0, 1]);
+        assert_eq!(executor.next_deadline(), None);
+        gate.release(0);
+        gate.release(1);
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
+        assert!(executor.is_empty());
+        drop(receipts);
+        assert_eq!(mailbox.outstanding(), 0);
+    }
+
+    /// Only woken tasks run, in wake order, and a blocked task stays quiet.
+    #[test]
+    fn tasks_run_in_wake_order_and_blocked_tasks_are_quiet() {
+        let mailbox = gate_mailbox(4);
+        let gate = Rc::new(Gate::default());
         let mut executor = Executor::default();
         let count = Arc::new(WakeCounter::default());
         let waker = Waker::from(count.clone());
         let mut cx = Context::from_waker(&waker);
-        let polls = Rc::new(RefCell::new(Vec::new()));
-        for id in 0..65 {
-            let polls = polls.clone();
-            let caller = scope();
-            executor.active.push_back(Active {
-                cancellation: Ok(caller.cancel_wait()),
-                runnable: Runnable::new(),
-                scope: scope(),
-                caller,
-                reply: Arc::new(Reply::new(id)),
-                future: Box::pin(std::future::poll_fn(move |_| {
-                    polls.borrow_mut().push(id);
-                    Poll::Pending
-                })),
-            });
+        let receipts: Vec<_> = (0..3)
+            .map(|id| mailbox.submit(id as u64, id, &scope(), None).unwrap())
+            .collect();
+        executor.poll(&mailbox, &mut cx, 0, gate.clone()).unwrap();
+        assert!(gate.polls.borrow().is_empty(), "zero budget does no work");
+        executor.poll(&mailbox, &mut cx, 64, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1, 2]);
+        let quiet = count.count();
+        executor.poll(&mailbox, &mut cx, 64, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1, 2]);
+        assert_eq!(count.count(), quiet, "pending tasks are not runnable work");
+        gate.wake(2);
+        gate.wake(0);
+        assert!(count.count() > quiet, "a task wake wakes the lane");
+        executor.poll(&mailbox, &mut cx, 64, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1, 2, 2, 0]);
+        for id in 0..3 {
+            gate.release(id);
         }
-        // First polls consume the initial readiness of every entry.
-        executor
-            .poll(&mailbox, &mut cx, 64, Rc::new(Unused))
-            .unwrap();
-        executor
-            .poll(&mailbox, &mut cx, 64, Rc::new(Unused))
-            .unwrap();
-        assert_eq!(polls.borrow().len(), 65);
-        polls.borrow_mut().clear();
-        // Wake the entry at the back, which the next window will not reach.
-        let last = executor.active.back().unwrap().runnable.clone();
-        std::task::Wake::wake_by_ref(&last);
+        executor.poll(&mailbox, &mut cx, 64, gate.clone()).unwrap();
+        assert!(executor.is_empty());
+        drop(receipts);
+        assert_eq!(mailbox.outstanding(), 0);
+    }
+
+    /// Woken tasks beyond the budget re-wake the lane for another turn.
+    #[test]
+    fn ready_tasks_beyond_budget_rewake_lane() {
+        let mailbox = gate_mailbox(3);
+        let gate = Rc::new(Gate::default());
+        let mut executor = Executor::default();
+        let count = Arc::new(WakeCounter::default());
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let receipts: Vec<_> = (0..3)
+            .map(|id| mailbox.submit(id as u64, id, &scope(), None).unwrap())
+            .collect();
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1]);
         let before = count.count();
-        executor
-            .poll(&mailbox, &mut cx, 64, Rc::new(Unused))
-            .unwrap();
-        assert!(polls.borrow().is_empty());
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
+        assert_eq!(&*gate.polls.borrow(), &[0, 1, 2]);
+        assert!(count.count() >= before);
+        let before = count.count();
+        for id in 0..3 {
+            gate.release(id);
+        }
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
         assert!(count.count() > before, "lane must re-wake for ready work");
-        executor
-            .poll(&mailbox, &mut cx, 64, Rc::new(Unused))
-            .unwrap();
-        assert_eq!(polls.borrow().len(), 1, "only the woken entry runs");
-        executor.active.clear(); // These fixture futures never submitted I/O.
+        executor.poll(&mailbox, &mut cx, 2, gate.clone()).unwrap();
+        assert!(executor.is_empty());
+        drop(receipts);
+        assert_eq!(mailbox.outstanding(), 0);
     }
 }

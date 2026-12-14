@@ -1,14 +1,13 @@
-//! Explicitly polled worker tasks, cooperative turns, retries, and draining races.
+//! Explicitly polled worker tasks, cooperative turns, and retries.
 //!
 //! The caller supplies capacity and polling budgets, handles task results, and owns
 //! shutdown fencing. Owners pass queues explicitly; queues and permits retain their
-//! original owner across nested scopes. No executor or application policy is hidden
-//! here. For example, a local proxy can drive detached cache writes alongside I/O.
+//! original owner across nested scopes. Queues run tasks on racer-io's local
+//! executor; no application policy is hidden here. For example, a local proxy can drive detached cache writes alongside I/O.
 
 use racer_io::{Error, Result, Scope, scoped::ReactorWake};
 use std::{
-    cell::{Cell, RefCell},
-    collections::VecDeque,
+    cell::Cell,
     future::Future,
     pin::Pin,
     rc::Rc,
@@ -19,36 +18,6 @@ use std::{
 
 /// A local task. The caller must handle its outcome before returning unit.
 type Task = Pin<Box<dyn Future<Output = ()> + 'static>>;
-
-/// Child scopes must support cancellation requests independently of the parent.
-pub trait HedgeScope: racer_io::Scope {
-    /// Request cancellation without claiming that the child's work has finished.
-    fn cancel(&self);
-}
-
-/// Identifies the contender whose successful value won the race.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Contender {
-    /// The first operation, which wins ties in readiness.
-    Primary,
-    /// The delayed operation, polled only after the delay expires.
-    Secondary,
-}
-
-/// Application classification and observation, without application result types.
-pub trait HedgePolicy<E> {
-    /// Poll the caller's alarm for launching the secondary operation.
-    fn delay(&mut self, cx: &mut Context<'_>) -> Poll<()>;
-
-    /// Whether another contender may still succeed after this failure.
-    fn recoverable(&self, error: E) -> bool;
-
-    /// Produce the result when neither contender succeeds or fails terminally.
-    fn failure(&mut self) -> E;
-
-    /// Record the first successful contender, before draining the other one.
-    fn won(&mut self, contender: Contender);
-}
 
 /// Poll an optional local task once and clear its slot before returning a result.
 /// Pending tasks retain their owner; absent tasks and pending tasks return None.
@@ -67,6 +36,8 @@ pub fn poll_task<F: Future + ?Sized>(
 }
 
 /// A bounded queue, including reservations not yet submitted. Zero disables admission.
+/// Tasks run on a nested [`LocalExecutor`] in wake order, so a turn costs the
+/// tasks it polls, not the tasks it holds.
 ///
 /// Queues cannot move between workers:
 /// ```compile_fail
@@ -77,44 +48,25 @@ pub fn poll_task<F: Future + ?Sized>(
 pub struct DriverQueue {
     capacity: usize,
 
-    drivers: RefCell<VecDeque<Driver>>,
+    /// Submitted tasks plus unused reservations.
+    count: Rc<Cell<usize>>,
 
-    new: RefCell<Vec<Task>>,
-
-    count: Cell<usize>,
-
-    owner: RefCell<Option<Rc<Waker>>>,
+    executor: LocalExecutor,
 
     polling: Cell<bool>,
 }
 
-/// A submitted task and its independent wake-gated readiness bit.
-struct Driver {
-    operation: Task,
-
-    wake: Arc<Runnable>,
-}
-
-pub use racer_io::exec::Runnable;
+use racer_io::exec::LocalExecutor;
 
 impl DriverQueue {
     /// Create an empty queue with a bound covering both tasks and reservations.
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            drivers: RefCell::new(VecDeque::new()),
-            new: RefCell::new(Vec::new()),
-            count: Cell::new(0),
-            owner: RefCell::new(None),
+            count: Rc::new(Cell::new(0)),
+            executor: LocalExecutor::new(None),
             polling: Cell::new(false),
         }
-    }
-
-    /// Discard simulated process tasks without polling them. Outstanding permits
-    /// retain their reservations. Call only outside an active polling turn.
-    #[cfg(any(test, feature = "dst"))]
-    pub fn simulation_crash(&self) {
-        self.abandon();
     }
 
     /// Destroy queued tasks without polling them, including tasks their destructors
@@ -122,15 +74,7 @@ impl DriverQueue {
     /// services that retain this queue, so dropping the handle alone would leak the
     /// cycle. Outstanding permits retain their reservations. Call outside a turn.
     pub fn abandon(&self) {
-        loop {
-            let drivers = std::mem::take(&mut *self.drivers.borrow_mut());
-            let new = std::mem::take(&mut *self.new.borrow_mut());
-            if drivers.is_empty() && new.is_empty() {
-                return;
-            }
-            self.count.set(self.count.get() - drivers.len() - new.len());
-            drop((drivers, new));
-        }
+        self.executor.abandon();
     }
 
     /// Reserve capacity in this queue. Exhausted capacity is Overloaded and zero
@@ -158,78 +102,52 @@ impl DriverQueue {
         self.count.get()
     }
 
-    /// Give at most budget queued tasks a turn, deferring children to a later turn.
-    /// Recursive calls are ignored and remaining runnable work wakes the owner.
+    /// Give at most budget woken tasks a turn, in wake order, deferring
+    /// children to a later turn. Recursive calls are ignored and remaining
+    /// runnable work wakes the owner.
     pub fn poll(&self, cx: &mut Context<'_>, budget: usize) {
         // Reject nested turns before touching the outer owner's wake registration.
         let Ok(_turn) = Busy::try_enter(&self.polling) else {
             return;
         };
-        let owner = Rc::new(cx.waker().clone());
-        let old = self.owner.replace(Some(owner));
-        drop(old);
-        let new = self.new.take();
-        self.drivers
-            .borrow_mut()
-            .extend(new.into_iter().map(|operation| Driver {
-                operation,
-                wake: Runnable::new(),
-            }));
-        // Ownership follows the queue's turn, not its task polling budget. Snapshot
-        // handles first: registering can clone/drop/wake caller wakers that reenter
-        // the queue, so no driver-table borrow may span registration.
-        let wakes: Vec<_> = self
-            .drivers
-            .borrow()
-            .iter()
-            .map(|driver| driver.wake.clone())
-            .collect();
-        for wake in wakes {
-            wake.register_owner(cx.waker());
-        }
-        let turns = budget.min(self.drivers.borrow().len());
-        for _ in 0..turns {
-            let Some(driver) = self.drivers.borrow_mut().pop_front() else {
-                break;
-            };
-            // Release capacity before destroying a completed or panicking task.
-            let mut active = ActiveDriver {
-                driver: Some(driver),
-                count: &self.count,
-            };
-            let driver = active.driver.as_mut().unwrap();
-            match driver.wake.poll(Pin::new(&mut driver.operation), cx, false) {
-                Poll::Ready(()) => {}
-                Poll::Pending => self
-                    .drivers
-                    .borrow_mut()
-                    .push_back(active.driver.take().unwrap()),
-            }
-        }
-        let ready = !self.new.borrow().is_empty()
-            || self
-                .drivers
-                .borrow()
-                .iter()
-                .any(|driver| driver.wake.is_ready());
-        if budget != 0 && ready {
+        self.executor.set_poll_owner(cx.waker());
+        self.executor.run_ready(budget);
+        if budget != 0 && self.executor.has_ready() {
             cx.waker().wake_by_ref();
         }
     }
 }
 
-/// Releases admission before a completed or panicking future is destroyed.
-struct ActiveDriver<'a> {
-    driver: Option<Driver>,
+/// Holds one unit of queue capacity for a submitted task and returns it
+/// before the task's future is destroyed, so destructors may resubmit.
+struct Counted {
+    future: Option<Task>,
 
-    count: &'a Cell<usize>,
+    count: Rc<Cell<usize>>,
 }
 
-impl Drop for ActiveDriver<'_> {
-    /// Return admission before the retained future's destructor can reenter the queue.
+impl Future for Counted {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(future) = self.future.as_mut() else {
+            return Poll::Ready(());
+        };
+        if future.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.count.set(self.count.get() - 1);
+        let future = self.future.take();
+        drop(future);
+        Poll::Ready(())
+    }
+}
+
+impl Drop for Counted {
     fn drop(&mut self) {
-        if self.driver.is_some() {
+        if let Some(future) = self.future.take() {
             self.count.set(self.count.get() - 1);
+            drop(future);
         }
     }
 }
@@ -255,12 +173,11 @@ impl Permit {
 
     /// Transfer this reservation to a task and notify the queue's polling owner.
     fn submit(mut self, driver: Task) {
-        self.queue.new.borrow_mut().push(driver);
         self.reserved = false;
-        let waker = self.queue.owner.borrow().clone();
-        if let Some(waker) = waker {
-            waker.wake_by_ref();
-        }
+        self.queue.executor.spawn_detached(Counted {
+            future: Some(driver),
+            count: self.queue.count.clone(),
+        });
     }
 }
 
@@ -318,160 +235,6 @@ pub fn thread_waker(reactor: Option<ReactorWake>) -> Waker {
     Waker::from(Arc::new(ThreadWake(thread::current(), reactor)))
 }
 
-/// Validation belongs inside each contender. A ready primary (even a recoverable
-/// failure) never launches the secondary. Cancellation requests are not fences.
-///
-/// The owner must keep polling this future after caller detachment and retain
-/// permits/escrow until it returns. Dropping a Rust future cannot drain its work.
-/// The caller also drives deadlines and the policy's delay alarm.
-pub async fn race<S: HedgeScope, T>(
-    primary: impl Future<Output = Result<T, S::Error>>,
-    secondary: impl Future<Output = Result<T, S::Error>>,
-    primary_scope: &S,
-    secondary_scope: &S,
-    parent: &S,
-    mut policy: impl HedgePolicy<S::Error>,
-) -> Result<T, S::Error> {
-    parent.check()?;
-    let mut primary = std::pin::pin!(primary);
-    let mut secondary = std::pin::pin!(secondary);
-    let mut registration = parent.cancel_wait();
-    let mut primary_state = Child::new(primary_scope);
-    let mut secondary_state = Child::new(secondary_scope);
-    let mut launched = false;
-    let mut winner = None;
-    let mut fatal = None;
-    std::future::poll_fn(|cx| {
-        if let Err(error) = parent.check() {
-            fatal = Some(error);
-            registration.take();
-        }
-        if let Some(registration) = &registration {
-            registration.register(cx.waker());
-        }
-        if fatal.is_some() || winner.is_some() {
-            primary_state.cancel();
-            secondary_state.cancel();
-        }
-        if !primary_state.is_done()
-            && let Poll::Ready(result) = primary.as_mut().poll(cx)
-        {
-            primary_state.phase = ChildPhase::Done;
-            record_result(
-                result,
-                Contender::Primary,
-                &mut winner,
-                &mut fatal,
-                &mut policy,
-            );
-            if !launched {
-                secondary_state.phase = ChildPhase::Done;
-            }
-        }
-        if !launched
-            && !secondary_state.is_done()
-            && fatal.is_none()
-            && winner.is_none()
-            && policy.delay(cx).is_ready()
-        {
-            launched = true;
-        }
-        if launched && !secondary_state.is_done() {
-            if fatal.is_some() || winner.is_some() {
-                secondary_state.cancel();
-            }
-            if let Poll::Ready(result) = secondary.as_mut().poll(cx) {
-                secondary_state.phase = ChildPhase::Done;
-                record_result(
-                    result,
-                    Contender::Secondary,
-                    &mut winner,
-                    &mut fatal,
-                    &mut policy,
-                );
-            }
-        }
-        if winner.is_some() || fatal.is_some() {
-            primary_state.cancel();
-            secondary_state.cancel();
-            if !launched {
-                secondary_state.phase = ChildPhase::Done;
-            }
-        }
-        if primary_state.is_done() && secondary_state.is_done() {
-            Poll::Ready(if let Some(error) = fatal {
-                Err(error)
-            } else {
-                winner.take().ok_or_else(|| policy.failure())
-            })
-        } else {
-            Poll::Pending
-        }
-    })
-    .await
-}
-
-/// Tracks one child's fence separately from its one-shot cancellation request.
-struct Child<'a, S> {
-    scope: &'a S,
-
-    phase: ChildPhase,
-}
-
-/// Cancellation starts draining; only observing completion ends the child's fence.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ChildPhase {
-    /// The child is incomplete and this race has not requested cancellation.
-    Running,
-    /// Cancellation was requested once, but completion is still required.
-    Draining,
-    /// The child completed or was skipped before launching.
-    Done,
-}
-
-impl<'a, S: HedgeScope> Child<'a, S> {
-    /// Start with an incomplete child whose scope has not been canceled here.
-    fn new(scope: &'a S) -> Self {
-        Self {
-            scope,
-            phase: ChildPhase::Running,
-        }
-    }
-
-    /// Whether this child completed or was skipped before launching.
-    fn is_done(&self) -> bool {
-        self.phase == ChildPhase::Done
-    }
-
-    /// Request cancellation once; an already completed child needs no request.
-    fn cancel(&mut self) {
-        if self.phase == ChildPhase::Running {
-            self.phase = ChildPhase::Draining;
-            self.scope.cancel();
-        }
-    }
-}
-
-/// Classify every error, but retain only the first winner or terminal failure.
-fn record_result<T, E: Copy>(
-    result: Result<T, E>,
-    contender: Contender,
-    winner: &mut Option<T>,
-    fatal: &mut Option<E>,
-    policy: &mut impl HedgePolicy<E>,
-) {
-    match result {
-        Ok(value) if winner.is_none() && fatal.is_none() => {
-            policy.won(contender);
-            *winner = Some(value);
-        }
-        Err(error) if !policy.recoverable(error) && winner.is_none() && fatal.is_none() => {
-            *fatal = Some(error);
-        }
-        _ => {}
-    }
-}
-
 /// Routes a task wake to both a parked thread and its optional reactor wait.
 struct ThreadWake(thread::Thread, Option<ReactorWake>);
 
@@ -495,6 +258,8 @@ impl Wake for ThreadWake {
 mod tests {
     use super::*;
     use futures::{channel::oneshot, task::noop_waker};
+    use racer_io::exec::Runnable;
+    use std::cell::RefCell;
 
     thread_local! {
         /// The queue reached by stateless or Send test wakers. Production queues are
@@ -625,7 +390,7 @@ mod tests {
         wake.borrow().as_ref().unwrap().wake_by_ref();
         queue.poll(&mut cx, 64);
         assert_eq!(polls.get(), 2);
-        queue.simulation_crash();
+        queue.abandon();
         assert_eq!(queue.pending(), 0);
     }
 
@@ -686,9 +451,6 @@ mod tests {
         /// Inspect and reenter the fixture queue from arbitrary waker callbacks.
         fn reenter() {
             let queue = fixture();
-            assert!(queue.drivers.try_borrow_mut().is_ok());
-            assert!(queue.new.try_borrow_mut().is_ok());
-            assert!(queue.owner.try_borrow_mut().is_ok());
             drop(queue.reserve().unwrap());
             assert!(queue.polling.get());
             queue.poll(&mut Context::from_waker(Waker::noop()), 0);
@@ -860,7 +622,7 @@ mod tests {
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         queue.poll(&mut cx, 8);
         assert_eq!(queue.pending(), 2);
-        queue.simulation_crash();
+        queue.abandon();
         assert_eq!(queue.pending(), 1);
         drop(permit);
         assert_eq!(queue.pending(), 0);
@@ -918,6 +680,48 @@ mod tests {
                 .is_pending()
         );
         assert_eq!(polls.get(), 4);
+    }
+
+    /// Woken tasks run in wake order, and a turn polls at most its budget,
+    /// so every ready task runs within `ceil(ready / budget)` turns.
+    #[test]
+    fn tasks_run_in_wake_order_within_bounded_turns() {
+        const TASKS: usize = 7;
+        let queue = Rc::new(DriverQueue::new(TASKS));
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let wakers = Rc::new(RefCell::new(vec![None::<Waker>; TASKS]));
+        for index in 0..TASKS {
+            let order = order.clone();
+            let wakers = wakers.clone();
+            let mut first = true;
+            queue
+                .spawn(Box::pin(std::future::poll_fn(move |cx| {
+                    if first {
+                        first = false;
+                        wakers.borrow_mut()[index] = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    order.borrow_mut().push(index);
+                    Poll::Ready(())
+                })))
+                .unwrap();
+        }
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        queue.poll(&mut cx, TASKS);
+        let wake_order = [4, 0, 6, 2, 5, 1, 3];
+        for index in wake_order {
+            wakers.borrow()[index].as_ref().unwrap().wake_by_ref();
+        }
+        let budget = 3;
+        let mut turns = 0;
+        while queue.pending() != 0 {
+            let before = order.borrow().len();
+            queue.poll(&mut cx, budget);
+            assert!(order.borrow().len() - before <= budget);
+            turns += 1;
+        }
+        assert_eq!(turns, TASKS.div_ceil(budget));
+        assert_eq!(*order.borrow(), wake_order);
     }
 
     /// Submission notifies the queue's latest polling owner.
@@ -1134,490 +938,5 @@ mod scheduler_tests {
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();
         target.join().unwrap();
-    }
-}
-
-/// Pure hedge winner precedence, cancellation requests, and separate child fences.
-#[cfg(test)]
-mod hedge_tests {
-    use super::*;
-    use racer_io::{Error, cancel::Cancellation};
-    use std::{cell::Cell, rc::Rc, task::Waker};
-
-    /// Cancellation-only scope shared by a contender and its controlling fixture.
-    #[derive(Clone)]
-    struct TestScope(Cancellation);
-
-    impl TestScope {
-        /// Create an independently cancelable child or parent scope.
-        fn new() -> Self {
-            Self(Cancellation::new().unwrap())
-        }
-    }
-
-    impl racer_io::Scope for TestScope {
-        /// Hedge fixtures use portable runtime failures.
-        type Error = Error;
-
-        /// Admit the contender unless its scope has been canceled.
-        fn check(&self) -> Result<(), Error> {
-            if self.0.is_canceled() {
-                Err(Error::Canceled)
-            } else {
-                Ok(())
-            }
-        }
-
-        /// Supply cancellation wakeups while the parent still owns admission.
-        fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
-            Some(self.0.token())
-        }
-    }
-
-    impl HedgeScope for TestScope {
-        /// Notify the child without claiming it has reached completion.
-        fn cancel(&self) {
-            self.0.cancel().unwrap();
-        }
-    }
-
-    /// Borrowed delay control and outcome observations for a single hedge race.
-    struct Hooks<'a> {
-        due: &'a Cell<bool>,
-
-        won: &'a Cell<Option<Contender>>,
-
-        failures: &'a Cell<usize>,
-    }
-
-    impl HedgePolicy<Error> for Hooks<'_> {
-        /// Launch the delayed contender only when the fixture marks the alarm due.
-        fn delay(&mut self, _: &mut Context<'_>) -> Poll<()> {
-            if self.due.get() {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        }
-
-        /// Permit another contender to recover only from the fixture's I/O failure.
-        fn recoverable(&self, error: Error) -> bool {
-            error == Error::Io
-        }
-
-        /// Count and report exhaustion when neither contender produced a winner.
-        fn failure(&mut self) -> Error {
-            self.failures.set(self.failures.get() + 1);
-            Error::NotFound
-        }
-
-        /// Record the first successful contender before the loser is drained.
-        fn won(&mut self, contender: Contender) {
-            self.won.set(Some(contender));
-        }
-    }
-
-    /// Owns hedge delay state and policy observations without an executor.
-    #[derive(Default)]
-    struct Fixture {
-        due: Cell<bool>,
-
-        won: Cell<Option<Contender>>,
-
-        failures: Cell<usize>,
-    }
-
-    impl Fixture {
-        /// Borrow policy controls for one race while retaining external observations.
-        fn hooks(&self) -> Hooks<'_> {
-            Hooks {
-                due: &self.due,
-                won: &self.won,
-                failures: &self.failures,
-            }
-        }
-    }
-
-    /// Parent cancellation requests each child once while still classifying drained errors.
-    #[test]
-    fn hedge_requests_each_cancel_once_and_classifies_drained_errors() {
-        /// Counts cancellation requests independently of the shared cancellation bit.
-        #[derive(Clone)]
-        struct CountedScope {
-            inner: TestScope,
-
-            requests: Rc<Cell<usize>>,
-        }
-
-        impl racer_io::Scope for CountedScope {
-            /// Preserve the wrapped scope's runtime failure type.
-            type Error = Error;
-
-            /// Delegate caller policy to the underlying cancellation scope.
-            fn check(&self) -> Result<()> {
-                self.inner.check()
-            }
-
-            /// Share the underlying scope's cancellation subscription source.
-            fn cancel_token(&self) -> Option<&racer_io::CancelToken> {
-                self.inner.cancel_token()
-            }
-        }
-
-        impl HedgeScope for CountedScope {
-            /// Count every request before forwarding cancellation to the child.
-            fn cancel(&self) {
-                self.requests.set(self.requests.get() + 1);
-                self.inner.cancel();
-            }
-        }
-
-        /// Counts classification callbacks while rejecting impossible winning paths.
-        struct CountedPolicy<'a>(&'a Cell<usize>);
-
-        impl HedgePolicy<Error> for CountedPolicy<'_> {
-            /// Launch the secondary immediately after the first pending primary poll.
-            fn delay(&mut self, _: &mut Context<'_>) -> Poll<()> {
-                Poll::Ready(())
-            }
-
-            /// Count classification even while the race drains a prior fatal failure.
-            fn recoverable(&self, _: Error) -> bool {
-                self.0.set(self.0.get() + 1);
-                false
-            }
-
-            /// Reject exhaustion because parent cancellation must determine the result.
-            fn failure(&mut self) -> Error {
-                panic!("parent cancellation must win")
-            }
-
-            /// Reject winners because both fixture children complete with failures.
-            fn won(&mut self, _: Contender) {
-                panic!("drained errors cannot win")
-            }
-        }
-        let scope = || CountedScope {
-            inner: TestScope::new(),
-            requests: Rc::new(Cell::new(0)),
-        };
-        let a = scope();
-        let b = scope();
-        let parent = scope();
-        let fenced = Cell::new(false);
-        let classified = Cell::new(0);
-        let child = || {
-            std::future::poll_fn(|_| {
-                if fenced.get() {
-                    Poll::Ready(Err::<(), _>(Error::Io))
-                } else {
-                    Poll::Pending
-                }
-            })
-        };
-        let mut work = Box::pin(race(
-            child(),
-            child(),
-            &a,
-            &b,
-            &parent,
-            CountedPolicy(&classified),
-        ));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(work.as_mut().poll(&mut cx).is_pending());
-        parent.cancel();
-        for _ in 0..3 {
-            assert!(work.as_mut().poll(&mut cx).is_pending());
-        }
-        assert_eq!((a.requests.get(), b.requests.get()), (1, 1));
-        fenced.set(true);
-        assert_eq!(
-            work.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Error::Canceled))
-        );
-        assert_eq!(classified.get(), 2);
-        assert_eq!((a.requests.get(), b.requests.get()), (1, 1));
-    }
-
-    /// Any immediately ready primary prevents the delayed contender from starting.
-    #[test]
-    fn hedge_fast_primary_success_or_failure_never_launches_secondary() {
-        for result in [
-            Ok(Rc::new(String::from("primary"))),
-            Err(Error::Io),
-            Err(Error::InvalidInput),
-        ] {
-            let fixture = Fixture::default();
-            fixture.due.set(true);
-            let a = TestScope::new();
-            let b = TestScope::new();
-            let parent = TestScope::new();
-            let expected = if result == Err(Error::Io) {
-                Err(Error::NotFound)
-            } else {
-                result.clone()
-            };
-            let output = futures::executor::block_on(race(
-                std::future::ready(result),
-                async { panic!("secondary launched after primary completed") },
-                &a,
-                &b,
-                &parent,
-                fixture.hooks(),
-            ));
-            assert_eq!(output, expected);
-            assert_eq!(
-                fixture.won.get(),
-                expected.is_ok().then_some(Contender::Primary)
-            );
-            assert_eq!(
-                fixture.failures.get(),
-                usize::from(expected == Err(Error::NotFound))
-            );
-        }
-    }
-
-    /// Cancellation before admission prevents either child from being polled.
-    #[test]
-    fn hedge_canceled_parent_never_polls_either_future() {
-        let fixture = Fixture::default();
-        let a = TestScope::new();
-        let b = TestScope::new();
-        let parent = TestScope::new();
-        parent.cancel();
-        let never = || {
-            std::future::poll_fn(|_| -> Poll<Result<(), Error>> {
-                panic!("submitted after cancellation")
-            })
-        };
-        assert_eq!(
-            futures::executor::block_on(race(never(), never(), &a, &b, &parent, fixture.hooks())),
-            Err(Error::Canceled)
-        );
-        assert_eq!(fixture.won.get(), None);
-        assert_eq!(fixture.failures.get(), 0);
-    }
-
-    /// Cancellation before the delay drains only the primary and never launches new work.
-    #[test]
-    fn hedge_cancellation_before_delay_drains_primary_without_launching_secondary() {
-        let fixture = Fixture::default();
-        let primary_scope = TestScope::new();
-        let secondary_scope = TestScope::new();
-        let parent = TestScope::new();
-        let fenced = Cell::new(false);
-        let primary = std::future::poll_fn(|_| {
-            if fenced.get() {
-                Poll::Ready(Ok(7))
-            } else {
-                Poll::Pending
-            }
-        });
-        let secondary = async { panic!("canceled race launched delayed work") };
-        let mut work = Box::pin(race(
-            primary,
-            secondary,
-            &primary_scope,
-            &secondary_scope,
-            &parent,
-            fixture.hooks(),
-        ));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(work.as_mut().poll(&mut cx).is_pending());
-        parent.cancel();
-        fixture.due.set(true);
-        assert!(work.as_mut().poll(&mut cx).is_pending());
-        assert!(primary_scope.0.is_canceled());
-        assert!(secondary_scope.0.is_canceled());
-        assert_eq!(fixture.won.get(), None);
-        fenced.set(true);
-        assert_eq!(
-            work.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Error::Canceled))
-        );
-        assert_eq!(fixture.failures.get(), 0);
-    }
-
-    /// A secondary winner waits for the primary fence and may lose to parent cancellation.
-    #[test]
-    fn hedge_secondary_winner_waits_for_fence_and_parent_can_override() {
-        for cancel_parent in [false, true] {
-            let fixture = Fixture::default();
-            let a = TestScope::new();
-            let b = TestScope::new();
-            let parent = TestScope::new();
-            let fenced = Cell::new(false);
-            let primary = std::future::poll_fn(|_| {
-                if fenced.get() {
-                    Poll::Ready(Err(Error::Canceled))
-                } else {
-                    Poll::Pending
-                }
-            });
-            let mut work = Box::pin(race(
-                primary,
-                async { Ok(String::from("secondary")) },
-                &a,
-                &b,
-                &parent,
-                fixture.hooks(),
-            ));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(work.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(fixture.won.get(), None);
-            fixture.due.set(true);
-            assert!(work.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(fixture.won.get(), Some(Contender::Secondary));
-            assert!(a.0.is_canceled());
-            assert!(!parent.0.is_canceled());
-            if cancel_parent {
-                parent.cancel();
-            }
-            assert!(work.as_mut().poll(&mut cx).is_pending());
-            fenced.set(true);
-            let expected = if cancel_parent {
-                Err(Error::Canceled)
-            } else {
-                Ok(String::from("secondary"))
-            };
-            assert_eq!(work.as_mut().poll(&mut cx), Poll::Ready(expected));
-            assert_eq!(fixture.failures.get(), 0);
-        }
-    }
-
-    /// Recoverable and terminal errors select different cancellation and failure paths.
-    #[test]
-    fn hedge_classification_controls_cancellation_and_empty_failure_hook() {
-        for secondary_error in [Error::Io, Error::InvalidInput] {
-            for primary_result in [Ok(7), Err(Error::Io)] {
-                let fixture = Fixture::default();
-                fixture.due.set(true);
-                let a = TestScope::new();
-                let b = TestScope::new();
-                let parent = TestScope::new();
-                let fenced = Cell::new(false);
-                let primary = std::future::poll_fn(|_| {
-                    if fenced.get() {
-                        Poll::Ready(primary_result)
-                    } else {
-                        Poll::Pending
-                    }
-                });
-                let mut work = Box::pin(race(
-                    primary,
-                    std::future::ready(Err(secondary_error)),
-                    &a,
-                    &b,
-                    &parent,
-                    fixture.hooks(),
-                ));
-                let mut cx = Context::from_waker(Waker::noop());
-                assert!(work.as_mut().poll(&mut cx).is_pending());
-                assert_eq!(a.0.is_canceled(), secondary_error == Error::InvalidInput);
-                fenced.set(true);
-                let expected = if secondary_error == Error::InvalidInput {
-                    Err(secondary_error)
-                } else {
-                    primary_result.map_err(|_| Error::NotFound)
-                };
-                assert_eq!(work.as_mut().poll(&mut cx), Poll::Ready(expected));
-                assert_eq!(
-                    fixture.won.get(),
-                    expected.is_ok().then_some(Contender::Primary)
-                );
-                assert_eq!(
-                    fixture.failures.get(),
-                    usize::from(expected == Err(Error::NotFound))
-                );
-            }
-        }
-    }
-
-    /// Parent cancellation wakes once and waits for both independently completed fences.
-    #[test]
-    fn hedge_parent_cancellation_wakes_and_drains_both_separate_fences() {
-        let fixture = Fixture::default();
-        fixture.due.set(true);
-        let a = TestScope::new();
-        let b = TestScope::new();
-        let parent = TestScope::new();
-        let a_fence = Cell::new(false);
-        let b_fence = Cell::new(false);
-        let child = |fence: &Cell<bool>| {
-            let ready = fence.get();
-            if ready {
-                Poll::Ready(Ok(9))
-            } else {
-                Poll::Pending
-            }
-        };
-        let mut work = Box::pin(race(
-            std::future::poll_fn(|_| child(&a_fence)),
-            std::future::poll_fn(|_| child(&b_fence)),
-            &a,
-            &b,
-            &parent,
-            fixture.hooks(),
-        ));
-        let wake = std::sync::Arc::new(crate::test_support::WakeCounter::default());
-        let waker = Waker::from(wake.clone());
-        let mut cx = Context::from_waker(&waker);
-        assert!(work.as_mut().poll(&mut cx).is_pending());
-        parent.cancel();
-        assert_eq!(wake.count(), 1);
-        assert!(work.as_mut().poll(&mut cx).is_pending());
-        assert!(a.0.is_canceled() && b.0.is_canceled());
-        for _ in 0..100 {
-            assert!(work.as_mut().poll(&mut cx).is_pending());
-        }
-        assert_eq!(
-            wake.count(),
-            1,
-            "draining canceled children must not busy-wake"
-        );
-        a_fence.set(true);
-        assert!(work.as_mut().poll(&mut cx).is_pending());
-        b_fence.set(true);
-        assert_eq!(
-            work.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Error::Canceled))
-        );
-        assert_eq!(fixture.won.get(), None);
-        assert_eq!(fixture.failures.get(), 0);
-    }
-
-    /// The primary wins readiness ties without abandoning an already launched secondary.
-    #[test]
-    fn hedge_simultaneous_readiness_prefers_primary_but_drains_secondary() {
-        let fixture = Fixture::default();
-        fixture.due.set(true);
-        let a = TestScope::new();
-        let b = TestScope::new();
-        let parent = TestScope::new();
-        let ready = Cell::new(false);
-        let secondary_drained = Cell::new(false);
-        let primary = std::future::poll_fn(|_| {
-            if ready.get() {
-                Poll::Ready(Ok(1))
-            } else {
-                Poll::Pending
-            }
-        });
-        let secondary = std::future::poll_fn(|_| {
-            if ready.get() {
-                assert!(b.0.is_canceled());
-                secondary_drained.set(true);
-                Poll::Ready(Ok(2))
-            } else {
-                Poll::Pending
-            }
-        });
-        let mut work = Box::pin(race(primary, secondary, &a, &b, &parent, fixture.hooks()));
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(work.as_mut().poll(&mut cx).is_pending());
-        ready.set(true);
-        assert_eq!(work.as_mut().poll(&mut cx), Poll::Ready(Ok(1)));
-        assert!(secondary_drained.get());
-        assert_eq!(fixture.won.get(), Some(Contender::Primary));
     }
 }

@@ -21,8 +21,7 @@ const (
 	seatFloor        = 2
 	primaryLease     = "racer-primary"
 	racerStateSecret = "racer-state"
-	webhookName      = "racer-webhook"
-	webhookPort      = 9443
+	webhookService   = "unbounded-operator-webhook"
 	dataplaneLabel   = "app.kubernetes.io/name=racer"
 	// leaseSkew tolerates clock skew between the host and kind nodes when
 	// judging whether a Lease has expired.
@@ -270,19 +269,6 @@ func (v controlView) healthy() bool {
 	_, ok := v.primarySeat()
 
 	return ok && v.wantSeats() > 0 && len(v.validSeats()) >= v.wantSeats() && len(v.seatProblems()) == 0
-}
-
-// seatIPs returns the pod IPs of valid seat holders.
-func (v controlView) seatIPs() map[string]bool {
-	ips := map[string]bool{}
-
-	for _, s := range v.validSeats() {
-		if s.Pod.IP != "" {
-			ips[s.Pod.IP] = true
-		}
-	}
-
-	return ips
 }
 
 func (v controlView) String() string {

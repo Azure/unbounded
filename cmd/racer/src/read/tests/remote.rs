@@ -10,7 +10,6 @@ use crate::model::MetadataSelector;
 use crate::model::ObjectMetadata;
 use crate::model::*;
 use crate::peer::PeerNetwork;
-use crate::peer::Relay;
 use crate::peer::Requester;
 use crate::peer::forwarding::Forwarding;
 use crate::peer::forwarding::VerifiedRequest;
@@ -90,15 +89,11 @@ impl LocalPageService for CandidateService {
         Box::pin(async move {
             scope.check()?;
             let logical = request.request();
-            assert_eq!(logical.route.visited, vec![self.sender.clone()]);
-            assert_eq!(logical.route.remaining_links, 4);
+            assert_eq!(request.origin().node(), &self.sender);
             assert!(logical.route.remaining_attempts > 0);
             assert!(matches!(
                 logical.operation,
                 protocol::Operation::Metadata {
-                    mode: FetchMode::Acquire,
-                    ..
-                } | protocol::Operation::Bootstrap {
                     mode: FetchMode::Acquire,
                     ..
                 }
@@ -107,11 +102,6 @@ impl LocalPageService for CandidateService {
             assert_eq!(
                 inherited.remaining_attempts(),
                 logical.route.remaining_attempts
-            );
-            assert_eq!(
-                inherited.remaining_links(),
-                3,
-                "the final incoming link is charged exactly once"
             );
             self.calls.set(self.calls.get() + 1);
             if let Some(local) = &self.local {
@@ -236,13 +226,11 @@ fn coordinator_copy_miss_is_not_origin_absence_and_pinned_missing_is_412() {
                 request: scope.request,
                 attempt,
                 destination: node(1),
-                visited: vec![node(0)],
-                remaining_links: 4,
                 remaining_attempts: if acquire { 4 } else { 0 },
                 deadline: scope.deadline,
             },
         };
-        let (signed, binding) = sender.sign_request(request).unwrap();
+        let (signed, binding) = sender.authenticate_request(request).unwrap();
         let admitted = receiver.verify_request(signed).unwrap();
         let response_binding = admitted.binding().clone();
         let result = drive_origin(
@@ -257,7 +245,9 @@ fn coordinator_copy_miss_is_not_origin_absence_and_pinned_missing_is_412() {
         });
         sender
             .verify_response(
-                receiver.sign_response(&response_binding, result).unwrap(),
+                receiver
+                    .authenticate_response(&response_binding, result)
+                    .unwrap(),
                 &binding,
             )
             .unwrap();
@@ -330,7 +320,6 @@ fn remote_candidate_with_churn(
                 site: String::new(),
             })
             .collect(),
-        page_size: racer_wire::object::PageSize::DEFAULT,
     }
     .with_default_pool();
     let first = source_store.apply(publication.clone()).unwrap();
@@ -390,20 +379,9 @@ fn remote_candidate_with_churn(
         )
         .unwrap(),
     );
-    let paths = Rc::new(Paths::new(
-        Rc::new(LinkHealth::on(env.ctx.clock.clone())),
-        8,
-    ));
+    let paths = Rc::new(Paths::new(Rc::new(LinkHealth::on(env.ctx.clock.clone()))));
     let auth = Rc::new(Forwarding::new(b.signatures.clone()));
-    let outbound =
-        crate::peer::tests::NoOutbound::new(env, b.signatures.clone(), destination_network.clone());
-    let relay = Rc::new(Relay::new(
-        paths.clone(),
-        auth.clone(),
-        outbound.requester.clone(),
-        admission.clone(),
-        destination_network.clone(),
-    ));
+    let relay = destination_network.clone();
     let calls = Rc::new(Cell::new(0));
     let metadata = ObjectMetadata {
         content_type: Some(
@@ -447,9 +425,7 @@ fn remote_candidate_with_churn(
                 crate::peer::Requester::scripted(
                     env.ctx.clock.clone(),
                     copies,
-                    CachedCopies::direct_hedge_available,
                     CachedCopies::request,
-                    CachedCopies::request_direct,
                 ),
                 origin_calls.clone(),
             )
@@ -500,9 +476,7 @@ fn remote_candidate_with_churn(
                     })
                     .collect(),
             }),
-            PinnedFallback::direct_hedge_available,
             PinnedFallback::request,
-            PinnedFallback::request_direct,
         )
     } else {
         requester
@@ -542,7 +516,7 @@ fn remote_candidate_with_churn(
     };
     let scope =
         RequestScope::host(RequestId([9; 16]), Instant::now() + Duration::from_secs(30)).unwrap();
-    let mut budget = AcquisitionBudget::new(scope.deadline.0, 16, 24);
+    let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
     let operation = protocol::Operation::Metadata {
         object,
         selector: if matches!(absence, Some(Absence::Pinned | Absence::CachedPin)) {
@@ -573,11 +547,10 @@ fn remote_candidate_with_churn(
                         ClientRequest {
                             origin: context,
                             kind: if matches!(absence, Some(Absence::Subscription)) {
-                                ReadKind::Subscription {
+                                ReadKind::Get {
                                     pin: None,
                                     range: None,
-                                    page_credits: 1,
-                                    byte_credits: crate::model::PAGE_BYTES,
+                                    read_ahead: 1,
                                 }
                             } else {
                                 ReadKind::Head
@@ -655,14 +628,6 @@ fn remote_candidate_with_churn(
                 10
             },
             "candidate sends and delegated credits remain spent"
-        );
-        assert_eq!(
-            budget.remaining_links(),
-            if matches!(absence, Some(Absence::Pinned)) {
-                12
-            } else {
-                20
-            }
         );
     }
     assert_eq!(
@@ -744,21 +709,6 @@ struct PinnedFallback {
     receivers: Vec<(NodeId, Forwarding)>,
 }
 impl PinnedFallback {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, crate::peer::forwarding::VerifiedResponse> {
-        panic!("pinned fallback fixture does not admit direct hedges")
-    }
     fn request<'a>(
         &'a self,
         request: protocol::PeerRequest,
@@ -781,10 +731,11 @@ impl PinnedFallback {
                 .find(|(node, _)| node == &request.route.destination)
                 .unwrap()
                 .1;
-            let (signed, binding) = self.sender.sign_request(request)?;
+            let (signed, binding) = self.sender.authenticate_request(request)?;
             let admitted = receiver.verify_request(signed)?;
             self.sender.verify_response(
-                receiver.sign_response(admitted.binding(), PeerResponse::VersionUnavailable)?,
+                receiver
+                    .authenticate_response(admitted.binding(), PeerResponse::VersionUnavailable)?,
                 &binding,
             )
         })
@@ -842,21 +793,6 @@ struct CachedCopies {
     metadata: Option<ObjectMetadata>,
 }
 impl CachedCopies {
-    fn direct_hedge_available(
-        &self,
-        _: &std::sync::Arc<crate::topology::Membership>,
-        _: &NodeId,
-    ) -> bool {
-        false
-    }
-    fn request_direct<'a>(
-        &'a self,
-        _: protocol::PeerRequest,
-        _: std::sync::Arc<crate::topology::Membership>,
-        _: &'a RequestScope,
-    ) -> Operation<'a, crate::peer::forwarding::VerifiedResponse> {
-        panic!("metadata copy fixture does not admit direct hedges")
-    }
     fn request<'a>(
         &'a self,
         request: protocol::PeerRequest,
@@ -881,7 +817,7 @@ impl CachedCopies {
                 .find(|(node, _)| node == &request.route.destination)
                 .unwrap()
                 .1;
-            let (signed, binding) = self.sender.sign_request(request)?;
+            let (signed, binding) = self.sender.authenticate_request(request)?;
             let admitted = receiver.verify_request(signed)?;
             let response = self
                 .metadata
@@ -889,7 +825,7 @@ impl CachedCopies {
                 .map(PeerResponse::Metadata)
                 .unwrap_or(PeerResponse::Miss);
             self.sender.verify_response(
-                receiver.sign_response(admitted.binding(), response)?,
+                receiver.authenticate_response(admitted.binding(), response)?,
                 &binding,
             )
         })
@@ -904,7 +840,7 @@ fn metadata_coordinator(
     node: &NodeId,
     membership: &Arc<Membership>,
     keys: Rc<Keyring>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     reactor: Rc<Reactor>,
     peers: Rc<crate::peer::Requester>,
     adapter: Rc<AdapterOrigin>,
@@ -921,7 +857,7 @@ fn metadata_coordinator_with_newer_publication(
     node: &NodeId,
     membership: &Arc<Membership>,
     keys: Rc<Keyring>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     reactor: Rc<Reactor>,
     peers: Rc<crate::peer::Requester>,
     adapter: Rc<AdapterOrigin>,
@@ -937,7 +873,7 @@ fn metadata_coordinator_with_newer_publication(
     use crate::security::PageCrypto;
     use crate::store::StoreReader;
     use crate::store::StoreWriter;
-    use crate::store::catalog::Index;
+    use crate::store::page_table::PageTable;
     use racer_wire::control::Publication;
     let published = Arc::new(PublicationCell::new(Snapshot::retention(4)));
     let availability = Rc::new(crate::control::Availability::new(
@@ -970,7 +906,6 @@ fn metadata_coordinator_with_newer_publication(
             mode: racer_wire::control::CacheMode::Cached,
             origin: None,
         }],
-        page_size: racer_wire::object::PageSize::DEFAULT,
     }
     .with_default_pool();
     snapshots.apply(publication.clone()).unwrap();
@@ -983,7 +918,7 @@ fn metadata_coordinator_with_newer_publication(
         // membership has advanced and no longer includes this candidate.
     }
     let buffers = BufferPool::new(admission.clone());
-    let index = Rc::new(Index::new(
+    let index = Rc::new(PageTable::new(
         WorkerId(0),
         16,
         availability.clone(),
@@ -1000,7 +935,7 @@ fn metadata_coordinator_with_newer_publication(
         env,
     ));
     // Building the eviction clock binds hold accounting to the segments.
-    let _ = crate::store::catalog::SegmentClock::new(index.clone(), segments.clone(), 1);
+    let _ = crate::store::page_table::SegmentClock::new(index.clone(), segments.clone(), 1);
     let disk = Rc::new(StoreReader::new(
         index.clone(),
         segments.clone(),
@@ -1015,6 +950,7 @@ fn metadata_coordinator_with_newer_publication(
         slabs,
         admission.clone(),
         reactor.clone(),
+        buffers.clone(),
         availability.clone(),
     ));
     let credentials = Rc::new(CredentialCrypto::new(
@@ -1062,6 +998,7 @@ fn metadata_coordinator_with_newer_publication(
                 availability.clone(),
                 racer_io::Clock::host(),
                 std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+                reactor.clone(),
             )),
             crypto: Rc::new(PageCrypto::new(
                 keys,
@@ -1073,32 +1010,16 @@ fn metadata_coordinator_with_newer_publication(
             metadata_owner: owners.clone(),
         },
     ));
-    let metadata = Rc::new(super::metadata::MetadataService::new(
-        candidates,
-        origin,
-        credentials.clone(),
-        16,
-        super::metadata::MetadataDependencies {
-            index,
-            fill: fill.clone(),
-            owners: owners.clone(),
-        },
-    ));
     let delivery = Rc::new(Delivery::new(reactor, Duration::from_secs(10)));
-    let streams = Rc::new(super::range_stream::RangeStreams::new(
-        owners.clone(),
-        delivery,
-        2,
-        std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
-    ));
-    let coordinator = Rc::new(super::Coordinator::new(
-        snapshots.published.clone(),
-        metadata,
+    let coordinator = super::Coordinator::assemble(
         fill,
-        streams,
-        credentials,
+        index,
+        snapshots.published.clone(),
         availability,
-    ));
+        delivery,
+        16,
+        2,
+    );
     let endpoint = owners.install(WorkerId(0), coordinator.clone()).unwrap();
     (coordinator, endpoint)
 }

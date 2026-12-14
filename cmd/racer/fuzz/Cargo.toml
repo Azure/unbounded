@@ -16,7 +16,7 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 http1 = { path = "../http" }
-peer-wire = { path = "../peer-wire" }
+peer-wire = { path = "../peer-wire", features = ["test-util"] }
 racer-wire = { path = "../wire" }
 racer = { path = ".." }
 page-alloc = { path = "../alloc" }

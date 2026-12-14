@@ -33,14 +33,12 @@ pub struct Metrics {
 
     retention: crate::telemetry::primitives::SnapshotShards<crate::retention::Snapshot>,
 
-    held: crate::telemetry::primitives::SnapshotShards<crate::store::catalog::HeldSnapshot>,
-
     disks: crate::telemetry::primitives::SnapshotShards<Vec<DiskUsage>>,
 
     memory: Arc<MemoryShards>,
     cache_disks: crate::telemetry::primitives::SnapshotShards<Vec<CacheDiskUsage>>,
 
-    /// GPU, cuFile, and GPU landing sources, shared by every worker.
+    /// GPU sources, shared by every worker.
     gpu: Arc<crate::gpu_telemetry::GpuTelemetry>,
 
     /// This worker's handle on the prefetch registry.
@@ -51,9 +49,6 @@ pub struct Metrics {
 
 /// Memory telemetry shared by every worker's handle, behind one pointer.
 struct MemoryShards {
-    staging:
-        crate::telemetry::primitives::SnapshotShards<Option<(WorkerId, flow_control::PoolStats)>>,
-
     // Each worker's page buffer pool (ciphertext, disk reads, plaintext).
     buffers:
         crate::telemetry::primitives::SnapshotShards<Option<(WorkerId, flow_control::PoolStats)>>,
@@ -84,7 +79,7 @@ impl From<&crate::pressure::MemorySample> for ProcessMemory {
 }
 
 /// Snake-case `class` label values for every admission class, in index order.
-const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 16] = {
+const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 15] = {
     use crate::admission::ResourceClass as C;
     [
         (C::Plaintext, "plaintext"),
@@ -96,7 +91,6 @@ const ADMISSION_CLASSES: [(crate::admission::ResourceClass, &str); 16] = {
         (C::Waiter, "waiter"),
         (C::Connection, "connection"),
         (C::ControlProgress, "control_progress"),
-        (C::Relay, "relay"),
         (C::IngressConnection, "ingress_connection"),
         (C::OutboundConnection, "outbound_connection"),
         (C::ControlConnection, "control_connection"),
@@ -131,18 +125,6 @@ fn pool_series(
     ]
 }
 
-/// Whether `family` tracks the series `suffix`: the staging pool has no size
-/// classes and frees what it trims instead of keeping it cold.
-fn pool_tracks(family: &str, suffix: &str) -> bool {
-    !matches!(
-        (family, suffix),
-        (
-            "staging_pool",
-            "unpooled_total" | "cold_bytes" | "cold_hits_total"
-        )
-    )
-}
-
 /// Write node-wide sums as `racer_{family}_*` and only retained bytes per
 /// worker as `racer_worker_{family}_bytes{worker="N"}`. Per-worker breakdowns of
 /// every series would not fit the bounded diagnostic response on large nodes.
@@ -161,9 +143,6 @@ fn write_pools(
         }
     }
     for ((suffix, kind, _), total) in pool_series(&Default::default()).into_iter().zip(totals) {
-        if !pool_tracks(family, suffix) {
-            continue;
-        }
         writeln!(
             out,
             "# TYPE racer_{family}_{suffix} {kind}\nracer_{family}_{suffix} {total}"
@@ -181,11 +160,10 @@ fn write_pools(
 }
 
 #[derive(Clone)]
-/// One worker's indexed payload and fair disk share for a published cache.
+/// One worker's stored record bytes for a published cache.
 pub(crate) struct CacheDiskUsage {
     pub cache: Arc<str>,
     pub resident: u64,
-    pub share: u64,
 }
 
 #[derive(Clone)]
@@ -207,7 +185,7 @@ fn write_disk_label(out: &mut impl Write, disk: &str) -> std::fmt::Result {
     }
     Ok(())
 }
-pub(super) const RETENTION_METRICS: [(&str, &str); 9] = [
+pub(super) const RETENTION_METRICS: [(&str, &str); 8] = [
     ("racer_retention_observations_total", "counter"),
     ("racer_retention_qualified_total", "counter"),
     ("racer_retention_persistence_attempts_total", "counter"),
@@ -216,17 +194,8 @@ pub(super) const RETENTION_METRICS: [(&str, &str); 9] = [
     ("racer_retention_filter_bits", "gauge"),
     ("racer_disk_pending_payload_bytes", "gauge"),
     ("racer_disk_indexed_payload_bytes", "gauge"),
-    ("racer_retention_share_rejected_total", "counter"),
 ];
-const CACHE_DISK_METRICS: [&str; 2] = [
-    "racer_cache_disk_resident_bytes",
-    "racer_cache_disk_share_bytes",
-];
-pub(super) const HELD_METRICS: [(&str, &str); 3] = [
-    ("racer_held_pages", "gauge"),
-    ("racer_held_payload_bytes", "gauge"),
-    ("racer_held_segments", "gauge"),
-];
+const CACHE_DISK_METRIC: &str = "racer_cache_disk_resident_bytes";
 const DISK_CLASS_METRICS: [&str; 5] = [
     "racer_disk_class_publications_total",
     "racer_disk_class_published_payload_bytes_total",
@@ -249,10 +218,6 @@ const HOST_READ_MAPPING_LINES: usize = 5;
 
 // Declaration order is the counter index; names are the exported wire contract.
 metrics! { Event, EVENTS, EVENT_COUNT;
-            Self::PageHedgeStarted => "racer_page_hedges_started_total",
-            Self::PageHedgeWon => "racer_page_hedges_won_total",
-            Self::PageHedgeSuppressed => "racer_page_hedges_suppressed_total",
-            Self::PageHedgeDuplicateBytes => "racer_page_hedge_duplicate_reserved_bytes_total",
             Self::PeerAdmissionAccepted => "racer_peer_admission_accepted_total",
             Self::PeerAdmissionRejected => "racer_peer_admission_rejected_total",
             Self::PeerCircuitRejected => "racer_peer_circuit_rejected_total",
@@ -285,7 +250,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::DiagnosticIoError => "racer_diagnostic_io_errors_total",
             Self::DiagnosticTimeout => "racer_diagnostic_timeouts_total",
             Self::PageDecrypt => "racer_page_decrypts_total",
-            Self::PeerBootstrap => "racer_peer_bootstraps_total",
             Self::DiagnosticFailures => "racer_diagnostic_failures_total",
             Self::DeliveryDirectBytes => "racer_delivery_direct_bytes_total",
             Self::DeliveryBytes => "racer_delivery_bytes_total",
@@ -349,7 +313,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaPrefetchFailed => "racer_rdma_prefetch_failures_total",
             Self::RdmaPagesReceived => "racer_rdma_pages_received_total",
             Self::RdmaReceivedBytes => "racer_rdma_received_bytes_total",
-            Self::RdmaPagesLanded => "racer_rdma_pages_landed_total",
             Self::RdmaHttpFallback => "racer_rdma_http_fallback_total",
             Self::RdmaFallbackNoLink => "racer_rdma_fallback_no_link_total",
             Self::RdmaFallbackGrant => "racer_rdma_fallback_grant_total",
@@ -362,8 +325,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaGrantAheadDeferred => "racer_rdma_grant_ahead_deferred_total",
             Self::RdmaOwnerPasses => "racer_rdma_owner_passes_total",
             Self::RdmaOwnerCommands => "racer_rdma_owner_commands_total",
-            Self::RdmaPoolRegistrations => "racer_rdma_pool_registrations_total",
-            Self::RdmaPoolDeregistrations => "racer_rdma_pool_deregistrations_total",
             Self::RdmaOwnerWakeCommands => "racer_rdma_owner_immediate_wakes_total" { "reason=\"commands\"" },
             Self::RdmaOwnerWakeCompletions => "racer_rdma_owner_immediate_wakes_total" { "reason=\"completions\"" },
             Self::RdmaPageTimeout => "racer_rdma_page_timeouts_total",
@@ -379,19 +340,16 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::RdmaPlanHttpNoRail => "racer_rdma_plan_http_total" { "reason=\"no_rail\"" },
             Self::RdmaPlanHttpIneligible => "racer_rdma_plan_http_total" { "reason=\"ineligible\"" },
             Self::RdmaPlanHttpOverflow => "racer_rdma_plan_http_total" { "reason=\"overflow\"" },
-            Self::RdmaPlanHttpDirect => "racer_rdma_plan_http_total" { "reason=\"direct_http\"" },
             Self::RdmaSendDeclinedNotPage => "racer_rdma_send_declined_total" { "reason=\"not_page\"" },
             Self::RdmaSendDeclinedPlan => "racer_rdma_send_declined_total" { "reason=\"plan_mismatch\"" },
             Self::RdmaActivationFailure => "racer_rdma_activation_failures_total",
             Self::RdmaDeviceLoss => "racer_rdma_device_losses_total",
-            Self::RdmaDeviceReactivation => "racer_rdma_device_reactivations_total",
             Self::RdmaLinkBreakError => "racer_rdma_link_breaks_total" { "reason=\"error\"" },
             Self::RdmaLinkBreakTimeout => "racer_rdma_link_breaks_total" { "reason=\"timeout\"" },
             Self::RdmaLinkBreakPeerClosed => "racer_rdma_link_breaks_total" { "reason=\"peer_closed\"" },
             Self::RdmaLinkBreakClosed => "racer_rdma_link_breaks_total" { "reason=\"closed\"" },
             Self::RdmaLinkBreakAbandoned => "racer_rdma_link_breaks_total" { "reason=\"abandoned\"" },
             Self::RdmaLinkBreakDeclined => "racer_rdma_link_breaks_total" { "reason=\"declined\"" },
-            Self::RdmaLinkBreakGrantExpired => "racer_rdma_link_breaks_total" { "reason=\"grant_expired\"" },
             Self::RdmaLinkBreakDeviceLost => "racer_rdma_link_breaks_total" { "reason=\"device_lost\"" },
             Self::RdmaLinkSetupSuccess => "racer_rdma_link_setups_total" { "outcome=\"success\"" },
             Self::RdmaLinkSetupDeclined => "racer_rdma_link_setups_total" { "outcome=\"declined\"" },
@@ -420,8 +378,6 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::FillPeerResponseNs => "racer_fill_peer_response_nanoseconds_sum",
             Self::FillPeerDecryptCount => "racer_fill_peer_decrypt_nanoseconds_count",
             Self::FillPeerDecryptNs => "racer_fill_peer_decrypt_nanoseconds_sum",
-            Self::FillHedgeCount => "racer_fill_hedge_nanoseconds_count",
-            Self::FillHedgeNs => "racer_fill_hedge_nanoseconds_sum",
             Self::FillPublishCount => "racer_fill_publish_nanoseconds_count",
             Self::FillPublishNs => "racer_fill_publish_nanoseconds_sum",
             Self::FillDecryptCount => "racer_fill_decrypt_nanoseconds_count",
@@ -435,20 +391,10 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::FillTagCheckCount => "racer_fill_tag_check_nanoseconds_count",
             Self::FillTagCheckNs => "racer_fill_tag_check_nanoseconds_sum",
             Self::DiagnosticHardware => "racer_diagnostic_hardware_total",
-            Self::GpuDirectDiskRead => "racer_gpu_direct_disk_reads_total",
-            Self::GpuDirectDiskReadBytes => "racer_gpu_direct_disk_read_bytes_total",
-            Self::SuccessorHint => "racer_successor_hints_total",
-            Self::SuccessorDeferral => "racer_successor_deferrals_total",
             Self::CopyJoinDeclined => "racer_copy_join_declined_total",
-            Self::OrphanNotice => "racer_orphan_notices_total",
-            Self::OrphanOfferSent => "racer_orphan_offers_sent_total",
-            Self::OrphanOfferDelivered => "racer_orphan_offers_delivered_total",
-            Self::OrphanOfferFailed => "racer_orphan_offers_failed_total",
-            Self::OrphanOfferNoted => "racer_orphan_offers_noted_total",
             Self::SilencePingSent => "racer_silence_pings_sent_total",
             Self::SilencePingAnswered => "racer_silence_pings_answered_total",
             Self::SilencePeerSilent => "racer_silence_peers_silent_total",
-            Self::GpuDirectJoined => "racer_gpu_direct_joined_total",
             Self::PassthroughLocalOrigin => "racer_passthrough_local_origin_fills_total",
             Self::AheadPlaintextDeferred => "racer_ahead_plaintext_deferred_total",
             Self::HostReadDirectDecrypt => "racer_host_read_direct_decrypt_pages_total",
@@ -484,9 +430,7 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::GpuReadRequestNs => "racer_gpu_read_request_nanoseconds_sum",
             Self::GpuReadFirstPageCount => "racer_gpu_read_first_page_nanoseconds_count",
             Self::GpuReadFirstPageNs => "racer_gpu_read_first_page_nanoseconds_sum",
-            Self::DirtyDiscardDisplaced => "racer_dirty_discard_reasons_total" { "reason=\"displaced\"" },
             Self::DirtyDiscardPressure => "racer_dirty_discard_reasons_total" { "reason=\"memory_pressure\"" },
-            Self::DirtyDiscardOwnedReclaim => "racer_dirty_discard_reasons_total" { "reason=\"owned_reclaim\"" },
             Self::DirtyDiscardWriteFailed => "racer_dirty_discard_reasons_total" { "reason=\"write_failed\"" },
             Self::DirtyDiscardWriteFailedNoSpace => "racer_dirty_discard_reasons_total" { "reason=\"write_failed_no_space\"" },
             Self::DirtyDiscardWriteFailedIndexFull => "racer_dirty_discard_reasons_total" { "reason=\"write_failed_index_full\"" },
@@ -494,12 +438,10 @@ metrics! { Event, EVENTS, EVENT_COUNT;
             Self::DirtyDiscardSuperseded => "racer_dirty_discard_reasons_total" { "reason=\"superseded\"" },
             Self::DirtyDiscardCanceled => "racer_dirty_discard_reasons_total" { "reason=\"canceled\"" },
             Self::DirtyDiscardRemoved => "racer_dirty_discard_reasons_total" { "reason=\"cache_removed\"" },
-            Self::DirtyWriteDeferred => "racer_dirty_write_deferred_total",
             Self::CheckpointEncodeCount => "racer_checkpoint_encode_nanoseconds_count",
             Self::CheckpointEncodeNs => "racer_checkpoint_encode_nanoseconds_sum",
             Self::OriginWalkRank0Self => "racer_origin_walk_reasons_total" { "reason=\"rank0_self\"" },
             Self::OriginWalkRank0Miss => "racer_origin_walk_reasons_total" { "reason=\"rank0_miss\"" },
-            Self::OriginWalkRank0Overdue => "racer_origin_walk_reasons_total" { "reason=\"rank0_overdue\"" },
             Self::OriginWalkRank0Failed => "racer_origin_walk_reasons_total" { "reason=\"rank0_failed\"" },
             Self::OriginWalkRank0Shed => "racer_origin_walk_reasons_total" { "reason=\"rank0_shed\"" },
             Self::OriginWalkRank0Unreachable => "racer_origin_walk_reasons_total" { "reason=\"rank0_unreachable\"" },
@@ -515,7 +457,6 @@ pub(crate) fn origin_walk_event(reason: racer_core::read::walk::OriginReason) ->
     match reason {
         R::Rank0Self => Event::OriginWalkRank0Self,
         R::Rank0Miss => Event::OriginWalkRank0Miss,
-        R::Rank0Overdue => Event::OriginWalkRank0Overdue,
         R::Rank0Failed => Event::OriginWalkRank0Failed,
         R::Rank0Shed => Event::OriginWalkRank0Shed,
         R::Rank0Unreachable => Event::OriginWalkRank0Unreachable,
@@ -555,14 +496,6 @@ metrics! { Gauge, GAUGES, GAUGE_COUNT;
             Self::CheckpointSequence => "racer_checkpoint_sequence",
             Self::MemoryPressureLevel => "racer_memory_pressure_level",
             Self::RdmaFreeBuffers => "racer_rdma_free_buffers",
-            Self::RdmaPoolCapacityBytes => "racer_rdma_pool_capacity_bytes",
-            Self::RdmaPoolRegisteredBytes => "racer_rdma_pool_registered_bytes",
-            Self::RdmaPoolTargetBytes => "racer_rdma_pool_target_bytes",
-            Self::RdmaPoolInUseBytes => "racer_rdma_pool_in_use_bytes",
-            Self::RdmaPoolBlocks => "racer_rdma_pool_blocks",
-            Self::RdmaPoolDrainingBlocks => "racer_rdma_pool_draining_blocks",
-            Self::RdmaPoolRegisterNanoseconds => "racer_rdma_pool_register_nanoseconds",
-            Self::RdmaPoolHoldSeconds => "racer_rdma_pool_hold_seconds",
             Self::RdmaActive => "racer_rdma_active",
             Self::RdmaLinksReady => "racer_rdma_links_ready",
             Self::RdmaLinksConnecting => "racer_rdma_links_connecting",
@@ -570,8 +503,6 @@ metrics! { Gauge, GAUGES, GAUGE_COUNT;
             Self::RdmaLinksBreaking => "racer_rdma_links_breaking",
             Self::RdmaGrantWaiters => "racer_rdma_grant_waiters",
             Self::RdmaOwnerStalled => "racer_rdma_owner_stalled",
-            Self::RdmaWaitingDevice => "racer_rdma_reactivation_waiting_device",
-            Self::RdmaWaitingDrain => "racer_rdma_reactivation_waiting_drain",
 }
 /// One complete client head through final delivery, including cancellation/drop.
 /// Holds one worker-local lease, which is also its counter handle, so opening
@@ -650,24 +581,6 @@ fn log_request_failure(failure: Option<crate::error::Error>) {
 /// Least time between client-request failure log lines on one thread.
 const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(10);
 impl Metrics {
-    pub(crate) fn observe_held(&self, snapshot: crate::store::catalog::HeldSnapshot) {
-        self.held.replace(self.shard, snapshot);
-    }
-
-    fn write_held(&self, out: &mut impl Write) -> std::fmt::Result {
-        let mut totals = [0u64; 3];
-        for snapshot in self.held.snapshots() {
-            for (total, value) in
-                totals
-                    .iter_mut()
-                    .zip([snapshot.pages, snapshot.payload_bytes, snapshot.segments])
-            {
-                *total = total.saturating_add(value);
-            }
-        }
-        crate::telemetry::primitives::metrics::Exposition::new(HELD_METRICS).write(out, totals)
-    }
-
     /// Node-wide prefetch counters.
     pub(crate) fn prefetch(&self) -> &Arc<crate::prefetch::metrics::PrefetchMetrics> {
         &self.prefetch
@@ -711,28 +624,22 @@ impl Metrics {
     }
 
     /// Per-cache disk totals across workers, sorted by cache name.
-    fn cache_disk_totals(&self) -> Vec<(Arc<str>, u64, u64)> {
-        let mut totals = std::collections::BTreeMap::<Arc<str>, (u64, u64)>::new();
+    fn cache_disk_totals(&self) -> Vec<(Arc<str>, u64)> {
+        let mut totals = std::collections::BTreeMap::<Arc<str>, u64>::new();
         for shard in self.cache_disks.snapshots() {
             for sample in shard {
                 let total = totals.entry(sample.cache).or_default();
-                total.0 = total.0.saturating_add(sample.resident);
-                total.1 = total.1.saturating_add(sample.share);
+                *total = total.saturating_add(sample.resident);
             }
         }
-        totals
-            .into_iter()
-            .map(|(cache, (resident, share))| (cache, resident, share))
-            .collect()
+        totals.into_iter().collect()
     }
 
     #[cfg(test)]
     fn write_cache_disks(&self, out: &mut impl Write) -> std::fmt::Result {
         let totals = self.cache_disk_totals();
         if !totals.is_empty() {
-            for metric in CACHE_DISK_METRICS {
-                writeln!(out, "# TYPE {metric} gauge")?;
-            }
+            writeln!(out, "# TYPE {CACHE_DISK_METRIC} gauge")?;
         }
         totals
             .iter()
@@ -741,14 +648,11 @@ impl Metrics {
 
     fn write_cache_disk(
         out: &mut impl Write,
-        (cache, resident, share): &(Arc<str>, u64, u64),
+        (cache, resident): &(Arc<str>, u64),
     ) -> std::fmt::Result {
-        for (metric, value) in CACHE_DISK_METRICS.into_iter().zip([*resident, *share]) {
-            write!(out, "{metric}{{cache=\"")?;
-            write_disk_label(out, cache)?;
-            writeln!(out, "\"}} {value}")?;
-        }
-        Ok(())
+        write!(out, "{CACHE_DISK_METRIC}{{cache=\"")?;
+        write_disk_label(out, cache)?;
+        writeln!(out, "\"}} {resident}")
     }
 
     /// Sample on the owning worker's health tick, never on a request hot path.
@@ -770,7 +674,6 @@ impl Metrics {
                 snapshot.filter_bits as u64,
                 snapshot.pending_payload_bytes,
                 snapshot.indexed_payload_bytes,
-                snapshot.share_rejected,
             ]) {
                 *total = total.saturating_add(value);
             }
@@ -792,13 +695,6 @@ impl Metrics {
             DISK_CLASS_METRICS.map(|name| (name, "counter")),
         )
         .write_labeled(out, "classification", ["nonowned", "owned"], classes)
-    }
-
-    /// Replace this worker's slab staging pool statistics from its health tick.
-    pub(crate) fn observe_staging_pool(&self, worker: WorkerId, stats: flow_control::PoolStats) {
-        self.memory
-            .staging
-            .replace(self.shard, Some((worker, stats)));
     }
 
     /// Replace this worker's page buffer pool statistics from its health tick.
@@ -865,7 +761,7 @@ impl Metrics {
         Ok(())
     }
 
-    /// Write node-wide admission for every class, plus staging pools.
+    /// Write node-wide admission for every class, plus the buffer pools.
     fn write_worker_pools(&self, out: &mut impl Write) -> std::fmt::Result {
         let installed: Vec<_> = self
             .admission
@@ -891,8 +787,6 @@ impl Metrics {
                 }
             }
         }
-        let staging: Vec<_> = self.memory.staging.snapshots().flatten().collect();
-        write_pools(out, "staging_pool", &staging)?;
         let buffers: Vec<_> = self.memory.buffers.snapshots().flatten().collect();
         write_pools(out, "buffer_pool", &buffers)
     }
@@ -951,10 +845,8 @@ impl Metrics {
         }
         let admission: Arc<[_]> = (0..count).map(|_| OnceLock::new()).collect();
         let retention = crate::telemetry::primitives::SnapshotShards::new(count);
-        let held = crate::telemetry::primitives::SnapshotShards::new(count);
         let disks = crate::telemetry::primitives::SnapshotShards::new(count);
         let memory = Arc::new(MemoryShards {
-            staging: crate::telemetry::primitives::SnapshotShards::new(count),
             buffers: crate::telemetry::primitives::SnapshotShards::new(count),
             process: crate::telemetry::primitives::SnapshotShards::new(1),
         });
@@ -969,7 +861,6 @@ impl Metrics {
                 core,
                 admission: admission.clone(),
                 retention: retention.clone(),
-                held: held.clone(),
                 disks: disks.clone(),
                 memory: memory.clone(),
                 cache_disks: cache_disks.clone(),
@@ -1027,15 +918,9 @@ impl Metrics {
     pub fn gpu_shared(&self) -> Arc<crate::gpu_telemetry::GpuTelemetry> {
         self.gpu.clone()
     }
-    pub(crate) fn writer_shard(&self) -> usize {
-        self.shard
-    }
     #[cfg(test)]
     pub(crate) fn writer_count(&self, event: Event) -> u64 {
         self.core.count_on(self.shard, event)
-    }
-    pub(crate) fn record_on(&self, shard: usize, event: Event, amount: u64) {
-        self.core.add_on(shard, event, amount);
     }
     pub fn count(&self, event: Event) -> u64 {
         self.core.count(event)
@@ -1069,9 +954,14 @@ impl Metrics {
             .lease_shard(gauge)
             .ok_or(crate::error::Error::Overloaded)
     }
-    /// The destination is bounded by the diagnostic server; no intermediate String.
+    /// Write the standard Prometheus exposition.
     /// Relaxed per-series observations are not a coherent snapshot of all workers.
     pub fn write_prometheus(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        out.write_str(&crate::telemetry::prometheus::render(self))
+    }
+
+    /// Fixed-schema snapshot consumed by the `prometheus-client` collector.
+    pub(crate) fn write_raw(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         let mut exposition = self.exposition();
         while exposition.next(out)? {}
         Ok(())
@@ -1092,11 +982,9 @@ impl Metrics {
         // Quota labels use runtime worker IDs. Read the authority's actual charge,
         // including pooled ciphertext capacity, without sampling on worker polls.
         // A stalled worker therefore remains observable from another worker.
-        const QUOTAS: crate::telemetry::primitives::metrics::LabeledGauges<4> =
+        const QUOTAS: crate::telemetry::primitives::metrics::LabeledGauges<2> =
             crate::telemetry::primitives::metrics::LabeledGauges::new(
                 [
-                    "racer_worker_relay_used",
-                    "racer_worker_relay_limit",
                     "racer_worker_ciphertext_used_bytes",
                     "racer_worker_ciphertext_limit_bytes",
                 ],
@@ -1106,10 +994,6 @@ impl Metrics {
             QUOTAS.write_types(out)?;
             for shard in self.admission.iter() {
                 if let Some((worker, usage)) = shard.get() {
-                    let (relay_used, relay_limit) = (
-                        usage.used(crate::admission::ResourceClass::Relay),
-                        usage.limit(crate::admission::ResourceClass::Relay),
-                    );
                     let (ciphertext_used, ciphertext_limit) = (
                         usage.used(crate::admission::ResourceClass::Ciphertext),
                         usage.limit(crate::admission::ResourceClass::Ciphertext),
@@ -1117,8 +1001,7 @@ impl Metrics {
                     QUOTAS.write_sample(
                         out,
                         u64::from(worker.0),
-                        [relay_used, relay_limit, ciphertext_used, ciphertext_limit]
-                            .map(|value| value as u64),
+                        [ciphertext_used, ciphertext_limit].map(|value| value as u64),
                     )?;
                 }
             }
@@ -1165,12 +1048,12 @@ pub(crate) struct Exposition<'a> {
     metrics: &'a Metrics,
     stage: usize,
     /// Per-cache totals, captured once when the cache section starts.
-    caches: Option<Vec<(Arc<str>, u64, u64)>>,
+    caches: Option<Vec<(Arc<str>, u64)>>,
 }
 
 impl Exposition<'_> {
     /// Fixed sections before the per-cache series.
-    const HEAD: usize = 6;
+    const HEAD: usize = 5;
     /// Fixed sections after the per-cache series.
     const TAIL: usize = 3;
 
@@ -1183,13 +1066,12 @@ impl Exposition<'_> {
         match self.stage {
             0 => metrics.core.write_prometheus(out)?,
             1 => metrics.write_retention(out)?,
-            2 => metrics.write_held(out)?,
-            3 => metrics.write_disks(out)?,
-            4 => {
+            2 => metrics.write_disks(out)?,
+            3 => {
                 metrics.write_memory(out)?;
                 Metrics::write_host_read_mappings(out)?;
             }
-            5 => metrics.write_worker_pools(out)?,
+            4 => metrics.write_worker_pools(out)?,
             stage => {
                 let caches = self
                     .caches
@@ -1198,16 +1080,14 @@ impl Exposition<'_> {
                 let cache = stage - Self::HEAD;
                 if cache == 0 {
                     if !caches.is_empty() {
-                        for metric in CACHE_DISK_METRICS {
-                            writeln!(out, "# TYPE {metric} gauge")?;
-                        }
+                        writeln!(out, "# TYPE {CACHE_DISK_METRIC} gauge")?;
                     }
                 } else if let Some(item) = caches.get(cache - 1) {
                     Metrics::write_cache_disk(out, item)?;
                 } else {
                     match cache - 1 - caches.len() {
-                        0 => metrics.gpu.write(out)?,
-                        1 => metrics.prefetch.write(out)?,
+                        0 => metrics.gpu.write_raw(out)?,
+                        1 => metrics.prefetch.write_raw(out)?,
                         _ => metrics.write_quotas(out)?,
                     }
                 }
@@ -1217,71 +1097,6 @@ impl Exposition<'_> {
         }
         self.stage += 1;
         Ok(true)
-    }
-}
-
-#[cfg(test)]
-mod held_metric_tests {
-    use super::*;
-
-    #[test]
-    fn held_worker_snapshots_replace_aggregate_saturate_and_survive_failed_output() {
-        use crate::store::catalog::HeldSnapshot;
-        let workers = Metrics::for_workers(2).unwrap();
-        let snapshot = HeldSnapshot {
-            pages: 2,
-            payload_bytes: 17,
-            segments: 1,
-        };
-        workers[0].observe_held(snapshot);
-        workers[0].observe_held(snapshot);
-        workers[1].observe_held(snapshot);
-        let mut output = String::new();
-        workers[1].write_prometheus(&mut output).unwrap();
-        for (name, value) in HELD_METRICS.into_iter().zip([4, 34, 2]) {
-            assert!(output.contains(&format!("# TYPE {} gauge\n{} {value}\n", name.0, name.0)));
-        }
-        workers[0].observe_held(HeldSnapshot::default());
-        output.clear();
-        workers[0].write_held(&mut output).unwrap();
-        assert!(output.contains("racer_held_payload_bytes 17\n"));
-        for worker in &workers {
-            worker.observe_held(HeldSnapshot {
-                pages: u64::MAX,
-                payload_bytes: u64::MAX,
-                segments: u64::MAX,
-            });
-        }
-        struct Full;
-        impl Write for Full {
-            fn write_str(&mut self, _: &str) -> std::fmt::Result {
-                Err(std::fmt::Error)
-            }
-        }
-        assert!(workers[1].write_held(&mut Full).is_err());
-        output.clear();
-        workers[0].write_held(&mut output).unwrap();
-        for (name, _) in HELD_METRICS {
-            assert!(output.contains(&format!("{name} {}\n", u64::MAX)));
-        }
-    }
-
-    #[test]
-    fn prefetch_metrics_are_exported_with_priority_labels_only() {
-        let telemetry = Telemetry::default();
-        telemetry.metrics.prefetch().add(
-            crate::prefetch::metrics::Counter::RequestedBytes,
-            crate::prefetch::Priority::High,
-            5,
-        );
-        let mut output = String::new();
-        assert!(matches!(
-            get(&telemetry, "/metrics", true, &mut output),
-            Ok(Response::Metrics)
-        ));
-        assert!(output.contains("racer_prefetch_requested_bytes_total{priority=\"high\"} 5\n"));
-        assert!(!output.contains("racer_warm_"));
-        assert!(output.len() < MAX_RESPONSE_BYTES);
     }
 }
 
@@ -1362,26 +1177,24 @@ mod retention_metric_tests {
         let mut output = String::new();
         workers[0].write_cache_disks(&mut output).unwrap();
         assert!(output.is_empty());
-        let sample = |cache: &str, resident, share| CacheDiskUsage {
+        let sample = |cache: &str, resident| CacheDiskUsage {
             cache: cache.into(),
             resident,
-            share,
         };
-        workers[0].observe_cache_disks(vec![sample("models", 900, 800), sample("logs", 50, 200)]);
-        workers[1].observe_cache_disks(vec![sample("models", 100, 800), sample("x\"\n", 1, 2)]);
+        workers[0].observe_cache_disks(vec![sample("models", 900), sample("logs", 50)]);
+        workers[1].observe_cache_disks(vec![sample("models", 100), sample("x\"\n", 1)]);
         workers[1].write_prometheus(&mut output).unwrap();
         assert!(output.contains("# TYPE racer_cache_disk_resident_bytes gauge\n"));
-        assert!(output.contains("# TYPE racer_cache_disk_share_bytes gauge\n"));
+        assert!(!output.contains("racer_cache_disk_share_bytes"));
         assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"models\"} 1000\n"));
-        assert!(output.contains("racer_cache_disk_share_bytes{cache=\"models\"} 1600\n"));
         assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"logs\"} 50\n"));
-        assert!(output.contains("racer_cache_disk_share_bytes{cache=\"x\\\"\\n\"} 2\n"));
-        workers[0].observe_cache_disks(vec![sample("models", 0, 1000)]);
+        assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"x\\\"\\n\"} 1\n"));
+        workers[0].observe_cache_disks(vec![sample("models", 0)]);
         workers[1].observe_cache_disks(vec![]);
         output.clear();
         workers[0].write_cache_disks(&mut output).unwrap();
         assert!(!output.contains("logs"));
-        assert!(output.contains("racer_cache_disk_share_bytes{cache=\"models\"} 1000\n"));
+        assert!(output.contains("racer_cache_disk_resident_bytes{cache=\"models\"} 0\n"));
     }
 
     #[test]
@@ -1525,6 +1338,24 @@ mod retention_metric_tests {
             assert!(output.len() < MAX_RESPONSE_BYTES);
         }
     }
+
+    #[test]
+    fn prefetch_metrics_are_exported_with_priority_labels_only() {
+        let telemetry = Telemetry::default();
+        telemetry.metrics.prefetch().add(
+            crate::prefetch::metrics::Counter::RequestedBytes,
+            crate::prefetch::Priority::High,
+            5,
+        );
+        let mut output = String::new();
+        assert!(matches!(
+            get(&telemetry, "/metrics", true, &mut output),
+            Ok(Response::Metrics)
+        ));
+        assert!(output.contains("racer_prefetch_requested_bytes_total{priority=\"high\"} 5\n"));
+        assert!(!output.contains("racer_warm_"));
+        assert!(output.len() < MAX_RESPONSE_BYTES);
+    }
 }
 
 #[cfg(test)]
@@ -1642,13 +1473,10 @@ mod tests {
                 workers[1].write_prometheus(&mut output).unwrap();
                 output
             };
-            let relay_limit = admission.limit(ResourceClass::Relay);
             let ciphertext_limit = admission.limit(ResourceClass::Ciphertext);
             let idle = scrape();
             for worker in [7, 19] {
                 for (name, value) in [
-                    ("relay_used", 0),
-                    ("relay_limit", relay_limit),
                     ("ciphertext_used_bytes", 0),
                     ("ciphertext_limit_bytes", ciphertext_limit),
                 ] {
@@ -1657,26 +1485,17 @@ mod tests {
                     )));
                 }
             }
-            let relay = admission
-                .reserve(None, ResourceClass::Relay, relay_limit)
-                .unwrap();
             let mut ciphertext = admission
                 .reserve(None, ResourceClass::Ciphertext, ciphertext_limit)
                 .unwrap();
             let full = scrape();
-            for (name, value) in [
-                ("relay_used", relay_limit),
-                ("ciphertext_used_bytes", ciphertext_limit),
-            ] {
-                assert!(full.contains(&format!("racer_worker_{name}{{worker=\"7\"}} {value}\n")));
-                assert!(full.contains(&format!("racer_worker_{name}{{worker=\"19\"}} 0\n")));
-            }
-            for class in [ResourceClass::Relay, ResourceClass::Ciphertext] {
-                assert!(matches!(
-                    admission.reserve(None, class, 1),
-                    Err(flow_control::Error::Overloaded)
-                ));
-            }
+            let (name, value) = ("ciphertext_used_bytes", ciphertext_limit);
+            assert!(full.contains(&format!("racer_worker_{name}{{worker=\"7\"}} {value}\n")));
+            assert!(full.contains(&format!("racer_worker_{name}{{worker=\"19\"}} 0\n")));
+            assert!(matches!(
+                admission.reserve(None, ResourceClass::Ciphertext, 1),
+                Err(flow_control::Error::Overloaded)
+            ));
             assert_eq!(scrape(), full, "rejection must not change quota gauges");
             let split = ciphertext.split(8).unwrap();
             assert_eq!(scrape(), full, "splitting retains the total charge");
@@ -1686,9 +1505,7 @@ mod tests {
             admission.stop();
             drop(admission);
             assert!(scrape().contains("racer_worker_ciphertext_used_bytes{worker=\"7\"} 16\n"));
-            std::thread::spawn(move || drop((relay, ciphertext)))
-                .join()
-                .unwrap();
+            std::thread::spawn(move || drop(ciphertext)).join().unwrap();
             assert_eq!(
                 scrape(),
                 idle,
@@ -1696,17 +1513,16 @@ mod tests {
             );
             assert_eq!(
                 idle.lines()
-                    .filter(|line| line.starts_with("racer_worker_relay_")
-                        || line.starts_with("racer_worker_ciphertext_"))
+                    .filter(|line| line.starts_with("racer_worker_ciphertext_"))
                     .count(),
-                8
+                4
             );
-            // Four compatibility series per worker.
+            // Two compatibility series per worker.
             assert_eq!(
                 idle.lines()
                     .filter(|line| line.contains("{worker="))
                     .count(),
-                2 * (4 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1)
+                2 * (2 + crate::admission::CIPHERTEXT_HOLDERS.len() + 1)
             );
             assert!(!idle.contains("request="));
         }
@@ -1796,7 +1612,7 @@ mod tests {
             // Nothing installed: no admission, pool, or process memory series.
             for absent in [
                 "racer_admission_used",
-                "racer_staging_pool_entries",
+                "racer_buffer_pool_entries",
                 "racer_process_resident_bytes",
             ] {
                 assert!(!output.contains(absent), "{absent}");
@@ -1816,7 +1632,6 @@ mod tests {
             let _ciphertext = quotas[0]
                 .reserve(None, ResourceClass::Ciphertext, 1 << 20)
                 .unwrap();
-            let _relay = quotas[1].reserve(None, ResourceClass::Relay, 1).unwrap();
             let staging = |entries, bytes, counter| flow_control::PoolStats {
                 entries,
                 bytes,
@@ -1831,8 +1646,6 @@ mod tests {
                 unpooled: counter + 4,
                 ..Default::default()
             };
-            metrics[0].observe_staging_pool(WorkerId(3), staging(2, 4096, 5));
-            metrics[1].observe_staging_pool(WorkerId(4), staging(1, 1024, 10));
             metrics[0].observe_buffer_pool(WorkerId(3), staging(0, 8192, 100));
             metrics[1].observe_buffer_pool(WorkerId(4), staging(0, 4096, 200));
             output.clear();
@@ -1843,28 +1656,11 @@ mod tests {
                 "# TYPE racer_admission_used gauge\n".to_string(),
                 "# TYPE racer_admission_limit gauge\n".to_string(),
                 format!("racer_admission_used{{class=\"ciphertext\"}} {ciphertext_used}\n"),
-                "racer_admission_used{class=\"relay\"} 1\n".to_string(),
                 "racer_admission_used{class=\"plaintext\"} 0\n".to_string(),
-                format!(
-                    "racer_admission_limit{{class=\"relay\"}} {}\n",
-                    sum(ResourceClass::Relay)
-                ),
                 format!(
                     "racer_admission_limit{{class=\"plaintext\"}} {}\n",
                     sum(ResourceClass::Plaintext)
                 ),
-                "# TYPE racer_staging_pool_entries gauge\nracer_staging_pool_entries 3\n"
-                    .to_string(),
-                "racer_staging_pool_bytes 5120\n".to_string(),
-                "racer_staging_pool_target 6\n".to_string(),
-                "# TYPE racer_staging_pool_hits_total counter\nracer_staging_pool_hits_total 15\n"
-                    .to_string(),
-                "racer_staging_pool_misses_total 17\n".to_string(),
-                "racer_staging_pool_rejects_total 19\n".to_string(),
-                "racer_staging_pool_trimmed_total 21\n".to_string(),
-                "# TYPE racer_worker_staging_pool_bytes gauge\n".to_string(),
-                "racer_worker_staging_pool_bytes{worker=\"3\"} 4096\n".to_string(),
-                "racer_worker_staging_pool_bytes{worker=\"4\"} 1024\n".to_string(),
                 "racer_buffer_pool_bytes 12288\n".to_string(),
                 "racer_buffer_pool_entries 0\n".to_string(),
                 "racer_buffer_pool_in_use_bytes 14\n".to_string(),
@@ -1877,15 +1673,11 @@ mod tests {
                 "# TYPE racer_buffer_pool_unpooled_total counter\nracer_buffer_pool_unpooled_total 308\n"
                     .to_string(),
                 "racer_worker_buffer_pool_bytes{worker=\"3\"} 8192\n".to_string(),
-                // Compatibility series remain per worker.
-                "racer_worker_relay_used{worker=\"4\"} 1\n".to_string(),
             ] {
                 assert!(output.contains(&expected), "missing {expected:?}");
             }
             assert!(!output.contains("recycler"));
-            // Series a family does not track are not exported.
-            assert!(!output.contains("racer_staging_pool_unpooled_total"));
-            assert!(!output.contains("racer_staging_pool_cold"));
+            assert!(!output.contains("racer_staging_pool"));
             assert_eq!(
                 output
                     .lines()
@@ -2042,7 +1834,6 @@ mod tests {
                 EVENT_COUNT
                     + GAUGE_COUNT
                     + RETENTION_METRICS.len()
-                    + HELD_METRICS.len()
                     + HOST_READ_MAPPING_LINES
                     + crate::prefetch::metrics::SAMPLE_LINES
                     + DISK_CLASS_METRICS.len() * 2
@@ -2117,7 +1908,6 @@ mod tests {
                         EVENT_COUNT
                             + GAUGE_COUNT
                             + RETENTION_METRICS.len()
-                            + HELD_METRICS.len()
                             + HOST_READ_MAPPING_LINES
                             + crate::prefetch::metrics::SAMPLE_LINES
                             + DISK_CLASS_METRICS.len() * 2

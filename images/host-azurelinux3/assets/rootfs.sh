@@ -11,8 +11,9 @@
 # and writes the archive. Separate steps let the build cache the slow step.
 #
 # Environment:
-#   KERNEL_PACKAGE  kernel package to install (default: kernel)
-#   NVIDIA          set to 1 to install the NVIDIA open GPU driver
+#   KERNEL_PACKAGE  non-NVIDIA kernel package to install (default: kernel)
+#   NVIDIA          set to 1 to install the NVIDIA open GPU driver and its
+#                   matching HWE kernel
 #   MSHV            set to 1 to install the Microsoft Hypervisor and its
 #                   loaders so Linux boots as the root partition (amd64 only)
 set -eu
@@ -48,8 +49,13 @@ sslverify=1
 EOF
 fi
 
-# Install the kernel first so that driver packages build against it.
-retry tdnf install -y "$KERNEL_PACKAGE"
+# Let the NVIDIA package select its matching kernel. Installing the newest
+# kernel separately can leave two versions when the driver repository lags.
+if [ "$NVIDIA" = 1 ]; then
+  retry tdnf install -y cuda-open-hwe
+else
+  retry tdnf install -y "$KERNEL_PACKAGE"
+fi
 
 # shim 16 conflicts with mshv-bootloader-lx, so the hypervisor variant keeps
 # the newest shim 15 release.
@@ -70,10 +76,6 @@ retry tdnf install -y \
   ca-certificates curl tar gzip \
   iproute iputils nftables util-linux kmod procps-ng \
   efibootmgr chrony less
-
-if [ "$NVIDIA" = 1 ]; then
-  retry tdnf install -y cuda-open-hwe
-fi
 
 tdnf clean all
 }

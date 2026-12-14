@@ -18,27 +18,12 @@ pub const STATE_KEY: &str = "state";
 /// Highest seat count.
 pub const MAX_SEATS: usize = 16;
 
-/// Webhook configuration whose `caBundle` the primary manages.
-pub const WEBHOOK_CONFIGURATION: &str = "racer-object-sidecar-injector";
-
-/// EndpointSlice listing ready seat webhook endpoints.
-pub const WEBHOOK_ENDPOINT_SLICE: &str = "racer-webhook";
-
 /// Lease annotation: control API URL, `https://<pod-ip>:<port>`.
 pub const ENDPOINT: &str = "racer.unbounded-cloud.io/endpoint";
 
-/// Lease annotation: comma-separated IPs serving the webhook, at most one
-/// per address family. Absent on older seats; the [`ENDPOINT`] IP is used.
-pub const WEBHOOK_ADDRESSES: &str = "racer.unbounded-cloud.io/webhook-addresses";
-
-/// Lease annotation: base64 DER self-signed control serving certificate.
-pub const SERVING_CERTIFICATE: &str = "racer.unbounded-cloud.io/serving-certificate";
-
-/// Lease annotation: base64 DER self-signed webhook serving certificate.
-pub const WEBHOOK_CERTIFICATE: &str = "racer.unbounded-cloud.io/webhook-certificate";
-
-/// Lease annotation: base64 DER issuer root of this seat.
-pub const ISSUER_CERTIFICATE: &str = "racer.unbounded-cloud.io/issuer-certificate";
+/// Primary Lease annotation: base64 DER of the cluster CA certificate,
+/// which every endpoint's serving certificate chains to.
+pub const CLUSTER_CA: &str = "racer.unbounded-cloud.io/cluster-ca";
 
 /// Lease annotation: decimal publication sequence served, present only when ready.
 pub const READY: &str = "racer.unbounded-cloud.io/ready";
@@ -65,7 +50,8 @@ pub const SEATS: &str = "racer.unbounded-cloud.io/seats";
 
 /// Primary Lease annotation: JSON list of ready endpoints for all Pods.
 ///
-/// Each item is `{"url": "...", "certificate": "<base64 DER>", "generation": "..."}`.
+/// Each item is `{"url": "...", "generation": "..."}`. Clients trust
+/// [`CLUSTER_CA`] for all of them.
 pub const ENDPOINTS: &str = "racer.unbounded-cloud.io/endpoints";
 
 /// Pod annotation: JSON `{"shares": 4, "rdma_nics": [...], "capacity_bytes": N}`
@@ -84,9 +70,6 @@ pub const SHARES: &str = "racer.unbounded-cloud.io/shares";
 
 /// Node annotation set by an administrator. Overrides the Pod report.
 pub const RDMA_NICS: &str = "racer.unbounded-cloud.io/rdma-nics";
-
-/// Node annotation: block device pattern returned by bootstrap.
-pub const BLOCK_DEVICES: &str = "racer.unbounded-cloud.io/block-devices";
 
 /// Node label that removes a Node from membership.
 pub const EXCLUDE: &str = "racer.unbounded-cloud.io/exclude";

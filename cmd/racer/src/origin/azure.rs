@@ -30,17 +30,15 @@ pub mod transport;
 use self::identity::AzureObject;
 use self::request::{AzureMethod, ByteRange};
 use self::response::{classify, content_range, status, transport_error};
-use super::{MetadataReply, Origin, OriginPage};
-use crate::admission::{AdmissionPolicy, ResourceClass};
+use super::{MetadataReply, OriginPage};
+use crate::admission::ResourceClass;
 use crate::control::Snapshot;
 use crate::control::cell::PublicationCell;
 use crate::error::{Error, Operation, Result};
 use crate::memory::{BufferPool, PlaintextBuffer};
 use crate::model::{
-    ExpiresAt, MetadataSelector, ObjectId, ObjectMetadata, ObjectVersion, PageId, PageNumber,
-    StrongEtag,
+    ExpiresAt, MetadataSelector, ObjectId, ObjectMetadata, ObjectVersion, PageId, StrongEtag,
 };
-use crate::read::candidates::OriginAuthority;
 use crate::runtime::RequestScope;
 use crate::security::OriginContext;
 use http1::MessageHead;
@@ -267,13 +265,19 @@ pub struct AzureNode {
 impl AzureNode {
     /// Token endpoints come from configuration, and the trust bundle is
     /// loaded now (see [`transport::TrustRoots`]): call this at node
-    /// assembly, never on a worker reactor. Nothing touches the network until
-    /// a cache needs it.
-    pub fn new(settings: &crate::config::OriginSettings) -> Self {
-        Self::with_trust(
+    /// assembly, never on a worker reactor. Starts the node-wide token
+    /// refresher. Nothing touches the network until a cache needs a token.
+    pub fn new(
+        settings: &crate::config::OriginSettings,
+        limits: &crate::config::Limits,
+        ctx: racer_io::WorkerCtx,
+    ) -> Self {
+        let node = Self::with_trust(
             settings,
             transport::TrustRoots::load(settings.trust_bundle.clone()),
-        )
+        );
+        node.tokens.start_refresher(limits.clone(), ctx);
+        node
     }
 
     /// Default settings with no trust roots and no file I/O; HTTPS origins
@@ -300,7 +304,7 @@ pub struct AzureOrigin<T, K> {
     transport: T,
     tokens: K,
     snapshots: Arc<PublicationCell<Snapshot>>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     buffers: BufferPool,
     limits: Arc<AzureLimits>,
     /// The last snapshot pruned against. Weak, so the generation is not kept
@@ -313,7 +317,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
         transport: T,
         tokens: K,
         snapshots: Arc<PublicationCell<Snapshot>>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         buffers: BufferPool,
         limits: Arc<AzureLimits>,
     ) -> Self {
@@ -347,6 +351,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
 
     /// The published definition for the context's cache. The cache UID is the
     /// lookup key, so a recreated ClusterCache never reaches a stale origin.
+    #[cfg(test)]
     fn definition(&self, object: &ObjectId) -> Result<(Arc<Snapshot>, usize)> {
         let snapshot = self.snapshots.current()?.ok_or(Error::Unavailable)?;
         self.observe(&snapshot);
@@ -371,7 +376,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
     /// Check the supplied full-page plaintext charge without taking ownership.
     fn validate_reservation(
         &self,
-        reservation: &flow_control::Charge<AdmissionPolicy>,
+        reservation: &crate::admission::Charge,
         object: &ObjectId,
     ) -> Result<()> {
         reservation.validate(
@@ -472,7 +477,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
     async fn read(
         &self,
         exchange: T::Exchange,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         length: u64,
         scope: &RequestScope,
     ) -> Result<PlaintextBuffer> {
@@ -490,7 +495,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
         &self,
         definition: &OriginDefinition,
         context: &OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &RequestScope,
     ) -> Result<MetadataReply> {
         self.validate_reservation(&reservation, &context.object)?;
@@ -626,7 +631,7 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
         definition: &OriginDefinition,
         context: &OriginContext,
         page: &PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &RequestScope,
     ) -> Result<OriginPage> {
         if page.version.object != context.object {
@@ -725,76 +730,6 @@ fn metadata(
         length,
         expires_at: ExpiresAt::from_unix_millis(millis).map_err(|_| Error::Internal)?,
     })
-}
-
-impl<T: AzureTransport, K: AzureTokenSource> Origin for AzureOrigin<T, K> {
-    fn page_size(&self) -> Result<racer_wire::object::PageSize> {
-        self.published_page_size()
-    }
-
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply> {
-        Box::pin(async move {
-            scope.check()?;
-            authority.validate(&context.object, PageNumber(0))?;
-            let (snapshot, index) = self.definition(&context.object)?;
-            let definition = snapshot.caches[index]
-                .origin
-                .as_ref()
-                .ok_or(Error::Unavailable)?;
-            self.bootstrap_with(definition, context, reservation, scope)
-                .await
-        })
-    }
-
-    fn page_reserved<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, OriginPage> {
-        Box::pin(async move {
-            scope.check()?;
-            if context.object != page.version.object {
-                return Err(Error::Unauthorized);
-            }
-            authority.validate(&page.version.object, page.number)?;
-            let (snapshot, index) = self.definition(&context.object)?;
-            let definition = snapshot.caches[index]
-                .origin
-                .as_ref()
-                .ok_or(Error::Unavailable)?;
-            self.page_with(definition, context, page, reservation, scope)
-                .await
-        })
-    }
-
-    fn metadata<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        selector: MetadataSelector,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply> {
-        Box::pin(async move {
-            scope.check()?;
-            authority.validate(&context.object, PageNumber(0))?;
-            let (snapshot, index) = self.definition(&context.object)?;
-            let definition = snapshot.caches[index]
-                .origin
-                .as_ref()
-                .ok_or(Error::Unavailable)?;
-            self.metadata_with(definition, context, selector, scope)
-                .await
-        })
-    }
 }
 
 #[cfg(test)]

@@ -133,11 +133,11 @@ spec:
 
 ## Next Steps
 
-- [Host Operations]({{< relref "guides/operations/host-operations" >}}) -
+- [Host Operations](https://unbounded-cloud.io/guides/operations/host-operations/) -
   power management and host replacement
-- [Node Operations]({{< relref "guides/operations/node-operations" >}}) -
+- [Node Operations](https://unbounded-cloud.io/guides/operations/node-operations/) -
   restarting the nspawn container and node recreation
-- [Agent Operations]({{< relref "guides/operations/agent-operations" >}}) -
+- [Agent Operations](https://unbounded-cloud.io/guides/operations/agent-operations/) -
   upgrading and resetting the agent
-- [Automation Patterns]({{< relref "guides/operations/automation" >}}) -
+- [Automation Patterns](https://unbounded-cloud.io/guides/operations/automation/) -
   scaling, rolling upgrades, and troubleshooting workflows

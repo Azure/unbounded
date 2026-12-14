@@ -1,4 +1,4 @@
-//! Adapter contracts: scope precedence, scope scans, scope fences, partitions,
+//! Adapter contracts: scope precedence, scope budgets, scope fences, partitions,
 //! and rejection observation. Ring ownership is covered by `racer-io`.
 use super::*;
 use fixtures::{Limits, Reactor, RequestScope, host_env, reactor};
@@ -66,6 +66,15 @@ pub(super) mod fixtures {
             } else {
                 Ok(())
             }
+        }
+
+        fn cancel_token(&self) -> Option<&CancelToken> {
+            Some(&self.cancellation)
+        }
+
+        /// The host deadline is a polled check the ring arms a timer for.
+        fn expires_at(&self) -> Option<Instant> {
+            Some(self.deadline)
         }
     }
 }
@@ -151,7 +160,7 @@ mod adapter {
     }
 
     #[test]
-    fn scan_cancels_operations_whose_scope_fails_and_scope_error_wins() {
+    fn canceled_scope_cancels_operations_and_scope_error_wins() {
         let (sim, _environment, r) = sim_reactor(4);
         let (_left, right) = sim.socket_pair();
         let clock = Instant::now();
@@ -159,8 +168,6 @@ mod adapter {
         let mut recv = r.recv(Rc::new(right), vec![0; 1], (), &scope);
         assert!(poll(&mut recv).is_pending());
         assert_eq!(r.in_flight(), 1);
-        // A deadline-only scope fails its check without a cancel token firing:
-        // the scan must cancel the kernel operation.
         let mut expired = scope.clone();
         expired.deadline = clock;
         let mut recv_expired = {
@@ -174,42 +181,6 @@ mod adapter {
         scope.cancel();
         assert!(matches!(drive(&r, recv), Err(Error::Canceled)));
         assert_eq!(r.in_flight(), 0);
-    }
-
-    #[test]
-    fn budgeted_scan_rotates_past_long_lived_operations() {
-        let (sim, _environment, r) = sim_reactor(16);
-        let mut sockets = Vec::new();
-        let idle = scope();
-        let mut idle_recvs: Vec<_> = (0..10)
-            .map(|_| {
-                let (left, right) = sim.socket_pair();
-                sockets.push(left);
-                r.recv(Rc::new(right), vec![0; 1], (), &idle)
-            })
-            .collect();
-        for recv in &mut idle_recvs {
-            assert!(poll(recv).is_pending());
-        }
-        let (_left, right) = sim.socket_pair();
-        let late = scope();
-        let mut recv = r.recv(Rc::new(right), vec![0; 1], (), &late);
-        assert!(poll(&mut recv).is_pending());
-        late.cancel();
-        // Budget 4 over 11 records: a busy lane reaches the newest record
-        // within a bounded number of turns instead of rechecking the oldest.
-        let mut result = None;
-        for _ in 0..8 {
-            r.poll_budgeted(4).unwrap();
-            if let Poll::Ready(done) = poll(&mut recv) {
-                result = Some(done);
-                break;
-            }
-        }
-        assert!(matches!(result, Some(Err(Error::Canceled))));
-        for recv in &mut idle_recvs {
-            assert!(poll(recv).is_pending());
-        }
     }
 
     #[test]
@@ -449,6 +420,116 @@ mod retry {
         completed.set(true);
         assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(Err(Error::Io)));
         assert_eq!(attempts.get(), 1);
+    }
+}
+
+mod budget {
+    //! Scope budgets that move as data arrives, enforced by ring timers.
+    use super::*;
+    use crate::{Env, SimClock, sim::SimOs};
+    use std::cell::Cell;
+
+    /// A scope whose check fails once a movable budget passes.
+    #[derive(Clone)]
+    struct BudgetScope {
+        clock: crate::Clock,
+
+        until: Rc<Cell<Instant>>,
+
+        checks: Rc<Cell<usize>>,
+    }
+
+    impl Scope for BudgetScope {
+        type Error = Error;
+
+        fn check(&self) -> Result<()> {
+            self.checks.set(self.checks.get() + 1);
+            if self.clock.now() >= self.until.get() {
+                Err(Error::DeadlineExceeded)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn expires_at(&self) -> Option<Instant> {
+            Some(self.until.get())
+        }
+    }
+
+    /// The budget arms the ring's next deadline, an extension re-arms it
+    /// without canceling, and the extended budget then cancels the
+    /// operation with the scope's error, checking the scope only at those
+    /// instants.
+    #[test]
+    fn budget_timer_rearms_when_extended_and_cancels_on_expiry() {
+        let clock = SimClock::new(9);
+        let ctx = clock.ctx(0);
+        let sim = SimOs::new();
+        let r = super::super::Reactor::<BudgetScope>::new(4, &Env::sim(&sim, ctx.clone()));
+        let (_left, right) = sim.socket_pair();
+        let start = ctx.clock.now();
+        let scope = BudgetScope {
+            clock: ctx.clock.clone(),
+            until: Rc::new(Cell::new(start + Duration::from_millis(5))),
+            checks: Rc::default(),
+        };
+        let mut recv = r.recv(Rc::new(right), vec![0; 1], (), &scope);
+        assert!(poll(&mut recv).is_pending());
+        assert_eq!(r.next_deadline(), Some(start + Duration::from_millis(5)));
+        let admitted = scope.checks.get();
+        scope.until.set(start + Duration::from_millis(20));
+        clock.advance(Duration::from_millis(5));
+        r.poll_budgeted(8).unwrap();
+        assert!(poll(&mut recv).is_pending());
+        assert_eq!(r.in_flight(), 1);
+        assert_eq!(scope.checks.get(), admitted + 1);
+        assert_eq!(r.next_deadline(), Some(start + Duration::from_millis(20)));
+        clock.advance(Duration::from_millis(15));
+        let mut result = None;
+        for _ in 0..4 {
+            r.poll_budgeted(8).unwrap();
+            if let Poll::Ready(done) = poll(&mut recv) {
+                result = Some(done);
+                break;
+            }
+        }
+        assert!(matches!(result, Some(Err(Error::DeadlineExceeded))));
+        assert_eq!(r.in_flight(), 0);
+    }
+
+    /// An abandoned operation keeps its scope and held charge in the ring
+    /// until it fences, then releases them.
+    #[test]
+    fn abandoned_operation_retains_its_admission_until_fenced() {
+        let clock = SimClock::new(10);
+        let ctx = clock.ctx(0);
+        let sim = SimOs::new();
+        let r = super::super::Reactor::<BudgetScope>::new(4, &Env::sim(&sim, ctx.clone()));
+        let (_left, right) = sim.socket_pair();
+        let scope = BudgetScope {
+            clock: ctx.clock.clone(),
+            until: Rc::new(Cell::new(ctx.clock.now() + Duration::from_secs(60))),
+            checks: Rc::default(),
+        };
+        let held = Rc::new(());
+        let charge: Charge = Box::new(held.clone());
+        let mut recv = r.run_holding(
+            &scope,
+            None,
+            SubmissionKind::OtherIo,
+            Some(charge),
+            |io, ctx| io.recv(Rc::new(right), vec![0; 1], (), ctx),
+        );
+        assert!(poll(&mut recv).is_pending());
+        drop(recv);
+        assert_eq!(Rc::strong_count(&held), 2, "kept until the fence");
+        assert_eq!(r.in_flight(), 1);
+        let mut fence = r.drain();
+        while poll(&mut fence).is_pending() {
+            r.poll_budgeted(8).unwrap();
+        }
+        assert_eq!(r.in_flight(), 0);
+        assert_eq!(Rc::strong_count(&held), 1);
     }
 }
 

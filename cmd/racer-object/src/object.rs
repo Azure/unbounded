@@ -3,10 +3,10 @@
 
 //! Request semantics shared by the S3 and Azure APIs.
 //!
-//! Object identities must match the in-tree `internal/racerobject` library
-//! byte for byte so both compute the same Racer keys. Everything here is
-//! pure (no I/O) so it can be tested exhaustively and so the hot path can reuse
-//! buffers owned by the connection.
+//! This module is the reference for object identities: the dataplane and
+//! clients reproduce its canonical bytes so they compute the same Racer keys.
+//! Everything here is pure (no I/O) so it can be tested exhaustively and so the
+//! hot path can reuse buffers owned by the connection.
 
 use sha2::{Digest, Sha256};
 
@@ -113,8 +113,7 @@ pub fn status_text(status: u16) -> &'static str {
 pub struct Identity {
     /// Lowercase hex SHA-256 of `metadata`.
     pub key: [u8; 64],
-    /// Canonical schema-1 JSON, byte-identical to `internal/racerobject`
-    /// so the Racer key matches.
+    /// Canonical schema-1 JSON, the reference encoding for the Racer key.
     pub metadata: Vec<u8>,
 }
 
@@ -176,9 +175,8 @@ pub fn identity(bucket: &[u8], key: &[u8], version: &[u8]) -> Option<Identity> {
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Append a JSON string in the canonical encoding used by
-/// `internal/racerobject`, including HTML-safe escapes and U+2028/U+2029
-/// escapes.
+/// Append a JSON string in the canonical identity encoding, including
+/// HTML-safe escapes and U+2028/U+2029 escapes.
 fn json_string(out: &mut Vec<u8>, s: &[u8]) {
     out.push(b'"');
     let mut i = 0;

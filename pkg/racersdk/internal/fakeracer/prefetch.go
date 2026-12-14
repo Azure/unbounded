@@ -53,11 +53,11 @@ type PrefetchConfig struct {
 	CacheUID string
 	// Passthrough rejects every PUT with 409 passthrough.
 	Passthrough bool
-	// MaxBodyBytes, MaxRefs, MaxTickets, and RefsPage default to 4194304,
-	// 16384, 1024, and 256.
-	MaxBodyBytes, MaxRefs, MaxTickets, RefsPage int
-	// MaxTTL, MaxWait, and Retention default to 3600s, 60s, and 300s.
-	MaxTTL, MaxWait, Retention time.Duration
+	// MaxBodyBytes, MaxRefs, and MaxTickets default to 4194304, 16384, and
+	// 1024.
+	MaxBodyBytes, MaxRefs, MaxTickets int
+	// MaxTTL and Retention default to 3600s and 300s.
+	MaxTTL, Retention time.Duration
 	// Now defaults to time.Now.
 	Now func() time.Time
 	// Admit may reject a PUT, for example with 429 ticket_limit.
@@ -117,16 +117,8 @@ func NewPrefetches(config PrefetchConfig) *Prefetches {
 		config.MaxTickets = 1024
 	}
 
-	if config.RefsPage <= 0 {
-		config.RefsPage = wire.PrefetchRefsPage
-	}
-
 	if config.MaxTTL <= 0 {
 		config.MaxTTL = time.Hour
-	}
-
-	if config.MaxWait <= 0 {
-		config.MaxWait = time.Minute
 	}
 
 	if config.Retention <= 0 {
@@ -605,8 +597,8 @@ func (t *ticket) settled() bool {
 }
 
 // statusJSON is the status body exactly as Racer sends it: every field is
-// present, reason is null unless canceled, and refs and next_cursor (null on
-// the last page) appear only when refs were requested.
+// present, reason is null unless canceled, and refs appears only when refs
+// were requested.
 type statusJSON struct {
 	ID            string                    `json:"id"`
 	CacheUID      string                    `json:"cache_uid"`
@@ -625,9 +617,7 @@ type statusJSON struct {
 	RefsFailed    uint64                    `json:"refs_failed"`
 	RefsPending   uint64                    `json:"refs_pending"`
 	Bytes         wire.PrefetchBytes        `json:"bytes"`
-	Coverage      *wire.PrefetchCoverage    `json:"coverage,omitempty"`
 	Refs          *[]wire.PrefetchRefStatus `json:"refs,omitempty"`
-	NextCursor    **string                  `json:"next_cursor,omitempty"`
 }
 
 // summaryJSON is one entry of the list body.
@@ -647,8 +637,7 @@ type listJSON struct {
 	Prefetches []summaryJSON `json:"prefetches"`
 }
 
-// render builds a status. Callers hold p.mu and have run gc. The cursor, if
-// any, has been validated by decodeCursor.
+// render builds a status. Callers hold p.mu and have run gc.
 func (p *Prefetches) render(ctx context.Context, t *ticket, q wire.PrefetchQuery) statusJSON {
 	p.evaluate(ctx, t)
 
@@ -717,35 +706,12 @@ func (p *Prefetches) render(ctx context.Context, t *ticket, q wire.PrefetchQuery
 		s.State = "PARTIAL"
 	}
 
-	if q.Coverage {
-		s.Coverage = &wire.PrefetchCoverage{ResidentBytes: s.Bytes.Admitted, ObservedAtMs: p.config.Now().UnixMilli()}
-	}
-
 	if q.Refs != "" {
-		// Like Racer, the cursor is an offset into the filtered refs.
-		start, _ := decodeCursor(q.Cursor, t) //nolint:errcheck // Validated by status.
-
 		refs := []wire.PrefetchRefStatus{}
-
-		var next *string
-
-		matched := 0
 
 		for i, ref := range t.refs {
 			if q.Refs == "failed" && ref.outcome != "failed" {
 				continue
-			}
-
-			matched++
-			if matched <= start {
-				continue
-			}
-
-			if len(refs) == p.config.RefsPage {
-				cursor := encodeCursor(t, start+len(refs))
-				next = &cursor
-
-				break
 			}
 
 			status := wire.PrefetchRefStatus{Index: uint64(i), Key: ref.ref.Key, ETag: ref.etag, Offset: ref.ref.Offset, Length: ref.length, Outcome: ref.outcome}
@@ -757,95 +723,31 @@ func (p *Prefetches) render(ctx context.Context, t *ticket, q wire.PrefetchQuery
 			refs = append(refs, status)
 		}
 
-		s.Refs, s.NextCursor = &refs, &next
+		s.Refs = &refs
 	}
 
 	return s
 }
 
-// encodeCursor uses Racer's "<generation>.<sequence>.<offset>" format.
-func encodeCursor(t *ticket, offset int) string {
-	return fmt.Sprintf("%d.%d.%d", t.generation, t.sequence, offset)
-}
-
-// decodeCursor returns the offset of a cursor for t's current window. An
-// empty cursor is offset 0.
-func decodeCursor(cursor string, t *ticket) (int, *prefetchFailure) {
-	if cursor == "" {
-		return 0, nil
-	}
-
-	parts := strings.Split(cursor, ".")
-	if len(parts) < 3 {
-		return 0, invalidRequest("invalid cursor")
-	}
-
-	var numbers [2]uint64
-
-	for i := range numbers {
-		n, err := strconv.ParseUint(parts[i], 10, 64)
-		if err != nil {
-			return 0, invalidRequest("invalid cursor")
-		}
-
-		numbers[i] = n
-	}
-
-	// Bit size 31 keeps the offset within int32, so the int conversion is exact.
-	offset, err := strconv.ParseUint(parts[2], 10, 31)
-	if err != nil {
-		return 0, invalidRequest("invalid cursor")
-	}
-
-	if numbers[0] != t.generation || numbers[1] != t.sequence {
-		return 0, invalidRequest("cursor belongs to another generation or sequence")
-	}
-
-	return int(offset), nil
-}
-
 func (p *Prefetches) status(r *http.Request, id string) (int, any, *prefetchFailure) {
-	q, err := wire.ParsePrefetchQuery(r.URL.RawQuery, p.config.MaxWait)
+	q, err := wire.ParsePrefetchQuery(r.URL.RawQuery)
 	if err != nil {
 		return 0, nil, invalidRequest("invalid query")
 	}
 
 	ctx := r.Context()
-	deadline := time.Now().Add(q.Wait)
 
-	for first := true; ; first = false {
-		p.mu.Lock()
-		p.gc(ctx, p.config.Now())
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
-		t, ok := p.tickets[id]
-		if !ok {
-			p.mu.Unlock()
-			return 0, nil, fail(http.StatusNotFound, wire.PrefetchNotFound, "prefetch %s not found", id)
-		}
+	p.gc(ctx, p.config.Now())
 
-		// Like Racer, validate the cursor before waiting and again after.
-		if _, f := decodeCursor(q.Cursor, t); f != nil {
-			p.mu.Unlock()
-			return 0, nil, f
-		}
-
-		p.evaluate(ctx, t)
-
-		if t.settled() || (!first && !time.Now().Before(deadline)) || q.Wait == 0 {
-			s := p.render(ctx, t, q)
-			p.mu.Unlock()
-
-			return http.StatusOK, s, nil
-		}
-
-		p.mu.Unlock()
-
-		select {
-		case <-ctx.Done():
-			return 0, nil, fail(http.StatusServiceUnavailable, wire.PrefetchUnavailable, "client went away")
-		case <-time.After(max(0, min(5*time.Millisecond, time.Until(deadline)))):
-		}
+	t, ok := p.tickets[id]
+	if !ok {
+		return 0, nil, fail(http.StatusNotFound, wire.PrefetchNotFound, "prefetch %s not found", id)
 	}
+
+	return http.StatusOK, p.render(ctx, t, q), nil
 }
 
 func (p *Prefetches) cancel(ctx context.Context, id string) (int, any, *prefetchFailure) {

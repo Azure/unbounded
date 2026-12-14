@@ -8,7 +8,7 @@ This guide adds Unbounded to a Kubernetes cluster you already have running.
 You'll label gateway nodes, initialize a site, and join remote machines.
 
 > Starting from scratch? See the
-> [Getting Started]({{< relref "guides/getting-started" >}}) guide to create an
+> [Getting Started](https://unbounded-cloud.io/guides/getting-started/) guide to create an
 > AKS cluster with everything pre-configured.
 
 ## What You'll Do
@@ -27,7 +27,7 @@ You'll label gateway nodes, initialize a site, and join remote machines.
 > cluster nodes with UDP 51820-51899 open, and remote machines reachable via SSH.
 
 {{< callout type="info" >}}
-**Clusters with an existing CNI** (e.g. Cilium, Calico, Azure CNI): Unbounded works alongside your existing CNI. Pass `--manage-cni-plugin=false` when running `site init`, or set `manageCniPlugin: false` on the Site resource after creation. See the [manageCniPlugin reference]({{< relref "reference/networking/custom-resources#managecniplugin-behavior" >}}) for details.
+**Clusters with an existing CNI** (e.g. Cilium, Calico, Azure CNI): Unbounded works alongside your existing CNI. Pass `--manage-cni-plugin=false` when running `site init`, or set `manageCniPlugin: false` on the Site resource after creation. See the [manageCniPlugin reference](https://unbounded-cloud.io/reference/networking/custom-resources/#managecniplugin-behavior) for details.
 
 **Clusters without a CNI** (created with `--network-plugin none`): No extra configuration is needed — unbounded-net will serve as the CNI.
 {{< /callout >}}
@@ -118,7 +118,7 @@ kubectl unbounded site init \
 </details>
 
 {{< callout type="tip" >}}
-**AKS users:** The `aks-quickstart.sh setup` command can auto-detect your cluster's CIDRs and add a properly configured gateway node pool. See the [Getting Started]({{< relref "guides/getting-started" >}}) guide for details.
+**AKS users:** The `aks-quickstart.sh setup` command can auto-detect your cluster's CIDRs and add a properly configured gateway node pool. See the [Getting Started](https://unbounded-cloud.io/guides/getting-started/) guide for details.
 {{< /callout >}}
 
 ---
@@ -174,15 +174,15 @@ watch 'kubectl get machines'
 
 ## Next Steps
 
-- **[Project Overview]({{< relref "concepts/overview" >}})** -- how the
+- **[Project Overview](https://unbounded-cloud.io/concepts/overview/)** -- how the
   components fit together
-- **[SSH Guide]({{< relref "guides/ssh" >}})** -- bastion hosts,
+- **[SSH Guide](https://unbounded-cloud.io/guides/ssh/)** -- bastion hosts,
   troubleshooting, and the full provisioning lifecycle
-- **[PXE Guide]({{< relref "guides/pxe" >}})** -- boot bare-metal servers
+- **[PXE Guide](https://unbounded-cloud.io/guides/pxe/)** -- boot bare-metal servers
   with metalman
-- **[Networking Concepts]({{< relref "concepts/networking" >}})** -- cross-site
+- **[Networking Concepts](https://unbounded-cloud.io/concepts/networking/)** -- cross-site
   pod networking deep dive
-- **[CLI Reference]({{< relref "reference/cli" >}})** -- all
+- **[CLI Reference](https://unbounded-cloud.io/reference/cli/)** -- all
   `kubectl unbounded` commands and flags
-- **[CRD Reference]({{< relref "reference/machina-crd" >}})** -- Machine and
+- **[CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)** -- Machine and
   Image API specification

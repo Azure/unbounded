@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 struct Opaque;
 
 impl crate::http::Opaque for Opaque {
-    const NAMES: &'static [&'static str] = &["authorization", "racer-metadata"];
+    const NAMES: &'static [&'static str] = crate::http::OPAQUE_FIELDS;
 }
 
 type Codec = crate::http::Codec<Opaque>;

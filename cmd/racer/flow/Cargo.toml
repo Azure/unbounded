@@ -9,4 +9,4 @@ description = "Policy-driven quotas, keyed coalescing, completion-owned flights,
 [dependencies]
 futures = "0.3"
 page-alloc = { path = "../alloc" }
-racer-flow-core = { path = "../flow-core" }
+racer-core = { path = "../core" }

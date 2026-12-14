@@ -1,4 +1,4 @@
-//! Control API and admission webhook servers.
+//! Control API server.
 //!
 //! The API uses exact paths and methods, canonical `after=N` cursors, and
 //! payload-free JSON errors. It sets `Retry-After: 1` on 429 and 503 and
@@ -27,9 +27,6 @@ use std::{
 
 /// Primary-only route that seats use to copy the committed image.
 pub const REPLICA_PATH: &str = "/internal/v1/replica";
-
-/// Header naming the client's delta base content hash.
-pub const DELTA_HEADER: &str = "X-Racer-Delta-Base";
 
 /// Plaintext written per step; authority is rechecked before each.
 const WRITE_CHUNK: usize = 64 * 1024;
@@ -372,7 +369,7 @@ impl Server {
                 .seat
                 .borrow()
                 .as_ref()
-                .map(|s| s.control_tls.borrow().clone())
+                .and_then(|s| s.control_tls.borrow().clone())
             else {
                 continue;
             };
@@ -566,16 +563,14 @@ impl Server {
         if !self.shared.ready() {
             return Err(ProtocolFailure::Unavailable.into());
         }
-        let seat = self
+        let write = self.write_slot()?;
+        let issuer = self
             .shared
-            .seat
+            .issuer
             .borrow()
             .clone()
             .ok_or(ProtocolFailure::Unavailable)?;
-        let write = self.write_slot()?;
-        let chain = seat
-            .issuer
-            .borrow()
+        let chain = issuer
             .issue(
                 &cluster,
                 &caller.node.uid,
@@ -584,7 +579,6 @@ impl Server {
             )
             .map_err(pki_failure)?;
         let response = wire::EnrollmentResponse {
-            block_devices: block_devices(&caller.node.annotations),
             schema_version: wire::SCHEMA_VERSION,
             cluster: request.cluster,
             node: wire::NodeId(caller.node.uid.clone()),
@@ -679,7 +673,7 @@ impl Server {
                 }
                 // A newer image may have landed while queued.
                 let image = self.shared.image().filter(newer).unwrap_or(image);
-                let base = head.one(DELTA_HEADER).ok().flatten();
+                let base = head.one(wire::DELTA_BASE_HEADER).ok().flatten();
                 Reply::ok(image.for_base(after, base), write)
             }
         };
@@ -851,454 +845,26 @@ fn require_primary(is_primary: bool) -> Result<(), ProtocolFailure> {
     }
 }
 
-/// Valid block device pattern from Node annotations, as the old controller.
-pub fn block_devices(annotations: &std::collections::BTreeMap<String, String>) -> Option<String> {
-    let v = annotations.get(crate::annotations::BLOCK_DEVICES)?;
-    (!v.is_empty() && v.len() <= 1024 && regex::Regex::new(v).is_ok()).then(|| v.clone())
-}
-
-/// Concurrent admission bodies held in memory, each up to
-/// [`crate::webhook::MAX_REQUEST_BYTES`].
-const MAX_ADMISSION_BODIES: usize = 8;
-
-/// One webhook listener with its own budget, for tests.
-#[cfg(test)]
-pub(crate) async fn run_webhook_with(
-    shared: Rc<Shared>,
-    listener: Listener,
-    bodies: usize,
-    idle: Duration,
-    io: Duration,
-) {
-    let budget = WebhookBudget::new(limits::MAX_WEBHOOK_CONNECTIONS, bodies);
-    serve_webhook(shared, listener, budget, idle, io).await
-}
-
-/// Webhook connection and admission body slots. One budget is shared by
-/// every webhook listener, so serving more than one Pod IP family never
-/// raises the bounds that [`limits`] reserves descriptors and memory for.
-#[derive(Clone)]
-pub(crate) struct WebhookBudget {
-    connections: Slots,
-    bodies: Slots,
-}
-
-impl WebhookBudget {
-    pub(crate) fn new(connections: usize, bodies: usize) -> Self {
-        Self {
-            connections: Slots::new(connections),
-            bodies: Slots::new(bodies),
-        }
+/// TLS 1.3 client config that verifies the server with WebPKI against the
+/// cluster CA in `roots`, before any credential is sent.
+pub fn ca_client(roots: &[Vec<u8>]) -> Result<Arc<rustls::ClientConfig>, crate::Error> {
+    let mut store = rustls::RootCertStore::empty();
+    for r in roots {
+        store
+            .add(rustls::pki_types::CertificateDer::from(r.clone()))
+            .map_err(|_| crate::Error::Unavailable)?;
     }
-}
-
-/// Serve the webhook on each listener under one shared budget.
-pub fn spawn_webhooks(
-    shared: &Rc<Shared>,
-    listeners: impl IntoIterator<Item = Listener>,
-) -> Result<(), crate::Error> {
-    let budget = WebhookBudget::new(limits::MAX_WEBHOOK_CONNECTIONS, MAX_ADMISSION_BODIES);
-    for listener in listeners {
-        rt::spawn(serve_webhook(
-            shared.clone(),
-            listener,
-            budget.clone(),
-            limits::IDLE_TIMEOUT,
-            limits::IO_TIMEOUT,
-        ))?;
+    if store.is_empty() {
+        return Err(crate::Error::Unavailable);
     }
-    Ok(())
-}
-
-pub(crate) async fn serve_webhook(
-    shared: Rc<Shared>,
-    listener: Listener,
-    budget: WebhookBudget,
-    idle: Duration,
-    io: Duration,
-) {
-    let WebhookBudget {
-        connections: slots,
-        bodies,
-    } = budget;
-    while !shared.stopping.get() {
-        let Ok((tcp, _)) = listener.accept().await else {
-            rt::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let Some(slot) = slots.try_acquire() else {
-            continue;
-        };
-        let Some(tls) = shared
-            .seat
-            .borrow()
-            .as_ref()
-            .map(|s| s.webhook_tls.borrow().clone())
-        else {
-            continue;
-        };
-        let shared = shared.clone();
-        let bodies = bodies.clone();
-        let _ = rt::spawn(async move {
-            let _slot = slot;
-            let Ok(Ok(stream)) = rt::timeout(io, TlsStream::server(tcp, tls)).await else {
-                return;
-            };
-            webhook_connection(&shared, &bodies, Conn::new(stream), idle, io).await;
-        });
-    }
-}
-
-fn status(code: u16, close: bool) -> Vec<u8> {
-    let headers: &[(&str, &str)] = if code == 503 || code == 429 {
-        &[("Retry-After", "1")]
-    } else {
-        &[]
-    };
-    http::response_head(code, headers, 0, close)
-}
-
-/// Route checks done before any body byte is read.
-fn webhook_route(head: &Head) -> Result<(), u16> {
-    let (path, query) = http::split_target(&head.target);
-    // Kubernetes appends its webhook deadline as whole seconds. Keep our own
-    // I/O limits, and accept no other query, fragment, or encoded path.
-    let query_valid = query.is_none_or(|q| {
-        let Some(seconds) = q.strip_prefix("timeout=").and_then(|v| v.strip_suffix('s')) else {
-            return false;
-        };
-        !seconds.starts_with('0')
-            && seconds.bytes().all(|b| b.is_ascii_digit())
-            && seconds.parse::<u8>().is_ok_and(|v| (1..=30).contains(&v))
-    });
-    if path != crate::webhook::PATH || !query_valid {
-        return Err(404);
-    }
-    if head.method != "POST" {
-        return Err(405);
-    }
-    if !json_request(head) {
-        return Err(415);
-    }
-    Ok(())
-}
-
-async fn webhook_connection(
-    shared: &Shared,
-    bodies: &Slots,
-    mut conn: Conn,
-    idle: Duration,
-    io: Duration,
-) {
-    loop {
-        let head = match next_head(&mut conn, idle, io).await {
-            Ok(h) => h,
-            Err(Some(_)) => {
-                let _ = rt::timeout(io, conn.tls.write_all(&status(413, true))).await;
-                return;
-            }
-            Err(None) => return,
-        };
-        // Held from before the body read until the reply is written.
-        let mut permit = None;
-        let reply = match webhook_route(&head) {
-            // The body is unread: answer and close.
-            Err(code) => Err(status(code, true)),
-            Ok(()) => match bodies.try_acquire() {
-                None => Err(status(429, true)),
-                Some(slot) => {
-                    permit = Some(slot);
-                    match rt::timeout(
-                        io,
-                        conn.read_request_body(&head, crate::webhook::MAX_REQUEST_BYTES),
-                    )
-                    .await
-                    {
-                        Ok(Ok(body)) => Ok(webhook_reply(shared, &body).await),
-                        Ok(Err(HttpError::TooLarge)) => Err(status(413, true)),
-                        Ok(Err(HttpError::Invalid)) => Err(status(400, true)),
-                        _ => return,
-                    }
-                }
-            },
-        };
-        let (bytes, close) = match reply {
-            Ok(b) => (b, wants_close(&head)),
-            Err(b) => (b, true),
-        };
-        // Admissions are authority-fenced like control responses. Refusals
-        // carry no decision and are written regardless.
-        let authority = || {
-            if shared.has_authority() {
-                shared.authority().deadline()
-            } else {
-                None
-            }
-        };
-        let authorized = bytes.starts_with(b"HTTP/1.1 200");
-        let deadline = crate::rt::now() + io;
-        if !write_fenced(&mut conn.tls, &bytes, &[], deadline, authorized, authority).await {
-            return;
-        }
-        drop(permit);
-        if close || shared.stopping.get() {
-            let _ = rt::timeout(io, conn.tls.close()).await;
-            return;
-        }
-    }
-}
-
-/// Shared budget for every API GET made while answering one review: all
-/// ClusterCaches and the Node run concurrently against one deadline. The
-/// webhook's `timeoutSeconds` is 5 (deploy/racer/mutating-webhook.yaml.tmpl),
-/// and the review body read and reply write share that window, so the
-/// lookups get 3 seconds and the rest keeps at least 2.
-const LOOKUP_BUDGET: Duration = Duration::from_secs(3);
-
-/// Reads each named ClusterCache with a direct GET, all concurrently and all
-/// bounded by the same deadline `at`. Seats do not watch
-/// ClusterCaches; only the primary does, and a review must be answered by
-/// any seat. Any failure other than 404, including a timeout, is
-/// [`crate::webhook::CacheLookup::Unavailable`], which denies the pod with
-/// a retryable status. A 404, including one because the CRD is not
-/// installed, is `NotFound`.
-pub(crate) async fn cache_lookups(
-    api: &crate::kube::Kube,
-    names: Vec<String>,
-    at: Instant,
-) -> std::collections::BTreeMap<String, crate::webhook::CacheLookup> {
-    use crate::webhook::CacheLookup;
-    futures::future::join_all(names.into_iter().map(|name| async move {
-        let path = format!(
-            "{}/{}",
-            crate::kube::paths::CACHES,
-            crate::kube::escape(&name)
-        );
-        let found = match rt::deadline(at, api.get(&path)).await {
-            Ok(Ok(cache)) => match cache.get("spec").and_then(|s| s.get("nodeSelector")) {
-                None | Some(serde_json::Value::Null) => CacheLookup::Found(None),
-                Some(sel) => CacheLookup::Found(Some(sel.clone())),
-            },
-            Ok(Err(crate::kube::KubeError::NotFound)) => CacheLookup::NotFound,
-            _ => CacheLookup::Unavailable,
-        };
-        (name, found)
-    }))
-    .await
-    .into_iter()
-    .collect()
-}
-
-/// Reads the Node a pod is bound to with a direct GET, under the same
-/// fail-closed rules as [`cache_lookups`]: a 404 is `NotFound`, any other
-/// failure, including passing the deadline `at`, is `Unavailable`.
-pub(crate) async fn node_lookup(
-    api: &crate::kube::Kube,
-    name: &str,
-    at: Instant,
-) -> crate::webhook::NodeLookup {
-    use crate::webhook::NodeLookup;
-    let path = crate::kube::paths::node(&crate::kube::escape(name));
-    match rt::deadline(at, api.get(&path)).await {
-        Ok(Ok(node)) => {
-            let labels = node
-                .get("metadata")
-                .and_then(|m| m.get("labels"))
-                .and_then(serde_json::Value::as_object)
-                .map(|l| {
-                    l.iter()
-                        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            NodeLookup::Found(labels)
-        }
-        Ok(Err(crate::kube::KubeError::NotFound)) => NodeLookup::NotFound,
-        _ => NodeLookup::Unavailable,
-    }
-}
-
-/// Runs every GET a review needs concurrently under one deadline `at`.
-/// A pod bound with spec.nodeName skips the scheduler, so its Node is
-/// checked against a cache's selector. The Node GET starts alongside the
-/// cache GETs rather than after them so the review never pays for two
-/// serial round trips; admission ignores it when no cache has a selector.
-/// Pods naming no cache make no request at all.
-pub(crate) async fn review_lookups(
-    api: &crate::kube::Kube,
-    review: &crate::webhook::Review,
-    at: Instant,
-) -> (
-    std::collections::BTreeMap<String, crate::webhook::CacheLookup>,
-    Option<(crate::webhook::NodeLookup, String)>,
-) {
-    let names = review.caches();
-    let node_name = review.node_name().filter(|_| !names.is_empty());
-    let node = async {
-        match node_name {
-            Some(name) => Some((node_lookup(api, &name, at).await, name)),
-            None => None,
-        }
-    };
-    futures::join!(cache_lookups(api, names, at), node)
-}
-
-/// Admission response bytes for one review body.
-pub async fn webhook_reply(shared: &Shared, body: &[u8]) -> Vec<u8> {
-    let Some(image) = shared.config.object_image.as_deref() else {
-        return status(503, false);
-    };
-    if !shared.has_authority() {
-        return status(503, false);
-    }
-    let review = match crate::webhook::Review::parse(body) {
-        Ok(r) => r,
-        Err(_) => return http::response_head(400, &[], 0, false),
-    };
-    let (caches, node) =
-        review_lookups(&shared.api, &review, crate::rt::now() + LOOKUP_BUDGET).await;
-    let out = review.respond(
-        image,
-        &crate::webhook::Lookups {
-            cache: &|name| {
-                caches
-                    .get(name)
-                    .cloned()
-                    .unwrap_or(crate::webhook::CacheLookup::Unavailable)
-            },
-            node: &|name| match &node {
-                Some((found, n)) if n == name => found.clone(),
-                _ => crate::webhook::NodeLookup::Unavailable,
-            },
-        },
-    );
-    let mut r = http::response_head(
-        200,
-        &[("Content-Type", "application/json")],
-        out.len(),
-        false,
-    );
-    r.extend(out);
-    r
-}
-
-/// Check a server certificate against a pin before any credential is sent.
-///
-/// The presented end entity must equal the pin byte for byte, arrive without
-/// intermediates, be within validity, carry a valid self-signature, not be a
-/// CA, allow serverAuth, and name `name` in its SANs. The pin alone proves
-/// key possession through the handshake; the rest refuses a mis-issued or
-/// repurposed certificate even if it was advertised.
-pub fn check_pinned(
-    pin: &[u8],
-    end_entity: &[u8],
-    intermediates: usize,
-    name: &rustls::pki_types::ServerName<'_>,
-    now: u64,
-) -> Result<(), rustls::Error> {
-    use rustls::{CertificateError, Error};
-    use x509_parser::extensions::GeneralName;
-    let bad = |e: CertificateError| Error::InvalidCertificate(e);
-    if end_entity != pin || intermediates != 0 {
-        return Err(bad(CertificateError::UnknownIssuer));
-    }
-    let (rest, c) =
-        x509_parser::parse_x509_certificate(pin).map_err(|_| bad(CertificateError::BadEncoding))?;
-    if !rest.is_empty() {
-        return Err(bad(CertificateError::BadEncoding));
-    }
-    let t = i64::try_from(now).unwrap_or(i64::MAX);
-    if t < c.validity().not_before.timestamp() {
-        return Err(bad(CertificateError::NotValidYet));
-    }
-    if t >= c.validity().not_after.timestamp() {
-        return Err(bad(CertificateError::Expired));
-    }
-    if c.issuer() != c.subject() || c.verify_signature(None).is_err() {
-        return Err(bad(CertificateError::BadSignature));
-    }
-    match c.basic_constraints() {
-        Ok(None) => {}
-        Ok(Some(b)) if !b.value.ca => {}
-        _ => return Err(bad(CertificateError::InvalidPurpose)),
-    }
-    match c.extended_key_usage() {
-        Ok(Some(e)) if e.value.server_auth => {}
-        _ => return Err(bad(CertificateError::InvalidPurpose)),
-    }
-    let names = match c.subject_alternative_name() {
-        Ok(Some(san)) => san.value.general_names.clone(),
-        _ => return Err(bad(CertificateError::NotValidForName)),
-    };
-    let matches = names.iter().any(|n| match (n, name) {
-        (GeneralName::IPAddress(b), rustls::pki_types::ServerName::IpAddress(ip)) => {
-            match std::net::IpAddr::from(*ip) {
-                std::net::IpAddr::V4(v) => *b == v.octets().as_slice(),
-                std::net::IpAddr::V6(v) => *b == v.octets().as_slice(),
-            }
-        }
-        (GeneralName::DNSName(d), rustls::pki_types::ServerName::DnsName(n)) => {
-            d.eq_ignore_ascii_case(n.as_ref())
-        }
-        _ => false,
-    });
-    if !matches {
-        return Err(bad(CertificateError::NotValidForName));
-    }
-    Ok(())
-}
-
-/// TLS client config pinning one exact self-signed certificate. See
-/// [`check_pinned`].
-pub fn pinned_client(certificate: &[u8]) -> Result<Arc<rustls::ClientConfig>, crate::Error> {
-    #[derive(Debug)]
-    struct Pin(Vec<u8>, rustls::crypto::WebPkiSupportedAlgorithms);
-    impl rustls::client::danger::ServerCertVerifier for Pin {
-        fn verify_server_cert(
-            &self,
-            end_entity: &rustls::pki_types::CertificateDer<'_>,
-            intermediates: &[rustls::pki_types::CertificateDer<'_>],
-            name: &rustls::pki_types::ServerName<'_>,
-            _: &[u8],
-            now: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            check_pinned(
-                &self.0,
-                end_entity.as_ref(),
-                intermediates.len(),
-                name,
-                now.as_secs(),
-            )?;
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            m: &[u8],
-            c: &rustls::pki_types::CertificateDer<'_>,
-            d: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls12_signature(m, c, d, &self.1)
-        }
-        fn verify_tls13_signature(
-            &self,
-            m: &[u8],
-            c: &rustls::pki_types::CertificateDer<'_>,
-            d: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            rustls::crypto::verify_tls13_signature(m, c, d, &self.1)
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            self.1.supported_schemes()
-        }
-    }
-    let provider = rustls::crypto::ring::default_provider();
-    let algorithms = provider.signature_verification_algorithms;
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|_| crate::Error::InvalidConfiguration)?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pin(certificate.to_vec(), algorithms)))
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_details(
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        crate::rt::time_provider(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| crate::Error::InvalidConfiguration)?
+    .with_root_certificates(store)
+    .with_no_client_auth();
     Ok(Arc::new(config))
 }
 
@@ -1317,7 +883,6 @@ mod tests {
     use super::*;
     use crate::{
         kube::fake,
-        pki::ServingIdentity,
         rt::{Executor, Tcp},
     };
     use rustls::pki_types::ServerName;
@@ -1327,60 +892,6 @@ mod tests {
 
     fn ip_name(ip: &str) -> ServerName<'static> {
         ServerName::IpAddress(ip.parse::<std::net::IpAddr>().unwrap().into())
-    }
-
-    fn now() -> u64 {
-        unix_now()
-    }
-
-    #[test]
-    fn pinned_accepts_only_a_valid_self_signed_server_leaf() {
-        let t = SystemTime::now();
-        let ip: std::net::IpAddr = POD_IP.parse().unwrap();
-        let names = vec!["racer-webhook.racer-system.svc".to_owned()];
-        let good = ServingIdentity::pinned(&[ip], &names, t, Duration::from_secs(3600)).unwrap();
-        let pin = &good.leaf_der;
-        check_pinned(pin, pin, 0, &ip_name(POD_IP), now()).unwrap();
-        check_pinned(
-            pin,
-            pin,
-            0,
-            &ServerName::try_from("RACER-webhook.racer-system.svc").unwrap(),
-            now(),
-        )
-        .unwrap();
-        // Wrong name, intermediates, other bytes, time.
-        assert!(check_pinned(pin, pin, 0, &ip_name("127.0.0.9"), now()).is_err());
-        assert!(
-            check_pinned(
-                pin,
-                pin,
-                0,
-                &ServerName::try_from("x.example").unwrap(),
-                now()
-            )
-            .is_err()
-        );
-        assert!(check_pinned(pin, pin, 1, &ip_name(POD_IP), now()).is_err());
-        let other = ServingIdentity::pinned(&[ip], &names, t, Duration::from_secs(3600)).unwrap();
-        assert!(check_pinned(pin, &other.leaf_der, 0, &ip_name(POD_IP), now()).is_err());
-        assert!(check_pinned(pin, pin, 0, &ip_name(POD_IP), now() + 7200).is_err());
-        assert!(check_pinned(pin, pin, 0, &ip_name(POD_IP), now() - 3600).is_err());
-        // A pinned CA, or a leaf signed by someone else, is refused.
-        let issued =
-            ServingIdentity::generate(&[ip], &names, t, Duration::from_secs(3600)).unwrap();
-        let (ca, leaf) = (&issued.ca_der, &issued.leaf_der);
-        assert!(check_pinned(ca, ca, 0, &ip_name(POD_IP), now()).is_err());
-        assert!(check_pinned(leaf, leaf, 0, &ip_name(POD_IP), now()).is_err());
-        // No serverAuth EKU.
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        p.subject_alt_names.push(rcgen::SanType::IpAddress(ip));
-        p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-        let client_only = p.self_signed(&key).unwrap().der().to_vec();
-        assert!(check_pinned(&client_only, &client_only, 0, &ip_name(POD_IP), now()).is_err());
-        // Garbage pin.
-        assert!(check_pinned(b"x", b"x", 0, &ip_name(POD_IP), now()).is_err());
     }
 
     #[test]
@@ -1404,20 +915,46 @@ mod tests {
     }
 
     /// A shared state holding a seat, but not ready to serve.
+    /// Returns the cluster CA the seat's serving certificate chains to.
     fn seated(kube: Rc<crate::kube::Kube>) -> (Rc<Shared>, Vec<u8>) {
         let shared = crate::shared::tests::shared(kube);
+        let issuer = crate::pki::tests::cluster_issuer(SystemTime::now());
+        let ca = issuer.der().to_vec();
+        *shared.issuer.borrow_mut() = Some(Rc::new(issuer));
         let seat = crate::seat::new_seat(&shared, 0).unwrap();
-        let pin = seat.control.borrow().leaf_der.clone();
         *shared.seat.borrow_mut() = Some(Rc::new(seat));
-        (shared, pin)
+        (shared, ca)
     }
 
-    async fn connect(address: std::net::SocketAddr, pin: &[u8]) -> std::io::Result<Conn> {
+    async fn connect(address: std::net::SocketAddr, ca: &[u8]) -> std::io::Result<Conn> {
+        connect_as(address, ca, POD_IP).await
+    }
+
+    async fn connect_as(
+        address: std::net::SocketAddr,
+        ca: &[u8],
+        name: &str,
+    ) -> std::io::Result<Conn> {
         let tcp = Tcp::connect(address).await?;
-        let tls = pinned_client(pin).unwrap();
-        Ok(Conn::new(
-            TlsStream::client(tcp, tls, ip_name(POD_IP)).await?,
-        ))
+        let tls = ca_client(&[ca.to_vec()]).unwrap();
+        Ok(Conn::new(TlsStream::client(tcp, tls, ip_name(name)).await?))
+    }
+
+    #[test]
+    fn clients_verify_the_cluster_ca_and_the_seat_address() {
+        fake::run(|_, kube| async move {
+            let (shared, ca) = seated(kube);
+            let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            rt::spawn(Server::with_budget(shared.clone(), budget()).run(listener)).unwrap();
+            assert!(connect(address, &ca).await.is_ok());
+            // Another CA, or another address than the certificate names.
+            let other = crate::pki::tests::cluster_issuer(SystemTime::now());
+            assert!(connect(address, other.der()).await.is_err());
+            assert!(connect_as(address, &ca, "127.0.0.9").await.is_err());
+            assert!(ca_client(&[]).is_err());
+            shared.stopping.set(true);
+        });
     }
 
     /// The server ends the connection without a response, promptly.
@@ -1439,179 +976,26 @@ mod tests {
     }
 
     #[test]
-    fn cache_lookups_map_api_results() {
-        use crate::webhook::CacheLookup;
-        fake::run(|api, kube| async move {
-            let path = |n: &str| format!("{}/{n}", crate::kube::paths::CACHES);
-            let sel = serde_json::json!({"matchLabels": {"pool": "gpu"}});
-            api.put_object(
-                &path("pooled"),
-                serde_json::json!({"metadata": {"name": "pooled"}, "spec": {"nodeSelector": sel}}),
-            );
-            api.put_object(
-                &path("plain"),
-                serde_json::json!({"metadata": {"name": "plain"}, "spec": {}}),
-            );
-            let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-            let got = cache_lookups(
-                &kube,
-                names(&["pooled", "plain", "absent"]),
-                crate::rt::now() + Duration::from_secs(2),
-            )
-            .await;
-            assert_eq!(got["pooled"], CacheLookup::Found(Some(sel)));
-            assert_eq!(got["plain"], CacheLookup::Found(None));
-            assert_eq!(got["absent"], CacheLookup::NotFound);
-
-            // An API error is not proof of absence: retryable.
-            api.fail_next(&[403]);
-            let got = cache_lookups(
-                &kube,
-                names(&["plain"]),
-                crate::rt::now() + Duration::from_secs(2),
-            )
-            .await;
-            assert_eq!(got["plain"], CacheLookup::Unavailable);
-
-            // A slow API server times out the same way.
-            let delay = Arc::new(std::sync::atomic::AtomicU64::new(1000));
-            api.delay_gets(delay.clone());
-            let got = cache_lookups(
-                &kube,
-                names(&["plain"]),
-                crate::rt::now() + Duration::from_millis(100),
-            )
-            .await;
-            assert_eq!(got["plain"], CacheLookup::Unavailable);
-            delay.store(0, std::sync::atomic::Ordering::SeqCst);
-        });
-    }
-
-    /// A review naming two selector caches and a Node issues all three GETs
-    /// at once, so three slow GETs cost one round trip, not three.
-    #[test]
-    fn review_lookups_run_concurrently_under_one_deadline() {
-        use crate::webhook::{CacheLookup, NodeLookup};
-        fake::run(|api, kube| async move {
-            let sel = serde_json::json!({"matchLabels": {"pool": "gpu"}});
-            for n in ["a", "b"] {
-                api.put_object(
-                    &format!("{}/{n}", crate::kube::paths::CACHES),
-                    serde_json::json!({"metadata": {"name": n}, "spec": {"nodeSelector": sel}}),
-                );
-            }
-            api.put_object(
-                &crate::kube::paths::node("n1"),
-                serde_json::json!({"metadata": {"name": "n1", "labels": {"pool": "gpu"}}}),
-            );
-            let body = serde_json::to_vec(&serde_json::json!({
-                "apiVersion": "admission.k8s.io/v1",
-                "kind": "AdmissionReview",
-                "request": {
-                    "uid": "u",
-                    "kind": {"group": "", "version": "v1", "kind": "Pod"},
-                    "resource": {"group": "", "version": "v1", "resource": "pods"},
-                    "operation": "CREATE",
-                    "object": {
-                        "apiVersion": "v1",
-                        "kind": "Pod",
-                        "metadata": {"name": "p", "namespace": "ns", "labels": {
-                            crate::webhook::ENABLED_LABEL: crate::webhook::ENABLED_VALUE,
-                            crate::webhook::CLIENT_SOCKET_LABEL: crate::webhook::ENABLED_VALUE,
-                        }, "annotations": {
-                            crate::webhook::CACHE_ANNOTATION: "a",
-                            crate::webhook::CLIENT_CACHE_ANNOTATION: "b",
-                        }},
-                        "spec": {"nodeName": "n1", "containers": [{"name": "app", "image": "app"}]},
-                    },
-                },
-            }))
-            .unwrap();
-            let review = crate::webhook::Review::parse(&body).unwrap();
-            assert_eq!(review.caches(), ["a", "b"]);
-            let delay = Arc::new(std::sync::atomic::AtomicU64::new(400));
-            api.delay_gets(delay.clone());
-
-            // Three 400 ms GETs fit a 700 ms budget only if they overlap.
-            let started = crate::rt::now();
-            let (caches, node) =
-                review_lookups(&kube, &review, started + Duration::from_millis(700)).await;
-            assert!(started.elapsed() < Duration::from_millis(700));
-            assert_eq!(caches["a"], CacheLookup::Found(Some(sel.clone())));
-            assert_eq!(caches["b"], CacheLookup::Found(Some(sel.clone())));
-            let gpu = [("pool".to_owned(), "gpu".to_owned())].into();
-            assert_eq!(node, Some((NodeLookup::Found(gpu), "n1".to_owned())));
-
-            // Past the shared deadline every lookup is Unavailable, which
-            // admission answers with a retryable 503.
-            let started = crate::rt::now();
-            let (caches, node) =
-                review_lookups(&kube, &review, started + Duration::from_millis(100)).await;
-            assert!(started.elapsed() < Duration::from_millis(300));
-            assert_eq!(caches["a"], CacheLookup::Unavailable);
-            assert_eq!(caches["b"], CacheLookup::Unavailable);
-            assert_eq!(node, Some((NodeLookup::Unavailable, "n1".to_owned())));
-            let out = review.respond(
-                "img",
-                &crate::webhook::Lookups {
-                    cache: &|n| caches[n].clone(),
-                    node: &|_| NodeLookup::Unavailable,
-                },
-            );
-            let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
-            assert_eq!(out["response"]["allowed"], false);
-            assert_eq!(out["response"]["status"]["code"], 503);
-            delay.store(0, std::sync::atomic::Ordering::SeqCst);
-        });
-    }
-
-    #[test]
-    fn node_lookup_maps_api_results() {
-        use crate::webhook::NodeLookup;
-        fake::run(|api, kube| async move {
-            api.put_object(
-                &crate::kube::paths::node("n1"),
-                serde_json::json!({"metadata": {"name": "n1", "labels": {"pool": "gpu"}}}),
-            );
-            let t = crate::rt::now() + Duration::from_secs(2);
-            assert_eq!(
-                node_lookup(&kube, "n1", t).await,
-                NodeLookup::Found([("pool".to_owned(), "gpu".to_owned())].into())
-            );
-            assert_eq!(node_lookup(&kube, "absent", t).await, NodeLookup::NotFound);
-            api.fail_next(&[403]);
-            assert_eq!(node_lookup(&kube, "n1", t).await, NodeLookup::Unavailable);
-            let delay = Arc::new(std::sync::atomic::AtomicU64::new(1000));
-            api.delay_gets(delay.clone());
-            assert_eq!(
-                node_lookup(&kube, "n1", crate::rt::now() + Duration::from_millis(100)).await,
-                NodeLookup::Unavailable
-            );
-            delay.store(0, std::sync::atomic::Ordering::SeqCst);
-        });
-    }
-
-    #[test]
     fn slow_and_stalled_requests_are_cut_and_capacity_is_bounded() {
         fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
+            let (shared, ca) = seated(kube);
             let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             rt::spawn(Server::with_budget(shared.clone(), budget()).run(listener)).unwrap();
 
             // Idle: no request byte at all.
             let started = crate::rt::now();
-            let mut idle = connect(address, &pin).await.unwrap();
+            let mut idle = connect(address, &ca).await.unwrap();
             assert!(closed_without_reply(&mut idle).await);
             assert!(started.elapsed() < Duration::from_secs(2));
 
             // Slowloris head: the first byte arrives, the rest never does.
-            let mut slow = connect(address, &pin).await.unwrap();
+            let mut slow = connect(address, &ca).await.unwrap();
             slow.tls.write_all(b"GET /v1/snap").await.unwrap();
             assert!(closed_without_reply(&mut slow).await);
 
             // Stalled bootstrap body.
-            let mut body = connect(address, &pin).await.unwrap();
+            let mut body = connect(address, &ca).await.unwrap();
             body.tls
                 .write_all(
                     format!(
@@ -1625,7 +1009,7 @@ mod tests {
             assert!(closed_without_reply(&mut body).await);
 
             // Not ready: 503 with Retry-After, and the connection is reusable.
-            let mut ok = connect(address, &pin).await.unwrap();
+            let mut ok = connect(address, &ca).await.unwrap();
             for _ in 0..2 {
                 ok.tls
                     .write_all(&http::request("GET", "x", wire::KEYRING_PATH, &[], &[]))
@@ -1645,10 +1029,10 @@ mod tests {
             // Connection cap of 3: the fourth is refused during handshake.
             let mut held = Vec::new();
             for _ in 0..3 {
-                held.push(connect(address, &pin).await.unwrap());
+                held.push(connect(address, &ca).await.unwrap());
             }
             assert!(
-                rt::timeout(Duration::from_secs(3), connect(address, &pin))
+                rt::timeout(Duration::from_secs(3), connect(address, &ca))
                     .await
                     .unwrap()
                     .is_err()
@@ -1656,7 +1040,7 @@ mod tests {
             drop(held);
             rt::sleep(Duration::from_millis(50)).await;
             // Capacity returns once connections end.
-            let mut again = connect(address, &pin).await.unwrap();
+            let mut again = connect(address, &ca).await.unwrap();
             again
                 .tls
                 .write_all(&http::request("GET", "x", "/v1/x", &[], &[]))
@@ -1670,7 +1054,7 @@ mod tests {
     #[test]
     fn stalled_handshakes_are_bounded_separately() {
         fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
+            let (shared, ca) = seated(kube);
             let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             rt::spawn(Server::with_budget(shared.clone(), budget()).run(listener)).unwrap();
@@ -1680,14 +1064,14 @@ mod tests {
             let b = Tcp::connect(address).await.unwrap();
             rt::sleep(Duration::from_millis(50)).await;
             assert!(
-                rt::timeout(Duration::from_secs(3), connect(address, &pin))
+                rt::timeout(Duration::from_secs(3), connect(address, &ca))
                     .await
                     .unwrap()
                     .is_err()
             );
             // The handshake deadline frees them.
             rt::sleep(Duration::from_millis(500)).await;
-            assert!(connect(address, &pin).await.is_ok());
+            assert!(connect(address, &ca).await.is_ok());
             drop((a, b));
             shared.stopping.set(true);
         });
@@ -1819,7 +1203,7 @@ mod tests {
     fn unread_error_bodies_are_never_parsed_as_requests() {
         type Pipelined<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], u16);
         fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
+            let (shared, ca) = seated(kube);
             let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             rt::spawn(Server::with_budget(shared.clone(), budget()).run(listener)).unwrap();
@@ -1833,7 +1217,7 @@ mod tests {
                 ("GET", wire::SNAPSHOT_PATH, &[], 400),
             ];
             for (method, target, headers, want) in cases {
-                let mut c = connect(address, &pin).await.unwrap();
+                let mut c = connect(address, &ca).await.unwrap();
                 let mut out = http::request(method, "x", target, headers, &smuggled);
                 // And a pipelined request after the body.
                 out.extend_from_slice(&smuggled);
@@ -1843,7 +1227,7 @@ mod tests {
             }
             // Control: a bodiless error keeps the connection, so the
             // pipelined request is answered.
-            let mut c = connect(address, &pin).await.unwrap();
+            let mut c = connect(address, &ca).await.unwrap();
             let mut out = http::request("GET", "x", "/nope", &[], &[]);
             out.extend_from_slice(&smuggled);
             c.tls.write_all(&out).await.unwrap();
@@ -1863,7 +1247,7 @@ mod tests {
     #[test]
     fn bootstrap_admission_is_held_across_the_body_read() {
         fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
+            let (shared, ca) = seated(kube);
             let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             // One bootstrap slot; a long body deadline.
@@ -1873,7 +1257,7 @@ mod tests {
                 ..budget()
             };
             rt::spawn(Server::with_budget(shared.clone(), budget).run(listener)).unwrap();
-            let mut a = connect(address, &pin).await.unwrap();
+            let mut a = connect(address, &ca).await.unwrap();
             a.tls
                 .write_all(&post_head(wire::BOOTSTRAP_PATH, 100))
                 .await
@@ -1881,7 +1265,7 @@ mod tests {
             a.tls.write_all(b"{").await.unwrap();
             rt::sleep(Duration::from_millis(100)).await;
             // A second enrollment is refused before its body is buffered.
-            let mut b = connect(address, &pin).await.unwrap();
+            let mut b = connect(address, &ca).await.unwrap();
             let mut req = post_head(wire::BOOTSTRAP_PATH, 2);
             req.extend_from_slice(b"{}");
             b.tls.write_all(&req).await.unwrap();
@@ -1891,153 +1275,9 @@ mod tests {
             drop(b);
             // The stalled body times out and frees the slot.
             assert!(closed_without_reply(&mut a).await);
-            let mut c = connect(address, &pin).await.unwrap();
+            let mut c = connect(address, &ca).await.unwrap();
             c.tls.write_all(&req).await.unwrap();
             // Admitted; the seat is not ready.
-            assert_eq!(response(&mut c).await.0, 503);
-            shared.stopping.set(true);
-        });
-    }
-
-    /// A dual-stack Pod whose `status.podIP` is IPv4 behind an IPv6-primary
-    /// Service: the seat publishes both Pod IPs, the primary picks the IPv6
-    /// one for the IPv6 EndpointSlice, and the API server reaches the
-    /// webhook there over TLS, trusting the published webhook CA and
-    /// verifying the Service DNS name.
-    #[test]
-    fn webhook_serves_the_service_family_when_pod_ip_family_differs() {
-        fake::run(|_, kube| async move {
-            let mut shared = crate::shared::tests::shared(kube);
-            Rc::get_mut(&mut shared).unwrap().config.webhook_alternate =
-                Some("::1".parse().unwrap());
-            let seat = crate::seat::new_seat(&shared, 0).unwrap();
-            let ca = seat.webhook.borrow().ca_der.clone();
-            *shared.seat.borrow_mut() = Some(Rc::new(seat));
-            let published = crate::seat::webhook_addresses(&shared);
-            assert_eq!(published, "127.0.0.2,::1");
-            let ips = crate::primary::webhook_ips(Some(&published), POD_IP.parse().unwrap());
-            let v6 = *ips.iter().find(|ip| ip.is_ipv6()).unwrap();
-            let listener = Listener::bind(std::net::SocketAddr::new(v6, 0)).unwrap();
-            let address = listener.local_addr().unwrap();
-            spawn_webhooks(&shared, [listener]).unwrap();
-            let mut roots = rustls::RootCertStore::empty();
-            roots
-                .add(rustls::pki_types::CertificateDer::from(ca))
-                .unwrap();
-            let tls = Arc::new(
-                rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-            );
-            let name = ServerName::try_from("racer-webhook.racer-system.svc").unwrap();
-            let tcp = Tcp::connect(address).await.unwrap();
-            let mut conn = Conn::new(TlsStream::client(tcp, tls, name).await.unwrap());
-            conn.tls.write_all(&post_head("/other", 0)).await.unwrap();
-            assert_eq!(response(&mut conn).await.0, 404);
-            shared.stopping.set(true);
-        });
-    }
-
-    /// Bind one listener per family, all drawing on `budget`.
-    fn dual_stack_webhooks(
-        shared: &Rc<Shared>,
-        budget: &WebhookBudget,
-    ) -> [std::net::SocketAddr; 2] {
-        [POD_IP, "::1"].map(|ip| {
-            let ip: std::net::IpAddr = ip.parse().unwrap();
-            let listener = Listener::bind(std::net::SocketAddr::new(ip, 0)).unwrap();
-            let address = listener.local_addr().unwrap();
-            rt::spawn(serve_webhook(
-                shared.clone(),
-                listener,
-                budget.clone(),
-                Duration::from_secs(5),
-                Duration::from_millis(800),
-            ))
-            .unwrap();
-            address
-        })
-    }
-
-    /// A connection on one family uses the only connection slot of the
-    /// shared budget; the other family gets none until it is released.
-    #[test]
-    fn webhook_connections_are_capped_across_families() {
-        fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
-            let [v4, v6] = dual_stack_webhooks(&shared, &WebhookBudget::new(1, 1));
-            let held = connect(v4, &pin).await.unwrap();
-            rt::sleep(Duration::from_millis(100)).await;
-            let refused = connect(v6, &pin).await;
-            assert!(refused.is_err() || closed_without_reply(&mut refused.unwrap()).await);
-            drop(held);
-            rt::sleep(Duration::from_millis(100)).await;
-            let mut c = connect(v6, &pin).await.unwrap();
-            c.tls.write_all(&post_head("/other", 0)).await.unwrap();
-            assert_eq!(response(&mut c).await.0, 404);
-            shared.stopping.set(true);
-        });
-    }
-
-    /// An IPv4 request holds the only body permit through its read; a
-    /// complete IPv6 request is refused instead of buffered.
-    #[test]
-    fn webhook_body_permits_are_shared_across_families() {
-        fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
-            let [v4, v6] = dual_stack_webhooks(&shared, &WebhookBudget::new(4, 1));
-            let mut a = connect(v4, &pin).await.unwrap();
-            a.tls
-                .write_all(&post_head(crate::webhook::PATH, 100))
-                .await
-                .unwrap();
-            rt::sleep(Duration::from_millis(100)).await;
-            let mut req = post_head(crate::webhook::PATH, 2);
-            req.extend_from_slice(b"{}");
-            let mut b = connect(v6, &pin).await.unwrap();
-            b.tls.write_all(&req).await.unwrap();
-            assert_eq!(response(&mut b).await.0, 429);
-            assert!(closed_without_reply(&mut a).await);
-            // The permit returns to the shared budget.
-            let mut c = connect(v6, &pin).await.unwrap();
-            c.tls.write_all(&req).await.unwrap();
-            assert_ne!(response(&mut c).await.0, 429);
-            shared.stopping.set(true);
-        });
-    }
-
-    #[test]
-    fn webhook_body_permit_is_held_across_read() {
-        fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
-            let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
-            let address = listener.local_addr().unwrap();
-            rt::spawn(run_webhook_with(
-                shared.clone(),
-                listener,
-                1,
-                Duration::from_secs(5),
-                Duration::from_millis(800),
-            ))
-            .unwrap();
-            let mut a = connect(address, &pin).await.unwrap();
-            a.tls
-                .write_all(&post_head(crate::webhook::PATH, 100))
-                .await
-                .unwrap();
-            rt::sleep(Duration::from_millis(100)).await;
-            let mut req = post_head(crate::webhook::PATH, 2);
-            req.extend_from_slice(b"{}");
-            let mut b = connect(address, &pin).await.unwrap();
-            b.tls.write_all(&req).await.unwrap();
-            assert_eq!(response(&mut b).await.0, 429);
-            assert!(closed_without_reply(&mut a).await);
-            let mut c = connect(address, &pin).await.unwrap();
-            c.tls.write_all(&req).await.unwrap();
             assert_eq!(response(&mut c).await.0, 503);
             shared.stopping.set(true);
         });
@@ -2054,123 +1294,6 @@ mod tests {
         assert!(Arc::ptr_eq(&r2.body, &body));
         drop(r);
         assert!(slots.try_acquire().is_some());
-    }
-
-    type Case<'a> = (&'a str, String, &'a [(&'a str, &'a str)], u16);
-
-    #[test]
-    fn webhook_routes_strictly_and_bounds_requests() {
-        fake::run(|_, kube| async move {
-            let (shared, pin) = seated(kube);
-            let listener = Listener::bind(format!("{POD_IP}:0").parse().unwrap()).unwrap();
-            let address = listener.local_addr().unwrap();
-            rt::spawn(run_webhook_with(
-                shared.clone(),
-                listener,
-                8,
-                Duration::from_millis(400),
-                Duration::from_millis(400),
-            ))
-            .unwrap();
-            let json = [("Content-Type", "application/json")];
-            let cases: [Case<'_>; 13] = [
-                ("POST", format!("{}?x=1", crate::webhook::PATH), &json, 404),
-                (
-                    "POST",
-                    format!("{}?timeout=5s&x=1", crate::webhook::PATH),
-                    &json,
-                    404,
-                ),
-                (
-                    "POST",
-                    format!("{}?timeout=0s", crate::webhook::PATH),
-                    &json,
-                    404,
-                ),
-                (
-                    "POST",
-                    format!("{}?timeout=31s", crate::webhook::PATH),
-                    &json,
-                    404,
-                ),
-                (
-                    "POST",
-                    format!("{}?timeout=05s", crate::webhook::PATH),
-                    &json,
-                    404,
-                ),
-                (
-                    "POST",
-                    format!("{}?timeout=5s&timeout=5s", crate::webhook::PATH),
-                    &json,
-                    404,
-                ),
-                ("POST", "/other".into(), &json, 404),
-                ("GET", crate::webhook::PATH.into(), &json, 405),
-                (
-                    "POST",
-                    crate::webhook::PATH.into(),
-                    &[("Content-Type", "text/plain")],
-                    415,
-                ),
-                // Valid route, but no object image configured.
-                ("POST", crate::webhook::PATH.into(), &json, 503),
-                (
-                    "POST",
-                    format!("{}?timeout=1s", crate::webhook::PATH),
-                    &json,
-                    503,
-                ),
-                (
-                    "POST",
-                    format!("{}?timeout=5s", crate::webhook::PATH),
-                    &json,
-                    503,
-                ),
-                (
-                    "POST",
-                    format!("{}?timeout=30s", crate::webhook::PATH),
-                    &json,
-                    503,
-                ),
-            ];
-            for (method, target, headers, want) in cases {
-                let mut c = connect(address, &pin).await.unwrap();
-                c.tls
-                    .write_all(&http::request(method, "x", &target, headers, b"{}"))
-                    .await
-                    .unwrap();
-                assert_eq!(response(&mut c).await.0, want, "{method} {target}");
-            }
-            // Oversized declared body: 413 before reading it.
-            let mut c = connect(address, &pin).await.unwrap();
-            let big = (crate::webhook::MAX_REQUEST_BYTES + 1).to_string();
-            c.tls
-                .write_all(
-                    format!(
-                        "POST {} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {big}\r\n\r\n",
-                        crate::webhook::PATH
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response(&mut c).await.0, 413);
-            // Slow body is dropped.
-            let mut c = connect(address, &pin).await.unwrap();
-            c.tls
-                .write_all(
-                    format!(
-                        "POST {} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{{",
-                        crate::webhook::PATH
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            assert!(closed_without_reply(&mut c).await);
-            shared.stopping.set(true);
-        });
     }
 
     #[test]
@@ -2206,24 +1329,6 @@ mod tests {
             wire::decode_error(body.as_bytes()).unwrap().code,
             ProtocolFailure::Forbidden
         );
-    }
-
-    #[test]
-    fn block_device_validation() {
-        let mut a = std::collections::BTreeMap::new();
-        assert_eq!(block_devices(&a), None);
-        a.insert(
-            crate::annotations::BLOCK_DEVICES.to_owned(),
-            "nvme-.*".to_owned(),
-        );
-        assert_eq!(block_devices(&a).as_deref(), Some("nvme-.*"));
-        a.insert(crate::annotations::BLOCK_DEVICES.to_owned(), "(".to_owned());
-        assert_eq!(block_devices(&a), None);
-        a.insert(
-            crate::annotations::BLOCK_DEVICES.to_owned(),
-            "a".repeat(1025),
-        );
-        assert_eq!(block_devices(&a), None);
     }
 
     #[test]

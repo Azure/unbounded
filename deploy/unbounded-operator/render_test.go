@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -109,17 +110,19 @@ func TestOperatorConfigEndpointAndHashRender(t *testing.T) {
 		t.Fatalf("deployment pod annotation kubernetes.azure.com/set-kube-service-host-fqdn = %q, want \"true\"", got)
 	}
 
-	if deploy.Spec.Replicas != 1 {
-		t.Fatalf("deployment replicas = %d, want 1", deploy.Spec.Replicas)
+	// Every replica serves the admission webhook.
+	if deploy.Spec.Replicas != 2 {
+		t.Fatalf("deployment replicas = %d, want 2", deploy.Spec.Replicas)
 	}
 
-	if got := deploy.Spec.Strategy["type"]; got != "Recreate" {
-		t.Fatalf("deployment strategy = %q, want Recreate", got)
+	// Host networking: a surge pod could not bind the ports where a replica
+	// already runs, so roll one at a time without surge.
+	if got := deploy.Spec.Strategy["type"]; got != "RollingUpdate" {
+		t.Fatalf("deployment strategy = %q, want RollingUpdate", got)
 	}
 
-	rollingUpdate, found := deploy.Spec.Strategy["rollingUpdate"]
-	if !found || rollingUpdate != nil {
-		t.Fatalf("deployment strategy rollingUpdate = %#v (present: %t), want explicit null", rollingUpdate, found)
+	if got := deploy.Spec.Strategy["rollingUpdate"]; !reflect.DeepEqual(got, map[string]any{"maxSurge": 0, "maxUnavailable": 1}) {
+		t.Fatalf("deployment strategy rollingUpdate = %#v, want maxSurge 0 and maxUnavailable 1", got)
 	}
 
 	if !deploy.Spec.Template.Spec.HostNetwork {
@@ -432,6 +435,88 @@ func TestRegistryAuthMigrationLeaseDeletionIsNamespaceAndNameScoped(t *testing.T
 
 	if !foundRole || !foundBinding {
 		t.Fatal("migration Lease deletion permission or its operator binding is missing")
+	}
+}
+
+// The Racer cutover deletes dataplane Pods. The grant is the only Pod write
+// the operator holds and is limited to its own namespace.
+func TestRacerCutoverPodDeletionIsNamespaceScoped(t *testing.T) {
+	outputDir := renderStatic(t, staticRender{namespace: "custom-system", image: "operator:test", registry: "ghcr.io"})
+
+	data, err := os.ReadFile(filepath.Join(outputDir, "02-rbac.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	foundRole, foundBinding := false, false
+
+	for {
+		var document struct {
+			Kind     string `yaml:"kind"`
+			Metadata struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"metadata"`
+			Rules []struct {
+				APIGroups []string `yaml:"apiGroups"`
+				Resources []string `yaml:"resources"`
+				Verbs     []string `yaml:"verbs"`
+			} `yaml:"rules"`
+			RoleRef struct {
+				Kind string `yaml:"kind"`
+				Name string `yaml:"name"`
+			} `yaml:"roleRef"`
+			Subjects []struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"subjects"`
+		}
+		if err := decoder.Decode(&document); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, rule := range document.Rules {
+			if !contains(rule.APIGroups, "") || !contains(rule.Resources, "pods") {
+				continue
+			}
+
+			writes := false
+
+			for _, verb := range rule.Verbs {
+				if verb != "get" && verb != "list" && verb != "watch" {
+					writes = true
+				}
+			}
+
+			if !writes {
+				continue
+			}
+
+			if document.Kind != "Role" || document.Metadata.Name != "unbounded-operator-racer-cutover" ||
+				document.Metadata.Namespace != "custom-system" || len(rule.Resources) != 1 ||
+				len(rule.Verbs) != 1 || rule.Verbs[0] != "delete" {
+				t.Fatalf("overbroad Pod write permission: %+v", document)
+			}
+
+			foundRole = true
+		}
+
+		if document.Kind == "RoleBinding" && document.RoleRef.Name == "unbounded-operator-racer-cutover" {
+			if document.Metadata.Namespace != "custom-system" || document.RoleRef.Kind != "Role" ||
+				len(document.Subjects) != 1 || document.Subjects[0].Name != "unbounded-operator" ||
+				document.Subjects[0].Namespace != "custom-system" {
+				t.Fatalf("incorrect cutover RoleBinding: %+v", document)
+			}
+
+			foundBinding = true
+		}
+	}
+
+	if !foundRole || !foundBinding {
+		t.Fatal("Racer cutover Pod deletion permission or its operator binding is missing")
 	}
 }
 

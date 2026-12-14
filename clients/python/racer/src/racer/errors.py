@@ -17,7 +17,7 @@ class ProtocolError(RacerError):
 
 
 class TruncatedError(RacerError):
-    """The connection closed before the completion frame."""
+    """The connection closed before the whole response arrived."""
 
 
 class StatusError(RacerError):

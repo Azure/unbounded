@@ -294,6 +294,18 @@ pub fn plan<'a>(
     pools.into_values().collect()
 }
 
+/// Most members a pool may have: every pool is a full mesh. This is the
+/// dataplane's limit, which rejects a publication with a larger pool.
+pub const MAX_POOL_MEMBERS: usize = topology::FULL_MESH_MAX;
+
+/// Split `plans` into pools within [`MAX_POOL_MEMBERS`] and pools over it.
+/// The default pool holds every one of `members`.
+pub fn cap(plans: Vec<PoolPlan>, members: usize) -> (Vec<PoolPlan>, Vec<PoolPlan>) {
+    plans
+        .into_iter()
+        .partition(|p| p.nodes.as_ref().map_or(members, BTreeSet::len) <= MAX_POOL_MEMBERS)
+}
+
 /// Pools of an earlier publication, with member indexes turned back into
 /// Node UIDs. Used when the catalog is unknown and selectors cannot be
 /// evaluated again.
@@ -365,6 +377,30 @@ mod tests {
             mode: racer_wire::control::CacheMode::Cached,
             origin: None,
         }
+    }
+
+    #[test]
+    fn cap_splits_pools_at_the_full_mesh_limit() {
+        let pool = |id: &str, nodes: Option<usize>| PoolPlan {
+            id: PoolId(id.into()),
+            rank: 0,
+            nodes: nodes.map(|n| (0..n).map(|i| format!("n{i}")).collect()),
+            caches: vec![],
+        };
+        let (kept, over) = cap(
+            vec![
+                pool("a", Some(MAX_POOL_MEMBERS)),
+                pool("b", Some(MAX_POOL_MEMBERS + 1)),
+                pool("default", None),
+            ],
+            MAX_POOL_MEMBERS,
+        );
+        let ids = |p: &[PoolPlan]| p.iter().map(|p| p.id.0.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&kept), ["a", "default"]);
+        assert_eq!(ids(&over), ["b"]);
+        let (kept, over) = cap(vec![pool("default", None)], MAX_POOL_MEMBERS + 1);
+        assert!(kept.is_empty());
+        assert_eq!(ids(&over), ["default"]);
     }
 
     #[test]

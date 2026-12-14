@@ -137,33 +137,6 @@ fn authenticate_messages_with_a_shared_key() {
     }
 }
 
-/// Match the published XChaCha20-Poly1305 ciphertext and authentication tag.
-#[test]
-fn xchacha_draft_known_answer() {
-    use racer_crypto::{open_credentials as open, seal_credentials as seal};
-    // draft-irtf-cfrg-xchacha-03, Appendix A.1 (AEAD_XCHACHA20_POLY1305).
-    // https://www.ietf.org/archive/id/draft-irtf-cfrg-xchacha-03.txt
-    let key = array("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
-    let nonce = array("404142434445464748494a4b4c4d4e4f5051525354555657");
-    let aad = hex("50515253c0c1c2c3c4c5c6c7");
-    let plaintext = b"Ladies and Gentlemen of the class of '99: \
-        If I could offer you only one tip for the future, sunscreen would be it.";
-    let expected = hex(concat!(
-        "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb",
-        "731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213",
-        "b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565",
-        "d3fff921f9664c97637da9768812f615c68b13b52e",
-        "c0875924c1c7987947deafd8780acf49"
-    ));
-    assert_eq!((key.len(), nonce.len(), TAG_LEN), (32, 24, 16));
-    let mut sealed = vec![0xa5; plaintext.len() + TAG_LEN];
-    seal(&key, &nonce, &aad, plaintext, &mut sealed).unwrap();
-    assert_eq!(sealed, expected);
-    let mut opened = vec![0xa5; plaintext.len()];
-    open(&key, &nonce, &aad, &expected, &mut opened).unwrap();
-    assert_eq!(opened, plaintext);
-}
-
 /// Match both published XAES-256-GCM known answers.
 #[test]
 fn xaes_c2sp_known_answers() {
@@ -203,9 +176,9 @@ fn xaes_c2sp_known_answers() {
     }
 }
 
-/// Both nonce halves bind the result; old credential ciphertext is not a page.
+/// Both nonce halves bind the result.
 #[test]
-fn xaes_all_nonce_bytes_and_cross_cipher_rejection() {
+fn xaes_all_nonce_bytes_bind() {
     let mut ciphertext = [0; 21];
     seal(
         &crate::test_vector([7; 32]),
@@ -241,27 +214,6 @@ fn xaes_all_nonce_bytes_and_cross_cipher_rejection() {
         .unwrap();
         assert_ne!(changed, ciphertext);
     }
-    let mut old = [0; 21];
-    racer_crypto::seal_credentials(
-        &crate::test_vector([7; 32]),
-        &crate::test_vector([2; 24]),
-        b"aad",
-        b"hello",
-        &mut old,
-    )
-    .unwrap();
-    let mut out = [0xa5; 5];
-    assert!(
-        open(
-            &crate::test_vector([7; 32]),
-            &crate::test_vector([2; 24]),
-            b"aad",
-            &old,
-            &mut out
-        )
-        .is_err()
-    );
-    assert_eq!(out, [0; 5]);
 }
 
 /// Round-trip empty and boundary-sized messages and reject their modified tags.
@@ -662,7 +614,7 @@ mod identity_workflows {
             )
             .unwrap();
         let private = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes.as_slice()));
-        let tls_key = rustls::crypto::ring::sign::any_supported_type(&private).unwrap();
+        let tls_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&private).unwrap();
         let certified = rustls::sign::CertifiedKey::new(
             identity
                 .certificate_chain()
@@ -1059,43 +1011,6 @@ mod identity_workflows {
         )
         .unwrap();
         assert_eq!(&out, b"abc");
-    }
-
-    /// Request MAC derivation is domain-separated and enforces the credential epoch.
-    #[test]
-    fn request_mac_derives_internally_and_rejects_wrong_purpose_or_message() {
-        let (_, _, roots) = issued_with(|_| {});
-        let keys = keyring(roots);
-        let cache = CacheId(CACHE.into());
-        let page = keys.active(&cache, KeyPurpose::Page).unwrap();
-        let key = keys.active(&cache, KeyPurpose::OriginCredentials).unwrap();
-        let mut tag = [0; 32];
-        assert_eq!(
-            page.request_mac(&cache, b"message", &mut tag),
-            Err(Error::MissingKey)
-        );
-        assert_eq!(tag, [0; 32]);
-        key.request_mac(&cache, b"message", &mut tag).unwrap();
-        let mut domain = b"racer/request-mac/key/v1\0".to_vec();
-        domain.extend_from_slice(&(cache.0.len() as u32).to_be_bytes());
-        domain.extend_from_slice(cache.0.as_bytes());
-        domain.extend_from_slice(&key.id().0);
-        let derived = Zeroizing::new(racer_crypto::hmac_sha256(&[8; 32], &domain));
-        assert_eq!(tag, racer_crypto::hmac_sha256(&derived, b"message"));
-        key.verify_request_mac(&cache, key.id(), b"message", &tag)
-            .unwrap();
-        assert_eq!(
-            key.verify_request_mac(&cache, key.id(), b"changed", &tag),
-            Err(Error::Unauthorized)
-        );
-        assert_eq!(
-            key.verify_request_mac(&cache, page.id(), b"message", &tag),
-            Err(Error::MissingKey)
-        );
-        assert_eq!(
-            key.verify_request_mac(&cache, key.id(), b"message", &tag[..31]),
-            Err(Error::Unauthorized)
-        );
     }
 
     /// Shuffled groups and prepared keys use the same ordering for all admission paths.

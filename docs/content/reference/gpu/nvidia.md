@@ -8,7 +8,7 @@ The unbounded-agent automatically detects NVIDIA GPUs on the host, forwards the
 driver's userspace libraries into the node stack, generates a CDI
 specification, and configures containerd so that GPU workloads can be scheduled on the node.
 Most of this page describes the default `nspawn`
-[isolation mode]({{< relref "reference/agent/isolation" >}}); see
+[isolation mode](https://unbounded-cloud.io/reference/agent/isolation/); see
 [GPU support by isolation mode](#gpu-support-by-isolation-mode) for `none` and
 `container`.
 
@@ -24,7 +24,7 @@ Before the agent can expose GPUs, the **host VM** must have:
    Without it, CUDA initialization fails with error 802
    (`SYSTEM_NOT_READY`). B200 and later NVSwitch systems also need
    NVLSM and the `ib_umad` module. The
-   [NVSwitch host image]({{< relref "reference/gpu/nvswitch-host-image" >}})
+   [NVSwitch host image](https://unbounded-cloud.io/reference/gpu/nvswitch-host-image/)
    ships all of these for bare metal.
 4. **Persistence mode enabled.** `nvidia-smi -pm 1` keeps the driver loaded
    between GPU process invocations and avoids cold-start latency.
@@ -36,15 +36,15 @@ libraries. Those come from the host.
 
 ## GPU support by isolation mode
 
-An [isolation mode]({{< relref "reference/agent/isolation" >}}) decides where
+An [isolation mode](https://unbounded-cloud.io/reference/agent/isolation/) decides where
 containerd and kubelet run. The agent describes GPU, device, and extra mount
 requests once, and each mode applies them its own way.
 
 | Mode | How GPU devices and libraries reach the node stack |
 |---|---|
-| [`nspawn`]({{< relref "reference/agent/nspawn" >}}) | Device and library bind-mounts plus `DeviceAllow=` entries in the nspawn config. The rest of this page describes this mode. |
-| [`none`]({{< relref "reference/agent/isolation-none" >}}) | Native. The node stack runs on the host and sees the driver, libraries, and `/dev/nvidia*` directly, so there is nothing to bind-mount and no `/run/host-nvidia` indirection. The NVIDIA Container Toolkit comes from the host. See [Toolkit and CDI in `none` mode](#toolkit-and-cdi-in-none-mode). |
-| [`container`]({{< relref "reference/agent/isolation-container" >}}) | The same grants become OCI mounts, devices, and cgroup device rules for the container, and the node-lifecycle hooks do what the `nspawn` lifecycle hooks do: pre-start refreshes the grants from the host, and post-start, once systemd in the container is up, links the libraries, builds the driver root, generates the CDI spec, and restarts containerd and kubelet around it. It uses the same `agent-*-nvidia` rootfs images as `nspawn`, and so the toolkit paths inside the image; `NvidiaToolkit` is rejected in this mode. Experimental: not run on a GPU host or on Azure Container Linux. |
+| [`nspawn`](https://unbounded-cloud.io/reference/agent/nspawn/) | Device and library bind-mounts plus `DeviceAllow=` entries in the nspawn config. The rest of this page describes this mode. |
+| [`none`](https://unbounded-cloud.io/reference/agent/isolation-none/) | Native. The node stack runs on the host and sees the driver, libraries, and `/dev/nvidia*` directly, so there is nothing to bind-mount and no `/run/host-nvidia` indirection. The NVIDIA Container Toolkit comes from the host. See [Toolkit and CDI in `none` mode](#toolkit-and-cdi-in-none-mode). |
+| [`container`](https://unbounded-cloud.io/reference/agent/isolation-container/) | The same grants become OCI mounts, devices, and cgroup device rules for the container, and the node-lifecycle hooks do what the `nspawn` lifecycle hooks do: pre-start refreshes the grants from the host, and post-start, once systemd in the container is up, links the libraries, builds the driver root, generates the CDI spec, and restarts containerd and kubelet around it. It uses the same `agent-*-nvidia` rootfs images as `nspawn`, and so the toolkit paths inside the image; `NvidiaToolkit` is rejected in this mode. Experimental: not run on a GPU host or on Azure Container Linux. |
 
 The Fabric Manager and persistence mode prerequisites are host requirements in
 every mode.
@@ -56,7 +56,7 @@ must already be on the host: `nvidia-ctk` and `nvidia-container-runtime`, at
 `/usr/bin` by default. A host that installs the toolkit elsewhere, for example
 `/usr/local/nvidia/toolkit`, sets `NvidiaToolkit.CTKPath` and
 `NvidiaToolkit.ContainerRuntimePath` in the
-[agent config]({{< relref "reference/agent/configuration" >}}); every check,
+[agent config](https://unbounded-cloud.io/reference/agent/configuration/); every check,
 command, and the containerd `nvidia` runtime handler then use those paths. The
 setting is rejected in `nspawn` mode, which uses the copies in the rootfs
 image.
@@ -191,20 +191,17 @@ open flavor supports Turing and later GPUs only.
 - **GPUDirect RDMA (dma-buf).** Needs the open kernel module, Linux 5.12 or
   later, and rdma-core 34 or later. No extra module is needed. The Azure Linux
   NVIDIA host image (`host-azurelinux3-nvidia`) installs `cuda-open-hwe`,
-  which is the open flavor. The Ubuntu NVSwitch host image
-  (`host-ubuntu2404-nvidia`) installs `nvidia-headless-open`, also the open
-  flavor.
+  which selects the matching HWE kernel and open driver. The Ubuntu NVSwitch
+  host image (`host-ubuntu2404-nvidia`) installs `nvidia-headless-open`, also
+  the open flavor.
 - **GPUDirect Storage.** On local NVMe with ext4 or xfs, prefer the kernel's
   PCI P2PDMA path: Linux 6.2 or later, the open driver, and cuFile 1.13
   (CUDA 12.8) or later. It needs no `nvidia-fs`. The `nvidia-fs` path to local
   NVMe also needs NVMe patches from MLNX_OFED or DOCA. The Azure Linux host
   images do not install `nvidia-fs`; its repository has no package for it.
   The Ubuntu NVSwitch host image does not install it either; see
-  [GPUDirect Storage]({{< relref "reference/gpu/nvswitch-host-image#gpudirect-storage" >}}).
-  cuFile uses P2PDMA only when asked. Racer asks when the node has no
-  `nvidia-fs*` device. On GB200 also mount an ext4 cache filesystem with an
-  explicit `data=ordered` option; see
-  [cuFile troubleshooting]({{< relref "reference/racer#cufile-troubleshooting" >}}).
+  [GPUDirect Storage](https://unbounded-cloud.io/reference/gpu/nvswitch-host-image/#gpudirect-storage).
+  cuFile uses P2PDMA only when the workload asks for it.
 
 On Ubuntu Azure VMs, `hack/agent/azure-gpu-vm/install-nvidia-drivers.sh`
 installs `nvidia-fs` when you pass `--gds`:
@@ -246,7 +243,7 @@ sudo systemctl start nvidia-fabricmanager
 
 On B200 and later systems, Fabric Manager also starts NVLSM. If it fails, check
 that `ib_umad` is loaded and that `ibstat` lists the NVSwitch ports. See
-[Smoke tests]({{< relref "reference/gpu/nvswitch-host-image#smoke-tests" >}}).
+[Smoke tests](https://unbounded-cloud.io/reference/gpu/nvswitch-host-image/#smoke-tests).
 
 ### `nvidia-ctk cdi generate` fails with `ERROR_LIBRARY_NOT_FOUND`
 

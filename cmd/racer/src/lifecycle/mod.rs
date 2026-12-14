@@ -1,13 +1,20 @@
-//! Pinned local services with explicit startup, drain, and ownership fences.
+//! Pinned local services with explicit startup, drain, and one ownership fence.
 //!
-//! Fail closed: an unsuccessful ownership fence or an unexpected unwind of a
-//! live service aborts the process. Neither an error nor thread exit proves that
-//! external I/O stopped referencing storage. We never detach or drop such owners.
+//! Every lane and helper shard runs the same sequence: start, serve, stop
+//! admission, drain, close, fence. Drain finishes all teardown work, including
+//! the final checkpoint and control shutdown, so nothing can submit new
+//! external I/O after the fence. Fail closed: an unsuccessful fence aborts the
+//! process, and a fence still pending at its teardown deadline exits it
+//! without running destructors. Neither an error nor thread exit proves that
+//! external I/O stopped referencing storage, so a service is dropped only after
+//! its fence, and an unwind that would drop it earlier aborts.
+use crate::error::{Error, Operation, Result};
+use crate::runtime::RequestScope;
+use racer_io::Scope as _;
 use racer_io::exec::Next;
 use racer_io::pin as affinity;
-use racer_io::{Error, Operation, Result, Scope};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     future::Future,
     pin::Pin,
     rc::Rc,
@@ -21,12 +28,12 @@ use std::{
 };
 
 /// Short recheck interval offered to tests and services that poll a condition
-/// without a wake source. The group itself never polls on it: lifecycle phases,
-/// barriers, closes, and fences wake every waiter through its condvar or waker.
+/// without a wake source. The group itself never polls on it: stops, closes,
+/// and fences wake every waiter through its condvar or waker.
 pub const IDLE_WAIT: Duration = Duration::from_millis(1);
 
 /// Unbounded park. Lanes and helpers park until a wake source fires
-/// (completion, cross-thread wake, phase change, stop signal) or a deadline
+/// (completion, cross-thread wake, stop, close, or fence) or a deadline
 /// reported by a service or scope.
 const FOREVER: Duration = Duration::MAX;
 
@@ -68,51 +75,51 @@ pub struct Helper {
 /// Caller-selected placement and whole-process thread limit.
 #[derive(Clone)]
 pub struct Plan {
-    /// Services to run, with lane zero acting as coordinator.
+    /// Services to run, with lane zero on the caller of `run`.
     pub lanes: Vec<Lane>,
 
     /// Optional helper threads and their lane assignments.
     pub helpers: Vec<Helper>,
 
-    /// Whole-process execution budget including the external caller of `start`.
-    /// `run` instead uses its caller as lane zero and consumes no extra slot.
+    /// Whole-process execution budget. `run` uses its caller as lane zero;
+    /// `spawn` also counts the thread that spawned the group.
     pub max_threads: usize,
 }
 
 /// Builds run on the pinned owner. Local services and futures need not be Send.
 /// A helper builds one service per associated lane and drives them cooperatively.
-pub trait Factory<S: Scope>: Sync {
+pub trait Factory: Sync {
     /// Construct a lane service on its pinned owner thread.
-    fn build_lane(&self, lane: usize) -> Result<Box<dyn Service<S>>, S::Error>;
+    fn build_lane(&self, lane: usize) -> Result<Box<dyn Service>>;
 
     /// Construct a helper shard on the lane's assigned helper thread.
-    fn build_helper(&self, _lane: usize) -> Result<Box<dyn Service<S>>, S::Error> {
-        Err(Error::InvalidConfiguration.into())
+    fn build_helper(&self, _lane: usize) -> Result<Box<dyn Service>> {
+        Err(Error::InvalidConfiguration)
     }
 
     /// Close preallocated endpoints for a lane that never reaches construction.
     /// No accepted work can exist for that lane yet.
-    fn abandon_lane(&self, _lane: usize) -> Result<(), S::Error> {
+    fn abandon_lane(&self, _lane: usize) -> Result<()> {
         Ok(())
     }
 
     /// Called when teardown begins, not at startup. Override to supply a fresh
-    /// lifecycle deadline; this scope never authorizes skipping ownership fences.
-    fn teardown_scope(&self, startup: &S) -> S {
+    /// lifecycle deadline; this scope never authorizes skipping the fence.
+    fn teardown_scope(&self, startup: &RequestScope) -> RequestScope {
         startup.clone()
     }
 }
 
 /// Lifecycle futures drive their own local resources. `fence` must not finish
 /// until accepted work no longer references resources, even after cancellation.
-pub trait Service<S: Scope> {
+pub trait Service {
     /// Retain this capability when a lifecycle future drives resources that can
     /// fail while it remains Pending. Reporting wakes group waiters and stops
-    /// sibling admission without canceling teardown futures or ownership fences.
-    fn set_failure_reporter(&mut self, _reporter: FailureReporter<S::Error>) {}
+    /// sibling admission without canceling drain or the ownership fence.
+    fn set_failure_reporter(&mut self, _reporter: FailureReporter) {}
 
     /// Return the wake handle used to drive this service's lifecycle.
-    fn waker(&self) -> Result<Waker, S::Error> {
+    fn waker(&self) -> Result<Waker> {
         Ok(racer_io::exec::thread_waker())
     }
 
@@ -120,10 +127,10 @@ pub trait Service<S: Scope> {
     fn register_driver(&self, _waker: &Waker) {}
 
     /// Initialize the service before it is announced ready.
-    fn start<'a>(&'a mut self, scope: &'a S) -> Operation<'a, (), S::Error>;
+    fn start<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()>;
 
     /// Perform at most the caller's budget of steady-state work.
-    fn poll_budgeted(&mut self, cx: &mut Context<'_>, budget: usize) -> Result<(), S::Error>;
+    fn poll_budgeted(&mut self, cx: &mut Context<'_>, budget: usize) -> Result<()>;
 
     /// Bound the next steady-state wait after polling. Due work returns zero.
     /// Work without a wake source must report its next poll time here.
@@ -131,38 +138,36 @@ pub trait Service<S: Scope> {
         maximum
     }
 
-    /// The lifecycle parker. Lifecycle futures (start, drain, fence, shutdown)
-    /// borrow the service, so their driver parks through this independent
-    /// handle until a wake source fires or the parker's next deadline.
-    fn parker(&self) -> Box<dyn Park<S::Error>> {
+    /// The lifecycle parker. Lifecycle futures (start, drain, fence) borrow
+    /// the service, so their driver parks through this independent handle
+    /// until a wake source fires or the parker's next deadline.
+    fn parker(&self) -> Box<dyn Park> {
         Box::new(ThreadPark)
     }
 
     /// Reject new work before draining accepted work.
-    fn stop_admission(&mut self) -> Result<(), S::Error> {
+    fn stop_admission(&mut self) -> Result<()> {
         Ok(())
     }
 
-    /// Drain accepted work without using cancellation as an ownership fence.
-    fn drain<'a>(&'a mut self, scope: &'a S) -> Operation<'a, (), S::Error>;
+    /// Drain accepted work and finish every teardown step that can start new
+    /// external work, without using cancellation as an ownership fence.
+    fn drain<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()>;
 
-    /// Close helper submissions after lane drain has stopped every producer.
-    fn close(&mut self) -> Result<(), S::Error> {
+    /// Close helper submissions after drain has stopped every producer.
+    fn close(&mut self) -> Result<()> {
         Ok(())
     }
 
     /// Prove that external work no longer references service-owned resources.
-    /// Failure or panic aborts the process instead of destroying live owners.
-    fn fence<'a>(&'a mut self, _scope: &'a S) -> Operation<'a, (), S::Error> {
+    /// Failure aborts the process instead of destroying live owners.
+    fn fence<'a>(&'a mut self, _scope: &'a RequestScope) -> Operation<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-
-    /// Shut down after drain; a second ownership fence runs before destruction.
-    fn shutdown<'a>(&'a mut self, scope: &'a S) -> Operation<'a, (), S::Error>;
 }
 
 /// Parks a lifecycle driver between polls of a service's lifecycle future.
-pub trait Park<E> {
+pub trait Park {
     /// Bound the next wait by deadlines without another wake source.
     fn wait_timeout(&self, maximum: Duration) -> Duration {
         maximum
@@ -170,28 +175,28 @@ pub trait Park<E> {
 
     /// Wait at most `timeout`, returning early when the driver's waker fires.
     /// Always called after a pending poll, even with a zero timeout.
-    fn park(&mut self, timeout: Duration) -> Result<(), E>;
+    fn park(&mut self, timeout: Duration) -> Result<()>;
 }
 
 /// The default parker: the driver's waker unparks this thread.
 struct ThreadPark;
 
-impl<E> Park<E> for ThreadPark {
-    fn park(&mut self, timeout: Duration) -> Result<(), E> {
+impl Park for ThreadPark {
+    fn park(&mut self, timeout: Duration) -> Result<()> {
         park_thread(timeout);
         Ok(())
     }
 }
 
-/// Failure and stop capability: cannot advance phases or authorize resource release.
+/// Failure and stop capability: cannot authorize resource release.
 #[derive(Clone)]
-pub struct FailureReporter<E: Copy> {
-    control: Arc<Control<E>>,
+pub struct FailureReporter {
+    control: Arc<Control>,
 }
 
-impl<E: Copy + PartialEq + From<Error>> FailureReporter<E> {
+impl FailureReporter {
     /// Record the first failure and request that every lane stop admission.
-    pub fn report(&self, error: E) {
+    pub fn report(&self, error: Error) {
         self.control.fail(error);
     }
 
@@ -202,9 +207,8 @@ impl<E: Copy + PartialEq + From<Error>> FailureReporter<E> {
     }
 }
 
-/// Read-only lifecycle diagnostics for the current execution, not synchronization
-/// authority. Counts describe OS execution threads, not helper service shards.
-/// Use the lifecycle methods to wait for completion rather than polling counts.
+/// Read-only lifecycle diagnostics, not synchronization authority. Counts
+/// describe OS execution threads, not helper service shards.
 #[derive(Clone, Copy, Default)]
 pub struct Stats {
     /// Number of planned lane and helper threads.
@@ -213,63 +217,60 @@ pub struct Stats {
     /// Threads whose services finished startup.
     pub ready: usize,
 
-    /// Threads whose services finished their first ownership fence.
+    /// Threads whose services finished their ownership fence, including
+    /// unstarted lanes whose preallocated endpoints were closed.
     pub drained: usize,
 
-    /// Threads that exited, including unstarted threads accounted by rollback.
+    /// Threads that exited, including unstarted threads.
     pub done: usize,
-
-    /// Owned coordinator handles awaiting join (zero or one), even after exit.
-    pub coordinators: usize,
 }
 
-/// Explicitly driven thread ownership. Dropping a group requests shutdown and
-/// joins all threads; it never detaches resources still owned by a service.
-pub struct Group<S: Scope + Send> {
+/// One execution of a placement plan. `run` returns only after every thread
+/// fenced its services and exited; nothing is detached.
+pub struct Group {
     plan: Plan,
 
-    control: Arc<Control<S::Error>>,
+    control: Arc<Control>,
 
-    coordinator: Option<JoinHandle<()>>,
-
-    observe_signal: bool,
+    ran: bool,
 }
 
-impl<S: Scope + Send> Group<S> {
+impl Group {
     /// Store a placement plan without spawning threads or constructing services.
     pub fn new(plan: Plan) -> Self {
+        let control = Arc::new(Control::new(&plan));
         Self {
             plan,
-            control: Arc::new(Control::new(0, 0, false)),
-            coordinator: None,
-            observe_signal: false,
+            control,
+            ran: false,
         }
     }
 
-    /// Snapshot lifecycle progress without exposing mutable coordinator state.
+    /// Snapshot lifecycle progress.
     pub fn stats(&self) -> Stats {
-        let mut stats = self.control.lock().stats;
-        stats.coordinators = usize::from(self.coordinator.is_some());
-        stats
+        self.control.lock().stats
     }
 
-    /// Nonmutating preflight for callers allocating resources before startup.
-    /// Pass true for `run`/`run_with_scope`, false for `start`. Startup repeats
-    /// validation because CPU affinity and owned-thread state may have changed.
-    pub fn validate(&self, caller_is_lane: bool) -> Result<(), S::Error> {
-        let invalid = || S::Error::from(Error::InvalidConfiguration);
+    /// Nonmutating preflight for callers allocating resources before `run`.
+    /// Startup repeats validation because CPU affinity may have changed.
+    pub fn validate(&self) -> Result<()> {
+        self.check(0)
+    }
+
+    /// Validate placement with `extra` threads outside the plan.
+    fn check(&self, extra: usize) -> Result<()> {
+        let invalid = || Error::InvalidConfiguration;
         let count = self
             .plan
             .lanes
             .len()
             .checked_add(self.plan.helpers.len())
-            .and_then(|n| n.checked_add(usize::from(!caller_is_lane)))
+            .and_then(|n| n.checked_add(extra))
             .ok_or_else(invalid)?;
-        if self.coordinator.is_some() || self.plan.lanes.is_empty() || count > self.plan.max_threads
-        {
+        if self.ran || self.plan.lanes.is_empty() || count > self.plan.max_threads {
             return Err(invalid());
         }
-        let allowed = affinity::current_cpus()?;
+        let allowed = affinity::current_cpus().map_err(Error::from)?;
         let mut assigned = vec![false; self.plan.lanes.len()];
         for lane in &self.plan.lanes {
             if !allowed.contains(&lane.cpu) || lane.name.contains('\0') {
@@ -293,80 +294,10 @@ impl<S: Scope + Send> Group<S> {
         Ok(())
     }
 
-    /// Validate a new execution and reset its barriers before any construction.
-    fn prepare(&mut self, caller_is_lane: bool, check_scope: bool) -> Result<(), S::Error> {
-        self.validate(caller_is_lane)?;
-        self.control = Arc::new(Control::new(
-            self.plan.lanes.len(),
-            self.plan.helpers.len(),
-            caller_is_lane,
-        ));
-        self.control
-            .check_scope
-            .store(check_scope, Ordering::Relaxed);
-        self.control
-            .observe_signal
-            .store(self.observe_signal, Ordering::Relaxed);
-        let mut state = self.control.lock();
-        state.check_scope = check_scope;
-        state.helper_ready.fill(true);
-        for helper in &self.plan.helpers {
-            for &lane in &helper.lanes {
-                state.helper_ready[lane] = false;
-            }
-        }
-        Ok(())
-    }
-
-    /// Spawn the coordinator and wait until every lane and helper is ready.
-    /// Startup failure joins the coordinator after its ownership fences finish.
-    pub fn start(
-        &mut self,
-        factory: Arc<dyn Factory<S> + Send>,
-        scope: &S,
-    ) -> Result<(), S::Error> {
-        self.prepare(false, false)?;
-        let plan = self.plan.clone();
-        let control = self.control.clone();
-        let startup = scope.clone();
-        let thread_factory = factory.clone();
-        let handle = thread::Builder::new()
-            .name(plan.lanes[0].name.clone())
-            .spawn(move || {
-                record(
-                    &control,
-                    run_prepared(&plan, &*thread_factory, &startup, &control),
-                );
-            })
-            .map_err(|_| S::Error::from(Error::Io));
-        let handle = match handle {
-            Ok(handle) => handle,
-            Err(error) => {
-                rollback_prepared(&self.plan, &*factory, &self.control, error);
-                return Err(error);
-            }
-        };
-        self.coordinator = Some(handle);
-        let result = self
-            .control
-            .wait_for(scope, |s| s.stats.ready == s.stats.total);
-        if let Err(error) = result {
-            self.control.fail(error);
-            let _ = self.join();
-        }
-        result
-    }
-
     /// Observe the process stop signal ([`racer_io::signal::stop_raised`]) on
-    /// every lane turn of later runs, stopping with [`StopReason::Signal`].
+    /// every lane turn, stopping with [`StopReason::Signal`].
     pub fn observe_stop_signal(&mut self) {
-        self.observe_signal = true;
         self.control.observe_signal.store(true, Ordering::Relaxed);
-    }
-
-    /// Request a clean stop: drain and shut down without recording an error.
-    pub fn request_stop(&self, reason: StopReason) {
-        self.control.request_stop(reason);
     }
 
     /// Why the group stopped, if it stopped without (or before) failing.
@@ -374,25 +305,40 @@ impl<S: Scope + Send> Group<S> {
         self.control.stop_reason()
     }
 
-    /// Run on the caller's thread without making the startup scope a run deadline.
-    pub fn run(&mut self, factory: &dyn Factory<S>, scope: &S) -> Result<(), S::Error> {
-        self.run_inner(factory, scope, false)
+    /// The first failure recorded so far, if any.
+    pub fn failure(&self) -> Option<Error> {
+        self.control.result().err()
     }
 
-    /// Also interpret scope expiry as a steady-state stop request. Teardown and
-    /// fences remain uninterruptible even when the caller stops waiting.
-    pub fn run_with_scope(&mut self, factory: &dyn Factory<S>, scope: &S) -> Result<(), S::Error> {
-        self.run_inner(factory, scope, true)
+    /// Run every lane and helper until stopped, with lane zero on the caller,
+    /// and return after every service fenced and every thread exited. The
+    /// startup scope bounds startup only.
+    pub fn run(&mut self, factory: &dyn Factory, scope: &RequestScope) -> Result<()> {
+        self.run_checked(factory, scope, false)
     }
 
-    /// Execute lane zero on the caller, optionally checking its steady-state scope.
-    fn run_inner(
+    /// Like `run`, but also treat scope expiry as a steady-state stop request.
+    /// Teardown and the fence remain uninterruptible.
+    #[cfg(test)]
+    pub(crate) fn run_with_scope(
         &mut self,
-        factory: &dyn Factory<S>,
-        scope: &S,
-        check: bool,
-    ) -> Result<(), S::Error> {
-        self.prepare(true, check)?;
+        factory: &dyn Factory,
+        scope: &RequestScope,
+    ) -> Result<()> {
+        self.run_checked(factory, scope, true)
+    }
+
+    fn run_checked(
+        &mut self,
+        factory: &dyn Factory,
+        scope: &RequestScope,
+        check_scope: bool,
+    ) -> Result<()> {
+        self.check(0)?;
+        self.ran = true;
+        self.control
+            .check_scope
+            .store(check_scope, Ordering::Relaxed);
         record(
             &self.control,
             run_prepared(&self.plan, factory, scope, &self.control),
@@ -400,39 +346,85 @@ impl<S: Scope + Send> Group<S> {
         self.control.result()
     }
 
-    /// Stop admission, drain local work, close submissions, and fence accepted
-    /// resources. A failed wait does not truncate the running ownership fences.
-    pub fn drain(&mut self, scope: &S) -> Result<(), S::Error> {
-        self.control.set_phase(Phase::Drain);
-        self.control
-            .wait_for(scope, |s| s.stats.drained == s.stats.total)
+    /// Run the group on a new thread and wait until every service started.
+    /// The spawning thread counts against the plan's thread budget. Stop it
+    /// with [`Running::stop`] or by dropping the handle.
+    pub fn spawn(
+        &mut self,
+        factory: Arc<dyn Factory + Send>,
+        scope: &RequestScope,
+    ) -> Result<Running> {
+        self.check(1)?;
+        self.ran = true;
+        let control = self.control.clone();
+        let thread_control = control.clone();
+        let plan = self.plan.clone();
+        let startup = scope.clone();
+        let thread_factory = factory.clone();
+        let spawned = thread::Builder::new()
+            .name(plan.lanes[0].name.clone())
+            .spawn(move || {
+                record(
+                    &thread_control,
+                    run_prepared(&plan, &*thread_factory, &startup, &thread_control),
+                );
+            });
+        let thread = match spawned {
+            Ok(thread) => thread,
+            Err(_) => {
+                control.fail(Error::Io);
+                for lane in 0..self.plan.lanes.len() {
+                    abandon_lane(&*factory, lane, &control);
+                }
+                return Err(Error::Io);
+            }
+        };
+        let mut running = Running {
+            control: control.clone(),
+            thread: Some(thread),
+        };
+        if let Err(error) = control.wait_for(scope, |s| s.stats.ready == s.stats.total) {
+            control.fail(error);
+            return Err(running.stop().err().unwrap_or(error));
+        }
+        Ok(running)
+    }
+}
+
+/// A group running on its own thread. Dropping it stops and joins the group.
+pub struct Running {
+    control: Arc<Control>,
+
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    /// Snapshot lifecycle progress.
+    pub fn stats(&self) -> Stats {
+        self.control.lock().stats
     }
 
-    /// Request drain followed by shutdown, or release already-drained services.
-    /// Scope failure stops only this wait, not the threads or their fences.
-    pub fn shutdown(&mut self, scope: &S) -> Result<(), S::Error> {
-        self.control.set_phase(Phase::Shutdown);
-        self.control
-            .wait_for(scope, |s| s.stats.done == s.stats.total)
+    /// Why the group stopped, if it stopped without (or before) failing.
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.control.stop_reason()
     }
 
-    /// Request shutdown and join every owned thread, even after partial startup.
-    /// A service that cannot complete its ownership fence can prevent return.
-    pub fn join(&mut self) -> Result<(), S::Error> {
-        self.control.set_phase(Phase::Shutdown);
-        if let Some(handle) = self.coordinator.take()
-            && handle.join().is_err()
+    /// Request a clean stop and wait until every service fenced and every
+    /// thread exited. Returns the first failure, not the stop.
+    pub fn stop(&mut self) -> Result<()> {
+        self.control.request_stop(StopReason::Requested);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
         {
-            self.control.fail(Error::Io.into());
+            self.control.fail(Error::Io);
         }
         self.control.result()
     }
 }
 
-impl<S: Scope + Send> Drop for Group<S> {
-    /// Join every owned service thread instead of detaching live resources.
+impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.join();
+        let _ = self.stop();
     }
 }
 
@@ -448,55 +440,44 @@ pub enum StopReason {
     Requested,
 }
 
-/// Monotonic lifecycle requests shared by all execution threads.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Phase {
-    Running,
-    Drain,
-    Shutdown,
-}
-
-/// Barrier progress and the first failure, protected by the coordinator mutex.
-struct State<E> {
-    phase: Phase,
+/// Lane handshakes and the first failure, protected by the group mutex.
+struct State {
+    stopping: bool,
 
     stats: Stats,
 
-    error: Option<E>,
+    error: Option<Error>,
 
     stop: Option<StopReason>,
 
+    /// Whether each lane's helper shard started (true for lanes without one).
     helper_ready: Vec<bool>,
 
+    /// Whether each lane closed its helper submissions.
     closed: Vec<bool>,
 
+    /// Whether each lane finished its fence.
     fenced: Vec<bool>,
-
-    auto_shutdown: bool,
-
-    check_scope: bool,
 }
 
-impl<E: Copy + From<Error>> State<E> {
-    /// The error that interrupts a barrier wait: the first failure, or
-    /// `Canceled` once a stop was requested.
-    fn interrupted(&self) -> Option<E> {
-        self.error
-            .or_else(|| self.stop.map(|_| E::from(Error::Canceled)))
+impl State {
+    /// The error that interrupts a wait: the first failure, or `Canceled`
+    /// once a stop was requested.
+    fn interrupted(&self) -> Option<Error> {
+        self.error.or_else(|| self.stop.map(|_| Error::Canceled))
     }
 }
 
 /// Shared lifecycle coordination, independent of service-owned resources.
-struct Control<E> {
-    state: Mutex<State<E>>,
+struct Control {
+    state: Mutex<State>,
 
     changed: Condvar,
 
-    /// Mirrors `State::phase != Running`, read once per lane turn without
-    /// taking the coordinator lock.
+    /// Mirrors `State::stopping`, read once per lane turn without the lock.
     stopping: AtomicBool,
 
-    /// Mirrors `State::check_scope`.
+    /// Whether lane turns treat startup scope expiry as a stop.
     check_scope: AtomicBool,
 
     /// Set once any lane closed its helper submissions.
@@ -505,27 +486,34 @@ struct Control<E> {
     /// Whether lane turns observe the process stop signal.
     observe_signal: AtomicBool,
 
-    /// Wakes of every parked lane and helper, fired on each phase change.
+    /// Wakes of every parked lane and helper, fired on each state change.
     wakers: Mutex<Vec<Waker>>,
 }
 
-impl<E: Copy + PartialEq + From<Error>> Control<E> {
-    /// Allocate per-lane barriers and initialize execution counters.
-    fn new(lanes: usize, helpers: usize, auto_shutdown: bool) -> Self {
+impl Control {
+    /// Allocate per-lane handshakes and initialize execution counters.
+    fn new(plan: &Plan) -> Self {
+        let lanes = plan.lanes.len();
+        let mut helper_ready = vec![true; lanes];
+        for helper in &plan.helpers {
+            for &lane in &helper.lanes {
+                if let Some(ready) = helper_ready.get_mut(lane) {
+                    *ready = false;
+                }
+            }
+        }
         Self {
             state: Mutex::new(State {
-                phase: Phase::Running,
+                stopping: false,
                 stats: Stats {
-                    total: lanes + helpers,
+                    total: lanes + plan.helpers.len(),
                     ..Stats::default()
                 },
                 error: None,
                 stop: None,
-                helper_ready: vec![false; lanes],
+                helper_ready,
                 closed: vec![false; lanes],
                 fenced: vec![false; lanes],
-                auto_shutdown,
-                check_scope: false,
             }),
             changed: Condvar::new(),
             stopping: AtomicBool::new(false),
@@ -536,7 +524,7 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
         }
     }
 
-    /// Wake `waker` on every later phase change, close, or fence.
+    /// Wake `waker` on every later stop, close, or fence.
     fn subscribe(&self, waker: &Waker) {
         self.wakers
             .lock()
@@ -557,13 +545,13 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
         }
     }
 
-    /// Recover coordinator state after panic so teardown can still make progress.
-    fn lock(&self) -> MutexGuard<'_, State<E>> {
+    /// Recover state after panic so teardown can still make progress.
+    fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Return the first recorded error, if any. A stop alone is `Ok`.
-    fn result(&self) -> Result<(), E> {
+    fn result(&self) -> Result<()> {
         self.lock().error.map_or(Ok(()), Err)
     }
 
@@ -575,26 +563,13 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
     /// Record a stop request (the first reason is kept) and begin draining.
     fn request_stop(&self, reason: StopReason) {
         let mut state = self.lock();
-        let changed = state.stop.is_none() || state.phase < Phase::Drain;
+        let changed = state.stop.is_none() || !state.stopping;
         state.stop.get_or_insert(reason);
-        state.phase = state.phase.max(Phase::Drain);
+        state.stopping = true;
         self.stopping.store(true, Ordering::Release);
         drop(state);
         // Repeated requests change nothing; waking every subscriber again
         // would make all lanes spin while they re-request the same stop.
-        if changed {
-            self.notify();
-        }
-    }
-
-    /// Advance the lifecycle request without allowing it to move backward.
-    fn set_phase(&self, phase: Phase) {
-        let mut state = self.lock();
-        let changed = state.phase < phase;
-        state.phase = state.phase.max(phase);
-        self.stopping
-            .store(state.phase != Phase::Running, Ordering::Release);
-        drop(state);
         if changed {
             self.notify();
         }
@@ -608,9 +583,9 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
     /// `Canceled` with no stop behind it is a failure, so the process exits
     /// nonzero instead of reporting a clean stop. Drain, checkpoint, or fence
     /// errors during a stop are still reported.
-    fn fail(&self, error: E) {
+    fn fail(&self, error: Error) {
         let mut state = self.lock();
-        if error == E::from(Error::Canceled) {
+        if error == Error::Canceled {
             if state.stop.is_some() {
                 return;
             }
@@ -623,9 +598,9 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
         // An expired scope reports the same error on every poll. Only a
         // real state change may wake subscribers, or every wake would wake
         // every lane again and all cores would spin until teardown ends.
-        let changed = state.error.is_none() || state.phase < Phase::Drain;
+        let changed = state.error.is_none() || !state.stopping;
         state.error.get_or_insert(error);
-        state.phase = state.phase.max(Phase::Drain);
+        state.stopping = true;
         self.stopping.store(true, Ordering::Release);
         drop(state);
         if changed {
@@ -640,23 +615,23 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
         self.notify();
     }
 
-    /// Announce a completed lane ownership fence to its helper.
+    /// Announce a completed lane fence to its helper.
     fn fence(&self, lane: usize) {
-        self.lock().fenced[lane] = true;
+        let mut state = self.lock();
+        state.fenced[lane] = true;
+        state.stats.drained += 1;
+        drop(state);
         self.notify();
     }
 
-    /// Wait for a barrier while checking caller policy outside the state lock.
-    /// Barrier changes and scope cancellation notify the condvar; only the
+    /// Wait for a condition while checking caller policy outside the lock.
+    /// State changes and scope cancellation notify the condvar; only the
     /// scope's own recheck bound limits a wait, never a fixed poll interval.
-    fn wait_for<S: Scope<Error = E>>(
+    fn wait_for(
         self: &Arc<Self>,
-        scope: &S,
-        done: impl Fn(&State<E>) -> bool,
-    ) -> Result<(), E>
-    where
-        E: From<Error> + Send + 'static,
-    {
+        scope: &RequestScope,
+        done: impl Fn(&State) -> bool,
+    ) -> Result<()> {
         let registration = scope.cancel_wait();
         if let Some(registration) = &registration {
             registration.register(&Waker::from(Arc::new(ConditionWake(self.clone()))));
@@ -669,8 +644,8 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
             if done(&state) {
                 return Ok(());
             }
-            // Caller policy may panic or reenter diagnostics. Never call it
-            // while holding coordinator state.
+            // Caller policy may reenter diagnostics. Never call it while
+            // holding group state.
             drop(state);
             scope.check()?;
             let recheck = scope.recheck_within();
@@ -691,10 +666,7 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
     }
 
     /// Apply optional steady-state scope policy and inspect the stop request.
-    fn stopping<S: Scope<Error = E>>(&self, scope: &S) -> bool
-    where
-        E: From<Error>,
-    {
+    fn stopping(&self, scope: &RequestScope) -> bool {
         if self.check_scope.load(Ordering::Relaxed) {
             record(self, scope.check());
         }
@@ -711,13 +683,23 @@ impl<E: Copy + PartialEq + From<Error>> Control<E> {
             self.request_stop(StopReason::Signal);
         }
     }
+
+    /// Account a finished thread and, for a lane, close its submissions so
+    /// its helper never waits on a lane that is gone.
+    fn finish(&self, lane: Option<usize>) {
+        if let Some(lane) = lane {
+            self.close(lane);
+        }
+        self.lock().stats.done += 1;
+        self.notify();
+    }
 }
 
 /// Wakes condition waiters when a caller's scope is canceled. Notifying under
 /// the state lock orders the wake after any waiter's last check.
-struct ConditionWake<E>(Arc<Control<E>>);
+struct ConditionWake(Arc<Control>);
 
-impl<E: Copy + PartialEq + From<Error> + Send + 'static> std::task::Wake for ConditionWake<E> {
+impl std::task::Wake for ConditionWake {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
@@ -728,33 +710,60 @@ impl<E: Copy + PartialEq + From<Error> + Send + 'static> std::task::Wake for Con
     }
 }
 
-/// Account thread exit without ever claiming it established an ownership fence.
-struct Exit<E: Copy + PartialEq + From<Error>> {
-    control: Arc<Control<E>>,
+/// Thread exit accounting. A panic on a lane or helper thread aborts: the
+/// thread may have left services, completions, or handshakes that siblings
+/// wait on, and release builds already abort on panic.
+struct Finish<'a> {
+    control: &'a Control,
 
     lane: Option<usize>,
 }
 
-impl<E: Copy + PartialEq + From<Error>> Drop for Exit<E> {
-    /// Record thread exit and publication closure, but never claim an ownership fence.
+impl Drop for Finish<'_> {
     fn drop(&mut self) {
-        if let Some(lane) = self.lane {
-            self.control.close(lane);
+        if thread::panicking() {
+            std::process::abort();
         }
-        self.control.lock().stats.done += 1;
-        self.control.changed.notify_all();
+        self.control.finish(self.lane);
     }
 }
 
-/// Record an ordinary lifecycle error without interrupting ownership fencing.
-fn record<E: Copy + PartialEq + From<Error>>(control: &Control<E>, result: Result<(), E>) {
+/// A service that may be dropped only after its fence. Every lifecycle path
+/// fences before the drop; only an unwind can reach it earlier, and that
+/// aborts before destructors can free memory the kernel may still own.
+struct Owned(Box<dyn Service>);
+
+impl std::ops::Deref for Owned {
+    type Target = dyn Service;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+impl std::ops::DerefMut for Owned {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.0
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            std::process::abort();
+        }
+    }
+}
+
+/// Record an ordinary lifecycle error without interrupting the fence.
+fn record(control: &Control, result: Result<()>) {
     if let Err(error) = result {
         control.fail(error);
     }
 }
 
-/// Abort on a failed fence rather than unwind through externally owned resources.
-fn require_fence<E: Copy + PartialEq + From<Error>>(control: &Control<E>, result: Result<(), E>) {
+/// Abort on a failed fence rather than drop externally referenced resources.
+fn require_fence(control: &Control, result: Result<()>) {
     if let Err(error) = result {
         control.fail(error);
         // Returning would destroy resources whose ownership is still external.
@@ -762,319 +771,115 @@ fn require_fence<E: Copy + PartialEq + From<Error>>(control: &Control<E>, result
     }
 }
 
-/// Ownership evidence, separate from group requests and thread-exit accounting.
-#[derive(Debug, PartialEq, Eq)]
-enum ReleaseStage {
-    /// The service may still own externally referenced work.
-    Live,
+/// Exit status of a process whose ownership fence outlived its teardown deadline.
+pub const FENCE_TIMEOUT_EXIT: i32 = 70;
 
-    /// The first fence succeeded; shutdown may create more external work.
-    Drained,
-
-    /// The second fence succeeded, but sibling helper fences may still be pending.
-    ShutdownFenced,
-
-    /// All required fences finished and ordinary destruction is now safe.
-    Releasable,
+/// Exit without running destructors: a fence that outlives its teardown
+/// deadline may still have external I/O referencing live owners, and waiting
+/// longer would hang shutdown. Process exit lets the kernel tear down the I/O.
+fn fence_timeout() -> ! {
+    eprintln!("racer: an ownership fence missed its teardown deadline; exiting");
+    std::process::exit(FENCE_TIMEOUT_EXIT);
 }
 
-/// Retain a service until its owner explicitly completes both ownership fences.
-/// A live guard aborts before Rust can drop its service, including during unwind.
-struct ServiceOwner<S: Scope> {
-    service: Box<dyn Service<S>>,
-
-    stage: ReleaseStage,
-}
-
-impl<S: Scope> ServiceOwner<S> {
-    /// Protect a newly constructed service until explicit lifecycle completion.
-    fn new(service: Box<dyn Service<S>>) -> Self {
-        Self {
-            service,
-            stage: ReleaseStage::Live,
-        }
-    }
-
-    /// Attach error reporting without letting a caller panic release the owner.
-    fn attach_reporter(&mut self, control: &Arc<Control<S::Error>>) {
-        record(control, {
-            self.set_failure_reporter(FailureReporter {
-                control: control.clone(),
-            });
-            Ok(())
-        });
-    }
-
-    /// Drive the lane's first fence before publishing its drain barrier.
-    async fn fence_lane(&mut self, scope: &S, control: &Control<S::Error>, turn: &Turn<S::Error>) {
-        assert_eq!(self.stage, ReleaseStage::Live);
-        let fenced = drive(
-            fence_operation(self.fence(scope), control),
-            scope,
-            control,
-            false,
-            turn,
-        )
-        .await;
-        require_fence(control, fenced);
-        self.stage = ReleaseStage::Drained;
-    }
-
-    /// Record shutdown errors but require a successful second lane fence.
-    async fn shutdown_lane(
-        &mut self,
-        scope: &S,
-        control: &Control<S::Error>,
-        turn: &Turn<S::Error>,
-    ) {
-        assert_eq!(self.stage, ReleaseStage::Drained);
-        record(
-            control,
-            drive(self.shutdown(scope), scope, control, false, turn).await,
-        );
-        let fenced = drive(
-            fence_operation(self.fence(scope), control),
-            scope,
-            control,
-            false,
-            turn,
-        )
-        .await;
-        require_fence(control, fenced);
-        self.stage = ReleaseStage::ShutdownFenced;
-    }
-
-    /// Run the first lane fence to completion on the calling thread.
-    #[cfg(test)]
-    fn fence_lane_blocking(&mut self, scope: &S, control: &Control<S::Error>, waker: &Waker) {
-        let turn = Turn::new();
-        let fenced = self.fence_lane(scope, control, &turn);
-        run_role(fenced, waker, Box::new(ThreadPark), &turn);
-    }
-
-    /// Run shutdown and the second lane fence to completion on the calling thread.
-    #[cfg(test)]
-    fn shutdown_lane_blocking(&mut self, scope: &S, control: &Control<S::Error>, waker: &Waker) {
-        let turn = Turn::new();
-        let shut = self.shutdown_lane(scope, control, &turn);
-        run_role(shut, waker, Box::new(ThreadPark), &turn);
-    }
-
-    /// Fence independent helper resources without blocking sibling futures.
-    async fn fence_helper(
-        &mut self,
-        scope: &S,
-        control: &Control<S::Error>,
-        waker: &Waker,
-    ) -> Result<(), S::Error> {
-        assert_eq!(self.stage, ReleaseStage::Live);
-        diagnose_operation(
-            fence_operation(
-                Box::pin(async {
-                    self.register_driver(waker);
-                    self.fence(scope).await
-                }),
-                control,
-            ),
-            scope,
-            control,
-        )
-        .await?;
-        self.stage = ReleaseStage::Drained;
-        Ok(())
-    }
-
-    /// Cooperatively shut down and fence a helper, retaining cohort ownership.
-    fn shutdown_helper<'a>(
-        &'a mut self,
-        scope: &'a S,
-        control: &'a Control<S::Error>,
-        waker: &'a Waker,
-    ) -> Operation<'a, (), S::Error> {
-        diagnose_operation(
-            Box::pin(async move {
-                assert_eq!(self.stage, ReleaseStage::Drained);
-                record(
-                    control,
-                    Box::pin(async {
-                        self.register_driver(waker);
-                        self.shutdown(scope).await
-                    })
-                    .await,
-                );
-                self.register_driver(waker);
-                fence_operation(self.fence(scope), control).await?;
-                self.stage = ReleaseStage::ShutdownFenced;
-                Ok(())
-            }),
-            scope,
-            control,
-        )
-    }
-
-    /// Permit destruction only after the second fence and the owner's final pass.
-    /// Helpers call this after every sibling finishes, not within a shard future.
-    fn release(&mut self) {
-        assert_eq!(self.stage, ReleaseStage::ShutdownFenced);
-        self.stage = ReleaseStage::Releasable;
-    }
-}
-
-impl<S: Scope> std::ops::Deref for ServiceOwner<S> {
-    /// Locally owned service protected by the lifecycle fences.
-    type Target = dyn Service<S>;
-
-    /// Borrow the service without transferring its destruction authority.
-    fn deref(&self) -> &Self::Target {
-        &*self.service
-    }
-}
-
-impl<S: Scope> std::ops::DerefMut for ServiceOwner<S> {
-    /// Mutably borrow the service while retaining the fail-closed owner guard.
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut *self.service
-    }
-}
-
-impl<S: Scope> Drop for ServiceOwner<S> {
-    /// Destroy a fenced service or abort rather than unwind through a live owner.
-    fn drop(&mut self) {
-        if self.stage != ReleaseStage::Releasable {
-            std::process::abort();
-        }
-        // Rust drops the service field only after this guard permits release.
-    }
-}
-
-/// Fence preallocated endpoints for a lane that never constructed a service.
-fn abandon_lane<S: Scope>(factory: &dyn Factory<S>, index: usize, control: &Control<S::Error>) {
+/// Close preallocated endpoints for a lane that never constructed a service.
+fn abandon_lane(factory: &dyn Factory, index: usize, control: &Control) {
     require_fence(control, factory.abandon_lane(index));
     control.close(index);
     control.fence(index);
 }
 
-/// Account and fence every unstarted lane after preparation fails.
-fn rollback_prepared<S: Scope>(
-    plan: &Plan,
-    factory: &dyn Factory<S>,
-    control: &Control<S::Error>,
-    error: S::Error,
-) {
-    control.fail(error);
-    for index in 0..plan.lanes.len() {
-        abandon_lane(factory, index, control);
-    }
-    let mut state = control.lock();
-    state.stats.done = state.stats.total;
-    state.stats.drained = state.stats.total;
-    control.changed.notify_all();
-}
-
 /// Spawn scoped peers, drive lane zero, join all peers, and restore caller affinity.
-fn run_prepared<S: Scope + Send>(
+fn run_prepared(
     plan: &Plan,
-    factory: &dyn Factory<S>,
-    scope: &S,
-    control: &Arc<Control<S::Error>>,
-) -> Result<(), S::Error> {
+    factory: &dyn Factory,
+    scope: &RequestScope,
+    control: &Arc<Control>,
+) -> Result<()> {
     let original = match affinity::current_cpus() {
         Ok(original) => original,
         Err(error) => {
             let error = error.into();
-            rollback_prepared(plan, factory, control, error);
+            control.fail(error);
+            for index in 0..plan.lanes.len() {
+                abandon_lane(factory, index, control);
+            }
             return Err(error);
         }
     };
-    let mut lane_scopes: Vec<_> = plan.lanes.iter().map(|_| scope.clone()).collect();
-    let helper_scopes: Vec<_> = plan.helpers.iter().map(|_| scope.clone()).collect();
-    let result = {
-        let first_scope = lane_scopes.remove(0);
-        thread::scope(|threads| {
-            let mut handles = Vec::new();
-            let mut launched = vec![false; plan.lanes.len()];
-            for (helper_index, (helper, startup)) in
-                plan.helpers.iter().zip(helper_scopes).enumerate()
-            {
-                let thread_control = control.clone();
-                let result = thread::Builder::new()
-                    .name(helper.name.clone())
-                    .spawn_scoped(threads, move || {
-                        record(
-                            &thread_control,
-                            helper_thread(factory, helper, startup, &thread_control),
-                        );
-                    });
-                match result {
-                    Ok(h) => handles.push(h),
-                    Err(_) => {
-                        control.fail(Error::Io.into());
-                        let missing = plan.helpers.len() - helper_index;
-                        let mut state = control.lock();
-                        state.stats.done += missing;
-                        state.stats.drained += missing;
-                        break;
-                    }
-                }
-            }
-            for ((index, lane), startup) in plan.lanes.iter().enumerate().skip(1).zip(lane_scopes) {
-                let thread_control = control.clone();
-                let result = thread::Builder::new().name(lane.name.clone()).spawn_scoped(
-                    threads,
-                    move || {
-                        record(
-                            &thread_control,
-                            lane_thread(factory, lane, index, startup, &thread_control),
-                        );
-                    },
-                );
-                match result {
-                    Ok(h) => {
-                        handles.push(h);
-                        launched[index] = true;
-                    }
-                    Err(_) => {
-                        control.fail(Error::Io.into());
-                        break;
-                    }
-                }
-            }
-            for (index, live) in launched.iter().enumerate().skip(1) {
-                if !live {
-                    abandon_lane(factory, index, control);
+    thread::scope(|threads| {
+        let mut handles = Vec::new();
+        for (index, helper) in plan.helpers.iter().enumerate() {
+            let startup = scope.clone();
+            let spawned = thread::Builder::new()
+                .name(helper.name.clone())
+                .spawn_scoped(threads, move || {
+                    record(control, helper_thread(factory, helper, startup, control));
+                });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    control.fail(Error::Io);
+                    let missing = plan.helpers.len() - index;
                     let mut state = control.lock();
-                    state.stats.done += 1;
-                    state.stats.drained += 1;
+                    state.stats.done += missing;
+                    state.stats.drained += missing;
+                    break;
                 }
             }
-            record(
-                control,
-                lane_thread(factory, &plan.lanes[0], 0, first_scope, control),
-            );
-            for handle in handles {
-                if handle.join().is_err() {
-                    control.fail(Error::Io.into());
+        }
+        let mut launched = vec![false; plan.lanes.len()];
+        for (index, lane) in plan.lanes.iter().enumerate().skip(1) {
+            let startup = scope.clone();
+            let spawned =
+                thread::Builder::new()
+                    .name(lane.name.clone())
+                    .spawn_scoped(threads, move || {
+                        record(control, lane_thread(factory, lane, index, startup, control));
+                    });
+            match spawned {
+                Ok(handle) => {
+                    handles.push(handle);
+                    launched[index] = true;
+                }
+                Err(_) => {
+                    control.fail(Error::Io);
+                    break;
                 }
             }
-        });
-        control.result()
-    };
+        }
+        for (index, live) in launched.iter().enumerate().skip(1) {
+            if !live {
+                abandon_lane(factory, index, control);
+                control.lock().stats.done += 1;
+            }
+        }
+        record(
+            control,
+            lane_thread(factory, &plan.lanes[0], 0, scope.clone(), control),
+        );
+        for handle in handles {
+            if handle.join().is_err() {
+                control.fail(Error::Io);
+            }
+        }
+    });
     let restore = affinity::set_cpus(&original).map_err(Into::into);
-    result.and(restore)
+    control.result().and(restore)
 }
 
 /// Per-thread wait state shared by a role and its lifecycle future. The
 /// future reports the bound on its next wait; the role reports park failures
-/// back to the future, which decides by phase whether they end the phase.
-struct Turn<E> {
+/// back to the future.
+struct Turn {
     /// Longest the next park may last; reset to `FOREVER` after each step.
     wait: Cell<Duration>,
 
     /// A failed park, consumed by the lifecycle future's next poll.
-    parked: Cell<Option<E>>,
+    parked: Cell<Option<Error>>,
 }
 
-impl<E: Copy> Turn<E> {
+impl Turn {
     /// A turn with no bound and no failure.
     fn new() -> Rc<Self> {
         Rc::new(Self {
@@ -1089,7 +894,7 @@ impl<E: Copy> Turn<E> {
     }
 
     /// Take a park failure recorded since the last poll.
-    fn take_parked(&self) -> Option<E> {
+    fn take_parked(&self) -> Option<Error> {
         self.parked.take()
     }
 }
@@ -1097,17 +902,17 @@ impl<E: Copy> Turn<E> {
 /// A lane or helper thread as a [`racer_io::exec::Role`]: each step polls the
 /// thread's whole lifecycle future once; parking waits on the service's wake
 /// sources until the bound the future reported (no fixed recheck interval).
-struct LifecycleRole<'a, E> {
+struct LifecycleRole<'a> {
     lifecycle: Pin<Box<dyn Future<Output = ()> + 'a>>,
 
     waker: Waker,
 
-    park: Box<dyn Park<E>>,
+    park: Box<dyn Park>,
 
-    turn: Rc<Turn<E>>,
+    turn: Rc<Turn>,
 }
 
-impl<E: Copy> racer_io::exec::Role for LifecycleRole<'_, E> {
+impl racer_io::exec::Role for LifecycleRole<'_> {
     fn step(&mut self) -> racer_io::Result<Next> {
         let mut cx = Context::from_waker(&self.waker);
         if self.lifecycle.as_mut().poll(&mut cx).is_ready() {
@@ -1140,11 +945,11 @@ impl<E: Copy> racer_io::exec::Role for LifecycleRole<'_, E> {
 }
 
 /// Run `lifecycle` on the calling thread as a role until it finishes.
-fn run_role<'a, E: Copy + 'a>(
+fn run_role<'a>(
     lifecycle: impl Future<Output = ()> + 'a,
     waker: &Waker,
-    park: Box<dyn Park<E>>,
-    turn: &Rc<Turn<E>>,
+    park: Box<dyn Park>,
+    turn: &Rc<Turn>,
 ) {
     let mut role = LifecycleRole {
         lifecycle: Box::pin(lifecycle),
@@ -1157,13 +962,13 @@ fn run_role<'a, E: Copy + 'a>(
 }
 
 /// Drive a lifecycle future; only startup may stop early for caller cancellation.
-async fn drive<S: Scope>(
-    mut operation: Operation<'_, (), S::Error>,
-    scope: &S,
-    control: &Control<S::Error>,
+async fn drive(
+    mut operation: Operation<'_, ()>,
+    scope: &RequestScope,
+    control: &Control,
     startup: bool,
-    turn: &Turn<S::Error>,
-) -> Result<(), S::Error> {
+    turn: &Turn,
+) -> Result<()> {
     let registration = if startup { scope.cancel_wait() } else { None };
     let mut registered = false;
     std::future::poll_fn(|cx| {
@@ -1182,8 +987,8 @@ async fn drive<S: Scope>(
         if startup {
             scope.check()?;
             control.poll_signal();
-            if control.lock().phase != Phase::Running {
-                return Poll::Ready(Err(Error::Canceled.into()));
+            if control.stopping.load(Ordering::Acquire) {
+                return Poll::Ready(Err(Error::Canceled));
             }
         } else {
             // Deadlines diagnose a stuck teardown, never cancel its ownership.
@@ -1193,9 +998,9 @@ async fn drive<S: Scope>(
             return Poll::Ready(result);
         }
         // Park until a wake source fires: a completion, a cross-thread or
-        // phase-change wake, cancellation, the parker's own deadline, or the
-        // scope deadline. An expired teardown scope is only diagnosed, so it
-        // does not bound the wait.
+        // group wake, cancellation, the parker's own deadline, or the scope
+        // deadline. An expired teardown scope is only diagnosed, so it does
+        // not bound the wait.
         if let Some(recheck) = scope.recheck_within()
             && !recheck.is_zero()
         {
@@ -1209,12 +1014,12 @@ async fn drive<S: Scope>(
 /// Poll one bounded service turn and compute its post-poll park limit:
 /// the service's next deadline and, when the run scope is checked, the
 /// scope's own recheck bound.
-fn poll_turn<S: Scope>(
-    service: &mut dyn Service<S>,
+fn poll_turn(
+    service: &mut dyn Service,
     cx: &mut Context<'_>,
-    scope: &S,
+    scope: &RequestScope,
     check_scope: bool,
-) -> Result<Duration, S::Error> {
+) -> Result<Duration> {
     service.register_driver(cx.waker());
     service.poll_budgeted(cx, WORK_BUDGET)?;
     let mut wait = service.wait_timeout(FOREVER);
@@ -1224,35 +1029,16 @@ fn poll_turn<S: Scope>(
     Ok(wait)
 }
 
-/// Publish a completed drain, then wait (on group wakes, not a thread block)
-/// for permission to shut down.
-async fn drained<E: Copy + PartialEq + From<Error>>(control: &Control<E>) {
-    {
-        let mut state = control.lock();
-        state.stats.drained += 1;
-        control.changed.notify_all();
-    }
-    std::future::poll_fn(|_| {
-        let state = control.lock();
-        if state.phase == Phase::Shutdown || state.auto_shutdown || state.interrupted().is_some() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
-}
-
-/// Run a pinned lane through startup, steady-state work, and both teardown fences.
-fn lane_thread<S: Scope>(
-    factory: &dyn Factory<S>,
+/// Run a pinned lane through startup, steady-state work, drain, and its fence.
+fn lane_thread(
+    factory: &dyn Factory,
     lane: &Lane,
     index: usize,
-    startup: S,
-    control: &Arc<Control<S::Error>>,
-) -> Result<(), S::Error> {
-    let _exit = Exit {
-        control: control.clone(),
+    startup: RequestScope,
+    control: &Arc<Control>,
+) -> Result<()> {
+    let _finish = Finish {
+        control,
         lane: Some(index),
     };
     if let Err(error) = affinity::pin_cpu(lane.cpu)
@@ -1260,18 +1046,18 @@ fn lane_thread<S: Scope>(
         .and_then(|()| control.wait_for(&startup, |s| s.helper_ready[index]))
     {
         abandon_lane(factory, index, control);
-        control.lock().stats.drained += 1;
         return Err(error);
     }
     let mut service = match factory.build_lane(index) {
-        Ok(service) => ServiceOwner::new(service),
+        Ok(service) => Owned(service),
         Err(error) => {
             abandon_lane(factory, index, control);
-            control.lock().stats.drained += 1;
             return Err(error);
         }
     };
-    service.attach_reporter(control);
+    service.set_failure_reporter(FailureReporter {
+        control: control.clone(),
+    });
     let waker = service.waker().unwrap_or_else(|error| {
         control.fail(error);
         racer_io::exec::thread_waker()
@@ -1284,15 +1070,14 @@ fn lane_thread<S: Scope>(
     Ok(())
 }
 
-/// The linear lane lifecycle: start, serve, stop admission, drain, close,
-/// first fence, drained barrier, shutdown, second fence, release.
-async fn lane_lifecycle<'a, S: Scope>(
-    mut service: ServiceOwner<S>,
-    factory: &'a dyn Factory<S>,
+/// The lane lifecycle: start, serve, stop admission, drain, close, fence.
+async fn lane_lifecycle(
+    mut service: Owned,
+    factory: &dyn Factory,
     index: usize,
-    startup: S,
-    control: &'a Arc<Control<S::Error>>,
-    turn: Rc<Turn<S::Error>>,
+    startup: RequestScope,
+    control: &Arc<Control>,
+    turn: Rc<Turn>,
 ) {
     let started = drive(service.start(&startup), &startup, control, true, &turn).await;
     if started.is_ok() {
@@ -1343,22 +1128,28 @@ async fn lane_lifecycle<'a, S: Scope>(
     );
     record(control, service.close());
     control.close(index);
-    service.fence_lane(teardown, control, &turn).await;
+    let fenced = drive(
+        fence_operation(service.fence(teardown), teardown, control),
+        teardown,
+        control,
+        false,
+        &turn,
+    )
+    .await;
+    require_fence(control, fenced);
     control.fence(index);
-    drained(control).await;
-    service.shutdown_lane(teardown, control, &turn).await;
-    service.release();
+    // The service drops here, after its fence.
 }
 
 /// Construct and drive helper shards cooperatively on their shared pinned thread.
-fn helper_thread<S: Scope>(
-    factory: &dyn Factory<S>,
+fn helper_thread(
+    factory: &dyn Factory,
     helper: &Helper,
-    startup: S,
-    control: &Arc<Control<S::Error>>,
-) -> Result<(), S::Error> {
-    let _exit = Exit {
-        control: control.clone(),
+    startup: RequestScope,
+    control: &Arc<Control>,
+) -> Result<()> {
+    let _finish = Finish {
+        control,
         lane: None,
     };
     if let Err(error) = affinity::pin_cpu(helper.cpu) {
@@ -1370,8 +1161,10 @@ fn helper_thread<S: Scope>(
     for &index in &helper.lanes {
         match factory.build_helper(index) {
             Ok(service) => {
-                let mut service = ServiceOwner::new(service);
-                service.attach_reporter(control);
+                let mut service = Owned(service);
+                service.set_failure_reporter(FailureReporter {
+                    control: control.clone(),
+                });
                 services.push((index, service));
             }
             Err(error) => {
@@ -1391,15 +1184,15 @@ fn helper_thread<S: Scope>(
     Ok(())
 }
 
-/// The helper thread lifecycle: every shard through its lane's close and its
-/// own first fence, the drained barrier, then shutdown and second fences.
-async fn helper_lifecycle<'a, S: Scope>(
-    mut services: Vec<(usize, ServiceOwner<S>)>,
-    factory: &'a dyn Factory<S>,
-    startup: &'a S,
-    control: &'a Arc<Control<S::Error>>,
-    waker: &'a Waker,
-    turn: &'a Turn<S::Error>,
+/// The helper thread lifecycle: drive every shard through its fence, then
+/// drop the shards together.
+async fn helper_lifecycle(
+    mut services: Vec<(usize, Owned)>,
+    factory: &dyn Factory,
+    startup: &RequestScope,
+    control: &Control,
+    waker: &Waker,
+    turn: &Turn,
 ) {
     let indices: Vec<_> = services.iter().map(|(i, _)| *i).collect();
     let mut ready = false;
@@ -1423,40 +1216,37 @@ async fn helper_lifecycle<'a, S: Scope>(
         }
     })
     .await;
-    drained(control).await;
-    let teardown = &factory.teardown_scope(startup);
-    let operations = services
-        .iter_mut()
-        .map(|(_, service)| service.shutdown_helper(teardown, control, waker))
-        .collect();
-    poll_helpers(operations, control, || {}).await;
-    for (_, service) in &mut services {
-        service.release();
-    }
+    control.lock().stats.drained += 1;
+    control.changed.notify_all();
+    // Every shard fenced; they drop here together.
 }
 
-/// Drive one helper shard until its lane and independent resources are fenced.
-fn helper_service<'a, S: Scope>(
+/// Drive one helper shard: start, serve until its lane closes, drain, keep
+/// serving its lane's completions until the lane fenced, then fence.
+fn helper_service<'a>(
     index: usize,
-    service: &'a mut ServiceOwner<S>,
-    factory: &'a dyn Factory<S>,
-    startup: &'a S,
-    control: &'a Control<S::Error>,
+    service: &'a mut Owned,
+    factory: &'a dyn Factory,
+    startup: &'a RequestScope,
+    control: &'a Control,
     waker: &'a Waker,
     park: &'a Cell<Duration>,
-) -> Operation<'a, (), S::Error> {
-    // Outside the steady state, lifecycle futures wake through `waker`; only
-    // startup's scope recheck bounds the helper's park.
+) -> Operation<'a, ()> {
+    // Outside the steady state, lifecycle futures wake through `waker`; the
+    // startup scope's recheck, then the teardown scope's, bounds the helper's
+    // park, so a stuck fence still reaches its deadline.
     let steady = Rc::new(Cell::new(false));
     let phase = steady.clone();
-    let mut operation: Operation<'a, (), S::Error> = Box::pin(async move {
+    let teardown_bound = Rc::new(RefCell::new(None::<RequestScope>));
+    let teardown_slot = teardown_bound.clone();
+    let mut operation: Operation<'a, ()> = Box::pin(async move {
         let started = Box::pin(async {
             service.register_driver(waker);
             let mut operation = service.start(startup);
             std::future::poll_fn(|cx| {
                 startup.check()?;
-                if control.lock().phase != Phase::Running {
-                    return Poll::Ready(Err(Error::Canceled.into()));
+                if control.stopping.load(Ordering::Acquire) {
+                    return Poll::Ready(Err(Error::Canceled));
                 }
                 operation.as_mut().poll(cx)
             })
@@ -1476,7 +1266,7 @@ fn helper_service<'a, S: Scope>(
                 service.poll_budgeted(cx, 1)
             });
             park.set(park.get().min(service.wait_timeout(FOREVER)));
-            // Skip the coordinator lock until some lane has closed.
+            // Skip the group lock until some lane has closed.
             if control.closing.load(Ordering::Acquire) && control.lock().closed[index] {
                 Poll::Ready(())
             } else {
@@ -1486,6 +1276,7 @@ fn helper_service<'a, S: Scope>(
         .await;
         phase.set(false);
         let teardown = &factory.teardown_scope(startup);
+        *teardown_slot.borrow_mut() = Some(teardown.clone());
         record(control, service.stop_admission());
         record(
             control,
@@ -1514,29 +1305,48 @@ fn helper_service<'a, S: Scope>(
         })
         .await;
         // Helpers can own independent resources, not just lane completions.
-        // Fence those before publishing drained, polling sibling futures fairly.
-        service.fence_helper(teardown, control, waker).await?;
-        Ok(())
+        // Fence those, polling sibling futures fairly.
+        service.register_driver(waker);
+        fence_operation(service.fence(teardown), teardown, control).await
     });
     Box::pin(std::future::poll_fn(move |cx| {
         let result = operation.as_mut().poll(cx);
-        if !steady.get()
-            && let Some(recheck) = startup.recheck_within()
-        {
-            park.set(park.get().min(recheck));
+        if !steady.get() {
+            match &*teardown_bound.borrow() {
+                // An expired teardown scope is only diagnosed until the fence
+                // check exits, so a zero recheck does not bound the park.
+                Some(teardown) => {
+                    if let Some(recheck) = teardown.recheck_within()
+                        && !recheck.is_zero()
+                    {
+                        park.set(park.get().min(recheck));
+                    }
+                }
+                None => {
+                    if let Some(recheck) = startup.recheck_within() {
+                        park.set(park.get().min(recheck));
+                    }
+                }
+            }
         }
         result
     }))
 }
 
-/// Abort immediately if a fence future fails or panics while being polled.
-fn fence_operation<'a, E: Copy + PartialEq + From<Error> + 'a>(
-    mut operation: Operation<'a, (), E>,
-    control: &'a Control<E>,
-) -> Operation<'a, (), E> {
+/// Abort if a fence fails, and exit if it is still pending at its deadline.
+fn fence_operation<'a>(
+    mut operation: Operation<'a, ()>,
+    scope: &'a RequestScope,
+    control: &'a Control,
+) -> Operation<'a, ()> {
     Box::pin(std::future::poll_fn(move |cx| {
         match operation.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if scope.check() == Err(Error::DeadlineExceeded) {
+                    fence_timeout();
+                }
+                Poll::Pending
+            }
             Poll::Ready(result) => {
                 require_fence(control, result);
                 Poll::Ready(Ok(()))
@@ -1546,24 +1356,24 @@ fn fence_operation<'a, E: Copy + PartialEq + From<Error> + 'a>(
 }
 
 /// Report expired teardown policy without canceling the underlying future.
-fn diagnose_operation<'a, S: Scope>(
-    mut operation: Operation<'a, (), S::Error>,
-    scope: &'a S,
-    control: &'a Control<S::Error>,
-) -> Operation<'a, (), S::Error> {
+fn diagnose_operation<'a>(
+    mut operation: Operation<'a, ()>,
+    scope: &'a RequestScope,
+    control: &'a Control,
+) -> Operation<'a, ()> {
     Box::pin(std::future::poll_fn(move |cx| {
         record(control, scope.check());
         operation.as_mut().poll(cx)
     }))
 }
 
-/// Rotate helper polling fairly and retain every future through its final
-/// fence. Each poll is one pass over every live future; between passes the
-/// helper parks until a wake (a wake during the pass makes the park return
-/// at once) or the bound the futures reported.
-async fn poll_helpers<E: Copy + PartialEq + From<Error>>(
-    operations: Vec<Operation<'_, (), E>>,
-    control: &Control<E>,
+/// Rotate helper polling fairly and retain every future through its fence.
+/// Each poll is one pass over every live future; between passes the helper
+/// parks until a wake (a wake during the pass makes the park return at once)
+/// or the bound the futures reported.
+async fn poll_helpers(
+    operations: Vec<Operation<'_, ()>>,
+    control: &Control,
     mut after_pass: impl FnMut(),
 ) {
     let mut operations: Vec<_> = operations.into_iter().map(Some).collect();
@@ -1593,33 +1403,6 @@ async fn poll_helpers<E: Copy + PartialEq + From<Error>>(
     .await;
 }
 
-/// Drive helper futures to completion on the calling thread.
-#[cfg(test)]
-fn drive_helpers<E: Copy + PartialEq + From<Error>>(
-    operations: Vec<Operation<'_, (), E>>,
-    control: &Control<E>,
-    waker: &Waker,
-    park: Option<&Cell<Duration>>,
-    after_pass: impl FnMut(),
-) {
-    let turn = Turn::<E>::new();
-    let lifecycle = async {
-        poll_helpers(operations, control, after_pass).await;
-    };
-    let lifecycle = std::future::poll_fn({
-        let mut lifecycle = Box::pin(lifecycle);
-        let turn = turn.clone();
-        move |cx| {
-            let result = lifecycle.as_mut().poll(cx);
-            if let Some(park) = park {
-                turn.bound(park.replace(FOREVER));
-            }
-            result
-        }
-    });
-    run_role(lifecycle, waker, Box::new(ThreadPark), &turn);
-}
-
 /// Drive resource completions while a local operation borrows its service graph.
 ///
 /// Each poll first drives the resources (`poll`, which also registers the
@@ -1629,11 +1412,11 @@ fn drive_helpers<E: Copy + PartialEq + From<Error>>(
 ///
 /// Backend failures are reported immediately but do not abandon the operation.
 /// Its completion fence runs to completion, then the first backend error wins.
-pub fn drive_local_with<'a, T: 'a, E: Copy + PartialEq + From<racer_io::Error> + 'a>(
-    mut operation: Operation<'a, T, E>,
-    reporter: Option<&'a FailureReporter<E>>,
-    mut poll: impl FnMut(&Waker) -> Result<(), E> + 'a,
-) -> Operation<'a, T, E> {
+pub fn drive_local_with<'a, T: 'a>(
+    mut operation: Operation<'a, T>,
+    reporter: Option<&'a FailureReporter>,
+    mut poll: impl FnMut(&Waker) -> Result<()> + 'a,
+) -> Operation<'a, T> {
     let mut error = None;
     Box::pin(std::future::poll_fn(move |cx| {
         if let Err(failure) = poll(cx.waker()) {

@@ -1,21 +1,19 @@
-//! Sealed pages: ciphertext a GPU authenticates and decrypts itself.
+//! Sealed pages: ciphertext a host-read sink authenticates and decrypts on the
+//! CPU straight into the client's mapping.
 //!
-//! A `gpu-read` asks its range stream for sealed pages
+//! A host-read asks its range stream for sealed pages
 //! ([`super::range_stream::RangeStream::set_sealed`]). Pages that are verified
 //! plaintext in memory still arrive as [`Fetched::Page`], and so do pages that
 //! the CPU had to produce anyway (origin fills, which encrypt) or that another
 //! reader authenticated first. Every other page arrives as a [`SealedPage`]:
-//! the envelope, the AAD, the XAES-derived page key, and the
-//! ciphertext in host memory or already in GPU staging.
+//! the envelope, the AAD, the XAES-derived page key, and the ciphertext in host
+//! memory.
 //!
 //! The derived key is wiped on drop and is never logged: [`SealedPage`] has no
 //! `Debug` implementation.
 
 use crate::error::Error;
 use crate::error::Result;
-use crate::gpu::GpuHelper;
-use crate::gpu::LandedCiphertext;
-use crate::gpu::StagedCiphertext;
 use crate::memory::PageResult;
 use crate::memory::UnverifiedPage;
 use crate::model::ObjectMetadata;
@@ -24,42 +22,19 @@ use crate::model::PageId;
 use crate::store::ReadToken;
 use std::sync::Arc;
 
-/// Who authenticates and decrypts sealed pages: a GPU, or the CPU writing
-/// straight into a host-read destination.
+/// Where a host-read sink decrypts sealed pages on the CPU.
 #[derive(Clone)]
 pub struct SealedTarget {
-    /// The GPU helper, or None for a host-read sink that decrypts on the CPU
-    /// into the client's mapped destination. A host target never takes the
-    /// GPU staging or landing paths: its sealed pages are always in host
-    /// memory ([`SealedSource::Host`]).
-    pub(crate) helper: Option<Arc<GpuHelper>>,
-
-    /// The GPU that holds the request's allocation. Unused for a host target.
-    pub(crate) ordinal: i32,
-
-    /// For a host-read into a mapped destination: the mapping, and the file
-    /// offset the range's first byte lands at. Used to find each page's
-    /// destination NUMA node before it is fetched.
+    /// The mapping, and the file offset the range's first byte lands at.
+    /// Used to find each page's destination NUMA node before it is fetched.
     pub(crate) destination: Option<(Arc<crate::client::direct::HostMapping>, u64)>,
 }
 
 impl SealedTarget {
-    /// A target for a GPU that holds the request's allocation.
-    pub(crate) fn gpu(helper: Arc<GpuHelper>, ordinal: i32) -> Self {
-        Self {
-            helper: Some(helper),
-            ordinal,
-            destination: None,
-        }
-    }
-
     /// A target for a host-read sink that decrypts into the client's file.
+    #[cfg(test)]
     pub(crate) fn host() -> Self {
-        Self {
-            helper: None,
-            ordinal: -1,
-            destination: None,
-        }
+        Self { destination: None }
     }
 
     /// For a CPU decrypt into `mapping`, where the range's first byte lands
@@ -67,7 +42,6 @@ impl SealedTarget {
     pub(crate) fn host_into(mapping: Arc<crate::client::direct::HostMapping>, offset: u64) -> Self {
         Self {
             destination: Some((mapping, offset)),
-            ..Self::host()
         }
     }
 
@@ -86,16 +60,6 @@ impl SealedTarget {
             .checked_add(u64::from(slice.offset))?;
         mapping.node_at(offset.checked_add(byte.checked_sub(range.start())?)?)
     }
-
-    /// The GPU that holds the request's allocation.
-    pub fn ordinal(&self) -> i32 {
-        self.ordinal
-    }
-
-    /// The GPU helper. Fails for a host target, which has none.
-    pub(crate) fn helper(&self) -> Result<&Arc<GpuHelper>> {
-        self.helper.as_ref().ok_or(Error::Internal)
-    }
 }
 
 /// One fetched window page in sealed mode.
@@ -104,7 +68,7 @@ pub enum Fetched {
     /// Verified plaintext.
     Page(PageResult),
 
-    /// Ciphertext for the GPU to verify and decrypt.
+    /// Ciphertext for a host-read sink to verify and decrypt on the CPU.
     Sealed(Box<SealedPage>),
 }
 
@@ -114,28 +78,10 @@ pub enum SealedSource {
     /// Ciphertext and tag in host memory: retained, pending, read from disk
     /// through the slab, or received from a peer.
     Host(UnverifiedPage),
-
-    /// Ciphertext already in a GPU's staging memory, read from a local v2
-    /// disk record with cuFile. Shared: several sealed pages may hold the
-    /// same slot, which returns to its pool when the last one drops. The
-    /// slot may be on another GPU than the target; the helper then copies
-    /// it to the target GPU first.
-    Staged {
-        staged: Arc<StagedCiphertext>,
-
-        /// The disk mapping the bytes came from.
-        token: ReadToken,
-    },
-
-    /// Ciphertext a peer's NIC wrote straight into a GPU's RDMA landing
-    /// buffer. No host copy exists, so nothing is published or persisted.
-    /// Shared like [`Self::Staged`]: the landing page is reused only after
-    /// the last holder drops.
-    Landed(Arc<LandedCiphertext>),
 }
 
-/// A page that only the GPU will authenticate. Nothing here is proof of
-/// authenticity: the GPU checks the AEAD tag before it writes.
+/// A page that only a host-read sink will authenticate. Nothing here is
+/// proof of authenticity: the CPU checks the AEAD tag before it writes.
 pub struct SealedPage {
     pub metadata: ObjectMetadata,
 
@@ -155,7 +101,7 @@ pub struct SealedPage {
     pub(crate) fused_store: Option<crate::memory::CiphertextBuffer>,
 }
 
-/// What a page's owning worker needs to act on the GPU's verdict.
+/// What a page's owning worker needs to act on a host-read verdict.
 #[derive(Clone)]
 pub struct SealedReport {
     pub(crate) page: PageId,
@@ -165,10 +111,6 @@ pub struct SealedReport {
 
     /// The disk mapping a staged copy came from, to drop on failure.
     pub(crate) token: Option<ReadToken>,
-
-    /// The ciphertext was landed in GPU memory by a peer. The owner may
-    /// share it with other sealed fetches, so it must hear of a failure.
-    pub(crate) landed: bool,
 }
 
 impl SealedReport {
@@ -184,11 +126,9 @@ impl SealedReport {
     }
 
     /// Whether the owner has anything to act on for this verdict: a host
-    /// copy to persist or invalidate, a disk mapping to drop, or, on
-    /// failure, a shared landed copy to forget. A passed landed page leaves
-    /// nothing behind.
-    pub(crate) fn has_owner_state(&self, passed: bool) -> bool {
-        self.copy.is_some() || self.token.is_some() || (self.landed && !passed)
+    /// copy to persist or invalidate, or a disk mapping to drop.
+    pub(crate) fn has_owner_state(&self, _passed: bool) -> bool {
+        self.copy.is_some() || self.token.is_some()
     }
 }
 
@@ -198,14 +138,11 @@ impl SealedPage {
     pub fn report(&self) -> SealedReport {
         let (copy, token) = match &self.source {
             SealedSource::Host(copy) => (Some(copy.clone()), None),
-            SealedSource::Staged { token, .. } => (None, Some(token.clone())),
-            SealedSource::Landed(_) => (None, None),
         };
         SealedReport {
             page: self.page().clone(),
             copy,
             token,
-            landed: matches!(self.source, SealedSource::Landed(_)),
         }
     }
 
@@ -234,18 +171,12 @@ impl SealedPage {
         {
             return Err(Error::CorruptRecord);
         }
-        if let SealedSource::Landed(landed) = &self.source
-            && landed.len() != u64::from(self.envelope.ciphertext_length)
+        let SealedSource::Host(copy) = &self.source;
+        let ciphertext = &copy.copy.ciphertext;
+        if ciphertext.envelope() != &self.envelope
+            || ciphertext.bytes().len() != self.envelope.ciphertext_length as usize
         {
             return Err(Error::CorruptRecord);
-        }
-        if let SealedSource::Host(copy) = &self.source {
-            let ciphertext = &copy.copy.ciphertext;
-            if ciphertext.envelope() != &self.envelope
-                || ciphertext.bytes().len() != self.envelope.ciphertext_length as usize
-            {
-                return Err(Error::CorruptRecord);
-            }
         }
         Ok(())
     }

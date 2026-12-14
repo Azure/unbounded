@@ -38,9 +38,6 @@ pub trait ClusterControl: Send + Sync + 'static {
 pub struct Bootstrapped {
     /// Cluster UID derived from the cluster state Secret.
     pub cluster: ClusterId,
-
-    /// Optional device selector for this node.
-    pub block_devices: Option<String>,
 }
 
 /// Whether bootstrap may still succeed on a later attempt.
@@ -130,7 +127,6 @@ fn start_with(
     let managed = Managed {
         endpoints: control.endpoints(),
         report: std::sync::Arc::new(move |capacity, rails| reporter.report(capacity, rails)),
-        block_devices: bootstrapped.block_devices,
     };
     adopt(config, bootstrapped.cluster, managed)
 }
@@ -281,7 +277,6 @@ mod tests {
         Managed {
             endpoints: Default::default(),
             report: std::sync::Arc::new(|_, _| {}),
-            block_devices: Some("nvme*".into()),
         }
     }
 
@@ -558,7 +553,6 @@ mod tests {
     fn bootstrapped(cluster: &str) -> std::result::Result<Bootstrapped, BootstrapError> {
         Ok(Bootstrapped {
             cluster: ClusterId(cluster.into()),
-            block_devices: Some("nvme*".into()),
         })
     }
 
@@ -566,21 +560,20 @@ mod tests {
     fn start_retries_until_bootstrap_then_binds_endpoints_and_report() {
         let d = Directory::new("start");
         let mut config = managed_config(&d.0);
-        config.max_threads = 3;
+        config.max_threads = 6;
         let control = std::sync::Arc::new(Scripted::new(vec![
             Err(BootstrapError::Retry),
             Err(BootstrapError::Retry),
             bootstrapped(FIRST),
         ]));
         start(&mut config, control.clone(), &|| false).unwrap();
-        assert_eq!(config.max_threads, 2);
+        assert_eq!(config.max_threads, 5);
         assert_eq!(config.cluster.0, FIRST);
         let managed = config.managed_control.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(
             &managed.endpoints,
             &control.endpoints
         ));
-        assert_eq!(managed.block_devices.as_deref(), Some("nvme*"));
         (managed.report)(7, Vec::new());
         assert_eq!(*control.reports.lock().unwrap(), vec![(7, 0)]);
     }
@@ -601,7 +594,9 @@ mod tests {
             Err(Error::Canceled)
         );
         let mut config = managed_config(&d.0);
-        config.max_threads = 2;
+        config.max_threads = 4;
+        config.io_workers = Some(2);
+        config.crypto_helpers = Some(2);
         assert_eq!(
             start(&mut config, never, &|| false),
             Err(Error::InvalidConfiguration)

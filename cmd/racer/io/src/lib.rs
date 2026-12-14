@@ -24,5 +24,5 @@ pub mod xthread;
 pub use cancel::{CancelToken, Deadline};
 pub use ctx::{Clock, Rng, SimClock, WorkerCtx};
 pub use error::{Error, Result};
-pub use ring::{Driver, Env, IoClass, OpCtx, Reactor};
+pub use ring::{Driver, Env, OpCtx, Reactor};
 pub use scope::{CancelWait, Operation, Scope};

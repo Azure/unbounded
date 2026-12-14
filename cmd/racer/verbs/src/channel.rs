@@ -1,13 +1,10 @@
 //! Worker command channels and one-shot operation results.
 //!
 //! Each I/O worker gets one [`Worker`] handle. The node owner holds one
-//! [`Owner`] that drains every worker's bounded command queue. Results go
-//! back through per-operation one-shot cells ([`Op`] and [`Completer`]), so a
-//! worker never drains results it did not ask for.
-//!
-//! No `unsafe`: queues and cells are `Mutex`es held only for short,
-//! non-panicking critical sections, and wakes use `AtomicWaker` like the rest
-//! of the crate. Wakers are always called after the lock is released.
+//! [`Owner`] that drains every worker's bounded `futures::channel::mpsc`
+//! queue. Results go back through per-operation `futures::channel::oneshot`
+//! cells ([`Op`] and [`Completer`]), so a worker never drains results it did
+//! not ask for.
 //!
 //! Cancellation:
 //! - Dropping the [`Owner`] closes every queue and drops queued commands.
@@ -20,11 +17,19 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    pin::Pin,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
 };
 
-use futures::task::AtomicWaker;
+use futures::{
+    Stream,
+    channel::{mpsc, oneshot},
+    task::AtomicWaker,
+};
 
 use crate::{Error, Result};
 
@@ -33,23 +38,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct Queue<C> {
-    commands: VecDeque<C>,
-    /// The owner is gone; no more commands are accepted.
-    owner_gone: bool,
+/// Shared by one worker and the owner.
+#[derive(Default)]
+struct Shared {
+    /// Commands in the channel, not yet received by the owner.
+    queued: std::sync::atomic::AtomicUsize,
+    /// Commands sent and not yet handed to the owner's caller.
+    outstanding: std::sync::atomic::AtomicUsize,
+    /// Woken when the owner receives a command or goes away.
+    space: AtomicWaker,
+    /// The owner is gone.
+    owner_gone: AtomicBool,
     /// The worker is gone; no more commands will arrive.
-    worker_gone: bool,
-}
-
-/// State shared by one worker and the owner.
-struct Channel<C> {
-    queue: Mutex<Queue<C>>,
-    capacity: usize,
-    /// Woken when the owner frees space or goes away.
-    worker: AtomicWaker,
-    /// Shared by every channel of one owner. Woken on new commands or a
-    /// worker drop.
-    owner: Arc<AtomicWaker>,
+    worker_gone: AtomicBool,
 }
 
 /// Create one owner and `workers` worker handles, each with a queue of
@@ -62,31 +63,30 @@ pub(crate) fn channels<C>(workers: usize, capacity: usize) -> Result<(Vec<Worker
     }
 
     let waker = Arc::new(AtomicWaker::new());
-    let shared: Vec<_> = (0..workers)
-        .map(|_| {
-            Arc::new(Channel {
-                queue: Mutex::new(Queue {
-                    commands: VecDeque::with_capacity(capacity),
-                    owner_gone: false,
-                    worker_gone: false,
-                }),
-                capacity,
-                worker: AtomicWaker::new(),
-                owner: waker.clone(),
-            })
-        })
-        .collect();
-    let handles = shared
-        .iter()
-        .map(|channel| Worker {
-            channel: channel.clone(),
-        })
-        .collect();
+    let mut senders = Vec::with_capacity(workers);
+    let mut receivers = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let (sender, receiver) = mpsc::channel(capacity);
+        senders.push(Worker {
+            sender: Mutex::new(sender),
+            shared: Arc::new(Shared::default()),
+            capacity,
+        });
+        receivers.push(OwnerChannel {
+            receiver,
+            shared: Arc::new(Shared::default()),
+            pending: VecDeque::new(),
+        });
+    }
+    // Pair each sender with the shared state of its receiver.
+    for (sender, receiver) in senders.iter_mut().zip(&receivers) {
+        sender.shared = receiver.shared.clone();
+    }
 
     Ok((
-        handles,
+        senders,
         Owner {
-            channels: shared,
+            channels: Mutex::new(receivers),
             waker,
             next: 0,
         },
@@ -95,7 +95,9 @@ pub(crate) fn channels<C>(workers: usize, capacity: usize) -> Result<(Vec<Worker
 
 /// One I/O worker's sending side.
 pub(crate) struct Worker<C> {
-    channel: Arc<Channel<C>>,
+    sender: Mutex<mpsc::Sender<C>>,
+    shared: Arc<Shared>,
+    capacity: usize,
 }
 
 impl<C> Worker<C> {
@@ -105,63 +107,97 @@ impl<C> Worker<C> {
     /// full; call [`Worker::poll_ready`] to wait) or [`Error::Unavailable`]
     /// (owner gone).
     pub(crate) fn try_send(&self, command: C) -> std::result::Result<(), (Error, C)> {
-        {
-            let mut queue = lock(&self.channel.queue);
-
-            if queue.owner_gone {
-                return Err((Error::Unavailable, command));
-            }
-
-            if queue.commands.len() >= self.channel.capacity {
-                return Err((Error::Overloaded, command));
-            }
-
-            queue.commands.push_back(command);
+        if self.shared.owner_gone.load(Ordering::Acquire) {
+            return Err((Error::Unavailable, command));
         }
-
-        self.channel.owner.wake();
-        Ok(())
+        if self.is_full() {
+            return Err((Error::Overloaded, command));
+        }
+        // Count before publishing the command, so the owner can never
+        // receive it and decrement the counters first.
+        self.shared.queued.fetch_add(1, Ordering::Release);
+        self.shared.outstanding.fetch_add(1, Ordering::Release);
+        match lock(&self.sender).try_send(command) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+                self.shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+                if error.is_full() {
+                    Err((Error::Overloaded, error.into_inner()))
+                } else {
+                    Err((Error::Unavailable, error.into_inner()))
+                }
+            }
+        }
     }
 
     /// Whether the queue is at capacity.
     pub(crate) fn is_full(&self) -> bool {
-        lock(&self.channel.queue).commands.len() >= self.channel.capacity
+        self.shared.queued.load(Ordering::Acquire) >= self.capacity
     }
 
     /// Whether the queue holds commands the owner has not drained.
     pub(crate) fn is_pending(&self) -> bool {
-        !lock(&self.channel.queue).commands.is_empty()
+        self.shared.outstanding.load(Ordering::Acquire) > 0
     }
 
     /// Ready once the queue has space. Fails with [`Error::Unavailable`]
     /// once the owner is gone.
     pub(crate) fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        // Register first so a drain between the check and the return wakes us.
-        self.channel.worker.register(cx.waker());
-
-        let queue = lock(&self.channel.queue);
-
-        if queue.owner_gone {
+        self.shared.space.register(cx.waker());
+        if self.shared.owner_gone.load(Ordering::Acquire) {
             Poll::Ready(Err(Error::Unavailable))
-        } else if queue.commands.len() < self.channel.capacity {
-            Poll::Ready(Ok(()))
-        } else {
+        } else if self.is_full() {
             Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
         }
     }
 }
 
 impl<C> Drop for Worker<C> {
-    /// Tell the owner no more commands come from this worker.
+    /// Tell the owner no more commands come from this worker. Dropping the
+    /// sender wakes the owner's registered receiver.
     fn drop(&mut self) {
-        lock(&self.channel.queue).worker_gone = true;
-        self.channel.owner.wake();
+        self.shared.worker_gone.store(true, Ordering::Release);
+    }
+}
+
+struct OwnerChannel<C> {
+    receiver: mpsc::Receiver<C>,
+    shared: Arc<Shared>,
+    /// Commands received while arming the owner's waker.
+    pending: VecDeque<C>,
+}
+
+impl<C> OwnerChannel<C> {
+    /// Receive everything queued now, without blocking, after registering
+    /// `cx` for the next command.
+    fn arm(&mut self, cx: &mut Context<'_>) {
+        loop {
+            match Pin::new(&mut self.receiver).poll_next(cx) {
+                Poll::Ready(Some(command)) => self.pending.push_back(command),
+                Poll::Ready(None) => return,
+                Poll::Pending => return,
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<C> {
+        let command = match self.pending.pop_front() {
+            Some(command) => command,
+            None => self.receiver.try_recv().ok()?,
+        };
+        self.shared.queued.fetch_sub(1, Ordering::AcqRel);
+        self.shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+        self.shared.space.wake();
+        Some(command)
     }
 }
 
 /// The node owner's receiving side for every worker.
 pub(crate) struct Owner<C> {
-    channels: Vec<Arc<Channel<C>>>,
+    channels: Mutex<Vec<OwnerChannel<C>>>,
     waker: Arc<AtomicWaker>,
     /// Worker to start the next drain at, for fairness.
     next: usize,
@@ -173,8 +209,7 @@ impl<C> Owner<C> {
     /// order. Workers are visited round-robin, one command at a time.
     ///
     /// Returns `Ready(n)` with `n > 0` if it handled anything, otherwise
-    /// registers `cx` and returns `Pending`. Workers waiting for space are
-    /// woken.
+    /// registers `cx` and returns `Pending`.
     #[cfg(test)]
     pub(crate) fn poll_drain(
         &mut self,
@@ -190,6 +225,9 @@ impl<C> Owner<C> {
 
         // Register, then check again so a send in between is not missed.
         self.waker.register(cx.waker());
+        for channel in lock(&self.channels).iter_mut() {
+            channel.arm(cx);
+        }
 
         match self.drain(budget, &mut handle) {
             0 => Poll::Pending,
@@ -200,6 +238,10 @@ impl<C> Owner<C> {
     /// Register `waker` for new commands and worker drops.
     pub(crate) fn register(&self, waker: &std::task::Waker) {
         self.waker.register(waker);
+        let mut cx = Context::from_waker(waker);
+        for channel in lock(&self.channels).iter_mut() {
+            channel.arm(&mut cx);
+        }
     }
 
     /// Hand up to `budget` queued commands to `handle` without registering a
@@ -209,7 +251,8 @@ impl<C> Owner<C> {
     }
 
     fn drain(&mut self, budget: usize, handle: &mut impl FnMut(usize, C)) -> usize {
-        let count = self.channels.len();
+        let mut channels = lock(&self.channels);
+        let count = channels.len();
         let mut handled = 0;
 
         while handled < budget {
@@ -222,11 +265,9 @@ impl<C> Owner<C> {
                 }
 
                 let index = (start + step) % count;
-                let channel = &self.channels[index];
-                let command = lock(&channel.queue).commands.pop_front();
+                let command = channels[index].next();
 
                 if let Some(command) = command {
-                    channel.worker.wake();
                     handle(index, command);
                     handled += 1;
                     progressed = true;
@@ -248,73 +289,67 @@ impl<C> Owner<C> {
     /// True once worker `index` is dropped and its queue is empty.
     #[cfg(test)]
     pub(crate) fn is_closed(&self, index: usize) -> bool {
-        self.channels.get(index).is_none_or(|channel| {
-            let queue = lock(&channel.queue);
-            queue.worker_gone && queue.commands.is_empty()
+        let channels = lock(&self.channels);
+        channels.get(index).is_none_or(|channel| {
+            channel.shared.worker_gone.load(Ordering::Acquire)
+                && channel.pending.is_empty()
+                && channel.shared.outstanding.load(Ordering::Acquire) == 0
         })
     }
 }
 
 impl<C> Drop for Owner<C> {
-    /// Close every queue, drop queued commands, and wake waiting workers.
+    /// Close every queue and drop queued commands.
     fn drop(&mut self) {
-        for channel in &self.channels {
-            let commands = {
-                let mut queue = lock(&channel.queue);
-                queue.owner_gone = true;
-                std::mem::take(&mut queue.commands)
-            };
-
-            // Dropped outside the lock: commands may complete ops and wake.
-            drop(commands);
-            channel.worker.wake();
+        let channels = std::mem::take(&mut *lock(&self.channels));
+        for channel in &channels {
+            channel.shared.owner_gone.store(true, Ordering::Release);
+            channel.shared.space.wake();
         }
+        drop(channels);
     }
 }
 
 enum State<T> {
-    Pending,
-    Done(Result<T>),
-    /// The result was taken by `Op::poll`.
+    Pending(oneshot::Receiver<Result<T>>),
+    /// The result was taken by `Op::poll` or `Op::cancel`.
     Taken,
-}
-
-struct OpCell<T> {
-    state: Mutex<State<T>>,
-    /// Cleared when the `Op` drops.
-    waiting: Mutex<bool>,
-    waker: AtomicWaker,
 }
 
 /// Create a pending operation and the handle that completes it.
 pub(crate) fn op<T>() -> (Op<T>, Completer<T>) {
-    let cell = Arc::new(OpCell {
-        state: Mutex::new(State::Pending),
-        waiting: Mutex::new(true),
-        waker: AtomicWaker::new(),
-    });
-
-    (Op(cell.clone()), Completer(Some(cell)))
+    let (sender, receiver) = oneshot::channel();
+    (
+        Op {
+            state: Mutex::new(State::Pending(receiver)),
+        },
+        Completer(Some(sender)),
+    )
 }
 
 /// One-shot result of an owner operation.
-pub struct Op<T>(Arc<OpCell<T>>);
+pub struct Op<T> {
+    state: Mutex<State<T>>,
+}
 
 impl<T> Op<T> {
     /// The result, once. Polling after `Ready` returns
     /// [`Error::InvalidRequest`].
     pub fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<T>> {
-        self.0.waker.register(cx.waker());
-
-        let mut state = lock(&self.0.state);
-
-        match std::mem::replace(&mut *state, State::Taken) {
-            State::Pending => {
-                *state = State::Pending;
-                Poll::Pending
+        let mut state = lock(&self.state);
+        let State::Pending(receiver) = &mut *state else {
+            return Poll::Ready(Err(Error::InvalidRequest));
+        };
+        match Pin::new(receiver).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(result)) => {
+                *state = State::Taken;
+                Poll::Ready(result)
             }
-            State::Done(result) => Poll::Ready(result),
-            State::Taken => Poll::Ready(Err(Error::InvalidRequest)),
+            Poll::Ready(Err(_)) => {
+                *state = State::Taken;
+                Poll::Ready(Err(Error::Canceled))
+            }
         }
     }
 
@@ -322,14 +357,14 @@ impl<T> Op<T> {
     /// read. Atomic with respect to the owner's completion: a result is
     /// either returned here or handed back to the owner, never lost.
     pub fn cancel(self) -> Option<Result<T>> {
-        let mut waiting = lock(&self.0.waiting);
-        *waiting = false;
-        let state = std::mem::replace(&mut *lock(&self.0.state), State::Taken);
-        drop(waiting);
-
-        match state {
-            State::Done(result) => Some(result),
-            State::Pending | State::Taken => None,
+        let mut state = lock(&self.state);
+        let State::Pending(mut receiver) = std::mem::replace(&mut *state, State::Taken) else {
+            return None;
+        };
+        match receiver.try_recv() {
+            Ok(Some(result)) => Some(result),
+            Ok(None) => None,
+            Err(_) => Some(Err(Error::Canceled)),
         }
     }
 }
@@ -340,61 +375,30 @@ impl<T> std::fmt::Debug for Op<T> {
     }
 }
 
-impl<T> Drop for Op<T> {
-    /// Mark the op abandoned and drop any unread result.
-    fn drop(&mut self) {
-        *lock(&self.0.waiting) = false;
-
-        let state = std::mem::replace(&mut *lock(&self.0.state), State::Taken);
-        drop(state);
-    }
-}
-
 /// The owner's side of an [`Op`]. Dropping it uncompleted cancels the op.
-pub(crate) struct Completer<T>(Option<Arc<OpCell<T>>>);
+pub(crate) struct Completer<T>(Option<oneshot::Sender<Result<T>>>);
 
 impl<T> Completer<T> {
     /// True once the [`Op`] is dropped.
     pub(crate) fn is_abandoned(&self) -> bool {
-        self.0.as_ref().is_none_or(|cell| !*lock(&cell.waiting))
+        self.0.as_ref().is_none_or(oneshot::Sender::is_canceled)
     }
 
     /// Resolve the op and wake its poller. If the [`Op`] is gone the value
     /// comes back as `Err` so the caller can clean it up.
     pub(crate) fn complete(mut self, result: Result<T>) -> std::result::Result<(), Result<T>> {
-        let cell = self.0.take().expect("completer used once");
-
-        Self::resolve(&cell, result)
-    }
-
-    fn resolve(cell: &OpCell<T>, result: Result<T>) -> std::result::Result<(), Result<T>> {
-        {
-            // Lock order: waiting, then state. `Op::drop` takes them one at a
-            // time, so holding `waiting` makes the check and store atomic
-            // with respect to the drop.
-            let waiting = lock(&cell.waiting);
-
-            if !*waiting {
-                return Err(result);
-            }
-
-            *lock(&cell.state) = State::Done(result);
-        }
-
-        cell.waker.wake();
-        Ok(())
+        let sender = self.0.take().expect("completer used once");
+        sender.send(result)
     }
 }
 
 impl<T> Drop for Completer<T> {
     /// Cancel an uncompleted op.
     fn drop(&mut self) {
-        if let Some(cell) = self.0.take() {
-            let _ = Self::resolve(&cell, Err(Error::Canceled));
-        }
+        // Dropping the sender resolves the receiver to `Canceled`.
+        self.0.take();
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -472,7 +476,7 @@ mod tests {
         let (count, waker) = counter();
         let mut cx = Context::from_waker(&waker);
 
-        assert_eq!(owner.channels.len(), 1);
+        assert_eq!(lock(&owner.channels).len(), 1);
         assert!(op.poll(&mut cx).is_pending());
         assert!(workers[0].try_send(completer).is_ok());
 

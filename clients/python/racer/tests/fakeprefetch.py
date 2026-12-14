@@ -26,7 +26,6 @@ _ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _KEY = re.compile(r"[0-9a-f]{64}")
 _WAIT_PART = re.compile(r"(\d*)(?:\.(\d*))?(ns|us|\u00b5s|\u03bcs|ms|s|m|h)")
 _WAIT_UNITS = {"ns": 1, "us": 1_000, "\u00b5s": 1_000, "\u03bcs": 1_000, "ms": 1_000_000, "s": 10**9, "m": 60 * 10**9, "h": 3600 * 10**9}
-_CURSOR = re.compile(r"[A-Za-z0-9._-]{1,256}")
 _TOP = {"cache_uid", "priority", "generation", "sequence", "ttl_seconds", "max_pending_bytes", "refs"}
 _REF = {"key", "etag", "offset", "length", "metadata"}
 
@@ -96,9 +95,7 @@ class FakePrefetches:
         self.max_refs = 16384
         self.max_tickets = 1024
         self.max_ttl = 3600
-        self.max_wait = 60.0
         self.retention = 300.0
-        self.refs_page = 256
         self.outcome = None
         self.admit = None
         self.now = time.time
@@ -396,42 +393,26 @@ class FakePrefetches:
             "refs_pending": counts["pending"],
             "bytes": b,
         }
-        if q.get("coverage"):
-            out["coverage"] = {"resident_bytes": b["admitted"], "observed_at_ms": int(self.now() * 1000)}
         if q.get("refs"):
-            # Like Racer, the cursor is an offset into the filtered refs.
-            start = q.get("start", 0)
             selected = [(i, r) for i, r in enumerate(t.refs) if q["refs"] == "all" or r.outcome == "failed"]
-            page = selected[start : start + self.refs_page]
             items = []
-            for i, r in page:
+            for i, r in selected:
                 item = {"index": i, "key": r.ref["key"], "etag": r.etag, "offset": r.ref.get("offset", 0), "length": r.length, "outcome": r.outcome}
                 if r.error:
                     item["error"] = r.error
                 items.append(item)
-            more = len(selected) > start + self.refs_page
             out["refs"] = items
-            out["next_cursor"] = f"{t.generation}.{t.sequence}.{start + self.refs_page}" if more else None
         return out
 
     def _status(self, pid, query):
         q = self._query(query)
-        deadline = time.monotonic() + q.get("wait", 0.0)
-        while True:
-            with self.lock:
-                self._gc(self.now())
-                t = self.tickets.get(pid)
-                if t is None:
-                    raise Fail(404, "not_found", f"no prefetch {pid}")
-                if "cursor" in q:
-                    g, s, n = q["cursor"]
-                    if (g, s) != (t.generation, t.sequence):
-                        raise _bad("cursor belongs to another generation or sequence")
-                    q["start"] = n
-                self._evaluate(t)
-                if self._settled(t) or time.monotonic() >= deadline or not q.get("wait"):
-                    return 200, self._render(t, q)
-            time.sleep(0.005)
+        with self.lock:
+            self._gc(self.now())
+            t = self.tickets.get(pid)
+            if t is None:
+                raise Fail(404, "not_found", f"no prefetch {pid}")
+            self._evaluate(t)
+            return 200, self._render(t, q)
 
     def _query(self, raw):
         q = {}
@@ -443,31 +424,12 @@ class FakePrefetches:
             if len(v) != 1:
                 raise _bad("duplicate parameter")
             v = v[0]
-            if name == "wait":
-                seconds = _parse_wait(v)
-                if seconds is None:
-                    raise _bad("invalid wait")
-                if seconds > self.max_wait:
-                    raise _bad("wait too long")
-                q["wait"] = seconds
-            elif name == "coverage":
-                if v not in ("0", "1", "true", "false"):
-                    raise _bad("invalid coverage")
-                q["coverage"] = v in ("1", "true")
-            elif name == "refs":
+            if name == "refs":
                 if v not in ("failed", "all"):
                     raise _bad("invalid refs")
                 q["refs"] = v
-            elif name == "cursor":
-                parts = v.split(".")
-                if not _CURSOR.fullmatch(v) or len(parts) < 3 or not all(x.isdigit() for x in parts[:3]):
-                    raise _bad("invalid cursor")
-                g, s, n = (int(x) for x in parts[:3])
-                q["cursor"] = (g, s, n)
             else:
                 raise _bad("unknown parameter")
-        if "cursor" in q and "refs" not in q:
-            raise _bad("cursor without refs")
         return q
 
     def _cancel(self, pid):
@@ -496,24 +458,3 @@ class FakePrefetches:
 
 def _opaque(v):
     return isinstance(v, str) and 0 < len(v) <= 8192 and v[0] != " " and v[-1] != " " and all(ord(c) >= 0x20 and ord(c) != 0x7F for c in v)
-
-
-def _parse_wait(v):
-    """Parse a Go-style duration as Racer does; return seconds or None."""
-    if v == "0":
-        return 0.0
-    if not v:
-        return None
-    nanos, pos = 0, 0
-    while pos < len(v):
-        m = _WAIT_PART.match(v, pos)
-        if not m or (not m.group(1) and not m.group(2)):
-            return None
-        per = _WAIT_UNITS[m.group(3)]
-        nanos += int(m.group(1) or 0) * per
-        scale = per
-        for digit in (m.group(2) or "")[:18]:
-            scale //= 10
-            nanos += int(digit) * scale
-        pos = m.end()
-    return nanos / 1e9

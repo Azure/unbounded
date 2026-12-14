@@ -1,4 +1,4 @@
-//! Canonical monotonic route state and independently signed forwarding heads.
+//! Canonical route state of a direct exchange.
 
 use crate::*;
 
@@ -13,13 +13,7 @@ pub struct RouteState {
 
     destination: NodeId,
 
-    /// Already visited nodes, in order.
-    pub visited: Vec<NodeId>,
-
-    /// Remaining signed link budget.
-    pub links: u64,
-
-    /// Remaining signed origin-attempt ceiling.
+    /// Remaining authenticated origin-attempt ceiling.
     pub attempts: u32,
 
     /// Original absolute authority deadline in milliseconds.
@@ -27,15 +21,13 @@ pub struct RouteState {
 }
 
 impl RouteState {
-    /// Parse canonical fields and reject invalid identifiers or exhausted budgets.
+    /// Parse canonical fields and reject invalid identifiers.
     pub fn from_head(head: &MessageHead) -> Result<Self> {
         let state = Self {
             membership: number(head, "racer-route-membership")?,
             request: field(head, "racer-route-request")?,
             attempt: field(head, "racer-route-attempt")?,
             destination: node_field(head, "racer-route-destination")?,
-            visited: decode_nodes(field(head, "racer-route-visited")?.as_bytes())?,
-            links: number(head, "racer-route-links")?,
             attempts: number(head, "racer-route-attempts")?
                 .try_into()
                 .map_err(|_| Error::Unauthorized)?,
@@ -47,88 +39,11 @@ impl RouteState {
         {
             return Err(Error::Unauthorized);
         }
-        // `visited` includes the sender, so eight links is a sum of nine.
-        racer_wire::route::check_wire(state.visited.len(), state.links)
-            .map_err(|_| Error::HopBudgetExhausted)?;
         Ok(state)
     }
 
-    /// Require exactly one consumed link with no authority or attempt refill.
-    pub fn transition(&self, next: &Self, signer: &NodeId) -> Result<()> {
-        let mut visited = self.visited.clone();
-        visited.push(signer.clone());
-        if racer_wire::route::check_wire_transition(self.links, next.links).is_err()
-            || next.attempts > self.attempts
-            || next.deadline > self.deadline
-            || next.membership != self.membership
-            || next.request != self.request
-            || next.attempt != self.attempt
-            || next.destination != self.destination
-            || self.visited.contains(signer)
-            || signer == &self.destination
-            || next.visited != visited
-        {
-            return Err(Error::HopBudgetExhausted);
-        }
-        Ok(())
+    /// The node the exchange is addressed to.
+    pub fn destination(&self) -> &NodeId {
+        &self.destination
     }
-}
-
-/// Bind a hop to the exact original and preceding signatures.
-pub fn hop_head(kind: &str, original: &SignedHead, previous: &SignedHead) -> Result<MessageHead> {
-    let mut head = MessageHead {
-        start: StartLine::Request {
-            method: "POST".into(),
-            target: "/racer/peer/v1/hop".into(),
-        },
-        headers: Vec::new(),
-    };
-    push(&mut head, "host", "");
-    push(&mut head, "racer-kind", kind);
-    push(&mut head, "content-length", 0);
-    push_binary(&mut head, "racer-original", &signed_digest(original)?);
-    push_binary(&mut head, "racer-previous", &signed_digest(previous)?);
-    Ok(head)
-}
-
-/// Check exact hop fields after the caller verifies identity and route transition.
-pub fn check_hop(
-    hop: &SignedHead,
-    kind: &str,
-    original: &SignedHead,
-    previous: &SignedHead,
-    route: &RouteState,
-) -> Result<()> {
-    let mut expected = hop_head(kind, original, previous)?;
-    for name in [
-        "racer-route-membership",
-        "racer-route-request",
-        "racer-route-attempt",
-        "racer-route-destination",
-        "racer-route-visited",
-        "racer-route-links",
-        "racer-route-attempts",
-        "racer-route-deadline",
-    ] {
-        push(&mut expected, name, field(&hop.head, name)?);
-    }
-    if route.visited.contains(&receiver(&hop.head)?) {
-        return Err(Error::Unauthorized);
-    }
-    agrees(&hop.head, &expected, false)
-}
-
-/// Bind a reverse hop to its original request and recorded forward path.
-pub fn response_hop_head(
-    original: &SignedHead,
-    previous: &SignedHead,
-    request: &SignedHead,
-    path: &[NodeId],
-    index: usize,
-) -> Result<MessageHead> {
-    let mut head = hop_head("response-hop", original, previous)?;
-    push_binary(&mut head, "racer-request-binding", &signed_digest(request)?);
-    push(&mut head, "racer-response-path", nodes(path)?);
-    push(&mut head, "racer-reverse-index", index);
-    Ok(head)
 }

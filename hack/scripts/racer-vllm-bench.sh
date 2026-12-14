@@ -67,9 +67,9 @@ HEADER="started,label,phase,concurrency,staging_bytes,use_vmm,status,wall_s"
 HEADER+=",ranks,load_s,total_gib,agg_gibps,min_rank_gibps,max_rank_gibps,reads,gpu_gib,host_gib,stream_gib"
 HEADER+=",peak_gpu_mib,peak_host_mib"
 HEADER+=",dp_host_reads,dp_host_read_ms,dp_host_first_page_ms,dp_gpu_reads,dp_gpu_read_ms,dp_gpu_first_page_ms"
-HEADER+=",dp_gpu_read_refused,dp_gpu_pages_gpu_decrypt,dp_gpu_pages_cpu_decrypt,dp_cufile_staged_pages"
-HEADER+=",dp_cufile_failures,dp_gpu_staging_exhausted,log_dir"
-METRICS_EMPTY=",,,,,,,,,,,"
+HEADER+=",dp_gpu_read_refused,dp_gpu_pages_cpu_decrypt,log_dir"
+
+METRICS_EMPTY=",,,,,,,"
 
 VLLM_PID=
 SAMPLERS=()
@@ -189,18 +189,16 @@ metrics_delta() {
             split($1, a, "{")
             n = a[1]
             if (n == "racer_gpu_read_requests_total") n = n (index($1, "outcome=\"gpu\"") ? ":gpu" : ":refused")
-            if (n == "racer_gpu_read_pages_total") n = n (index($1, "decrypt=\"gpu\"") ? ":gpu" : ":cpu")
+            if (n == "racer_gpu_read_pages_total") n = n ":cpu"
             d[n] += FILENAME == ARGV[1] ? -$2 : $2
         }
         END {
             h = "racer_host_read_"
             g = "racer_gpu_read_"
-            printf "%.0f,%s,%s,%.0f,%s,%s,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f\n",
+            printf "%.0f,%s,%s,%.0f,%s,%s,%.0f,%.0f\n",
                 d[h "request_nanoseconds_count"], ms(h "request_nanoseconds"), ms(h "first_page_nanoseconds"),
                 d[g "requests_total:gpu"], ms(g "request_nanoseconds"), ms(g "first_page_nanoseconds"),
-                d[g "requests_total:refused"], d[g "pages_total:gpu"], d[g "pages_total:cpu"],
-                d["racer_gpu_cufile_staged_pages_total"], d["racer_gpu_cufile_failures_total"],
-                d["racer_gpu_staging_exhausted_total"]
+                d[g "requests_total:refused"], d[g "pages_total:cpu"]
         }' "$1" "$2"
 }
 

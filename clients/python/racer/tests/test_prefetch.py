@@ -5,13 +5,12 @@ import os
 import socket
 import threading
 import time
-from datetime import timedelta
 
 import pytest
 from fakeprefetch import Fail, Outcome
 
 import racer
-from racer.prefetch import encode_body, format_wait, status_query
+from racer.prefetch import encode_body, status_query
 
 KEY_A = "a" * 64
 KEY_B = "b" * 64
@@ -91,9 +90,7 @@ def test_request_encoding(scripted):
         "sequence": 5,
         "settled": True,
         "bytes": {"failed": 8, "future": 1},
-        "coverage": {"resident_bytes": 9, "observed_at_ms": 1},
         "refs": [{"index": 1, "key": "k", "etag": None, "offset": 0, "length": 1, "outcome": "failed", "error": "version_changed"}],
-        "next_cursor": "c1",
         "future_field": True,
     }
     s, c = scripted(201, [("Content-Type", "application/json")], json.dumps(status).encode())
@@ -115,31 +112,24 @@ def test_request_encoding(scripted):
         b'{"cache_uid":"u","priority":"high","generation":2,"sequence":5,"ttl_seconds":2,"max_pending_bytes":1073741824,'
         b'"refs":[{"key":"' + KEY_A.encode() + b'","etag":"\\"v\\"","offset":1,"length":2,"metadata":"m"},{"key":"' + KEY_B.encode() + b'"}]}'
     )
-    assert got.created and got.state == "PARTIAL" and got.bytes.failed == 8 and got.coverage.resident_bytes == 9
-    assert got.refs[0].error == "version_changed" and got.refs[0].etag is None and got.next_cursor == "c1"
+    assert got.created and got.state == "PARTIAL" and got.bytes.failed == 8
+    assert got.refs[0].error == "version_changed" and got.refs[0].etag is None
 
     c.prefetch("min", racer.PrefetchSpec(refs=[racer.PrefetchRef(KEY_A)]))
     head, body = s.requests[1]
     assert "Authorization" not in head
     assert body == b'{"generation":0,"sequence":0,"refs":[{"key":"' + KEY_A.encode() + b'"}]}'
 
-    c.prefetch_status("e", wait=timedelta(seconds=30), coverage=True, refs="failed", cursor="a/b")
-    assert s.requests[2][0].startswith("GET /v1/prefetches/e?wait=30s&coverage=1&refs=failed&cursor=a%2Fb HTTP/1.1")
+    c.prefetch_status("e", refs="failed")
+    assert s.requests[2][0].startswith("GET /v1/prefetches/e?refs=failed HTTP/1.1")
     assert "Content-Length" not in s.requests[2][0]
     c.cancel_prefetch("e")
     assert s.requests[3][0].startswith("DELETE /v1/prefetches/e HTTP/1.1")
 
 
-def test_format_wait_and_query():
-    assert format_wait(0) == "0s"
-    assert format_wait(30) == "30s"
-    assert format_wait(0.5) == "500ms"
-    assert format_wait(1.0001) == "1001ms"
-    assert format_wait(timedelta(minutes=2)) == "120s"
+def test_status_query():
     assert status_query() == ""
-    assert status_query(wait=0) == ""
-    with pytest.raises(racer.RacerError):
-        format_wait(-1)
+    assert status_query(refs="all") == "refs=all"
     with pytest.raises(racer.RacerError):
         status_query(refs="some")
 
@@ -321,9 +311,9 @@ def test_empty_object_and_wire_shapes(client, server):
     for name in ("cache_uid", "reason", "ttl_seconds", "created_at_ms", "refs_total", "refs_pending", "bytes"):
         assert name in data
     assert not {"refs", "next_cursor", "coverage"} & set(data)
-    _, _, body = server.prefetches.handle("GET", "/v1/prefetches/e?refs=all&wait=0.5s&coverage=true", {"host": "racer"}, b"")
+    _, _, body = server.prefetches.handle("GET", "/v1/prefetches/e?refs=all", {"host": "racer"}, b"")
     data = json.loads(body)
-    assert data["next_cursor"] is None and "error" not in data["refs"][0] and data["refs"][1]["error"] == "invalid_range"
+    assert "next_cursor" not in data and "error" not in data["refs"][0] and data["refs"][1]["error"] == "invalid_range"
     status, headers, body = server.prefetches.handle("POST", "/v1/prefetches/e", {"host": "racer"}, b"")
     assert status == 405 and json.loads(body)["code"] == "method_not_allowed"
     for query in ("wait=%2B1s", "wait=1", "wait=61s", "refs=all&cursor=a%2Fb", "cursor=0.0.1"):
@@ -331,44 +321,22 @@ def test_empty_object_and_wire_shapes(client, server):
         assert status == 400, query
 
 
-def test_wait_coverage_and_paging(client, server):
-    release = threading.Event()
-
+def test_refs_filtering(client, server):
     def outcome(_, ref):
         if ref["key"] == KEY_B:
             return Outcome(error="forbidden")
-        if not release.is_set():
-            return Outcome(pending=True)
         return Outcome(etag='"v"')
 
     server.prefetches.outcome = outcome
-    server.prefetches.refs_page = 2
     refs = [racer.PrefetchRef(KEY_B if i % 2 else KEY_A, offset=i, length=1) for i in range(5)]
     s = client.prefetch("w", racer.PrefetchSpec(refs=refs))
-    assert s.state == "RUNNING" and not s.settled and s.refs_pending == 3
+    assert s.settled and s.state == "PARTIAL"
 
-    start = time.monotonic()
-    s = client.prefetch_status("w", wait=0.05)
-    assert not s.settled and time.monotonic() - start >= 0.05
-
-    threading.Timer(0.02, release.set).start()
-    s = client.prefetch_status("w", wait=5, coverage=True, refs="all")
-    assert s.settled and s.state == "PARTIAL" and s.coverage is not None and len(s.refs) == 2 and s.next_cursor
-    indexes = [r.index for r in s.refs]
-    while s.next_cursor:
-        s = client.prefetch_status("w", refs="all", cursor=s.next_cursor)
-        indexes += [r.index for r in s.refs]
-    assert indexes == [0, 1, 2, 3, 4]
+    s = client.prefetch_status("w", refs="all")
+    assert [r.index for r in s.refs] == [0, 1, 2, 3, 4]
 
     s = client.prefetch_status("w", refs="failed")
-    assert [r.index for r in s.refs] == [1, 3] and s.refs[0].error == "forbidden" and s.next_cursor is None
-
-    server.prefetches.refs_page = 1
-    cursor = client.prefetch_status("w", refs="all").next_cursor
-    client.prefetch("w", racer.PrefetchSpec(refs=[racer.PrefetchRef(KEY_A)], sequence=1))
-    with pytest.raises(racer.PrefetchError) as exc:
-        client.prefetch_status("w", refs="all", cursor=cursor)
-    assert exc.value.status == 400
+    assert [r.index for r in s.refs] == [1, 3] and s.refs[0].error == "forbidden"
 
 
 def test_list(client, server):
@@ -377,7 +345,7 @@ def test_list(client, server):
         client.prefetch(pid, racer.PrefetchSpec(refs=[racer.PrefetchRef(KEY_A)]))
     got = client.list_prefetches()
     assert [s.id for s in got] == ["a", "b", "c"]
-    assert all(s.refs is None and s.coverage is None and s.state == "SUCCEEDED" for s in got)
+    assert all(s.refs is None and s.state == "SUCCEEDED" for s in got)
 
 
 def test_window(client, server):

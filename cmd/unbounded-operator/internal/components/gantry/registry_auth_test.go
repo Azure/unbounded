@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -379,33 +380,46 @@ func TestRegistryAuthNodePredicateReactsToMembershipAndReportedState(t *testing.
 
 // TestRegistryAuthNodeEventsCoalesceReportedState verifies that a node joining
 // the fleet runs a pass at once, while many reported-state changes share one
-// pass after the coalescing delay.
+// pass after the coalescing delay. Virtual time keeps the burst inside one window.
 func TestRegistryAuthNodeEventsCoalesceReportedState(t *testing.T) {
-	const coalesce = 50 * time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		const coalesce = 50 * time.Millisecond
 
-	h := registryAuthNodeHandler(coalesce)
-	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
-	t.Cleanup(q.ShutDown)
+		h := registryAuthNodeHandler(coalesce)
 
-	for i := range 1000 {
-		old := registryAuthFlexNode("flex-a", reported("0123456789abcdef", registryauth.StatePending), fmt.Sprint(i))
-		newer := registryAuthFlexNode("flex-a", reported("0123456789abcdef", registryauth.StatePending), fmt.Sprint(i+1))
-		h.Update(t.Context(), event.UpdateEvent{ObjectOld: old, ObjectNew: newer}, q)
-	}
+		q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+		defer q.ShutDown()
 
-	require.Zero(t, q.Len(), "reported-state changes must wait for the coalescing delay")
-	require.Eventually(t, func() bool { return q.Len() == 1 }, time.Second, 5*time.Millisecond)
+		for i := range 1000 {
+			old := registryAuthFlexNode("flex-a", reported("0123456789abcdef", registryauth.StatePending), fmt.Sprint(i))
+			newer := registryAuthFlexNode("flex-a", reported("0123456789abcdef", registryauth.StatePending), fmt.Sprint(i+1))
+			h.Update(t.Context(), event.UpdateEvent{ObjectOld: old, ObjectNew: newer}, q)
+		}
 
-	key, _ := q.Get()
-	q.Done(key)
-	time.Sleep(2 * coalesce)
-	require.Zero(t, q.Len(), "the coalesced changes must share one pass")
+		synctest.Wait()
+		require.Zero(t, q.Len(), "reported-state changes must wait for the coalescing delay")
 
-	joined := registryAuthFlexNode("flex-b", nil, "")
-	left := joined.DeepCopy()
-	left.Labels = nil
-	h.Update(t.Context(), event.UpdateEvent{ObjectOld: left, ObjectNew: joined}, q)
-	require.Equal(t, 1, q.Len(), "a node joining the fleet must run a pass at once")
+		time.Sleep(coalesce - time.Nanosecond)
+		synctest.Wait()
+		require.Zero(t, q.Len(), "reported-state changes must wait for the full coalescing delay")
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, 1, q.Len())
+
+		key, shutdown := q.Get()
+		require.False(t, shutdown)
+		q.Done(key)
+		time.Sleep(2 * coalesce)
+		synctest.Wait()
+		require.Zero(t, q.Len(), "the coalesced changes must share one pass")
+
+		joined := registryAuthFlexNode("flex-b", nil, "")
+		left := joined.DeepCopy()
+		left.Labels = nil
+		h.Update(t.Context(), event.UpdateEvent{ObjectOld: left, ObjectNew: joined}, q)
+		require.Equal(t, 1, q.Len(), "a node joining the fleet must run a pass at once")
+	})
 }
 
 func TestExternalCleanupRevokesOnlyOwnedIdentityUseBinding(t *testing.T) {

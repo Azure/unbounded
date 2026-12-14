@@ -7,7 +7,6 @@ pub mod azure;
 pub mod azure_auth;
 pub mod router;
 
-use crate::admission::AdmissionPolicy;
 use crate::admission::ResourceClass;
 use crate::control::Snapshot;
 use crate::control::cell::PublicationCell;
@@ -48,21 +47,13 @@ use std::rc::Rc;
 /// remain for poll-exact cancellation, wake ordering, and reservation-fence tests;
 /// ordinary adapter scenarios should use the shared test_support UDS fixture.
 pub trait Origin {
-    /// Consume the read owner's reclaimed and admitted bootstrap plaintext budget.
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply>;
     /// Consume the fill's atomically admitted plaintext budget.
     fn page_reserved<'a>(
         &'a self,
         authority: &'a OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, OriginPage>;
     fn metadata<'a>(
@@ -88,7 +79,7 @@ pub struct OriginClient {
     snapshots: std::sync::Arc<PublicationCell<Snapshot>>,
     pool: Rc<HttpPool>,
     io: Rc<HttpIo>,
-    admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    admission: Rc<crate::admission::Quotas>,
     buffers: BufferPool,
     socket_root: PathBuf,
 }
@@ -103,7 +94,7 @@ impl OriginClient {
         snapshots: std::sync::Arc<PublicationCell<Snapshot>>,
         pool: Rc<HttpPool>,
         io: Rc<HttpIo>,
-        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        admission: Rc<crate::admission::Quotas>,
         buffers: BufferPool,
         root: impl Into<PathBuf>,
     ) -> Result<Self> {
@@ -128,56 +119,6 @@ impl OriginClient {
             admission,
             buffers,
             socket_root: root,
-        })
-    }
-
-    async fn bootstrap_reserved_at(
-        &self,
-        endpoint: &Endpoint,
-        context: &OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &RequestScope,
-    ) -> Result<MetadataReply> {
-        scope.check()?;
-        self.validate_reservation(&reservation, context)?;
-        let size = self.page_size()?;
-        let mut head = request(context, "GET")?;
-        // The first page, as the page fetch below would request it.
-        head.headers.push(Header::new(
-            "Range",
-            format!("bytes=0-{}", size.get() - 1).as_bytes(),
-        ));
-        let mut response = self.exchange_head(endpoint, false, head, scope).await?;
-        let (metadata, length) = validate_bootstrap(&response.value, &context.object, size)?;
-        if length == 0 {
-            scope.check()?;
-            response
-                .connection
-                .finish_exchange()
-                .map_err(|_| Error::BadGateway)?;
-            return Ok(MetadataReply {
-                metadata,
-                page_zero: None,
-            });
-        }
-        let buffer = self.buffers.plaintext(reservation, length as usize)?;
-        let mut body = self.read_page(response.connection, buffer, scope).await?;
-        let page = PageId {
-            version: metadata.version.clone(),
-            number: PageNumber(0),
-        };
-        validate_page(&response.value, &page, size, body.bytes)?;
-        scope.check()?;
-        body.lease
-            .finish_exchange()
-            .map_err(|_| Error::BadGateway)?;
-        Ok(MetadataReply {
-            page_zero: Some(OriginPage {
-                metadata: metadata.clone(),
-                plaintext: body.buffer,
-                page_size: size,
-            }),
-            metadata,
         })
     }
 
@@ -249,7 +190,7 @@ impl OriginClient {
         endpoint: &Endpoint,
         context: &OriginContext,
         page: &PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &RequestScope,
     ) -> Result<OriginPage> {
         scope.check()?;
@@ -293,7 +234,7 @@ impl OriginClient {
     /// Check the supplied full-page plaintext charge without taking ownership.
     fn validate_reservation(
         &self,
-        reservation: &flow_control::Charge<AdmissionPolicy>,
+        reservation: &crate::admission::Charge,
         context: &OriginContext,
     ) -> Result<()> {
         reservation.validate(ResourceClass::Plaintext, self.page_size()?.get() as usize)?;
@@ -326,14 +267,14 @@ impl OriginClient {
             .map_err(response_error)?;
             match crate::http::exchange_head(&self.io, connection, head, scope, 32 * 1024).await {
                 Ok(response) => return Ok(response),
-                Err(failure) if failure.stale && scope.check().is_ok() => {
-                    let Some(again) = retry.take() else {
-                        return Err(response_error(failure.error));
-                    };
-                    self.pool.discard_idle(endpoint);
-                    head = again;
-                }
-                Err(failure) => return Err(response_error(failure.error)),
+                Err(failure) => match crate::http::stale_retry(&mut retry, &failure, scope) {
+                    Ok(Some(again)) => {
+                        self.pool.discard_idle_class(endpoint, metadata);
+                        head = again;
+                    }
+                    Ok(None) => return Err(response_error(failure.error)),
+                    Err(error) => return Err(response_error(error)),
+                },
             }
         }
     }
@@ -376,31 +317,12 @@ impl Origin for OriginClient {
             .map_or(PageSize::DEFAULT, |snapshot| snapshot.page_size))
     }
 
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply> {
-        Box::pin(async move {
-            scope.check()?;
-            authority.validate(&context.object, PageNumber(0))?;
-            let endpoint = self.endpoint(context)?;
-            self.health
-                .run(
-                    &self.health_key(&endpoint),
-                    self.bootstrap_reserved_at(&endpoint, context, reservation, scope),
-                )
-                .await
-        })
-    }
     fn page_reserved<'a>(
         &'a self,
         authority: &'a OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, OriginPage> {
         Box::pin(async move {

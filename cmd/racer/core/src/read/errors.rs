@@ -76,7 +76,7 @@ pub const fn disposition(error: Error) -> Disposition {
             F::Overloaded,
         ),
         // Busy like `Overloaded`, but the destination proved it is fetching the page; the walk
-        // tells the two apart only on a signed peer response (`ResponseKind::FlightFull`).
+        // tells the two apart only on a authenticated peer response (`ResponseKind::FlightFull`).
         Error::FlightFull => row(
             SameCandidateLater,
             Some(P::Overloaded),
@@ -118,11 +118,7 @@ pub const fn fail_code(error: Error) -> FailCode {
 /// candidate-local and read as `Unavailable`.
 pub const fn response_error(kind: ResponseKind) -> Option<Error> {
     Some(match kind {
-        ResponseKind::Selected
-        | ResponseKind::Bootstrap
-        | ResponseKind::Page
-        | ResponseKind::Metadata
-        | ResponseKind::Prefetch => return None,
+        ResponseKind::Page | ResponseKind::Metadata | ResponseKind::Prefetch => return None,
         ResponseKind::Miss | ResponseKind::StaleMembership | ResponseKind::Unavailable => {
             Error::Unavailable
         }
@@ -303,8 +299,6 @@ mod tests {
             assert_eq!(response_error(kind), Some(Error::Unavailable));
         }
         for kind in [
-            ResponseKind::Selected,
-            ResponseKind::Bootstrap,
             ResponseKind::Page,
             ResponseKind::Metadata,
             ResponseKind::Prefetch,

@@ -3,18 +3,27 @@
 //! There is no separate controller Deployment. Each dataplane Pod starts this
 //! runtime before dataplane enrollment. Pods compete for a small number of
 //! seat Leases (`racer-seat-0` to `racer-seat-15`). Seat holders serve the
-//! control API (`/v1/bootstrap`, `/v1/snapshot`, `/v1/keyring`) and the object
-//! sidecar admission webhook. One seat holder also holds the `racer-primary`
+//! control API (`/v1/bootstrap`, `/v1/snapshot`, `/v1/keyring`). One seat
+//! holder also holds the `racer-primary`
 //! Lease. Only the primary watches Nodes, Pods, ClusterCaches and seat Leases,
 //! builds publications, and writes the `racer-state` Secret.
 //!
 //! # Durable state
 //!
 //! The operator creates the `racer-state` Secret empty. Its UID is the cluster
-//! ID. The primary stores counters, content hashes, the cache keyring, trust
-//! roots, retired roots, and a writer fence in it. Publications do not fit in
-//! a Secret, so seats copy the current image from the primary and accept it
-//! only when its hash matches the committed record.
+//! ID. The primary stores counters, content hashes, the cache keyring, the
+//! cluster CA certificate and key, and a writer fence in it. Publications do
+//! not fit in a Secret, so seats copy the current image from the primary and
+//! accept it only when its hash matches the committed record.
+//!
+//! # Trust
+//!
+//! The first primary creates one cluster CA and commits it with its first
+//! record, under the same term fencing as every other write. Every seat
+//! loads it from the committed record and signs its serving certificate and
+//! node certificates with it. Clients read the CA from the primary Lease and
+//! verify seats with WebPKI; nodes get it as the only peer trust root in the
+//! keyring bundle.
 //!
 //! # Fencing
 //!
@@ -54,13 +63,12 @@ pub mod rules;
 mod seat;
 mod server;
 mod shared;
-#[cfg(any(test, feature = "sim"))]
+#[cfg(any(test, feature = "dst"))]
 pub mod simulation;
 mod sync;
 #[cfg(test)]
 mod tests;
 mod tls;
-pub mod webhook;
 
 pub use config::{Config, Rotation, SeatPolicy};
 pub use control::{Authority, Bootstrap, Diagnostics, Handle, Role, start};

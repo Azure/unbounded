@@ -164,30 +164,15 @@ func rawServer(t testing.TB, serve func(conn net.Conn, r *bufio.Reader, head []b
 	return c
 }
 
-// subscriptionHead is a valid subscription response for [first, end) of an
-// object with the given size and ETag "v".
-func subscriptionHead(size, first, end uint64) string {
-	pages := wire.PageCount(first, end)
-
-	return fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nETag: \"v\"\r\nRacer-Expires-At: 0\r\nRacer-Object-Length: %d\r\nRacer-Range-Start: %d\r\nRacer-Range-End: %d\r\nConnection: close\r\n\r\n", end-first+wire.FrameSize*(pages+1), size, first, end)
-}
-
-func writeFrame(w io.Writer, kind byte, page, offset uint64, length uint32) error {
-	return wire.WriteFrame(w, wire.Frame{Kind: kind, Number: page, Offset: offset, Length: length})
-}
-
-// readCredit reads one credit frame and reports whether it matches.
-func readCredit(r io.Reader, number uint64, length uint32) error {
-	var frame [wire.CreditSize]byte
-	if _, err := io.ReadFull(r, frame[:]); err != nil {
-		return err
+// getHead is a valid GET response head for [first, end) of an object with the
+// given size and ETag "v": a 206 with Content-Range when ranged, else a 200.
+func getHead(size, first, end uint64, ranged bool) string {
+	status, extra := "200 OK", ""
+	if ranged {
+		status, extra = "206 Partial Content", fmt.Sprintf("Content-Range: bytes %d-%d/%d\r\n", first, end-1, size)
 	}
 
-	if frame != (wire.Credit{Number: number, Length: length}).Encode() {
-		return fmt.Errorf("credit %x, want page %d length %d", frame, number, length)
-	}
-
-	return nil
+	return fmt.Sprintf("HTTP/1.1 %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\nETag: \"v\"\r\nRacer-Expires-At: 0\r\n%sConnection: close\r\n\r\n", status, end-first, extra)
 }
 
 type repeatedByte byte

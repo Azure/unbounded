@@ -118,13 +118,13 @@ fn tls_fixture(trailing: bool) {
     roots.add(ca.der().clone()).unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .allow_unauthenticated()
     .build()
     .unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -221,8 +221,13 @@ fn tls_fixture(trailing: bool) {
     server.join().unwrap();
 }
 
-/// Self-signed serving certificate with the given IP SAN and validity window.
-fn pinned_server(ip: &str, expired: bool) -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+/// A new CA and a serving certificate it issued with the given IP SAN and
+/// validity window. Returns the CA DER.
+fn ca_server(ip: &str, expired: bool) -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    let ca = ca.self_signed(&ca_key).unwrap();
     let mut params = rcgen::CertificateParams::new(vec![ip.into()]).unwrap();
     params.is_ca = rcgen::IsCa::ExplicitNoCa;
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
@@ -231,26 +236,26 @@ fn pinned_server(ip: &str, expired: bool) -> (Vec<u8>, Arc<rustls::ServerConfig>
         params.not_after = (std::time::SystemTime::now() - Duration::from_secs(3600)).into();
     }
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let cert = params.self_signed(&key).unwrap();
+    let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_no_client_auth()
     .with_single_cert(
-        vec![cert.der().clone()],
+        vec![cert.der().clone(), ca.der().clone()],
         rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
     )
     .unwrap();
-    (cert.der().to_vec(), Arc::new(config))
+    (ca.der().to_vec(), Arc::new(config))
 }
 
-/// Discovered endpoint for a loopback port with an explicit pin and generation.
-fn discovered(port: u16, certificate: &[u8], generation: &str) -> DiscoveredEndpoint {
+/// Discovered endpoint for a loopback port with an explicit CA and generation.
+fn discovered(port: u16, ca: &[u8], generation: &str) -> DiscoveredEndpoint {
     DiscoveredEndpoint {
         url: format!("https://127.0.0.1:{port}"),
-        certificate: certificate.to_vec(),
+        ca: ca.to_vec(),
         generation: generation.into(),
     }
 }
@@ -281,9 +286,9 @@ fn dead_port() -> u16 {
 /// Every ranking order reaches the one live seat; an empty set is unavailable.
 #[test]
 fn discovered_endpoints_fail_over_to_live_seat() {
-    let (pin, config) = pinned_server("127.0.0.1", false);
+    let (pin, config) = ca_server("127.0.0.1", false);
     let server = RotationServer::new(config);
-    let (dead_pin, _) = pinned_server("127.0.0.1", false);
+    let (dead_pin, _) = ca_server("127.0.0.1", false);
     let (transport, shared) = discovered_transport(vec![
         discovered(dead_port(), &dead_pin, "a"),
         discovered(server.port(), &pin, "b"),
@@ -299,14 +304,14 @@ fn discovered_endpoints_fail_over_to_live_seat() {
     ));
 }
 
-/// Wrong pins, wrong names, and expired pins never authenticate the server.
+/// A foreign CA, a wrong name, or an expired leaf never authenticates the server.
 #[test]
-fn discovered_pin_requires_exact_valid_certificate() {
-    let (pin, config) = pinned_server("127.0.0.1", false);
+fn discovered_endpoint_requires_a_valid_certificate_from_its_ca() {
+    let (pin, config) = ca_server("127.0.0.1", false);
     let server = RotationServer::new(config);
-    let (other, _) = pinned_server("127.0.0.1", false);
-    let (wrong_name, wrong_name_config) = pinned_server("10.0.0.1", false);
-    let (expired, expired_config) = pinned_server("127.0.0.1", true);
+    let (other, _) = ca_server("127.0.0.1", false);
+    let (wrong_name, wrong_name_config) = ca_server("10.0.0.1", false);
+    let (expired, expired_config) = ca_server("127.0.0.1", true);
     let (transport, shared) = discovered_transport(vec![discovered(server.port(), &other, "a")]);
     assert!(matches!(
         rotation_request(&transport, None),
@@ -320,8 +325,8 @@ fn discovered_pin_requires_exact_valid_certificate() {
             Err(Error::Transport(RestError::Unavailable))
         ));
     }
-    // A mismatched seat is skipped in favor of a correctly pinned one.
-    let (good_pin, good_config) = pinned_server("127.0.0.1", false);
+    // A mismatched seat is skipped in favor of a trusted one.
+    let (good_pin, good_config) = ca_server("127.0.0.1", false);
     let good = RotationServer::new(good_config);
     *shared.write().unwrap() = vec![
         discovered(server.port(), &other, "a"),
@@ -336,7 +341,7 @@ fn discovered_pin_requires_exact_valid_certificate() {
 /// Pooled authenticated TLS is reused only while its endpoint generation is current.
 #[test]
 fn discovered_generation_change_fences_pooled_connection() {
-    let (pin, config) = pinned_server("127.0.0.1", false);
+    let (pin, config) = ca_server("127.0.0.1", false);
     let server = RotationServer::new(config);
     let (ca, ca_key) = testing::ca();
     let identity = TestIdentity::new(&ca, &ca_key);

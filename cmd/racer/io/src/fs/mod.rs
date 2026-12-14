@@ -3,6 +3,9 @@
 //! two-slot checkpoints. Every call is an ordinary ring operation, so it
 //! never blocks the lane and runs unchanged on the simulated driver.
 pub mod checkpoint;
+mod files;
+
+pub use files::{Files, ReplaceFiles, SecureFiles, prelude, secure};
 
 use crate::{
     Error, Reactor, Result,
@@ -35,11 +38,11 @@ pub const SMALL_FILE_BYTES: usize = 1024 * 1024;
 
 /// Stable I/O storage with a cursor for partial transfers, zeroized on drop.
 pub struct Buffer {
-    data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
 
-    start: usize,
+    pub(crate) start: usize,
 
-    end: usize,
+    pub(crate) end: usize,
 }
 
 // SAFETY: the private Vec is never resized after allocation, so its heap
@@ -107,7 +110,7 @@ impl Buffer {
     }
 
     /// Reset to `bytes`, which must fit the allocation.
-    fn fill(&mut self, bytes: &[u8]) {
+    pub(crate) fn fill(&mut self, bytes: &[u8]) {
         self.start = 0;
         self.end = bytes.len();
         self.data[..bytes.len()].copy_from_slice(bytes);
@@ -116,7 +119,7 @@ impl Buffer {
 
 /// Output of a bounded read, zeroized on drop.
 pub struct ReadBuffer {
-    buffer: Buffer,
+    pub(crate) buffer: Buffer,
 }
 
 impl Deref for ReadBuffer {
@@ -251,21 +254,31 @@ pub fn component(name: &OsStr, limit: usize) -> Result<CString> {
 
 /// Where a replacement stopped. An accepted rename may execute even if
 /// cancellation wins its completion race; reconcile after fencing.
+/// Dropping the future likewise gives no publication outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReplacementError {
+pub enum ReplacementError<E = Error> {
     /// Validation, writing, or staged-file sync failed before the rename.
-    BeforeRename(Error),
+    BeforeRename(E),
     /// The rename failed or was canceled; its outcome is uncertain.
-    RenameUncertain(Error),
+    RenameUncertain(E),
     /// The rename completed; only the parent durability fence failed.
-    Published(Error),
+    Published(E),
 }
 
-impl ReplacementError {
+impl<E: Copy> ReplacementError<E> {
     /// The underlying failure.
-    pub fn cause(&self) -> Error {
+    pub fn cause(&self) -> E {
         match *self {
             Self::BeforeRename(e) | Self::RenameUncertain(e) | Self::Published(e) => e,
+        }
+    }
+
+    /// Replace the failure, keeping the phase.
+    pub fn map<F>(self, f: impl FnOnce(E) -> F) -> ReplacementError<F> {
+        match self {
+            Self::BeforeRename(e) => ReplacementError::BeforeRename(f(e)),
+            Self::RenameUncertain(e) => ReplacementError::RenameUncertain(f(e)),
+            Self::Published(e) => ReplacementError::Published(f(e)),
         }
     }
 }
@@ -279,7 +292,10 @@ pub enum Durability {
     FileAndDirectory,
 }
 
-/// A staged replacement in a pinned, exclusively controlled directory.
+/// A staged replacement in a pinned, exclusively controlled directory. Both
+/// names must be distinct single components and the stage an empty, singly
+/// linked regular file. The verified inode is reopened without append mode
+/// for writes. Callers serialize access to the stage and directory.
 pub struct Replacement {
     /// Trusted parent directory.
     pub directory: Rc<Descriptor>,
@@ -310,6 +326,12 @@ impl Reactor {
         ctx: &OpCtx,
     ) -> Result<Rc<Descriptor>> {
         path_name(path.as_os_str(), PATH_BYTES)?;
+        if path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(Error::InvalidConfiguration);
+        }
         let root = CString::new(if path.is_absolute() { "/" } else { "." }).unwrap();
         let flags = libc::O_RDONLY | libc::O_DIRECTORY;
         let mut fd = Rc::new(self.open(None, root, flags, NO_SYMLINKS, ctx)?.await?);
@@ -340,6 +362,7 @@ impl Reactor {
 
     /// Read from offset zero through EOF into at most `limit` bytes, probing
     /// one byte beyond to detect oversize files ([`Error::Overloaded`]).
+    /// Reads are offloaded so cold buffered files never block the lane.
     pub async fn read_bounded(
         &self,
         fd: Rc<Descriptor>,
@@ -351,11 +374,12 @@ impl Reactor {
         let mut out = Buffer::new(limit)?;
         out.end = 0;
         let mut scratch = Buffer::new(probe.min(chunk.get()))?;
+        let offload = ctx.clone().offload();
         loop {
             scratch.start = 0;
             scratch.end = (probe - out.end).min(scratch.data.len());
             let done = self
-                .read_at(fd.clone(), out.end as u64, scratch, (), ctx)
+                .read_at(fd.clone(), out.end as u64, scratch, (), &offload)
                 .await?;
             scratch = done.buffer;
             let n = done.bytes;
@@ -461,7 +485,7 @@ impl Reactor {
         chunk: NonZeroUsize,
         ctx: &OpCtx,
     ) -> std::result::Result<(), ReplacementError> {
-        use ReplacementError::*;
+        use ReplacementError::BeforeRename;
         let staged = self
             .verify_stage(&replacement, ctx)
             .await
@@ -470,16 +494,64 @@ impl Reactor {
         let mut offset = 0u64;
         for part in bytes.chunks(chunk.get()) {
             scratch.fill(part);
-            while scratch.remaining() != 0 {
-                let done = self
-                    .write_at(staged.clone(), offset, scratch, (), ctx)
-                    .await
-                    .map_err(BeforeRename)?;
-                scratch = done.buffer;
-                scratch.advance(done.bytes).map_err(BeforeRename)?;
-                offset += done.bytes as u64;
-            }
+            scratch = self
+                .write_all(&staged, scratch, &mut offset, ctx)
+                .await
+                .map_err(BeforeRename)?;
         }
+        self.publish(replacement, staged, ctx).await
+    }
+
+    /// [`Self::replace`] from one already filled buffer, released once
+    /// written.
+    pub async fn replace_buffer(
+        &self,
+        replacement: Replacement,
+        buffer: Buffer,
+        ctx: &OpCtx,
+    ) -> std::result::Result<(), ReplacementError> {
+        use ReplacementError::BeforeRename;
+        let staged = self
+            .verify_stage(&replacement, ctx)
+            .await
+            .map_err(BeforeRename)?;
+        let mut offset = 0u64;
+        drop(
+            self.write_all(&staged, buffer, &mut offset, ctx)
+                .await
+                .map_err(BeforeRename)?,
+        );
+        self.publish(replacement, staged, ctx).await
+    }
+
+    /// Write the rest of `buffer` at `offset`, consuming short writes.
+    async fn write_all(
+        &self,
+        staged: &Rc<Descriptor>,
+        mut buffer: Buffer,
+        offset: &mut u64,
+        ctx: &OpCtx,
+    ) -> Result<Buffer> {
+        while buffer.remaining() != 0 {
+            let done = self
+                .write_at(staged.clone(), *offset, buffer, (), ctx)
+                .await?;
+            buffer = done.buffer;
+            buffer.advance(done.bytes)?;
+            *offset += done.bytes as u64;
+        }
+        Ok(buffer)
+    }
+
+    /// Apply the durability fences around the rename, reporting the phase
+    /// that failed.
+    async fn publish(
+        &self,
+        replacement: Replacement,
+        staged: Rc<Descriptor>,
+        ctx: &OpCtx,
+    ) -> std::result::Result<(), ReplacementError> {
+        use ReplacementError::*;
         let durable = replacement.durability == Durability::FileAndDirectory;
         if durable {
             self.fsync(staged, false, ctx).await.map_err(BeforeRename)?;
@@ -541,7 +613,8 @@ impl Reactor {
     }
 
     /// Durably replace `target` in `dir` with `bytes` (at most
-    /// [`SMALL_FILE_BYTES`]) through the stage `.<target>.stage`.
+    /// [`SMALL_FILE_BYTES`]) through the stage `.<target>.stage`, written
+    /// from one copy of `bytes`.
     pub async fn atomic_write(
         &self,
         dir: &Rc<Descriptor>,
@@ -559,7 +632,8 @@ impl Reactor {
             .create_stage(dir.clone(), temporary.as_ref(), ctx)
             .await
             .map_err(BeforeRename)?;
-        self.replace(
+        let buffer = Buffer::from_bytes(bytes).map_err(BeforeRename)?;
+        self.replace_buffer(
             Replacement {
                 directory: dir.clone(),
                 staged,
@@ -567,13 +641,21 @@ impl Reactor {
                 target: target_name,
                 durability: Durability::FileAndDirectory,
             },
-            bytes,
-            NonZeroUsize::new(64 * 1024).unwrap(),
+            buffer,
             ctx,
         )
         .await
     }
 }
+
+#[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
+mod host_tests;
+
+#[cfg(test)]
+mod replace_tests;
 
 #[cfg(test)]
 mod tests;

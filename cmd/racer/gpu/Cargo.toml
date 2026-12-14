@@ -4,21 +4,19 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "CUDA GPU discovery, client allocation import, staging, and GPU page decryption"
+description = "CUDA GPU discovery, client allocation import, and host-to-GPU copies"
 
 [features]
 default = []
-# Load libracer_gpu_cuda.so.1 (native/gpu_cuda.c) at runtime.
+# Load the CUDA driver at runtime through cudarc. No CUDA toolkit is needed to
+# build, and nodes without a driver report GPU support as unavailable.
 native = []
 # In-process fake GPUs backed by host memory, for tests without hardware.
-simulation = []
+dst = []
 
 [dependencies]
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12000"] }
 libc = "0.2"
-zeroize = "1"
-
-[build-dependencies]
-cc = "1"
 
 [dev-dependencies]
 racer-crypto = { path = "../crypto" }

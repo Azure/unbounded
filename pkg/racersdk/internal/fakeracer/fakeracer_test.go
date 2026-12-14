@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -26,107 +25,6 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestCredits(t *testing.T) {
-	for _, name := range []string{"pages", "bytes"} {
-		t.Run(name, func(t *testing.T) {
-			c := NewCredits()
-
-			s := wire.SubscriptionRequest{PageCredits: 1, ByteCredits: 10}
-			if name == "bytes" {
-				s.PageCredits = 2
-				s.ByteCredits = 3
-			}
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			if err := c.Reserve(ctx, s, 0, 3); err != nil {
-				t.Fatal(err)
-			}
-
-			reserved := make(chan error, 1)
-
-			go func() { reserved <- c.Reserve(ctx, s, 1, 3) }()
-
-			select {
-			case err := <-reserved:
-				t.Fatal("reserved without credit", err)
-			case <-time.After(10 * time.Millisecond):
-			}
-
-			reader, writer := io.Pipe()
-			done := make(chan struct{})
-
-			go func() { defer close(done); c.Releases(reader, cancel) }()
-
-			credit := (wire.Credit{Number: 0, Length: 3}).Encode()
-			if _, err := writer.Write(credit[:]); err != nil {
-				t.Fatal(err)
-			}
-
-			select {
-			case err := <-reserved:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("release did not unblock reserve")
-			}
-
-			closeBody(writer)
-			<-done
-			closeBody(reader)
-
-			if err := c.Reserve(ctx, s, 2, 1); !errors.Is(err, context.Canceled) {
-				t.Fatal("canceled reserve", err)
-			}
-		})
-	}
-}
-
-func TestInvalidCredits(t *testing.T) {
-	for _, test := range []struct {
-		name    string
-		records []wire.Credit
-	}{
-		{"unknown", []wire.Credit{{Number: 2, Length: 3}}},
-		{"length", []wire.Credit{{Length: 2}}},
-		{"zero", []wire.Credit{{}}},
-		{"duplicate", []wire.Credit{{Length: 3}, {Length: 3}}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			c := NewCredits()
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			if err := c.Reserve(ctx, wire.SubscriptionRequest{PageCredits: 1, ByteCredits: 3}, 0, 3); err != nil {
-				t.Fatal(err)
-			}
-
-			var records bytes.Buffer
-			for _, credit := range test.records {
-				b := credit.Encode()
-				records.Write(b[:])
-			}
-
-			c.Releases(&records, cancel)
-
-			if ctx.Err() == nil {
-				t.Fatal("invalid credit did not cancel")
-			}
-
-			if test.name != "duplicate" && (len(c.outstanding) != 1 || c.bytes != 3) {
-				t.Fatal("invalid release changed accounting")
-			}
-
-			if test.name == "duplicate" && (len(c.outstanding) != 0 || c.bytes != 0) {
-				t.Fatal("duplicate underflowed accounting")
-			}
-		})
-	}
-}
-
 func TestBadRequests(t *testing.T) {
 	h := NewHandler(roundTripFunc(func(*http.Request) (*http.Response, error) {
 		t.Error("bad request reached origin")
@@ -134,11 +32,11 @@ func TestBadRequests(t *testing.T) {
 	}))
 
 	for _, test := range []struct{ method, path, header, value string }{
-		{"POST", wire.ObjectPrefix + strings.Repeat("0", 64), "Racer-Page-Credits", "0"},
-		{"POST", wire.ObjectPrefix + strings.Repeat("0", 64), "Racer-Byte-Credits", "1"},
-		{"POST", wire.ObjectPrefix + strings.Repeat("0", 64), "Range", "bytes=-1"},
+		{"GET", wire.ObjectPrefix + strings.Repeat("0", 64), "Racer-Read-Ahead", "0"},
+		{"GET", wire.ObjectPrefix + strings.Repeat("0", 64), "Racer-Read-Ahead", "65"},
+		{"GET", wire.ObjectPrefix + strings.Repeat("0", 64), "Range", "bytes=-1"},
 		{"HEAD", "/invalid", "", ""},
-		{"GET", wire.ObjectPrefix + strings.Repeat("0", 64), "", ""},
+		{"POST", wire.ObjectPrefix + strings.Repeat("0", 64), "", ""},
 	} {
 		t.Run(test.method+test.path+test.header, func(t *testing.T) {
 			r := httptest.NewRequest(test.method, "http://racer"+test.path, nil)
@@ -160,7 +58,7 @@ func TestBadRequests(t *testing.T) {
 }
 
 func TestOriginResponses(t *testing.T) {
-	for _, method := range []string{"HEAD", "POST"} {
+	for _, method := range []string{"HEAD", "GET"} {
 		for _, test := range []struct {
 			name               string
 			status             int
@@ -188,7 +86,7 @@ func TestOriginResponses(t *testing.T) {
 						h.Set("ETag", `"v"`)
 						h.Set("Racer-Expires-At", "0")
 
-						if method == "POST" {
+						if method == "GET" {
 							h.Set("Content-Type", "application/octet-stream")
 						}
 					}
@@ -233,14 +131,10 @@ func TestOriginResponses(t *testing.T) {
 					t.Fatal(res.Status, res.Header)
 				}
 
-				if method == "POST" && test.want == 200 {
-					var raw [wire.FrameSize]byte
-
-					_, err := io.ReadFull(res.Body, raw[:])
-
-					frame := wire.DecodeFrame(raw)
-					if err != nil || frame != (wire.Frame{Kind: wire.CompleteFrame}) {
-						t.Fatal(frame, err)
+				if method == "GET" && test.want == 200 {
+					data, err := io.ReadAll(res.Body)
+					if err != nil || len(data) != 0 || res.ContentLength != 0 {
+						t.Fatal(data, err)
 					}
 				}
 			})
@@ -265,7 +159,7 @@ func (b repeatedByte) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func TestSubscriptionPages(t *testing.T) {
+func TestGetPages(t *testing.T) {
 	for _, test := range []struct {
 		name             string
 		size, first, end uint64
@@ -275,19 +169,18 @@ func TestSubscriptionPages(t *testing.T) {
 		status           int
 		calls            int
 	}{
-		{name: "bootstrap", size: 5, end: 9, status: 200, calls: 1},
-		{name: "pinned", size: 5, end: 5, pin: `"v"`, status: 200, calls: 2},
-		{name: "slice", size: 5, first: 1, end: 3, status: 200, calls: 2},
-		{name: "cross page", size: wire.PageSize + 3, first: wire.PageSize - 2, end: wire.PageSize + 3, status: 200, calls: 3},
+		{name: "bootstrap", size: 5, end: 9, status: 206, calls: 1},
+		{name: "pinned", size: 5, end: 5, pin: `"v"`, status: 206, calls: 2},
+		{name: "slice", size: 5, first: 1, end: 3, status: 206, calls: 2},
+		{name: "cross page", size: wire.PageSize + 3, first: wire.PageSize - 2, end: wire.PageSize + 3, status: 206, calls: 3},
 		{name: "outside", size: 5, first: 5, end: 9, status: 416, calls: 1},
 		{name: "empty range", end: 1, status: 416, calls: 1},
 		{name: "first unauthorized", size: 5, first: 1, end: 3, failCall: 2, failure: "status", status: 401, calls: 2},
 		{name: "first transport", size: 5, first: 1, end: 3, failCall: 2, failure: "transport", status: 502, calls: 2},
 		{name: "first malformed", size: 5, first: 1, end: 3, failCall: 2, failure: "metadata", status: 502, calls: 2},
-		{name: "late status", size: wire.PageSize + 3, first: wire.PageSize - 2, end: wire.PageSize + 3, failCall: 3, failure: "status", status: 200, calls: 3},
-		{name: "late transport", size: wire.PageSize + 3, first: wire.PageSize - 2, end: wire.PageSize + 3, failCall: 3, failure: "transport", status: 200, calls: 3},
-		{name: "short body", size: 5, end: 5, failCall: 1, failure: "short", status: 200, calls: 1},
-		{name: "framing overflow", size: math.MaxInt64, end: math.MaxInt64, status: 502, calls: 1},
+		{name: "late status", size: wire.PageSize + 3, first: wire.PageSize - 2, end: wire.PageSize + 3, failCall: 3, failure: "status", status: 206, calls: 3},
+		{name: "late transport", size: wire.PageSize + 3, first: wire.PageSize - 2, end: wire.PageSize + 3, failCall: 3, failure: "transport", status: 206, calls: 3},
+		{name: "short body", size: 5, end: 5, failCall: 1, failure: "short", status: 206, calls: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var bodies []*pageBody
@@ -348,10 +241,10 @@ func TestSubscriptionPages(t *testing.T) {
 
 				return &http.Response{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Header: h, Body: body}, nil
 			})
-			s := wire.SubscriptionRequest{Request: wire.Request{Operation: wire.OperationHead, Pin: test.pin}, First: test.first, End: test.end, Ranged: true, PageCredits: 2, ByteCredits: 2 * wire.PageSize}
+			s := wire.GetRequest{Request: wire.Request{Operation: wire.OperationHead, Pin: test.pin}, First: test.first, End: test.end, Ranged: true, ReadAhead: 2}
 
 			var output bytes.Buffer
-			servePages(t.Context(), bufio.NewWriter(&output), transport, s, NewCredits())
+			servePages(t.Context(), bufio.NewWriter(&output), transport, s)
 
 			if calls != test.calls {
 				t.Fatalf("origin calls = %d, want %d", calls, test.calls)
@@ -363,7 +256,7 @@ func TestSubscriptionPages(t *testing.T) {
 				}
 			}
 
-			res, err := http.ReadResponse(bufio.NewReader(&output), &http.Request{Method: http.MethodPost})
+			res, err := http.ReadResponse(bufio.NewReader(&output), &http.Request{Method: http.MethodGet})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -377,7 +270,7 @@ func TestSubscriptionPages(t *testing.T) {
 				t.Fatal(res.Header)
 			}
 
-			if test.status != 200 {
+			if test.status != 206 {
 				return
 			}
 
@@ -395,36 +288,12 @@ func TestSubscriptionPages(t *testing.T) {
 			}
 
 			end := min(test.end, test.size)
-			sequence := wire.NewSequence(test.first, end)
-			reader := bytes.NewReader(data)
-
-			for {
-				var raw [wire.FrameSize]byte
-				if _, err := io.ReadFull(reader, raw[:]); err != nil {
-					t.Fatal(err)
-				}
-
-				frame := wire.DecodeFrame(raw)
-				if err := sequence.Accept(frame, "test"); err != nil {
-					t.Fatal(frame, err)
-				}
-
-				if frame.Kind == wire.CompleteFrame {
-					break
-				}
-
-				payload := make([]byte, frame.Length)
-				if _, err := io.ReadFull(reader, payload); err != nil {
-					t.Fatal(err)
-				}
-
-				if string(payload) != strings.Repeat("x", len(payload)) {
-					t.Fatal("wrong payload")
-				}
+			if res.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", test.first, end-1, test.size) {
+				t.Fatal(res.Header)
 			}
 
-			if reader.Len() != 0 {
-				t.Fatal("bytes after completion")
+			if string(data) != strings.Repeat("x", int(end-test.first)) {
+				t.Fatal("wrong payload", len(data))
 			}
 		})
 	}
@@ -459,27 +328,14 @@ func TestCopySlice(t *testing.T) {
 	}
 }
 
-func TestSubscriptionWithoutHijacker(t *testing.T) {
-	r := httptest.NewRequest(http.MethodPost, "http://racer"+wire.ObjectPrefix+strings.Repeat("0", 64), nil)
+func TestGetWithoutHijacker(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://racer"+wire.ObjectPrefix+strings.Repeat("0", 64), nil)
 	r.RequestURI = r.URL.Path
 	r.Header.Set("Content-Length", "0")
 	NewHandler(roundTripFunc(func(*http.Request) (*http.Response, error) {
 		t.Error("origin called without hijacking")
 		return nil, errors.New("unexpected")
 	})).ServeHTTP(httptest.NewRecorder(), r)
-}
-
-func TestCanceledCreditWait(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-
-	go func() { done <- NewCredits().Reserve(ctx, wire.SubscriptionRequest{}, 0, 1) }()
-
-	cancel()
-
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
 }
 
 func TestWriteHeadFailure(t *testing.T) {

@@ -316,8 +316,8 @@ func TestPrefetchEmptyObjectAndWireShapes(t *testing.T) {
 	}
 
 	m = raw(path + "?refs=all")
-	if string(m["next_cursor"]) != "null" || len(m["refs"]) == 0 {
-		t.Fatalf("refs: %s %s", m["refs"], m["next_cursor"])
+	if len(m["refs"]) == 0 {
+		t.Fatalf("refs: %s", m["refs"])
 	}
 
 	if r := call(t, h, "POST", path, ""); r.err.Code != wire.PrefetchMethodNotAllowed {
@@ -422,15 +422,13 @@ func TestPrefetchBadRequests(t *testing.T) {
 	}
 }
 
-func TestPrefetchOutcomesWaitAndPaging(t *testing.T) {
-	var release atomic.Bool
-
-	_, h, _ := newFake(PrefetchConfig{RefsPage: 2, Outcome: func(_ context.Context, _ string, ref wire.PrefetchRef) PrefetchOutcome {
+func TestPrefetchOutcomesAndRefs(t *testing.T) {
+	_, h, _ := newFake(PrefetchConfig{Outcome: func(_ context.Context, _ string, ref wire.PrefetchRef) PrefetchOutcome {
 		switch {
 		case ref.Key == keyB:
 			return PrefetchOutcome{Error: "not_found"}
-		case ref.Offset == 1 && !release.Load():
-			return PrefetchOutcome{Pending: true}
+		case ref.Offset == 1:
+			return PrefetchOutcome{ETag: `"v"`, Size: 3 * wire.PageSize}
 		default:
 			return PrefetchOutcome{ETag: `"v"`, Size: 3 * wire.PageSize}
 		}
@@ -440,69 +438,22 @@ func TestPrefetchOutcomesWaitAndPaging(t *testing.T) {
 	body := `{"refs":[{"key":"` + keyA + `"},{"key":"` + keyB + `"},{"key":"` + keyA + `","offset":1,"length":10},{"key":"` + keyB + `","etag":"\"e\""},{"key":"` + keyA + `","offset":3221225472}]}`
 
 	r := call(t, h, "PUT", path, body)
-	if r.status.State != "RUNNING" || r.status.Settled || r.status.RefsPending != 1 || r.status.RefsFailed != 3 || r.status.RefsSucceeded != 1 {
-		t.Fatalf("running: %+v", r.status)
+	if r.status.State != "PARTIAL" || !r.status.Settled || r.status.RefsFailed != 3 || r.status.RefsSucceeded != 2 {
+		t.Fatalf("settled: %+v", r.status)
 	}
 
 	if r.status.Bytes.LogicalRequested != 3*wire.PageSize+10 || r.status.Bytes.AlignedRequested != 3*wire.PageSize {
 		t.Fatalf("bytes: %+v", r.status.Bytes)
 	}
 
-	start := time.Now()
-	if r2 := call(t, h, "GET", path+"?wait=50ms", ""); r2.status.Settled || time.Since(start) < 50*time.Millisecond {
-		t.Fatalf("wait timeout: %+v", r2.status)
-	}
-
-	go func() { time.Sleep(20 * time.Millisecond); release.Store(true) }()
-
-	r = call(t, h, "GET", path+"?wait=5s&coverage=1&refs=all", "")
-	if !r.status.Settled || r.status.State != "PARTIAL" || r.status.Coverage == nil || r.status.Coverage.ResidentBytes != r.status.Bytes.Admitted {
-		t.Fatalf("settled: %+v", r.status)
-	}
-
-	if len(r.status.Refs) != 2 || r.status.NextCursor == nil || r.status.Refs[0].ETag == nil || *r.status.Refs[0].ETag != `"v"` || r.status.Refs[1].ETag != nil || *r.status.Refs[1].Error != "not_found" {
-		t.Fatalf("page 1: %+v", r.status.Refs)
-	}
-
-	var all []wire.PrefetchRefStatus
-
-	all = append(all, r.status.Refs...)
-	for r.status.NextCursor != nil {
-		r = call(t, h, "GET", path+"?refs=all&cursor="+*r.status.NextCursor, "")
-		all = append(all, r.status.Refs...)
-	}
-
-	if len(all) != 5 || all[4].Index != 4 || *all[4].Error != "invalid_range" || all[2].Length != 10 {
-		t.Fatalf("all refs: %+v", all)
+	r = call(t, h, "GET", path+"?refs=all", "")
+	if len(r.status.Refs) != 5 || r.status.Refs[4].Index != 4 || r.status.Refs[2].Length != 10 {
+		t.Fatalf("all refs: %+v", r.status.Refs)
 	}
 
 	r = call(t, h, "GET", path+"?refs=failed", "")
-	if len(r.status.Refs) != 2 || r.status.Refs[0].Index != 1 || r.status.Refs[1].Index != 3 || r.status.NextCursor == nil {
-		t.Fatalf("failed page: %+v", r.status.Refs)
-	}
-
-	cursor := *r.status.NextCursor
-
-	call(t, h, "PUT", path, `{"sequence":1,"refs":[{"key":"`+keyA+`"}]}`)
-
-	if r := call(t, h, "GET", path+"?refs=failed&cursor="+cursor, ""); r.code != 400 {
-		t.Fatalf("stale cursor: %+v", r)
-	}
-
-	if r := call(t, h, "GET", path+"?cursor="+cursor, ""); r.code != 400 {
-		t.Fatalf("cursor without refs: %+v", r)
-	}
-
-	generation, _, _ := strings.Cut(cursor, ".")
-
-	if r := call(t, h, "GET", path+"?refs=all&cursor="+generation+".1.0", ""); r.code != 200 {
-		t.Fatalf("current cursor: %+v", r)
-	}
-
-	for _, offset := range []string{"2147483648", "18446744073709551616"} {
-		if r := call(t, h, "GET", path+"?refs=all&cursor="+generation+".1."+offset, ""); r.code != 400 {
-			t.Fatalf("cursor offset %s: %+v", offset, r)
-		}
+	if len(r.status.Refs) != 3 || r.status.Refs[0].Index != 1 || r.status.Refs[1].Index != 3 || r.status.Refs[2].Index != 4 {
+		t.Fatalf("failed refs: %+v", r.status.Refs)
 	}
 }
 
@@ -523,7 +474,7 @@ func TestPrefetchList(t *testing.T) {
 	for _, s := range r.list.Prefetches {
 		ids = append(ids, s.ID)
 
-		if s.Refs != nil || s.Coverage != nil || s.State != "SUCCEEDED" {
+		if s.Refs != nil || s.State != "SUCCEEDED" {
 			t.Fatalf("summary: %+v", s)
 		}
 	}

@@ -64,10 +64,14 @@ def weights(c, uri, depth=2, **kw):
     return rv.iter_weights(c, uri, chunks_for(c, uri), 400, depth, use_vmm=False, **kw)
 
 
+# Stream reads are GET; host-read and gpu-read are POST.
+DATA_METHODS = ("GET", "POST")
+
+
 def range_reads(server):
     out = []
     for s in server.seen:
-        if s.method == "POST" and "range" in s.headers:
+        if s.method in DATA_METHODS and "range" in s.headers:
             first, last = (int(x) for x in s.headers["range"][len("bytes=") :].split("-"))
             out.append((s, first, last))
     return out
@@ -634,7 +638,7 @@ def test_loader_stats_every_file_before_data_reads(server, uri, torch, monkeypat
     inst.load_weights(Model(), types.SimpleNamespace(model="/unused", quantization=None))
     a, b = uri.request("a.safetensors").hex, uri.request("b.safetensors").hex
     heads = [i for i, s in enumerate(server.seen) if s.method == "HEAD" and s.target.endswith((a, b))]
-    posts = [i for i, s in enumerate(server.seen) if s.method == "POST" and (a in s.target or b in s.target)]
+    posts = [i for i, s in enumerate(server.seen) if s.method in DATA_METHODS and (a in s.target or b in s.target)]
     assert len(heads) == 2 and max(heads) < min(posts)
     assert all(server.seen[i].headers.get("if-match") == '"v1"' for i in posts)
 
@@ -658,7 +662,7 @@ def test_loader_prefetches_weight_pages(server, uri, torch, monkeypatch):
         assert refs[req.hex]["metadata"] == req.metadata
         assert "offset" not in refs[req.hex] and "length" not in refs[req.hex]
     # The ticket is accepted before the loader reads any weight data.
-    first_read = min(i for i, s in enumerate(server.seen) if s.method == "POST" and "range" in s.headers)
+    first_read = min(i for i, s in enumerate(server.seen) if s.method in DATA_METHODS and "range" in s.headers)
     assert server.seen.index(seen) < first_read
 
 

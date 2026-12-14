@@ -1,7 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package containerdconfig manages the containerd proxy snapshotter drop-in.
+// Package containerdconfig manages the containerd configuration that routes CRI
+// image unpacking through the Gantry proxy snapshotter.
+//
+// The configuration has two parts. A persistent drop-in in containerd's conf.d
+// directory only imports a pattern under /run. The activation, which registers
+// the proxy snapshotter and selects it for CRI, is written where that pattern
+// matches. /run is empty at every boot, and containerd skips an import pattern
+// that matches nothing, so containerd never starts routing through a
+// snapshotter that is not running yet. The snapshotter runs in a pod, whose
+// sandbox containerd would otherwise have to unpack through the snapshotter
+// itself. After a boot, containerd starts with its previous snapshotter, the
+// snapshotter's pod starts, and Apply writes the activation again.
 package containerdconfig
 
 import (
@@ -10,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -24,12 +36,21 @@ type Result struct {
 }
 
 type Manager struct {
-	ConfigPath      string
-	DropInPath      string
-	StateDir        string
-	Address         string
-	SnapshotterName string
-	SnapshotterRoot string
+	ConfigPath string
+	// DropInPath is the persistent drop-in in containerd's conf.d directory. It
+	// only imports ActivationImport.
+	DropInPath string
+	// ActivationPath is where the activation is written, as this process sees
+	// the host.
+	ActivationPath string
+	// ActivationImport is the host path pattern that DropInPath imports and
+	// ActivationPath matches. It must be under /run, which is empty at every
+	// boot.
+	ActivationImport string
+	StateDir         string
+	Address          string
+	SnapshotterName  string
+	SnapshotterRoot  string
 }
 
 func (m Manager) Apply() (Result, error) {
@@ -79,13 +100,20 @@ func (m Manager) Apply() (Result, error) {
 		return Result{}, err
 	}
 
-	desiredDropIn, err := marshalDropIn(currentConfig, m.Address, m.SnapshotterName, m.SnapshotterRoot)
+	desiredDropIn, err := marshalImportDropIn(currentConfig, m.ActivationImport)
+	if err != nil {
+		return Result{}, err
+	}
+
+	desiredActivation, err := marshalDropIn(currentConfig, m.Address, m.SnapshotterName, m.SnapshotterRoot)
 	if err != nil {
 		return Result{}, err
 	}
 
 	if managedStateExists && bytes.Equal(currentConfig, desiredConfig) && bytes.Equal(currentDropIn, desiredDropIn) {
-		return Result{}, nil
+		// The persistent files are current. Every boot clears the activation,
+		// so it may still have to be written again.
+		return m.activate(desiredActivation)
 	}
 
 	originalConfig, originalConfigExists, err := readOptional(m.statePath("original-config.toml"))
@@ -163,11 +191,74 @@ func (m Manager) Apply() (Result, error) {
 		return Result{}, err
 	}
 
-	return Result{Changed: !bytes.Equal(currentConfig, desiredConfig) || !dropInExists || !bytes.Equal(currentDropIn, desiredDropIn)}, nil
+	// The activation is written last, once the persistent files and the state
+	// that restores them are recorded.
+	activated, err := m.activate(desiredActivation)
+	if err != nil {
+		return Result{}, err
+	}
+
+	return Result{Changed: activated.Changed || !bytes.Equal(currentConfig, desiredConfig) || !dropInExists || !bytes.Equal(currentDropIn, desiredDropIn)}, nil
+}
+
+// activate writes the activation unless it already holds desired.
+func (m Manager) activate(desired []byte) (Result, error) {
+	current, exists, err := readOptional(m.ActivationPath)
+	if err != nil {
+		return Result{}, err
+	}
+
+	if exists && bytes.Equal(current, desired) {
+		return Result{}, nil
+	}
+
+	if err := atomicWrite(m.ActivationPath, desired, 0o644); err != nil {
+		return Result{}, fmt.Errorf("containerd config: write activation: %w", err)
+	}
+
+	return Result{Changed: true}, nil
+}
+
+// deactivate removes the activation, reporting whether it existed.
+func (m Manager) deactivate() (bool, error) {
+	err := os.Remove(m.ActivationPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("containerd config: remove activation: %w", err)
+	}
+
+	return true, nil
+}
+
+// Deactivate removes the activation so that containerd, once restarted, no
+// longer selects the snapshotter. It keeps the persistent files and the state
+// that restores them, so Apply only has to write the activation again.
+func (m Manager) Deactivate() (Result, error) {
+	if err := m.validate(); err != nil {
+		return Result{}, err
+	}
+
+	removed, err := m.deactivate()
+	if err != nil {
+		return Result{}, err
+	}
+
+	return Result{Changed: removed}, nil
 }
 
 func (m Manager) Restore() (Result, error) {
 	if err := m.validate(); err != nil {
+		return Result{}, err
+	}
+
+	// The snapshotter is stopping. Once containerd restarts it must not route
+	// through the snapshotter, even when a conflict below keeps the persistent
+	// files as they are.
+	deactivated, err := m.deactivate()
+	if err != nil {
 		return Result{}, err
 	}
 
@@ -183,7 +274,7 @@ func (m Manager) Restore() (Result, error) {
 			return Result{}, errors.New("containerd config: apply did not complete")
 		}
 
-		return Result{}, nil
+		return Result{Changed: deactivated}, nil
 	}
 
 	managedConfig, managedConfigExists, err := readOptional(m.statePath("managed-config.toml"))
@@ -254,12 +345,24 @@ func (m Manager) Restore() (Result, error) {
 }
 
 func (m Manager) validate() error {
-	if m.ConfigPath == "" || m.DropInPath == "" || m.StateDir == "" || !filepath.IsAbs(m.Address) || m.SnapshotterName == "" {
-		return errors.New("containerd config: config, drop-in, state, snapshotter name, and absolute socket address are required")
+	if m.ConfigPath == "" || m.DropInPath == "" || m.ActivationPath == "" || m.StateDir == "" || !filepath.IsAbs(m.Address) || m.SnapshotterName == "" {
+		return errors.New("containerd config: config, drop-in, activation, state, snapshotter name, and absolute socket address are required")
 	}
 
 	if m.SnapshotterRoot != "" && !filepath.IsAbs(m.SnapshotterRoot) {
 		return errors.New("containerd config: snapshotter root must be an absolute host path")
+	}
+
+	// A pattern, unlike a path, lets containerd start when nothing matches, and
+	// /run keeps the activation from outliving the boot it was written in.
+	pattern := m.ActivationImport
+	if filepath.Clean(pattern) != pattern || !strings.HasPrefix(pattern, "/run/") || !strings.Contains(filepath.Base(pattern), "*") {
+		return errors.New("containerd config: activation import must be a clean file name pattern under /run")
+	}
+
+	if matched, err := filepath.Match(filepath.Base(pattern), filepath.Base(m.ActivationPath)); err != nil || !matched ||
+		!strings.HasSuffix(filepath.Dir(m.ActivationPath), filepath.Dir(pattern)) {
+		return errors.New("containerd config: activation import must match the activation path")
 	}
 
 	return nil
@@ -319,6 +422,26 @@ func stringSlice(value any) ([]string, error) {
 	}
 }
 
+// marshalImportDropIn renders the persistent drop-in, which only imports the
+// activation pattern.
+func marshalImportDropIn(config []byte, pattern string) ([]byte, error) {
+	var source struct {
+		Version int `toml:"version"`
+	}
+	if err := toml.Unmarshal(config, &source); err != nil {
+		return nil, fmt.Errorf("containerd config: parse version: %w", err)
+	}
+
+	data, err := toml.Marshal(map[string]any{"version": source.Version, "imports": []string{pattern}})
+	if err != nil {
+		return nil, fmt.Errorf("containerd config: encode drop-in: %w", err)
+	}
+
+	return data, nil
+}
+
+// marshalDropIn renders the activation, which registers the proxy snapshotter
+// and selects it for CRI image unpacking.
 func marshalDropIn(config []byte, address, snapshotterName, snapshotterRoot string) ([]byte, error) {
 	if snapshotterRoot == "" {
 		snapshotterRoot = DefaultSnapshotterRoot

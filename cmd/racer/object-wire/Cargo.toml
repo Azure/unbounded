@@ -1,0 +1,16 @@
+[package]
+name = "racer-object-wire"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Racer client object protocol and HTTP/1.1 head codec, shared with racer-object"
+
+[features]
+default = []
+# Strong-tag and time fixture constructors.
+test-util = []
+
+[dependencies]
+httparse = "1"
+zeroize = "1"

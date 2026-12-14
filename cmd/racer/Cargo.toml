@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "io", "alloc", "crypto", "verbs", "gpu", "http", "topology", "flow", "flow-core", "peer-wire", "wire", "authority", "core", "dst"]
+members = [".", "io", "alloc", "crypto", "verbs", "gpu", "http", "topology", "flow", "peer-wire", "object-wire", "wire", "authority", "core", "dst"]
 resolver = "3"
 
 [package]
@@ -14,7 +14,7 @@ description = "Racer node-local read-through cache dataplane"
 default = []
 # Enables the separately loaded native verbs adapter; unavailable hardware uses HTTP.
 rdma = ["rdma-verbs/native"]
-# Enables the separately loaded CUDA shim (libracer_gpu_cuda.so.1); without a GPU, gpu-read is unavailable.
+# Enables the runtime-loaded CUDA driver backend; without a GPU, gpu-read is unavailable.
 cuda = ["racer-gpu/native"]
 # Test-only Go SDK launcher; keeps crate-private fixture assembly out of default builds.
 subscription-interop = []
@@ -23,10 +23,10 @@ dst = [
     "peer-wire/test-util",
     "racer-wire/test-util",
     "racer-crypto/test-util",
-    "rdma-verbs/simulation",
-    "racer-gpu/simulation",
+    "racer-io/dst",
+    "rdma-verbs/dst",
+    "racer-gpu/dst",
     "http1/test-util",
-    "topology/test-util",
 ]
 
 [[test]]
@@ -48,14 +48,15 @@ racer-gpu = { path = "gpu" }
 page-alloc = { path = "alloc" }
 racer-io = { path = "io" }
 base64 = "0.22"
+crossbeam-channel = "0.5"
 futures = "0.3"
 getrandom = "0.2"
+indexmap = "2"
 io-uring = "0.7"
 libc = "0.2"
-prost = "0.14.4"
-regex = "1"
+prometheus-client = "0.23"
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -63,16 +64,19 @@ serde_json = "1"
 # manifest that depends on sha2; otherwise the software backend is selected at
 # compile time, even on CPUs with the SHA extensions.
 sha2 = { version = "0.10", features = ["asm"] }
+crc32c = "0.6"
+httparse = "1"
+tracing = "0.1"
 x509-parser = { version = "0.16", features = ["verify"] }
 zeroize = "1"
 
 [dev-dependencies]
-topology = { path = "topology", features = ["test-util"] }
 peer-wire = { path = "peer-wire", features = ["test-util"] }
 racer-wire = { path = "wire", features = ["test-util"] }
 racer-crypto = { path = "crypto", features = ["test-util"] }
-rdma-verbs = { path = "verbs", features = ["simulation"] }
-racer-gpu = { path = "gpu", features = ["simulation"] }
+racer-io = { path = "io", features = ["dst"] }
+rdma-verbs = { path = "verbs", features = ["dst"] }
+racer-gpu = { path = "gpu", features = ["dst"] }
 http1 = { path = "http", features = ["test-util"] }
 
 # Keep source locations and inline frames for Parca.
@@ -83,9 +87,9 @@ http1 = { path = "http", features = ["test-util"] }
 #
 # A panic in a release build aborts the process: a panicking worker, reactor
 # callback or helper thread leaves shared state that cannot be trusted, so the
-# node restarts instead of limping on. The remaining `catch_unwind` sites only
-# take effect in test builds (Cargo ignores `panic` for test targets) and are
-# removed with the worker group rewrite.
+# node restarts instead of limping on. Test builds still unwind (Cargo ignores
+# `panic` for test targets), so the worker group aborts when an unwind would
+# drop a service before its ownership fence.
 [profile.release]
 debug = 1
 lto = "thin"

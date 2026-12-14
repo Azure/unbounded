@@ -32,7 +32,6 @@ impl Coverage {
             ("origin-gets", self.origin_gets),
             ("persisted-records", self.persisted),
             ("secondary-worker-data-turns", self.secondary_worker_turns),
-            ("relay-turns", self.relay_turns),
         ] {
             counts.insert(name.into(), count);
         }
@@ -49,7 +48,7 @@ impl Coverage {
                     "wall-jump",
                     "malformed-client",
                     "peer-replay",
-                    "peer-signature-corruption",
+                    "peer-mac-forgery",
                     "disk-corruption",
                     "verified-disk-hit",
                     "verified-memory-hit",
@@ -133,16 +132,6 @@ impl Coverage {
 impl Client {
     pub(super) fn poll(&mut self) -> bool {
         let fd = handle(self.fd.as_ref().unwrap());
-        if self.released < self.releases.len() {
-            match fd.send(&self.releases[self.released..]) {
-                Ok(n) => self.released += n,
-                Err(e) if would_block(&e) => (),
-                Err(_) => {
-                    self.disconnected = true;
-                    return true;
-                }
-            }
-        }
         if self.sent < self.request.len() {
             match fd.send(&self.request[self.sent..]) {
                 Ok(n) => self.sent += n,
@@ -173,25 +162,6 @@ impl Client {
         if self.response.windows(4).any(|w| w == b"\r\n\r\n") {
             let (_, h, end) = headers(&self.response);
             let length: usize = h["content-length"].parse().unwrap();
-            if !self.head && h.contains_key("racer-range-start") {
-                let mut cursor = self.frame_cursor.unwrap_or(end);
-                while cursor + 21 <= self.response.len() {
-                    let count = u32::from_be_bytes(
-                        self.response[cursor + 17..cursor + 21].try_into().unwrap(),
-                    ) as usize;
-                    if cursor + 21 + count > self.response.len() {
-                        break;
-                    }
-                    if self.response[cursor] == 1 {
-                        self.releases
-                            .extend_from_slice(&self.response[cursor + 1..cursor + 9]);
-                        self.releases
-                            .extend_from_slice(&(count as u32).to_be_bytes());
-                    }
-                    cursor += 21 + count;
-                }
-                self.frame_cursor = Some(cursor);
-            }
             self.response.len() >= end + if self.head { 0 } else { length }
         } else {
             false

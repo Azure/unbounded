@@ -12,7 +12,6 @@
 //! are read and dropped; larger ones abandon the connection.
 
 use super::{AzureExchange, AzureTransport};
-use crate::admission::AdmissionPolicy;
 use crate::error::{Error, Operation, Result};
 use crate::http::{ConnectionLease, Endpoint, HttpIo, HttpPool, exchange_head};
 use crate::memory::PlaintextBuffer;
@@ -156,35 +155,41 @@ impl PoolTransport {
     async fn checkout(
         &self,
         remote: &RemoteEndpoint,
-        sequence: &RemoteEndpoint,
         endpoint: &Endpoint,
         is_head: bool,
         scope: &RequestScope,
     ) -> Result<ConnectionLease> {
         let attempts = remote.address_count().max(1);
+        let mut attempt = 0;
         loop {
-            let before = sequence.addresses_taken();
-            let attempt_scope = attempt_scope(scope, attempts.saturating_sub(before));
+            let remaining = attempts - attempt;
+            let attempt_scope = attempt_scope(scope, remaining);
             let checkout = if is_head {
                 self.pool.checkout_metadata(endpoint, &attempt_scope).await
             } else {
                 self.pool.checkout_wait(endpoint, &attempt_scope).await
             };
-            let taken = sequence.addresses_taken();
             match checkout {
                 Ok(lease) => return Ok(lease),
-                // An admission wait that hit the narrowed deadline took no
-                // address; wait again under a fresh share of the request.
-                Err(Error::DeadlineExceeded) if taken == before && scope.check().is_ok() => {}
-                // A narrowed attempt's deadline is a stalled connect;
-                // the request scope check rules out the request's own.
-                Err(Error::Io | Error::Os(_) | Error::Unavailable | Error::DeadlineExceeded)
-                    if taken > before && taken < attempts && scope.check().is_ok() => {}
                 Err(error) => {
-                    if matches!(error, Error::Io | Error::Os(_) | Error::Unavailable) {
-                        remote.expire_addresses();
+                    match error {
+                        // An admission wait that hit the narrowed deadline took
+                        // no address; wait again under a fresh share.
+                        Error::DeadlineExceeded if scope.check().is_ok() => {}
+                        // A narrowed attempt's deadline is a stalled connect;
+                        // the request scope check rules out the request's own.
+                        Error::Io | Error::Os(_) | Error::Unavailable | Error::DeadlineExceeded
+                            if attempt + 1 < attempts && scope.check().is_ok() =>
+                        {
+                            attempt += 1;
+                        }
+                        error => {
+                            if matches!(error, Error::Io | Error::Os(_) | Error::Unavailable) {
+                                remote.expire_addresses();
+                            }
+                            return Err(error);
+                        }
                     }
-                    return Err(error);
                 }
             }
         }
@@ -236,27 +241,21 @@ impl AzureTransport for PoolTransport {
                 return Err(Error::Internal);
             };
             remote.resolve(&*self.resolver, scope).await?;
-            // This exchange's own walk over the addresses, so concurrent
-            // checkouts rotating the shared cursor cannot make a retry repeat
-            // an address it already tried while skipping a healthy one.
-            let sequence = remote.address_sequence();
-            let endpoint = Endpoint::Remote(sequence.clone());
+            let endpoint = Endpoint::Remote(remote.clone());
             let is_head =
                 matches!(&head.start, StartLine::Request { method, .. } if method == "HEAD");
             // HEAD may use the endpoint's priority headroom, so metadata checks
             // are not starved by page reads.
-            // The first fresh connect takes the endpoint's next rotated address
-            // and each retry the following resolved address, so a connect or
-            // TLS failure retries on the remaining resolved addresses (nothing
-            // has been sent yet) within the request scope.
+            // Each fresh connect takes the endpoint's next rotated address,
+            // so a connect or TLS failure retries on the remaining resolved
+            // addresses (nothing has been sent yet) within the request scope.
             // Each checkout that still has untried addresses after it runs
             // under a narrowed scope (see [`attempt_scope`]), so a stalled
-            // connect or handshake counts as a connect failure. Attempts are
-            // counted by addresses actually taken, so a checkout that times out
-            // while waiting for pool admission retries without spending an
-            // address. Only checkout is narrowed: a reused idle connection
-            // returns at once, and the send and response read below use the
-            // full request scope.
+            // connect or handshake counts as a connect failure. A checkout
+            // that times out while waiting for pool admission retries without
+            // spending an address. Only checkout is narrowed: a reused idle
+            // connection returns at once, and the send and response read below
+            // use the full request scope.
             // A GET or HEAD that fails on a reused idle connection before any
             // response byte retries once after dropping the endpoint's idle
             // connections, so it runs on a fresh one: the peer most likely
@@ -264,19 +263,17 @@ impl AzureTransport for PoolTransport {
             let mut retry = Some(crate::http::copy_head(&head));
             let mut head = head;
             let response = loop {
-                let lease = self
-                    .checkout(&remote, &sequence, &endpoint, is_head, scope)
-                    .await?;
+                let lease = self.checkout(&remote, &endpoint, is_head, scope).await?;
                 match exchange_head(&self.io, lease, head, scope, MAX_RESPONSE_HEAD).await {
                     Ok(response) => break response,
-                    Err(failure) if failure.stale && scope.check().is_ok() => {
-                        let Some(again) = retry.take() else {
-                            return Err(failure.error);
-                        };
-                        self.pool.discard_idle(&endpoint);
-                        head = again;
-                    }
-                    Err(failure) => return Err(failure.error),
+                    Err(failure) => match crate::http::stale_retry(&mut retry, &failure, scope) {
+                        Ok(Some(again)) => {
+                            self.pool.discard_idle_class(&endpoint, is_head);
+                            head = again;
+                        }
+                        Ok(None) => return Err(failure.error),
+                        Err(error) => return Err(error),
+                    },
                 }
             };
             Ok(PoolExchange {
@@ -297,7 +294,7 @@ pub struct PoolExchange {
     /// Admission charge for the decoded header storage owned by `head`. It
     /// lives exactly as long as the exchange holds the head, so headers stay
     /// inside the RequestContext budget through `read_body` and `discard`.
-    _decoded: Option<flow_control::Charge<AdmissionPolicy>>,
+    _decoded: Option<crate::admission::Charge>,
     io: Rc<HttpIo>,
     is_head: bool,
 }

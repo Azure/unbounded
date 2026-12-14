@@ -1,13 +1,16 @@
-# Racer mesh v2: per-cache node pools
+# Racer node pools: full-mesh pools with direct links
 
 ## Summary
 
 A `ClusterCache` can name a set of nodes with `spec.nodeSelector`. Only those nodes store, serve,
-and read that cache. Each set of nodes is a pool. Each pool gets its own peer mesh, and every read
-reaches its owner in at most 2 hops. A node's peers are the union of the meshes of its pools.
+and read that cache. Each set of nodes is a pool. Every pool is a full mesh of at most 256 nodes:
+each member links directly to every other member, and every read reaches its owner in one link.
+A node's peers are the union of its pools. There are no relays.
 
-Mesh v2 replaces the 32-ring overlay. It is a cold cutover: control wire `SCHEMA_VERSION` 2,
-new hash domains, no mixed-version support.
+This replaced mesh v2, which split pools larger than 256 nodes into columns with delegates and
+reached owners in up to 2 links (3 after a failure) through relays, with hop proofs, detours, and
+hot-page helper trees. Direct links remove all of that. The change is a cold cutover: peer wire
+version 6, no mixed-version support.
 
 The Racer dataplane still runs as one DaemonSet. Nodes rebuild their peers from each publication.
 
@@ -15,26 +18,11 @@ The Racer dataplane still runs as one DaemonSet. Nodes rebuild their peers from 
 
 In order:
 
-1. **Hops per read.** At most 2 links from reader to owner in every pool. Relays do not cache, so
-   every extra link copies the whole page again (`peer_bytes = page bytes x links`).
+1. **One link per read.** A reader fetches each page directly from an owner. Nothing copies a page
+   on the way.
 2. **RDMA links.** Each device allows at most 256 queue pairs (`RDMA_PEERS`). Pools on the same
    node share them. Selector pools come first.
-3. **Peers per node.** Fewer peers means fewer TCP connections and less fan-in per node.
-4. **Hot keys.** An owner must not stream one hot page to every reader. Readers coalesce on a
-   bounded set of helpers.
-5. **Churn.** A join or leave changes O(sqrt(k)) edges in a pool of k nodes. Every node, and every
-   primary after failover, computes the same mesh from the same publication.
-
-Hop count is an internal design target. It is not written to the `ClusterCache` status. The
-API has no status.
-
-## Today (v1)
-
-- One membership for the cluster. All caches place pages over all members with weighted HRW.
-- 32 hash rings. Each member links to its ring neighbors (at most 64). Routes are found with BFS
-  and are up to 4 links long, or 8 after a failure. Expected hops grow with cluster size.
-- Hot pages: an owner sheds readers once it streams 2 bodies of one page. Shed readers go to
-  about sqrt(N) helpers picked by hash over all members.
+3. **Bounded peers.** A pool of `k` nodes gives each member `k - 1` peers, at most 255.
 
 ## API
 
@@ -59,120 +47,28 @@ API has no status.
   Higher wins.
 - A pool can be empty. Its caches then have no owners, and reads fail with `Unavailable`.
 
-## Mesh layout
+## Pool size limit
 
-The mesh of a pool depends only on the pool's member IDs and Sites. It does not depend on the
-pool ID, so two pools with the same members have the same mesh and share every edge. Two pools
-that overlap tend to share column edges, because a node's column hash does not depend on the pool.
+A pool holds at most 256 Racer nodes (`FULL_MESH_MAX`), meaning Nodes that run a Racer dataplane.
+The default pool holds every member, so a cluster with more than 256 Racer nodes needs selectors.
 
-### Hashes
+- The primary computes each pool's members and leaves the caches of a pool over the limit out of
+  the publication, as it does for an invalid selector, and logs `ClusterCache <name> left out`.
+- The operator counts the selected Nodes that run a Racer dataplane Pod and reports `PoolTooLarge`
+  on its `RacerReady` condition. A CRD rule cannot express the limit because it depends on Node
+  labels.
+- A dataplane that receives a publication with a larger pool rejects the publication and logs
+  `stage=membership error=pool-too-large`. It never truncates a pool.
 
-All hashes use the member `DOMAIN` prefix and SHA-256, read as big-endian u64 from the first 8
-bytes:
+## Links and routes
 
-- `column(n)  = H("/mesh/v2/column\0",   id(n))`
-- `key(n)     = H("/mesh/v2/delegate\0", id(n))`
-- `point(n,v) = H("/mesh/v2/point\0",    id(n), v as u32)` for `v` in `0..16`
+Two members are linked when they share a pool. A route is the direct link `[from, to]`, or
+`[from]` to itself. A link that is down (an open circuit, a silent peer, or peer admission) fails
+the route at once with `Unavailable`. Nothing routes around it: the reader moves on to the page's
+next owner or to the origin. Members that share no pool do not exchange pages.
 
-### Columns
-
-Let `k` be the pool size.
-
-1. If `k <= 256` (`FULL_MESH_MAX`), there is one column, and the pool is a full mesh. 1 hop. Every
-   member derives the overlay from this limit, so it is a constant. Only tests and simulations
-   lower it, per thread, with the `topology` crate's `test-util` feature (`FullMeshMax`), to get
-   multi-column pools with few members.
-2. Otherwise `C` is the largest power of two with `C * C <= k`, and the target column size is
-   `T = ceil(k / C)`. `C` only changes when `k` crosses a power of four, so most joins and leaves
-   do not move columns.
-3. A Site with `k_s >= ceil(T / 2)` members is large. It gets `c_s = max(1, round(k_s / T))`
-   columns of its own. Its members pick a column with jump consistent hashing:
-   `jump(column(n), c_s)`.
-4. Members of small Sites form one mixed group `M`.
-   - If `|M| >= ceil(T / 2)`, `M` gets `max(1, round(|M| / T))` mixed columns, picked the same way.
-   - Otherwise, if there is a large Site, members of `M` join the large Sites' columns:
-     `jump(column(n), sum of c_s)` over the large Site columns in order.
-   - Otherwise `M` is the whole pool and gets one column.
-5. Columns are numbered: large Sites in byte order of the Site name, each Site's columns in jump
-   order, then mixed columns. The empty Site name is a Site like any other.
-
-Column sizes stay between about `T / 2` and `3T / 2` (small Site members can add up to `T / 2`
-to a large Site column). Columns of a large Site have one Site, so column edges can use RDMA.
-
-### Edges
-
-- **Column edges.** Members of the same column are all linked to each other.
-- **Delegate edges.** For each other column `c`, member `n` links to `delegate(n, c)`: the
-  member of `c` that owns the first ring point at or after `key(n)` on column `c`'s ring
-  (wrapping). Each member puts 16 points on its column's ring, which spreads delegate load to
-  within about +/-25% of the mean.
-
-A member has about `T - 1` column edges, `C - 1` outgoing delegate edges, and about `C - 1`
-incoming delegate edges. With `T` about `sqrt(2k)` and `C` about `sqrt(k/2)`, that is about
-`2.83 * sqrt(k)` peers. Examples (one Site):
-
-| k | C | T | peers per node |
-| --- | --- | --- | --- |
-| 64 | 1 | 64 | 63 |
-| 256 | 1 | 256 | 255 |
-| 257 | 16 | 17 | about 45 |
-| 1,024 | 32 | 32 | about 93 |
-| 4,096 | 64 | 64 | about 189 |
-| 20,000 | 128 | 157 | about 410 |
-| 100,000 | 256 | 391 | about 900 |
-
-A packed grid could reach about `2 * sqrt(k)` peers. It is not stable under churn, so we
-accept about 1.4x more peers.
-
-### Two hops, two paths
-
-For reader `r` and owner `o` in the same pool:
-
-- Same column: `r` and `o` are linked. 1 hop.
-- Otherwise:
-  - Primary: `r -> d -> o` with `d = delegate(r, col(o))`. `d` is in `o`'s column, so `d - o`
-    is a column edge.
-  - Alternate: `r -> d' -> o` with `d' = delegate(o, col(r))`. `d'` is in `r`'s column.
-  - `d` and `d'` are in different columns, so the two paths share no middle node.
-- After both fail: `r -> m -> delegate(m, col(o)) -> o` for any column mate `m` of `r`. There
-  are `T - 1` such paths.
-
-So every pool has diameter at most 2, and routes need no search. Routing works on the union
-graph: any node that is linked to the destination can relay to it.
-
-### Which path a request takes
-
-A route picks the primary path every time, and a retry with a new seed does too. So a hung
-relay would eat every exchange and every retry over it. To avoid that, each worker keeps a
-detour level per destination (`liveness::Detours`):
-
-- 0: the primary path.
-- 1: after an exchange with the destination goes unanswered. Routes skip the primary relay as
-  a first hop (`Membership::detour`), so they take the alternate path.
-- 2: after an exchange sent on the detour also goes unanswered. Routes skip both relays and
-  take a 3-hop path.
-
-An answer does not end a detour, since an answer over the alternate says nothing about the
-primary relay. A detour ends a while after the last timeout that set or renewed it. A direct
-link is never detoured.
-
-A silence ping always uses at least level 1. The ping follows up on exchanges that may have
-been eaten by the primary relay, so it must not cross that relay. Otherwise a healthy owner
-behind a hung relay would be marked silent.
-
-### Churn
-
-- A join or leave changes the member's own edges, plus the delegate edges whose ring arc it
-  takes or gives back: about `C` edges. In total O(sqrt(k)).
-- When `C` or a Site's `c_s` changes, jump hashing moves the fewest members. This happens
-  rarely, at power-of-four pool sizes and at Site rounding thresholds.
-
-### Memory
-
-The mesh is not stored as neighbor lists. At 100k nodes that would be about 700 MiB. Each pool
-stores the column of each member, the sorted members of each column, each column's ring
-(16 points per member), and all members sorted by `key`. Neighbors are computed when needed,
-and `is_neighbor` is a few binary searches per shared pool.
+Routing is synchronous: no search, no route cache, no search slots. Link health records of former
+neighbors are dropped once per membership version.
 
 ## RDMA and TCP
 
@@ -181,20 +77,18 @@ Every edge is a TCP edge. Some edges are also RDMA edges.
 - An edge can use RDMA if both ends have the same nonempty Site and share a rail.
 - Each edge gets a rank. Both ends compute the same rank from the publication:
   1. the highest rank of a pool that has the edge,
-  2. column edge before delegate edge (within that pool),
-  3. a symmetric hash of the two IDs: `H("/mesh/v2/edge\0", min(id), max(id))`.
+  2. a symmetric hash of the two IDs: `H("/mesh/v2/edge\0", min(id), max(id))`.
 - Each node takes its 256 best ranked RDMA capable edges (`RDMA_PEERS`).
 - An edge uses RDMA only if both ends took it. The responder refuses other link setups. The
   initiator never asks. The page then goes over TCP. Each page body delivered this way counts in metrics as overflow.
 
-Selector pools with up to about 2,000 nodes mostly fit within 256 RDMA peers, so both hops can use
-RDMA. Bigger pools, and the default pool on a large cluster, use TCP for the overflow edges.
+A pool of 256 nodes fits within 256 RDMA peers. A node in several pools may have more RDMA
+capable edges than that; the lower ranked ones use TCP.
 
 TCP limits cover the local peer count. Link health capacity, the peer admission key limit,
-and the HTTP pool endpoint limit (plus 64 for origins and sockets) are fixed at 4,096. That
-covers the degree of a 100,000 node pool (about 900) four times over. All three create
-entries only when traffic needs them and drop idle ones, so a large limit costs nothing
-until it is used. A fixed limit avoids resizing on every membership change.
+and the HTTP pool endpoint limit (plus 64 for origins and sockets) are fixed at 4,096, well
+above the 255 peers of one pool. All three create entries only when traffic needs them and
+drop idle ones, so a large limit costs nothing until it is used.
 
 Outbound connection slots stay at a quarter of `client_connections` per worker. They bound
 open sockets, not peers: a worker connects only to peers it is talking to right now, which
@@ -208,34 +102,18 @@ fan-in. Each remote worker keeps at most `RACER_NEIGHBOR_CONNECTIONS_PER_WORKER`
 connections to one neighbor, and at most its outbound slots (default 64) in total. In a
 256 member full mesh the worst case is 255 neighbors x 8 = 2,040 connections per remote worker
 count, which fits the default 2,048 per local worker when nodes run the same number of
-workers. Nodes with more workers than their peers, or a node whose pools add neighbors beyond
-the full mesh, can exceed it. The listener then answers new connections with an overload head
+workers. Nodes with more workers than their peers, or a node in several pools, can exceed
+it. The listener then answers new connections with an overload head
 and the sender asks elsewhere, so this costs retries, not failures. Raise
 `RACER_PEER_CONNECTIONS` (and the `nofile` limit it needs) if such nodes report overloads.
 
 ## Hot keys
 
-v1 relied on bounded degree to cap owner fan-in. v2 has larger degree, so the shed and helper
-rule changes to use the mesh:
-
-- An owner never sheds another owner, so owners always reach each other.
-- An owner sheds other readers the same way as before (2 hot bodies of one page, 32 for
-  1 MiB pages).
-- It sheds its own column mates (in the page's pool) only after 2 more bodies. Column mates are
-  the helpers, so they keep a little room. Owner fan-in for one page is at most the threshold
-  plus 2 plus the other owners, whatever the column size. Without this cap the whole column
-  (up to `3T / 2` nodes) could stream from the owner at once.
-- A shed reader `r` asks its helper: `delegate(r, col(o))`, the middle node of its primary path.
-  The owner `o` is picked by a hash of `r` among the first 3 owners, so every owner's column
-  helps, not only rank 0's. The helper is a column mate of the owner, and coalesces every reader
-  that delegates to it into one fetch. If that owner shares `r`'s column, the next owner is used.
-- So a hot page becomes a 2 level tree: each owner feeds part of its column (about `sqrt(2k)`
-  helpers), and each helper feeds about `sqrt(k/2) / 3` readers. v1 used about `sqrt(N)` helpers
-  hashed over all nodes, which could be any distance away. v2 helpers are always 1 hop from both
-  the reader and the owner.
-- Helpers do not chain. They are never owners, so they never reach origin. A shed column mate
-  asks a helper in another owner's column. A helper that is itself shed fails the probe, and the
-  reader goes back to the owners, which wait or serve it once the burst drains.
+An owner sheds readers of a hot page with an authenticated `Overloaded` once it streams the threshold
+number of bodies of that page (2, or 32 for 1 MiB pages), and only past `hot_page_exempt_bodies`
+for members of its own pool, which is every requester now. An owner never sheds another owner.
+A shed reader goes back to the page's other owners, which wait or serve it once the burst
+drains. There are no helpers: with direct links, a helper would only add a copy.
 
 ## Prefetch
 
@@ -263,6 +141,7 @@ Prefetch (`designs/racer-prefetch.md`) follows the cache's pool, like reads:
 ## Control wire v2
 
 - `SCHEMA_VERSION = 2`. Version 1 publications are rejected.
+- No pool has more than 256 members.
 - A publication has `pools`: `{ id, rank, members, caches }`.
   - `members` is a sorted list of indexes into the publication's member list. It is left out for
     the default pool, which means every member.
@@ -272,44 +151,25 @@ Prefetch (`designs/racer-prefetch.md`) follows the cache's pool, like reads:
 
 ## Dataplane
 
-- `topology::Membership` holds pools. Its graph is the union of the pool meshes.
+- `topology::Membership` holds pools; each pool is a sorted member list. Pools with equal members
+  share one list.
 - Placement is per pool: one `topology::Placement` per pool per worker. The memory budget is
   split evenly. The page key is unchanged (cache ID, object key, page).
   A selector pool ranks over a placement-only membership of its members. A cache that no pool
   lists uses every member.
-- Routing uses the mesh routes above. BFS is gone. A route takes no pool hint: it uses the highest
-  ranked pool that has both ends, which is 2 hops like the page's own pool.
-- A shed reader does not know which owner shed it. It asks the helper for the first of the 3
-  ranked owners that gives one that is not an owner.
-- `MAX_DEGREE` is gone. Capacities come from the local node's peer count.
+- `Membership::route` returns the direct link. The exchange sends the request to the
+  authenticated receiver, which is always the destination, and does not compute the route again.
 
-## Simulator
+## Peer wire
 
-New metrics: owner peak fan-in and egress per hot page, peers per node, hops by transport, and
-edges changed per join or leave.
-
-Scenarios: default pools of 512, 4k, and 20k nodes; a 256 node selector pool in a 20k cluster;
-a hot page storm (v1 numbers are in the old reports); churn; and a primary failover that must
-give the same mesh.
-
-These are in `cmd/racer/topology/tests/mesh_scenarios.rs`; the hot page storm is racer-dst's
-`model-hot-page-storm-512` (see `designs/racer-core-simulation.md`). Findings (one Site):
-
-- Peers per node match the table: 61 at 512, 189 at 4,096, 408 at 20,000. Every sampled route
-  without failures takes at most 2 links. Selector pool routes never leave the pool, and nearly
-  all their links are RDMA.
-- A join or leave changes about `T + 3C` edges (82 at 512, 271 at 4,000, 630 at 20,000).
-  Leaving a pool of exactly a power of four rebuilds most of the mesh.
-- Hot page storm, 512 nodes on 32 MiB/s NICs: with an uncapped column and every reader using
-  rank 0's column, peak bodies of the page at one node were 54 (37 with v1). With the cap and
-  hashed owner choice they are 36, every read completes, and origin is hit once. At 2,048 nodes:
-  35 (v1 50, 10 failed reads). At 4,096 nodes, still too many readers for a 2 level tree on these
-  NICs: 41 (v1 61), 0 to 10 failed reads by seed (v1 253).
-- Every route takes the same primary delegate. A hung delegate keeps failing the same reader,
-  and the reader's ping of the healthy owner crosses it too. Owners also send every probe of
-  rank 0 through one delegate, so relay limits are reached sooner. Both are open questions.
+Peer wire version 4 carried direct exchanges only; version 5 dropped provider selections and
+copy offers; version 6 authenticates every post-handshake head with the session MAC instead of
+per-head Ed25519 proofs. The authenticated request names the destination,
+request and attempt IDs, membership version, origin-attempt ceiling, and deadline; it no longer
+carries `racer-route-visited` or `racer-route-links`. An envelope carries one proof and no
+`racer-hop-N` fields, and a response names the two-node path from requester to responder.
 
 ## Rollout
 
 Cold cutover. Stop every Racer pod, roll out the new image, then start. Mixed versions reject
-each other's publications and requests (schema and hash domains differ).
+each other's requests (peer wire version 6).

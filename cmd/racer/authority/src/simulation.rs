@@ -1,6 +1,6 @@
 //! Simulation support for deterministic harnesses outside this crate.
 //!
-//! Not a stable API. Compiled only with the `sim` cargo feature, so the
+//! Not a stable API. Compiled only with the `dst` cargo feature, so the
 //! production binary does not carry it. It exposes what a
 //! deterministic simulation needs to run real [`Authority`](crate::Authority)
 //! instances against the in-memory Kubernetes API that this crate's own
@@ -37,9 +37,6 @@ pub const API: &str = "10.0.0.1:443";
 
 /// Control API port of every Pod.
 pub const CONTROL_PORT: u16 = 8443;
-
-/// Webhook port of every Pod.
-pub const WEBHOOK_PORT: u16 = 9443;
 
 /// Directory of the API server's CA and token files on the simulated disk.
 pub const API_DIR: &str = "/api";
@@ -88,9 +85,6 @@ pub fn pod_config(os: &SimOs, i: usize, token_exp: u64) -> std::io::Result<Confi
         pod_ip: pod_ip(i),
         seats: SeatPolicy::Auto,
         control_listen: SocketAddr::new(pod_ip(i), CONTROL_PORT),
-        webhook_listen: SocketAddr::new(pod_ip(i), WEBHOOK_PORT),
-        webhook_alternate: None,
-        object_image: Some("example.com/racer-object:1".into()),
         api_server: API.into(),
         api_ca: api.join("ca.crt"),
         api_token: api.join("token"),
@@ -98,7 +92,6 @@ pub fn pod_config(os: &SimOs, i: usize, token_exp: u64) -> std::io::Result<Confi
         daemonset: "racer".into(),
         service_account: "racer".into(),
         peer_port: 8082,
-        page_size: racer_wire::object::PageSize::DEFAULT,
         rotation: Rotation::default(),
     })
 }
@@ -153,6 +146,18 @@ impl FakeKube {
         &self.kube.server
     }
 
+    /// The fake API state, for this crate's tests.
+    #[cfg(test)]
+    pub(crate) fn api(&self) -> &FakeApi {
+        &self.api
+    }
+
+    /// Run `f` on the server's executor, for this crate's tests.
+    #[cfg(test)]
+    pub(crate) fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.executor.enter(f)
+    }
+
     /// Observation and fault handle; usable while the server runs.
     pub fn view(&self) -> KubeView {
         KubeView(self.api.clone())
@@ -170,6 +175,21 @@ pub struct Committed {
     pub term: Term,
 }
 
+/// The fields of a stored state record that [`KubeView::committed`] reports.
+#[derive(serde::Deserialize)]
+struct Record {
+    sequence: u64,
+    #[serde(default)]
+    keyring: Option<RecordKeyring>,
+    term: Term,
+}
+
+#[derive(serde::Deserialize)]
+struct RecordKeyring {
+    #[serde(default)]
+    generation: u64,
+}
+
 /// Read access and fault injection on a [`FakeKube`].
 #[derive(Clone)]
 pub struct KubeView(FakeApi);
@@ -179,11 +199,11 @@ impl KubeView {
     pub fn committed(&self) -> Option<Committed> {
         let secret = self.0.object(&state_path())?;
         let bytes = STANDARD.decode(secret["data"]["state"].as_str()?).ok()?;
-        let record: Value = serde_json::from_slice(&bytes).ok()?;
+        let record: Record = serde_json::from_slice(&bytes).ok()?;
         Some(Committed {
-            sequence: record["sequence"].as_u64()?,
-            keyring_generation: record["keyring"]["generation"].as_u64().unwrap_or(0),
-            term: serde_json::from_value(record["term"].clone()).ok()?,
+            sequence: record.sequence,
+            keyring_generation: record.keyring.map_or(0, |k| k.generation),
+            term: record.term,
         })
     }
 
@@ -272,7 +292,7 @@ pub(crate) fn seed(api: &FakeApi, pods: usize) {
     for i in 1..=pods {
         api.put_object(
             &format!("/api/v1/nodes/n{i}"),
-            json!({"metadata":{"name":format!("n{i}"),"uid":node_uid(i),"annotations":{annotations::BLOCK_DEVICES:"nvme-.*"}}}),
+            json!({"metadata":{"name":format!("n{i}"),"uid":node_uid(i)}}),
         );
         api.put_object(
             &format!("/api/v1/namespaces/{NS}/pods/p{i}"),

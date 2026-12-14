@@ -1,5 +1,12 @@
 # Racer cache priority
 
+> **Status:** priority now applies to memory flow control only. Disk
+> eviction became a plain segment CLOCK over read heat, the pending write
+> queue became first in, first out, and disk admission no longer checks shares.
+> The disk, pending-write, and disk-admission sections below, the per-cache
+> disk share gauge, and `racer_retention_share_rejected_total` describe the
+> removed design.
+
 ## Summary
 
 `ClusterCache` gets an optional `spec.priority`. It is a relative weight that
@@ -79,7 +86,6 @@ Rules:
 - Under pressure, eviction prefers over-share candidates within bounded scans.
 - Within the same class (over or under share), the existing retention score
   (heat 0 to 3, plus 1 if this node is the placement owner) decides, then age.
-- Hard holds (warm and spill) are never evicted, as today.
 - Against positive-priority competitors, priority 0 has no weighted share but
   can use idle capacity. Working-memory floors and allowances still apply.
 
@@ -140,8 +146,8 @@ read can still be rejected with Overloaded.
 
 Only the memory classes plaintext (reader working memory), ciphertext, and
 dirty ciphertext are weighted. Request-serving classes (request context,
-registered buffers, flights, waiters, connections, pipes, control progress,
-and relays) keep the equal split across active caches. Priority describes
+registered buffers, flights, waiters, connections, and control progress) keep
+the equal split across active caches. Priority describes
 retention, not request service, and a priority 0 cache must still be able to
 reserve the full request context needed to read a request while a
 higher-priority cache is busy.
@@ -226,7 +232,7 @@ that worker. The node sums can hide per-worker differences.
 - Share math: weighted shares, all-zero equal split, single cache, and removal.
 - Accounting: publish, evict, cache removal, and checkpoint rebuild.
 - Each tier: bounded scans prefer over-share victims; score and age still order
-  within a class; holds are never evicted; an unheld over-share page never
+  within a class; an unheld over-share page never
   displaces an under-share page in the queue; memory limits follow
   weights with floor and max; non-owned admission is rejected only when over
   share and free segments are at the reserve.

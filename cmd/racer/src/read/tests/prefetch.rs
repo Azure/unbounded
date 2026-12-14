@@ -84,7 +84,7 @@ fn put_fills_every_page_through_the_owner_and_reports_success() {
     assert_eq!(status["refs_succeeded"], 1);
     assert_eq!(status["bytes"]["admitted"], 3 * PAGE_BYTES);
     assert_eq!(status["bytes"]["fetched_from_origin"], 3 * PAGE_BYTES);
-    // Pages are persisted normally: on disk and not held.
+    // Pages are persisted normally.
     let index = f.fill.dependencies.writer.index().clone();
     for number in 0..3 {
         let page = PageId {
@@ -92,7 +92,6 @@ fn put_fills_every_page_through_the_owner_and_reports_success() {
             number: PageNumber(number),
         };
         assert!(index.lookup(&page).unwrap().is_some(), "page {number}");
-        assert!(!index.is_held(&page), "page {number}");
     }
     // A second ticket for the same pages finds them resident.
     let response = run(&mut f, &mut endpoint, &local, put("two"), body.as_bytes());
@@ -108,46 +107,6 @@ fn put_fills_every_page_through_the_owner_and_reports_success() {
     }
     assert_eq!(status["state"], "SUCCEEDED", "{status}");
     assert_eq!(status["bytes"]["already_resident"], 3 * PAGE_BYTES);
-    // Coverage probes the owner.
-    let response = run(
-        &mut f,
-        &mut endpoint,
-        &local,
-        PrefetchRequest::Get {
-            id: "two".into(),
-            query: StatusQuery {
-                coverage: true,
-                ..StatusQuery::default()
-            },
-        },
-        b"",
-    );
-    assert_eq!(
-        json(&response)["coverage"]["resident_bytes"],
-        3 * PAGE_BYTES
-    );
-    // With no request budget left for probing, for example after a long-poll
-    // wait or a slow owner, the status is still answered without probing.
-    let request = f.scope.clone();
-    f.scope =
-        crate::runtime::RequestScope::host(f.scope.request, racer_io::Clock::host().now()).unwrap();
-    let response = run(
-        &mut f,
-        &mut endpoint,
-        &local,
-        PrefetchRequest::Get {
-            id: "two".into(),
-            query: StatusQuery {
-                coverage: true,
-                ..StatusQuery::default()
-            },
-        },
-        b"",
-    );
-    f.scope = request;
-    assert_eq!(status_code(&response), 200);
-    assert_eq!(json(&response)["state"], "SUCCEEDED");
-    assert_eq!(json(&response)["coverage"]["resident_bytes"], 0);
     // List and delete.
     let list = json(&run(
         &mut f,

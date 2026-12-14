@@ -158,7 +158,7 @@ func TestStatBurstLeavesIngressForGet(t *testing.T) {
 			}
 
 			if !strings.HasPrefix(string(head), "HEAD ") {
-				_, _ = io.WriteString(conn, subscriptionHead(100, 0, 100))
+				_, _ = io.WriteString(conn, getHead(100, 0, 100, false))
 				return
 			}
 

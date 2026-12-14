@@ -7,7 +7,6 @@
 
 use super::azure::{AzureOrigin, AzureTokenSource, AzureTransport};
 use super::{MetadataReply, Origin, OriginPage};
-use crate::admission::AdmissionPolicy;
 use crate::control::Snapshot;
 use crate::control::cell::PublicationCell;
 use crate::error::{Error, Operation};
@@ -62,37 +61,12 @@ impl<U: Origin, T: AzureTransport, K: AzureTokenSource> Origin for OriginRouter<
             }))
     }
 
-    fn bootstrap_reserved<'a>(
-        &'a self,
-        authority: &'a OriginAuthority,
-        context: &'a OriginContext,
-        reservation: flow_control::Charge<AdmissionPolicy>,
-        scope: &'a RequestScope,
-    ) -> Operation<'a, MetadataReply> {
-        let Some((azure, snapshot, index)) = self.native(&context.object) else {
-            return self
-                .adapter
-                .bootstrap_reserved(authority, context, reservation, scope);
-        };
-        Box::pin(async move {
-            scope.check()?;
-            authority.validate(&context.object, PageNumber(0))?;
-            let definition = snapshot.caches[index]
-                .origin
-                .as_ref()
-                .ok_or(Error::Unavailable)?;
-            azure
-                .bootstrap_with(definition, context, reservation, scope)
-                .await
-        })
-    }
-
     fn page_reserved<'a>(
         &'a self,
         authority: &'a OriginAuthority,
         context: &'a OriginContext,
         page: &'a PageId,
-        reservation: flow_control::Charge<AdmissionPolicy>,
+        reservation: crate::admission::Charge,
         scope: &'a RequestScope,
     ) -> Operation<'a, OriginPage> {
         let Some((azure, snapshot, index)) = self.native(&context.object) else {

@@ -20,7 +20,6 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
@@ -73,11 +72,6 @@ func startAdmissionFixture(t *testing.T) *admissionFixture {
 	}
 
 	require.NoError(t, admin.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: dataplaneName, Namespace: env.Namespace}}))
-
-	plan := component.NewPlan()
-	require.NoError(t, planEndpointSlice(ctx, env, plan))
-	require.Equal(t, 1, plan.Len())
-	require.NoError(t, admin.Create(ctx, plan.Operations[0].Object))
 
 	fixture := &admissionFixture{admin: admin, env: env}
 	fixture.a = fixture.pod(t, rc, "racer-a2b4c", "node-a")
@@ -302,43 +296,16 @@ func TestEnvtestRacerAdmissionAndRBAC(t *testing.T) {
 		denied(t, a.client.List(ctx, &corev1.SecretList{}, client.InNamespace(ns)))
 	})
 
-	t.Run("webhook configuration", func(t *testing.T) {
-		config := &admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: webhookConfigName}}
-		require.NoError(t, patch(t, f, a.client, config, func(c *admissionv1.MutatingWebhookConfiguration) {
+	// The operator serves the webhook and keeps its caBundle; the dataplane
+	// may not touch the webhook configuration or create EndpointSlices.
+	t.Run("no webhook writes", func(t *testing.T) {
+		config := &admissionv1.MutatingWebhookConfiguration{ObjectMeta: metav1.ObjectMeta{Name: WebhookConfiguration}}
+		denied(t, a.client.Get(ctx, client.ObjectKeyFromObject(config), config))
+		denied(t, patch(t, f, a.client, config, func(c *admissionv1.MutatingWebhookConfiguration) {
 			c.Webhooks[0].ClientConfig.CABundle = []byte("-----BEGIN CERTIFICATE-----")
 		}))
-		denied(t, patch(t, f, a.client, config, func(c *admissionv1.MutatingWebhookConfiguration) {
-			c.Webhooks[0].ClientConfig.Service.Name = "elsewhere"
-		}))
-		denied(t, patch(t, f, a.client, config, func(c *admissionv1.MutatingWebhookConfiguration) {
-			c.Webhooks[0].FailurePolicy = ptr.To(admissionv1.Ignore)
-		}))
-		denied(t, patch(t, f, a.client, config, func(c *admissionv1.MutatingWebhookConfiguration) { c.Labels = map[string]string{"x": "y"} }))
 		denied(t, a.client.Delete(ctx, config))
 		denied(t, a.client.List(ctx, &admissionv1.MutatingWebhookConfigurationList{}))
-	})
-
-	t.Run("webhook endpoints", func(t *testing.T) {
-		slice := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: webhookName, Namespace: ns}}
-		endpoint := func(name, namespace string) discoveryv1.Endpoint {
-			return discoveryv1.Endpoint{
-				Addresses: []string{"10.0.0.1"},
-				TargetRef: &corev1.ObjectReference{Kind: "Pod", Name: name, Namespace: namespace, UID: types.UID("uid-" + name)},
-			}
-		}
-
-		require.NoError(t, update(t, f, a.client, slice, func(s *discoveryv1.EndpointSlice) {
-			s.Endpoints = []discoveryv1.Endpoint{endpoint(a.pod.Name, ns), endpoint(b.pod.Name, ns)}
-		}))
-		denied(t, update(t, f, a.client, slice, func(s *discoveryv1.EndpointSlice) { s.Endpoints = []discoveryv1.Endpoint{endpoint("api", ns)} }))
-		denied(t, update(t, f, a.client, slice, func(s *discoveryv1.EndpointSlice) {
-			s.Endpoints = []discoveryv1.Endpoint{endpoint("racer-origin-x7k2p", ns)}
-		}))
-		denied(t, update(t, f, a.client, slice, func(s *discoveryv1.EndpointSlice) {
-			s.Endpoints = []discoveryv1.Endpoint{endpoint(a.pod.Name, "default")}
-		}))
-		denied(t, update(t, f, a.client, slice, func(s *discoveryv1.EndpointSlice) { s.Ports[0].Port = ptr.To(int32(443)) }))
-		denied(t, update(t, f, a.client, slice, func(s *discoveryv1.EndpointSlice) { s.Labels[discoveryv1.LabelServiceName] = "kubernetes" }))
 		denied(t, a.client.Create(ctx, &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: ns}, AddressType: discoveryv1.AddressTypeIPv4}))
 	})
 
@@ -353,7 +320,7 @@ func TestEnvtestRacerAdmissionAndRBAC(t *testing.T) {
 }
 
 // TestEnvtestOperatorPreservesRuntimeState installs through the real executor,
-// lets the runtime publish trust and state, and checks that later operator
+// lets the runtime publish state and the webhook CA, and checks that later operator
 // passes keep them.
 func TestEnvtestOperatorPreservesRuntimeState(t *testing.T) {
 	assets := os.Getenv("KUBEBUILDER_ASSETS")
@@ -410,25 +377,20 @@ func TestEnvtestOperatorPreservesRuntimeState(t *testing.T) {
 	require.NoError(t, admin.Update(ctx, state, client.FieldOwner("racer")))
 
 	webhook := &admissionv1.MutatingWebhookConfiguration{}
-	require.NoError(t, admin.Get(ctx, client.ObjectKey{Name: webhookConfigName}, webhook))
+	require.NoError(t, admin.Get(ctx, client.ObjectKey{Name: WebhookConfiguration}, webhook))
 	base := webhook.DeepCopy()
 	webhook.Webhooks[0].ClientConfig.CABundle = []byte("runtime-ca")
-	require.NoError(t, admin.Patch(ctx, webhook, client.MergeFrom(base), client.FieldOwner("racer")))
-
-	slice := &discoveryv1.EndpointSlice{}
-	require.NoError(t, admin.Get(ctx, objectKey(env, webhookName), slice))
-	slice.Endpoints = []discoveryv1.Endpoint{{Addresses: []string{"10.0.0.1"}}}
-	require.NoError(t, admin.Update(ctx, slice, client.FieldOwner("racer")))
+	require.NoError(t, admin.Patch(ctx, webhook, client.MergeFrom(base), client.FieldOwner("webhook-ca")))
 
 	// Drift the webhook so the operator really reapplies it.
-	require.NoError(t, admin.Get(ctx, client.ObjectKey{Name: webhookConfigName}, webhook))
+	require.NoError(t, admin.Get(ctx, client.ObjectKey{Name: WebhookConfiguration}, webhook))
 	base = webhook.DeepCopy()
 	webhook.Webhooks[0].TimeoutSeconds = ptr.To(int32(9))
 	require.NoError(t, admin.Patch(ctx, webhook, client.MergeFrom(base), client.FieldOwner("someone")))
 
 	converge()
 
-	require.NoError(t, admin.Get(ctx, client.ObjectKey{Name: webhookConfigName}, webhook))
+	require.NoError(t, admin.Get(ctx, client.ObjectKey{Name: WebhookConfiguration}, webhook))
 	require.Equal(t, []byte("runtime-ca"), webhook.Webhooks[0].ClientConfig.CABundle)
 	require.Equal(t, int32(5), *webhook.Webhooks[0].TimeoutSeconds)
 
@@ -437,7 +399,4 @@ func TestEnvtestOperatorPreservesRuntimeState(t *testing.T) {
 	require.Equal(t, state.UID, after.UID)
 	require.Equal(t, state.Data, after.Data)
 	require.Equal(t, "v1", after.Annotations["racer.unbounded-cloud.io/initialized"])
-
-	require.NoError(t, admin.Get(ctx, objectKey(env, webhookName), slice))
-	require.Len(t, slice.Endpoints, 1)
 }

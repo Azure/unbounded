@@ -6,20 +6,6 @@
 # updates or deletes them. The labels below are fixed by admission and mark
 # operator ownership.
 {{- $ns := .Namespace | default "unbounded-system" }}
-apiVersion: v1
-kind: Service
-metadata:
-  name: racer-webhook
-  namespace: {{ $ns }}
-spec:
-  # No selector: the Racer primary lists ready seats in the racer-webhook
-  # EndpointSlice.
-  ports:
-    - name: webhook
-      port: 9443
-      targetPort: 9443
-      protocol: TCP
----
 # Empty durable state. Its UID is the cluster ID. The runtime initializes it
 # once and refuses to run on missing, wiped, or corrupt state afterward.
 apiVersion: v1

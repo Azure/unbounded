@@ -2,7 +2,6 @@
 //!
 //! Slot reuse is metadata-only: it never erases, truncates, or compacts disk bytes.
 //! Existing leases protect their captured used prefix even after eviction starts.
-//! Freeze protects table mutation, not caller indexes or data-I/O completion.
 use crate::{Alignment, Error, Extent, MAX_SEGMENTS, Result, SegmentGeometry};
 use std::{
     cell::{Cell, RefCell},
@@ -18,7 +17,7 @@ pub struct SegmentId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Generation(pub u64);
 
-/// Persisted segment lifecycle, separate from live lease and freeze ownership.
+/// Persisted segment lifecycle, separate from live lease ownership.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SegmentState {
     /// Available for a new append.
@@ -141,39 +140,7 @@ struct Slot {
     leases: Rc<Cell<usize>>,
 }
 
-/// Holds a freeze independently of the table's lifetime. Dropping it thaws the table.
-///
-/// A second guard cannot be created by cloning the first:
-///
-/// ```compile_fail
-/// fn duplicate(guard: page_alloc::FreezeGuard) { let _ = guard.clone(); }
-/// ```
-#[must_use = "keep the guard alive while the table must remain frozen"]
-#[derive(Debug)]
-pub struct FreezeGuard {
-    frozen: Rc<Cell<bool>>,
-    appends: Rc<Cell<bool>>,
-}
-
-impl FreezeGuard {
-    /// Allow appends again while eviction, recycling, and restore stay frozen.
-    /// Appends only reserve free slots or the unused tail of the open
-    /// segment, so a snapshot taken before this call still describes every
-    /// byte it maps: no mapped extent can be recycled and overwritten.
-    pub fn thaw_appends(&self) {
-        self.appends.set(false);
-    }
-}
-
-impl Drop for FreezeGuard {
-    /// Release mutation exclusion even if the table has already been dropped.
-    fn drop(&mut self) {
-        self.frozen.set(false);
-        self.appends.set(false);
-    }
-}
-
-/// Non-cloneable worker-local table whose leases and guards can outlive it.
+/// Non-cloneable worker-local table whose leases can outlive it.
 /// Rc sharing is intentional within a worker; authority cannot cross threads.
 ///
 /// ```compile_fail
@@ -187,11 +154,6 @@ pub struct Segments {
     geometry: Cell<Option<SegmentGeometry>>,
 
     slots: RefCell<Vec<Slot>>,
-
-    frozen: Rc<Cell<bool>>,
-
-    /// Appends are blocked by a fresh freeze until the guard thaws them.
-    appends_frozen: Rc<Cell<bool>>,
 
     table: TableIdentity,
 
@@ -216,8 +178,6 @@ impl Segments {
             segment_bytes,
             geometry: Cell::new(None),
             slots: RefCell::new(Vec::new()),
-            frozen: Rc::new(Cell::new(false)),
-            appends_frozen: Rc::new(Cell::new(false)),
             table: TableIdentity::new(),
             restore_epoch: Cell::new(0),
             open: Cell::new(None),
@@ -314,7 +274,7 @@ impl Segments {
         self.restore_epoch.get()
     }
 
-    /// Install an entirely free bounded table exactly once, unless frozen.
+    /// Install an entirely free bounded table exactly once.
     #[doc(hidden)]
     pub fn configure(&self, capacity: u64, count: usize, alignment: Alignment) -> Result<()> {
         self.configure_table(capacity, count, alignment)
@@ -327,9 +287,6 @@ impl Segments {
         count: usize,
         alignment: Alignment,
     ) -> Result<()> {
-        if self.frozen.get() {
-            return Err(Error::Busy);
-        }
         if self.is_configured() || count as u64 > MAX_SEGMENTS {
             return Err(Error::InvalidConfiguration);
         }
@@ -358,9 +315,6 @@ impl Segments {
     /// before returning Busy, allowing reclamation to make a retry possible.
     /// Reservation does not write or initialize disk bytes; see [`SegmentLease`].
     pub fn append(&self, length: usize) -> Result<(SegmentLease, Extent)> {
-        if self.appends_frozen.get() {
-            return Err(Error::Busy);
-        }
         let alignment = self.geometry().ok_or(Error::Unavailable)?.alignment();
         if length == 0
             || length as u64 > self.segment_bytes
@@ -481,9 +435,6 @@ impl Segments {
 
     /// Enter eviction before the clock invokes any caller index removal.
     fn begin_eviction(&self, id: SegmentId) -> Result<()> {
-        if self.frozen.get() {
-            return Err(Error::Busy);
-        }
         let mut slots = self.slots_mut();
         let slot = slots.get_mut(Self::position(id)?).ok_or(Error::Corrupt)?;
         if !matches!(
@@ -507,9 +458,6 @@ impl Segments {
 
     /// Complete clock-authorized eviction only after outstanding leases drain.
     fn recycle_evicted(&self, id: SegmentId) -> Result<()> {
-        if self.frozen.get() {
-            return Err(Error::Busy);
-        }
         let mut slots = self.slots_mut();
         let slot = slots.get_mut(Self::position(id)?).ok_or(Error::Corrupt)?;
         if slot.image.state != SegmentState::Evicting || slot.leases.get() != 0 {
@@ -530,27 +478,13 @@ impl Segments {
         Ok(())
     }
 
-    /// Copy the complete ordered image, including while the table is frozen.
+    /// Copy the complete ordered image.
     pub fn snapshot(&self) -> Vec<SegmentSnapshot> {
         self.slots
             .borrow()
             .iter()
             .map(|s| s.image.clone())
             .collect()
-    }
-
-    /// Block allocation, eviction, recycling, and restore until the guard drops
-    /// (allocation until [`FreezeGuard::thaw_appends`]). Reads and snapshots
-    /// remain available; only one guard may exist at a time.
-    pub fn freeze(&self) -> Result<FreezeGuard> {
-        if self.frozen.replace(true) {
-            return Err(Error::Busy);
-        }
-        self.appends_frozen.set(true);
-        Ok(FreezeGuard {
-            frozen: self.frozen.clone(),
-            appends: self.appends_frozen.clone(),
-        })
     }
 
     /// Check the entire image and current restore eligibility without mutation.
@@ -560,9 +494,6 @@ impl Segments {
 
     /// Validate recovery invariants and reserve the next nonwrapping epoch value.
     fn validate_restore_epoch(&self, images: &[SegmentSnapshot]) -> Result<u64> {
-        if self.frozen.get() {
-            return Err(Error::Busy);
-        }
         let slots = self.slots.borrow();
         if slots.iter().any(|s| s.leases.get() != 0) {
             return Err(Error::Busy);
@@ -625,7 +556,7 @@ impl Segments {
 
     /// Validate the complete image before publishing it, sealing its open tail.
     /// Images older than the live table are Stale.
-    /// Frozen tables and outstanding leases return Busy without changing state.
+    /// Outstanding leases return Busy without changing state.
     pub fn restore(&self, images: Vec<SegmentSnapshot>) -> Result<()> {
         let epoch = self.validate_restore_epoch(&images)?;
         let mut slots = self.slots_mut();
@@ -701,12 +632,6 @@ impl Segments {
         self.evicting.get()
     }
 
-    /// Whether eviction and recycling are frozen by a live [`FreezeGuard`],
-    /// so no reclaim can add a free slot until the guard drops.
-    pub fn reuse_frozen(&self) -> bool {
-        self.frozen.get()
-    }
-
     /// Number of immediately appendable slots, excluding pending eviction.
     pub fn free_count(&self) -> usize {
         self.free.borrow().len()
@@ -767,9 +692,7 @@ mod tests {
         let s = segments(1024, 2);
         let start = s.generation();
         let snapshot = s.snapshot();
-        let frozen = s.freeze().unwrap();
-        drop(frozen);
-        assert_eq!(s.generation(), start, "reads and freezes are not changes");
+        assert_eq!(s.generation(), start, "reads are not changes");
         let mut last = start;
         let mut changed = |s: &Segments, before: &[SegmentSnapshot]| {
             assert_ne!(s.snapshot(), before);
@@ -797,9 +720,6 @@ mod tests {
         s.recycle(SegmentId(0)).unwrap();
         assert!(s.lease(SegmentId(0), Generation(1)).is_err());
         assert_eq!(s.append(512).unwrap().0.generation(), Generation(2));
-        let frozen = s.freeze().unwrap();
-        assert!(s.append(512).is_err());
-        drop(frozen);
     }
 
     /// Tail rotation and generation exhaustion never wrap into stale authority.
@@ -848,11 +768,6 @@ mod tests {
         assert_eq!(s.count(), 1);
         assert_eq!(s.free_count(), 0);
         assert_eq!(s.capacity_bytes(), 1024);
-        let frozen = s.freeze().unwrap();
-        assert!(matches!(s.freeze(), Err(Error::Busy)));
-        assert_eq!(s.begin_evict(SegmentId(0)), Err(Error::Busy));
-        assert_eq!(s.recycle(SegmentId(0)), Err(Error::Busy));
-        drop(frozen);
         drop(s.append(512).unwrap());
         assert!(matches!(s.append(512), Err(Error::Busy)));
     }
@@ -984,63 +899,6 @@ mod tests {
         assert_eq!(s.open.get(), Some(0));
         assert_eq!(*s.free.borrow(), BTreeSet::from([1]));
         assert_eq!(s.slots.borrow()[1].leases.get(), 0);
-    }
-
-    /// Freeze ownership survives table destruction and releases during unwinding.
-    #[test]
-    fn freeze_guard_drop_thaws_and_can_outlive_table() {
-        let s = segments(1024, 1);
-        let frozen = s.freeze().unwrap();
-        let before = s.snapshot();
-        assert_eq!(s.restore(before.clone()), Err(Error::Busy));
-        assert_eq!(s.validate_restore(&before), Err(Error::Busy));
-        assert!(matches!(s.append(512), Err(Error::Busy)));
-        assert!(matches!(s.freeze(), Err(Error::Busy)));
-        assert_eq!(s.snapshot(), before);
-        drop(frozen);
-        drop(s.append(512).unwrap());
-        let frozen = s.freeze().unwrap();
-        drop(s);
-        drop(frozen);
-        let s = Segments::new(1024);
-        let frozen = s.freeze().unwrap();
-        assert_eq!(
-            s.configure(1024, 1, Alignment::new(512, 512, 512).unwrap()),
-            Err(Error::Busy)
-        );
-        drop(frozen);
-        assert!(!s.is_configured());
-        assert_eq!(s.geometry(), None);
-        let s = segments(1024, 1);
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _frozen = s.freeze().unwrap();
-                panic!("simulated owner failure");
-            }))
-            .is_err()
-        );
-        drop(s.append(512).unwrap());
-    }
-
-    /// Thawed appends reserve space while reuse stays frozen until the drop.
-    #[test]
-    fn freeze_guard_thaws_appends_but_not_reuse() {
-        let s = segments(1024, 2);
-        let frozen = s.freeze().unwrap();
-        assert!(matches!(s.append(512), Err(Error::Busy)));
-        frozen.thaw_appends();
-        let (lease, _) = s.append(512).unwrap();
-        drop(lease);
-        assert!(matches!(s.freeze(), Err(Error::Busy)));
-        assert_eq!(s.restore(s.snapshot()), Err(Error::Busy));
-        assert_eq!(s.begin_evict(SegmentId(0)), Err(Error::Busy));
-        assert_eq!(s.recycle(SegmentId(0)), Err(Error::Busy));
-        drop(frozen);
-        drop(s.append(512).unwrap());
-        // A new freeze blocks appends again.
-        let frozen = s.freeze().unwrap();
-        assert!(matches!(s.append(512), Err(Error::Busy)));
-        drop(frozen);
     }
 
     /// A lease retains both validated dimensions and the nominal table identity.

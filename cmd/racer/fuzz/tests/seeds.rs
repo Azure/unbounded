@@ -9,21 +9,12 @@
 
 use http1::{Codec, Header, MessageHead, StartLine};
 use page_alloc::Extent;
-use peer_wire::{Chain, Chains, ForwardedHead, SignedHead};
+use peer_wire::{Chain, ForwardedHead, AuthenticatedHead};
 use racer_wire::control;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const CLUSTER: &str = "11111111-1111-4111-8111-111111111111";
-
-/// Resolve every fingerprint, as the `peer_envelope` target does.
-struct AnyFingerprint(Arc<Chain>);
-
-impl Chains for AnyFingerprint {
-    fn chain(&self, _: &[u8; 32]) -> Option<Arc<Chain>> {
-        Some(self.0.clone())
-    }
-}
 
 fn corpus(target: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -53,10 +44,9 @@ fn seeds(target: &str) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// One proof head carrying the signed certificate fingerprint field.
-fn proof(kind: &str) -> SignedHead {
-    let fingerprint = base64(&[7; 32]);
-    SignedHead {
+/// One proof head naming its producer.
+fn proof(kind: &str) -> AuthenticatedHead {
+    AuthenticatedHead {
         head: MessageHead {
             start: StartLine::Request {
                 method: "GET".into(),
@@ -65,34 +55,11 @@ fn proof(kind: &str) -> SignedHead {
             headers: vec![
                 Header::new("host", b"racer"),
                 Header::new("racer-kind", kind.as_bytes()),
-                Header::new("racer-certificate", fingerprint.as_bytes()),
+                Header::new("racer-signer", CLUSTER.as_bytes()),
             ],
         },
-        signature: vec![1; 64],
-        chain: None,
+        peer: None,
     }
-}
-
-/// Padded standard base64, the binary field encoding of the peer wire.
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 fn unhex(hex: &str) -> Vec<u8> {
@@ -137,11 +104,10 @@ fn generated() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ),
     ];
 
-    // Peer wire: a request and a response envelope with one hop, a bare signed
-    // proof, and an encoded certificate chain.
+    // Peer wire: a request and a response envelope, a bare proof, and an
+    // encoded certificate chain.
     let auth = ForwardedHead {
         original: Arc::new(proof("original")),
-        hops: vec![proof("hop")],
     };
     let codec = Codec::<()>::new(peer_wire::MAX_HEAD);
     let request = peer_wire::encode_envelope(&auth, false, 0).unwrap();
@@ -159,15 +125,10 @@ fn generated() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     out.push((
         "peer_envelope",
         "seed-signed",
-        peer_wire::encode_signed(&auth.original).unwrap(),
+        peer_wire::encode_proof(&auth.original).unwrap(),
     ));
     let chain = Chain::new(&[vec![0x30, 0x03, 0x02, 0x01, 0x01]]).unwrap();
     out.push(("peer_envelope", "seed-chain", chain.encoded().to_vec()));
-    out.push((
-        "peer_envelope",
-        "seed-attachment",
-        peer_wire::encode_attachment(&[chain]).unwrap().into_bytes(),
-    ));
 
     // Checkpoint image with one empty shard.
     let geometry = page_alloc::SegmentGeometry::new(
@@ -189,26 +150,24 @@ fn generated() -> Vec<(&'static str, &'static str, Vec<u8>)> {
             shards: vec![racer::store::checkpoint::ShardImage {
                 worker: racer_wire::object::WorkerId(0),
                 geometry: geometry.into(),
-                index: racer::store::catalog::IndexSnapshot {
+                index: racer::store::page_table::IndexSnapshot {
                     entries: vec![],
                     metadata: vec![],
                 },
                 segments: segments.snapshot(),
-                holds: vec![],
             }],
         })
         .unwrap(),
     ));
 
-    // Store record: the format 5 golden vector from the racer store tests
+    // Store record: the format 6 golden vector from the racer store tests
     // (`current_record_matches_golden_vector`), laid out in a 1 KiB extent.
     let header = unhex(concat!(
-        "5243525041474531050000000002000007000000000000000300000000000000",
+        "5243525041474531060000000002000007000000000000000300000000000000",
         "0000000000000000030000001300000001010101010101010101010101010101",
         "0202020202020202020202020202020202020202020202020303030303030303",
         "0303030303030303030303030303030303030303030303030500000004000000",
-        "6361636865227631220000000001000000000000015ee411e2bc3d065d34e43a",
-        "0c64935a2cd3e4e7c727f5a86a0aebaa8527b4aec2",
+        "636163686522763122000000000100000000000001e78f30a5",
     ));
     let ciphertext = unhex("02020202020202020202020202020202020202");
     let mut record = vec![0; 1024];
@@ -250,26 +209,19 @@ fn seeds_decode() {
     assert!(control::decode_publication(&read("control_documents", "seed-publication")).is_ok());
     assert!(control::decode_bundle(&read("control_documents", "seed-bundle")).is_ok());
 
-    let chains = AnyFingerprint(Chain::decode(&[0, 0, 0, 1, 0]).unwrap());
     for (name, data) in seeds("peer_envelope") {
-        let ok = peer_wire::decode_signed(&data).is_ok()
+        let ok = peer_wire::decode_proof(&data).is_ok()
             || Chain::decode(&data).is_ok()
-            || peer_wire::decode_attachment(&data).is_ok()
             || match Codec::<()>::new(64 * 1024).decode_head(&data) {
                 Ok(Some((head, _))) => {
                     let response = matches!(head.start, StartLine::Response { .. });
-                    peer_wire::decode_envelope(head, response, &chains).is_ok()
+                    peer_wire::decode_envelope(head, response, &peer_wire::test_util::AnyPeer)
+                        .is_ok()
                 }
                 _ => false,
             };
         assert!(ok, "peer_envelope/{name} does not decode");
     }
-    assert_eq!(
-        peer_wire::decode_attachment(&read("peer_envelope", "seed-attachment"))
-            .unwrap()
-            .len(),
-        1
-    );
 
     for (name, data) in seeds("checkpoint") {
         racer::store::checkpoint::decode(&data)

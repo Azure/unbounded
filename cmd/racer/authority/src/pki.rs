@@ -1,15 +1,17 @@
-//! Certificates: seat issuer roots, node certificates, client certificate
-//! checks, and serving identities.
+//! Certificates: the cluster CA issuer, node certificates, client
+//! certificate checks, and serving identities.
 //!
 //! Node certificates match the old controller: an Ed25519 leaf with only
 //! digitalSignature, only clientAuth, and one SAN
 //! `spiffe://<cluster>/node/<node uid>`, issued for the CSR key and chained to
-//! the seat root. Issuer private keys live only in memory.
+//! the cluster CA. Serving certificates are ECDSA P-256 serverAuth leaves for
+//! the Pod IP, also chained to the cluster CA. The CA key comes from the
+//! committed state record.
 
 use racer_wire::control as wire;
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, SanType, SerialNumber, SubjectPublicKeyInfo,
+    CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    SerialNumber, SubjectPublicKeyInfo,
 };
 use rustls::{
     DigitallySignedStruct, DistinguishedName, SignatureScheme,
@@ -22,13 +24,10 @@ use std::{
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use x509_parser::{extensions::GeneralName, prelude::FromDer};
+use x509_parser::prelude::FromDer;
 
 /// Backdate certificates for clock skew.
 pub const SKEW: Duration = Duration::from_secs(60);
-
-/// Default seat root lifetime.
-pub const ROOT_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Default serving certificate lifetime.
 pub const SERVING_LIFETIME: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -54,53 +53,47 @@ fn serial() -> Result<SerialNumber, PkiError> {
     Ok(SerialNumber::from_slice(&b))
 }
 
-/// In-memory issuer for one seat.
-pub struct SeatIssuer {
+/// Issuer for the cluster CA held in the committed state record.
+pub struct ClusterIssuer {
     key: KeyPair,
+    /// Issuer form of the CA for rcgen. Only its name and key are used.
     cert: rcgen::Certificate,
+    der: Vec<u8>,
     not_after: SystemTime,
 }
 
-impl SeatIssuer {
-    /// Generate a new root valid from `now - SKEW` for `lifetime`.
-    pub fn generate(cluster: &str, now: SystemTime, lifetime: Duration) -> Result<Self, PkiError> {
-        let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(|_| PkiError::Unavailable)?;
-        let mut p =
-            CertificateParams::new(Vec::<String>::new()).map_err(|_| PkiError::Unavailable)?;
-        p.distinguished_name
-            .push(DnType::CommonName, format!("Racer {cluster}"));
-        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        p.serial_number = Some(serial()?);
-        p.not_before = (now - SKEW).into();
-        let not_after = now + lifetime;
-        // Whole seconds, so stored NotAfter matches the certificate.
-        let not_after = UNIX_EPOCH + Duration::from_secs(unix(not_after));
-        p.not_after = not_after.into();
-        let cert = p.self_signed(&key).map_err(|_| PkiError::Unavailable)?;
+impl ClusterIssuer {
+    /// Load the CA certificate and its PKCS#8 Ed25519 key.
+    pub fn new(ca: &crate::rules::keyring::ClusterCa) -> Result<Self, PkiError> {
+        let der = ca.certificate_der().map_err(|_| PkiError::Unavailable)?;
+        let pkcs8 = ca.key_der().map_err(|_| PkiError::Unavailable)?;
+        let key = KeyPair::from_pkcs8_der_and_sign_algo(
+            &rustls::pki_types::PrivatePkcs8KeyDer::from(pkcs8.as_slice()),
+            &rcgen::PKCS_ED25519,
+        )
+        .map_err(|_| PkiError::Unavailable)?;
+        let params = CertificateParams::from_ca_cert_der(&CertificateDer::from(der.as_slice()))
+            .map_err(|_| PkiError::Unavailable)?;
+        let not_after = SystemTime::from(params.not_after);
+        let cert = params
+            .self_signed(&key)
+            .map_err(|_| PkiError::Unavailable)?;
         Ok(Self {
             key,
             cert,
+            der,
             not_after,
         })
     }
 
+    /// DER of the CA certificate, as committed.
     pub fn der(&self) -> &[u8] {
-        self.cert.der()
-    }
-
-    pub fn not_after(&self) -> SystemTime {
-        self.not_after
+        &self.der
     }
 
     /// Only issue while every new certificate gets its full lifetime.
     pub fn can_issue(&self, now: SystemTime) -> bool {
         self.not_after >= now + wire::CERTIFICATE_LIFETIME + SKEW
-    }
-
-    /// Replace when fewer than two certificate lifetimes remain.
-    pub fn should_rotate(&self, now: SystemTime) -> bool {
-        self.not_after < now + 2 * wire::CERTIFICATE_LIFETIME
     }
 
     /// Issue a node certificate for the key in `csr_der`. CSR names are ignored.
@@ -139,6 +132,42 @@ impl SeatIssuer {
             .map_err(|_| PkiError::Unavailable)?;
         Ok(vec![leaf.der().to_vec(), self.der().to_vec()])
     }
+
+    /// Issue a serving identity: a new ECDSA P-256 key and a serverAuth
+    /// leaf for `ips`, valid for `lifetime` but not past the CA.
+    pub fn serving(
+        &self,
+        ips: &[IpAddr],
+        now: SystemTime,
+        lifetime: Duration,
+    ) -> Result<ServingIdentity, PkiError> {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|_| PkiError::Unavailable)?;
+        let not_after =
+            UNIX_EPOCH + Duration::from_secs(unix((now + lifetime).min(self.not_after)));
+        let mut p =
+            CertificateParams::new(Vec::<String>::new()).map_err(|_| PkiError::InvalidRequest)?;
+        p.subject_alt_names
+            .extend(ips.iter().map(|ip| SanType::IpAddress(*ip)));
+        p.distinguished_name
+            .push(DnType::CommonName, "racer-control");
+        p.is_ca = IsCa::ExplicitNoCa;
+        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        p.serial_number = Some(serial()?);
+        p.not_before = (now - SKEW).into();
+        p.not_after = not_after.into();
+        p.use_authority_key_identifier_extension = true;
+        let leaf = p
+            .signed_by(&key, &self.cert, &self.key)
+            .map_err(|_| PkiError::Unavailable)?;
+        Ok(ServingIdentity {
+            ca_der: self.der.clone(),
+            leaf_der: leaf.der().to_vec(),
+            key_der: zeroize::Zeroizing::new(key.serialize_der()),
+            not_after,
+        })
+    }
 }
 
 /// Verify CSR proof of possession and return its Ed25519 SubjectPublicKeyInfo DER.
@@ -176,114 +205,36 @@ fn webpki_verifier(roots: &[Vec<u8>]) -> Result<Arc<dyn ClientCertVerifier>, Pki
     }
     rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(store),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .allow_unauthenticated()
     .build()
     .map_err(|_| PkiError::Unavailable)
 }
 
-/// Check a client chain against the committed roots, like the old controller.
+/// Check a client chain against the committed roots with the node
+/// certificate rule shared with the dataplane,
+/// [`racer_crypto::identity::verify_node_chain`].
 pub fn authenticate_client(
     chain: &[Vec<u8>],
     roots: &[Vec<u8>],
     cluster: &str,
     now: SystemTime,
 ) -> Result<NodeIdentity, PkiError> {
-    if chain.is_empty() || chain.len() > 8 {
-        return Err(PkiError::Unauthenticated);
-    }
+    use racer_crypto::identity::{ChainError, verify_node_chain};
     if roots.is_empty() {
         return Err(PkiError::Unavailable);
     }
-    let leaf_der = CertificateDer::from(chain[0].as_slice());
-    let intermediates: Vec<_> = chain[1..]
-        .iter()
-        .map(|c| CertificateDer::from(c.as_slice()))
-        .collect();
     let time = UnixTime::since_unix_epoch(now.duration_since(UNIX_EPOCH).unwrap_or_default());
-    webpki_verifier(roots)?
-        .verify_client_cert(&leaf_der, &intermediates, time)
-        .map_err(|_| PkiError::Unauthenticated)?;
-    let (rest, leaf) =
-        x509_parser::parse_x509_certificate(&chain[0]).map_err(|_| PkiError::Unauthenticated)?;
-    let ku = leaf
-        .key_usage()
-        .ok()
-        .flatten()
-        .ok_or(PkiError::Unauthenticated)?;
-    let eku = leaf
-        .extended_key_usage()
-        .ok()
-        .flatten()
-        .ok_or(PkiError::Unauthenticated)?;
-    if !rest.is_empty()
-        || leaf.is_ca()
-        || leaf.public_key().algorithm.algorithm.to_id_string() != "1.3.101.112"
-        || ku.value.flags != 1
-        || !eku.value.client_auth
-        || eku.value.server_auth
-        || eku.value.any
-        || !eku.value.other.is_empty()
-        || eku.value.code_signing
-        || eku.value.email_protection
-        || eku.value.time_stamping
-        || eku.value.ocsp_signing
-    {
-        return Err(PkiError::Unauthenticated);
+    match verify_node_chain(roots, chain, cluster, time) {
+        Ok(c) => Ok(NodeIdentity {
+            node: c.node,
+            expires: c.expires,
+        }),
+        Err(ChainError::WrongCluster) => Err(PkiError::Forbidden),
+        Err(ChainError::NoRoots) => Err(PkiError::Unavailable),
+        Err(ChainError::Invalid) => Err(PkiError::Unauthenticated),
     }
-    let san = leaf
-        .subject_alternative_name()
-        .ok()
-        .flatten()
-        .ok_or(PkiError::Unauthenticated)?;
-    let uris: Vec<&str> = san
-        .value
-        .general_names
-        .iter()
-        .filter_map(|n| {
-            if let GeneralName::URI(u) = n {
-                Some(*u)
-            } else {
-                None
-            }
-        })
-        .collect();
-    let [uri] = uris.as_slice() else {
-        return Err(PkiError::Unauthenticated);
-    };
-    let rest = uri
-        .strip_prefix("spiffe://")
-        .ok_or(PkiError::Unauthenticated)?;
-    let (host, node) = rest.split_once("/node/").ok_or(PkiError::Unauthenticated)?;
-    if !wire::valid_uuid(node) || !wire::valid_uuid(host) {
-        return Err(PkiError::Unauthenticated);
-    }
-    if host != cluster {
-        return Err(PkiError::Forbidden);
-    }
-    // Earliest expiry across the chain and the root that anchors it.
-    let mut expires = u64::MAX;
-    for der in chain {
-        let (_, c) =
-            x509_parser::parse_x509_certificate(der).map_err(|_| PkiError::Unauthenticated)?;
-        expires = expires.min(c.validity().not_after.timestamp().max(0) as u64);
-    }
-    let issuer = leaf.issuer().as_raw();
-    for r in roots {
-        if let Ok((_, c)) = x509_parser::parse_x509_certificate(r)
-            && c.subject().as_raw() == issuer
-        {
-            expires = expires.min(c.validity().not_after.timestamp().max(0) as u64);
-        }
-    }
-    if unix(now) >= expires {
-        return Err(PkiError::Unauthenticated);
-    }
-    Ok(NodeIdentity {
-        node: node.into(),
-        expires,
-    })
 }
 
 /// Client certificate verifier with swappable roots. Anonymous clients pass
@@ -298,7 +249,8 @@ impl DynamicClientVerifier {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: RwLock::new(None),
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
         })
     }
 
@@ -364,13 +316,8 @@ impl ClientCertVerifier for DynamicClientVerifier {
     }
 }
 
-/// A serving identity.
-///
-/// The control API uses [`ServingIdentity::pinned`]: one self-signed
-/// end-entity certificate, pinned byte for byte by clients through
-/// `DiscoveredEndpoint.certificate`. The webhook uses
-/// [`ServingIdentity::generate`]: a small CA, sent as the `caBundle`, and a
-/// leaf. In both cases `ca_der` is what peers trust.
+/// A serving identity: a leaf issued by the cluster CA, which is what
+/// clients trust. Built by [`ClusterIssuer::serving`].
 pub struct ServingIdentity {
     pub ca_der: Vec<u8>,
     pub leaf_der: Vec<u8>,
@@ -379,90 +326,13 @@ pub struct ServingIdentity {
 }
 
 impl ServingIdentity {
-    /// Generate an ECDSA P-256 CA and a serverAuth leaf with the given SANs.
-    #[cfg(test)]
-    pub fn generate(
-        ips: &[IpAddr],
-        dns: &[String],
-        now: SystemTime,
-        lifetime: Duration,
-    ) -> Result<Self, PkiError> {
-        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-            .map_err(|_| PkiError::Unavailable)?;
-        let not_after = UNIX_EPOCH + Duration::from_secs(unix(now + lifetime));
-        let mut ca =
-            CertificateParams::new(Vec::<String>::new()).map_err(|_| PkiError::Unavailable)?;
-        ca.distinguished_name
-            .push(DnType::CommonName, "Racer serving CA");
-        ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        ca.serial_number = Some(serial()?);
-        ca.not_before = (now - SKEW).into();
-        ca.not_after = not_after.into();
-        let ca_cert = ca.self_signed(&ca_key).map_err(|_| PkiError::Unavailable)?;
-        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-            .map_err(|_| PkiError::Unavailable)?;
-        let mut leaf =
-            CertificateParams::new(dns.to_vec()).map_err(|_| PkiError::InvalidRequest)?;
-        leaf.subject_alt_names
-            .extend(ips.iter().map(|ip| SanType::IpAddress(*ip)));
-        leaf.distinguished_name
-            .push(DnType::CommonName, "racer-control");
-        leaf.is_ca = IsCa::ExplicitNoCa;
-        leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        leaf.serial_number = Some(serial()?);
-        leaf.not_before = (now - SKEW).into();
-        leaf.not_after = not_after.into();
-        leaf.use_authority_key_identifier_extension = true;
-        let leaf = leaf
-            .signed_by(&key, &ca_cert, &ca_key)
-            .map_err(|_| PkiError::Unavailable)?;
-        Ok(Self {
-            ca_der: ca_cert.der().to_vec(),
-            leaf_der: leaf.der().to_vec(),
-            key_der: zeroize::Zeroizing::new(key.serialize_der()),
-            not_after,
-        })
-    }
-
-    /// Self-signed serverAuth end-entity certificate with IP SANs only.
-    pub fn pinned(
-        ips: &[IpAddr],
-        dns: &[String],
-        now: SystemTime,
-        lifetime: Duration,
-    ) -> Result<Self, PkiError> {
-        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-            .map_err(|_| PkiError::Unavailable)?;
-        let not_after = UNIX_EPOCH + Duration::from_secs(unix(now + lifetime));
-        let mut p = CertificateParams::new(dns.to_vec()).map_err(|_| PkiError::InvalidRequest)?;
-        p.subject_alt_names
-            .extend(ips.iter().map(|ip| SanType::IpAddress(*ip)));
-        p.distinguished_name
-            .push(DnType::CommonName, "racer-control");
-        p.is_ca = IsCa::ExplicitNoCa;
-        p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        p.serial_number = Some(serial()?);
-        p.not_before = (now - SKEW).into();
-        p.not_after = not_after.into();
-        let cert = p.self_signed(&key).map_err(|_| PkiError::Unavailable)?;
-        Ok(Self {
-            ca_der: cert.der().to_vec(),
-            leaf_der: cert.der().to_vec(),
-            key_der: zeroize::Zeroizing::new(key.serialize_der()),
-            not_after,
-        })
-    }
-
     /// TLS server config with an optional client verifier.
     pub fn server_config(
         &self,
         clients: Option<Arc<dyn ClientCertVerifier>>,
     ) -> Result<Arc<rustls::ServerConfig>, PkiError> {
         let builder = rustls::ServerConfig::builder_with_details(
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
             crate::rt::time_provider(),
         )
         .with_safe_default_protocol_versions()
@@ -473,26 +343,16 @@ impl ServingIdentity {
         };
         let mut config = builder
             .with_single_cert(
-                if self.leaf_der == self.ca_der {
-                    vec![CertificateDer::from(self.leaf_der.clone())]
-                } else {
-                    vec![
-                        CertificateDer::from(self.leaf_der.clone()),
-                        CertificateDer::from(self.ca_der.clone()),
-                    ]
-                },
+                vec![
+                    CertificateDer::from(self.leaf_der.clone()),
+                    CertificateDer::from(self.ca_der.clone()),
+                ],
                 PrivateKeyDer::Pkcs8(self.key_der.to_vec().into()),
             )
             .map_err(|_| PkiError::Unavailable)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(config))
     }
-}
-
-/// SHA-256 hex of DER.
-pub fn fingerprint(der: &[u8]) -> String {
-    use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(der))
 }
 
 #[cfg(test)]
@@ -502,6 +362,12 @@ pub(crate) mod tests {
 
     pub const CLUSTER: &str = "11111111-1111-4111-8111-111111111111";
     pub const NODE: &str = "22222222-2222-4222-8222-222222222222";
+
+    /// A cluster CA issuer valid from `now`.
+    pub fn cluster_issuer(now: SystemTime) -> ClusterIssuer {
+        let ca = crate::rules::keyring::new_ca(&mut crate::entropy::OsEntropy, unix(now)).unwrap();
+        ClusterIssuer::new(&ca).unwrap()
+    }
 
     /// A node key and CSR.
     pub fn csr() -> (KeyPair, Vec<u8>) {
@@ -516,7 +382,7 @@ pub(crate) mod tests {
     #[test]
     fn issued_chain_is_accepted_by_the_dataplane_policy() {
         let now = SystemTime::now();
-        let issuer = SeatIssuer::generate(CLUSTER, now, ROOT_LIFETIME).unwrap();
+        let issuer = cluster_issuer(now);
         let (_key, csr) = csr();
         let chain = issuer.issue(CLUSTER, NODE, &csr, now).unwrap();
         let id = authenticate_client(&chain, &[issuer.der().to_vec()], CLUSTER, now).unwrap();
@@ -549,7 +415,7 @@ pub(crate) mod tests {
             ),
             Err(PkiError::Forbidden)
         );
-        let other = SeatIssuer::generate(CLUSTER, now, ROOT_LIFETIME).unwrap();
+        let other = cluster_issuer(now);
         assert_eq!(
             authenticate_client(&chain, &[other.der().to_vec()], CLUSTER, now),
             Err(PkiError::Unauthenticated)
@@ -572,7 +438,7 @@ pub(crate) mod tests {
     #[test]
     fn issuance_refusals() {
         let now = SystemTime::now();
-        let issuer = SeatIssuer::generate(CLUSTER, now, ROOT_LIFETIME).unwrap();
+        let issuer = cluster_issuer(now);
         let (_k, mut bad) = csr();
         let n = bad.len() - 5;
         bad[n] ^= 1;
@@ -594,15 +460,13 @@ pub(crate) mod tests {
             issuer.issue(CLUSTER, "node", &good, now),
             Err(PkiError::Forbidden)
         );
-        let short = SeatIssuer::generate(CLUSTER, now, Duration::from_secs(3600)).unwrap();
-        assert!(!short.can_issue(now));
+        // Near the end of the CA's life nothing is issued.
+        let late = now + crate::rules::keyring::CA_LIFETIME - Duration::from_secs(3600);
+        assert!(!issuer.can_issue(late));
         assert_eq!(
-            short.issue(CLUSTER, NODE, &good, now),
+            issuer.issue(CLUSTER, NODE, &good, late),
             Err(PkiError::Unavailable)
         );
-        assert!(short.should_rotate(now));
-        assert!(!issuer.should_rotate(now));
-        assert_eq!(fingerprint(b"").len(), 64);
     }
 
     fn pump(
@@ -626,34 +490,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pinned_leaf_is_self_signed_end_entity() {
+    fn serving_leaf_chains_to_the_cluster_ca() {
+        let now = SystemTime::now();
         let ip: IpAddr = "10.0.0.5".parse().unwrap();
-        let s = ServingIdentity::pinned(
-            &[ip],
-            &["racer-webhook.ns.svc".into()],
-            SystemTime::now(),
-            SERVING_LIFETIME,
-        )
-        .unwrap();
-        assert_eq!(s.ca_der, s.leaf_der);
-        let (_, c) = x509_parser::parse_x509_certificate(&s.ca_der).unwrap();
+        let issuer = cluster_issuer(now);
+        let s = issuer.serving(&[ip], now, SERVING_LIFETIME).unwrap();
+        assert_eq!(s.ca_der, issuer.der());
+        let (_, c) = x509_parser::parse_x509_certificate(&s.leaf_der).unwrap();
         assert!(!c.is_ca());
-        assert_eq!(c.subject(), c.issuer());
+        assert_ne!(c.subject(), c.issuer());
+        assert!(s.not_after <= now + SERVING_LIFETIME);
         s.server_config(None).unwrap();
     }
 
     #[test]
-    fn mtls_with_pinned_serving_ca_and_root_swap() {
+    fn mtls_with_the_cluster_ca_and_root_swap() {
         let now = SystemTime::now();
         let ip: IpAddr = "10.0.0.5".parse().unwrap();
-        let serving = ServingIdentity::generate(
-            &[ip],
-            &["racer-webhook.ns.svc".into()],
-            now,
-            SERVING_LIFETIME,
-        )
-        .unwrap();
-        let issuer = SeatIssuer::generate(CLUSTER, now, ROOT_LIFETIME).unwrap();
+        let issuer = cluster_issuer(now);
+        let serving = issuer.serving(&[ip], now, SERVING_LIFETIME).unwrap();
         let (key, csr) = csr();
         let chain = issuer.issue(CLUSTER, NODE, &csr, now).unwrap();
         let verifier = DynamicClientVerifier::new();
@@ -665,7 +520,7 @@ pub(crate) mod tests {
                 .add(CertificateDer::from(serving.ca_der.clone()))
                 .unwrap();
             let b = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

@@ -178,30 +178,12 @@ impl<'a> Writer<'a> {
 
 /// Decodes exactly `N` bytes of canonical lowercase ASCII hex.
 pub fn decode_hex<const N: usize>(value: &[u8]) -> Result<[u8; N]> {
-    if N.checked_mul(2) != Some(value.len()) {
-        return Err(Error::InvalidHex);
-    }
-    let nibble = |byte| match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(Error::InvalidHex),
-    };
-    let mut bytes = [0; N];
-    for (output, pair) in bytes.iter_mut().zip(value.chunks_exact(2)) {
-        *output = nibble(pair[0])? << 4 | nibble(pair[1])?;
-    }
-    Ok(bytes)
+    racer_object_wire::hex::decode(value).ok_or(Error::InvalidHex)
 }
 
 /// Encodes bytes as canonical lowercase ASCII hex without a prefix.
 pub fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut value = String::new();
-    for &byte in bytes {
-        value.push(char::from(HEX[usize::from(byte >> 4)]));
-        value.push(char::from(HEX[usize::from(byte & 15)]));
-    }
-    value
+    racer_object_wire::hex::encode(bytes)
 }
 
 /// Byte-level compatibility and boundary checks for the binary codecs.

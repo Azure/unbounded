@@ -588,11 +588,6 @@ impl SimOs {
         }
     }
 
-    /// Nonblocking accept on a simulated listener.
-    pub(crate) fn try_accept(&self, raw: i32) -> io::Result<Descriptor> {
-        self.view(raw).accept()
-    }
-
     /// Nonblocking send on a simulated socket.
     pub(crate) fn try_send(&self, raw: i32, bytes: &[u8]) -> io::Result<usize> {
         self.view(raw).send(bytes)

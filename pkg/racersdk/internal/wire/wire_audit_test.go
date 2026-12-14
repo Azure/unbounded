@@ -4,7 +4,6 @@
 package wire
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 )
@@ -40,8 +39,8 @@ func TestRawCanonicalHeaders(t *testing.T) {
 		_, err := ParseResponseHead(head, bootstrap, nil)
 		return err
 	}
-	parseSubscription := func(head []byte) error {
-		_, err := ParseSubscriptionResponse(head, SubscriptionOptions{})
+	parseGet := func(head []byte) error {
+		_, err := ParseGetResponse(head, GetOptions{})
 		return err
 	}
 
@@ -58,11 +57,11 @@ func TestRawCanonicalHeaders(t *testing.T) {
 	}{
 		{"head", rawResponse(200, metadata+"Content-Length: 1\r\n"), []string{"Content-Length", "Racer-Expires-At"}, parseHead, 0, ErrorProtocol},
 		{"origin", rawResponse(206, metadata+"Content-Length: 1\r\nContent-Range: bytes 0-0/1\r\nContent-Type: application/octet-stream\r\n"), []string{"Content-Length", "Racer-Expires-At", "Content-Range"}, parseOrigin, 0, ErrorProtocol},
-		{"subscription", rawResponse(200, metadata+fmt.Sprintf("Content-Length: %d\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nRacer-Object-Length: 1\r\nRacer-Range-Start: 0\r\nRacer-Range-End: 1\r\n", 1+2*FrameSize)), []string{"Content-Length", "Racer-Expires-At", "Racer-Object-Length", "Racer-Range-Start", "Racer-Range-End"}, parseSubscription, 0, ErrorProtocol},
+		{"get", rawResponse(200, metadata+"Content-Length: 1\r\nConnection: close\r\nContent-Type: application/octet-stream\r\n"), []string{"Content-Length", "Racer-Expires-At"}, parseGet, 0, ErrorProtocol},
 		{"request", rawRequest("GET", "Content-Length: 0\r\nRange: bytes=0-16777215\r\n"), []string{"Content-Length", "Range"}, parseRequest, 0, ErrorInvalidArgument},
 		{"head error", rawResponse(416, "Content-Length: 0\r\nContent-Range: bytes */1\r\n"), []string{"Content-Length", "Content-Range"}, parseHead, ErrorUnsatisfiableRange, ErrorProtocol},
 		{"origin error", rawResponse(416, "Content-Length: 0\r\nContent-Range: bytes */1\r\n"), []string{"Content-Length", "Content-Range"}, parseOrigin, ErrorUnsatisfiableRange, ErrorProtocol},
-		{"subscription error", rawResponse(416, "Content-Length: 0\r\nContent-Range: bytes */1\r\n"), []string{"Content-Length", "Content-Range"}, parseSubscription, ErrorUnsatisfiableRange, ErrorProtocol},
+		{"get error", rawResponse(416, "Content-Length: 0\r\nContent-Range: bytes */1\r\n"), []string{"Content-Length", "Content-Range"}, parseGet, ErrorUnsatisfiableRange, ErrorProtocol},
 	} {
 		for _, field := range tc.fields {
 			for _, padding := range []struct {
@@ -124,8 +123,8 @@ func TestHeadHeadersPreservesOtherSemantics(t *testing.T) {
 	}
 }
 
-func TestHeadHeadersPreservesCreditPadding(t *testing.T) {
-	for _, field := range []string{"Racer-Page-Credits", "Racer-Byte-Credits"} {
+func TestHeadHeadersPreservesReadAheadPadding(t *testing.T) {
+	for _, field := range []string{"Racer-Read-Ahead"} {
 		for _, value := range []string{" 1", "\t1", "1 ", "1\t"} {
 			head := rawRequest("HEAD", strings.ToLower(field)+": "+value+"\r\n")
 			if err := ValidateRawHead(head, false); err != nil {

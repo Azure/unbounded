@@ -10,9 +10,9 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use racer_crypto::identity;
-use racer_io::scoped::fs::prelude::*;
-use racer_io::scoped::fs::{
-    operations::ReplacementError,
+use racer_io::fs::prelude::*;
+use racer_io::fs::{
+    ReplacementError,
     secure::{self, Attempts, Host},
 };
 use racer_io::{Operation, Scope};
@@ -71,10 +71,10 @@ pub struct Enrollment<H: Host> {
 
     roots: RefCell<Vec<Vec<u8>>>,
 
-    /// Set when the last issued chain did not verify against `roots`. Each
-    /// seat signs with its own issuer root, and a key feed served by another
-    /// seat can lag the record that committed it, so startup may retry this
-    /// with fresh trust. Nothing that failed verification is ever accepted.
+    /// Set when the last issued chain did not verify against `roots`. A key
+    /// feed served by another seat can lag the record that committed the
+    /// cluster CA, so startup may retry this with fresh trust. Nothing that
+    /// failed verification is ever accepted.
     untrusted_chain: Cell<bool>,
 
     host: H,
@@ -1041,7 +1041,6 @@ mod tests {
         csr.params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         customize(&mut csr.params);
         EnrollmentResponse {
-            block_devices: None,
             schema_version: racer_wire::control::SCHEMA_VERSION,
             cluster: request.cluster.clone(),
             node: NodeId(NODE.into()),
@@ -1365,7 +1364,8 @@ mod tests {
     }
 
     /// An identity saved under an older control-wire schema, as after an
-    /// upgrade, is not fatal: the node enrolls again and replaces it. An old
+    /// upgrade, is not fatal: the node enrolls again and replaces it. The
+    /// older record may also carry fields the new schema removed. An old
     /// record bound to another cluster is still rejected and kept.
     #[test]
     fn identity_from_another_schema_version_is_replaced_by_enrollment() {
@@ -1375,7 +1375,7 @@ mod tests {
             "\"schema_version\":{}",
             racer_wire::control::SCHEMA_VERSION - 1
         );
-        for other_cluster in [false, true] {
+        for (other_cluster, removed_field) in [(false, false), (true, false), (false, true)] {
             let sim = Simulation::new();
             let env = racer_io::Env::sim(&sim, racer_io::WorkerCtx::host());
             let (files, e, scope) = fixture(&env);
@@ -1390,7 +1390,13 @@ mod tests {
             .unwrap();
             let mut stale = rewrite_saved_response(&sim, |json| {
                 assert!(json.contains(&current));
-                let json = json.replace(&current, &older);
+                let mut json = json.replace(&current, &older);
+                if removed_field {
+                    json = json.replace(
+                        "\"certificate_chain\"",
+                        "\"block_devices\":\"^nvme-.*$\",\"certificate_chain\"",
+                    );
+                }
                 if other_cluster {
                     json.replace(CLUSTER, OTHER)
                 } else {

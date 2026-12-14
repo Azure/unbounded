@@ -33,11 +33,13 @@ pub trait Scope: Clone + 'static {
         Some(Duration::from_millis(1))
     }
 
-    /// Whether [`Self::check`] can fail for in-flight operations without the
-    /// [`Self::op_ctx`] cancel token or deadline firing. The reactor then
-    /// rescans such operations on a short interval while it is parked.
-    fn polled_checks(&self) -> bool {
-        true
+    /// Earliest instant at which [`Self::check`] may start failing without
+    /// the [`Self::op_ctx`] cancel token or deadline firing, such as a budget
+    /// that progress extends. The reactor arms a timer for it, asks again when
+    /// it passes, and cancels the scope's in-flight operations once the check
+    /// fails. `None` means only the token and deadline can fail the scope.
+    fn expires_at(&self) -> Option<std::time::Instant> {
+        None
     }
 
     /// The reactor operation context: cancellation token and deadline.
@@ -152,6 +154,6 @@ mod tests {
     fn default_scope_has_no_cancellation() {
         assert!(Plain.cancel_wait().is_none());
         assert_eq!(Plain.recheck_within(), Some(Duration::from_millis(1)));
-        assert!(Plain.polled_checks());
+        assert_eq!(Plain.expires_at(), None);
     }
 }

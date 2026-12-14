@@ -331,7 +331,7 @@ func SocketPath(cache, role string) string {
 	return filepath.Join(socketRoot, cache, role, "socket")
 }
 
-// ServeOrigin prepares Gantry's endpoint and enables recovery of owned stale sockets.
+// ServeOrigin prepares Gantry's endpoint before serving.
 func ServeOrigin(ctx context.Context, config racersdk.OriginConfig, origin racersdk.Origin) error {
 	return serveOriginAt(ctx, config, origin, socketRoot, racersdk.ServeOrigin)
 }
@@ -340,8 +340,6 @@ func serveOriginAt(ctx context.Context, config racersdk.OriginConfig, origin rac
 	if err := prepareRacerOriginDirectory(root, config.Cache); err != nil {
 		return fmt.Errorf("prepare origin directory: %w", err)
 	}
-
-	config.RecoverStaleSocket = true
 
 	return serve(ctx, config, origin)
 }

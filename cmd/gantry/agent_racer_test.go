@@ -257,7 +257,7 @@ func TestRacerReadinessAndCancellation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(racerShutdownBudget + time.Second):
 		t.Fatal("agent did not stop")
 	}
 

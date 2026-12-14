@@ -1,7 +1,6 @@
 //! Simulated Unix socket ownership with inode-checked cleanup and publication.
 //! Layout and access policy are supplied by the application, just as for host sockets.
 
-use crate::uds_endpoint::publication::{Endpoint, Rename};
 use racer_io::{
     ring::{Descriptor, SocketAddress},
     sim::SimOs,
@@ -47,6 +46,12 @@ impl BoundSocket {
         })
     }
 
+    /// Current cleanup name: the temporary name before publication, then the
+    /// canonical name.
+    pub fn basename(&self) -> String {
+        self.basename.borrow().clone()
+    }
+
     /// Accept one queued connection without performing host syscalls.
     pub fn accept(&self) -> io::Result<Descriptor> {
         self.listener.as_sim().expect("simulated listener").accept()
@@ -75,16 +80,14 @@ impl BoundSocket {
     }
 }
 
-impl Endpoint for BoundSocket {
-    type Error = io::Error;
-
+impl BoundSocket {
     /// Match the host adapter's ownership failure category.
     fn ownership_error() -> io::Error {
         super::rejected()
     }
 
     /// Only the originally bound socket inode is owned, never a replacement entry.
-    fn owns(&self, basename: &str) -> bool {
+    pub fn owns(&self, basename: &str) -> bool {
         self.sim
             .metadata(&self.directory.join(basename))
             .is_ok_and(|(actual, mode)| {
@@ -93,14 +96,14 @@ impl Endpoint for BoundSocket {
     }
 
     /// Absence requires a genuine not-found response, not an arbitrary failure.
-    fn absent(&self, basename: &str) -> bool {
+    pub fn absent(&self, basename: &str) -> bool {
         self.sim
             .metadata(&self.directory.join(basename))
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     }
 
     /// Require the same simulation and retained directory, with both paths still valid.
-    fn same_directory(&self, other: &Self) -> io::Result<bool> {
+    pub fn same_directory(&self, other: &Self) -> io::Result<bool> {
         // Relative open checks descriptor provenance before resolving its inode.
         // Numeric inode and handle IDs alone can collide across simulations.
         let probe = match self.sim.open(
@@ -124,17 +127,39 @@ impl Endpoint for BoundSocket {
             && other.sim.metadata(&other.directory)?.0 == other_retained)
     }
 
-    /// Perform the publication's requested atomic rename operation.
-    fn rename(&self, from: &str, to: &str, mode: Rename) -> io::Result<()> {
-        self.sim.rename(
-            &self.directory.join(from),
-            &self.directory.join(to),
-            mode.flags(),
-        )
+    /// Perform one atomic publication rename.
+    pub fn rename(&self, from: &str, to: &str, flags: u32) -> io::Result<()> {
+        self.sim
+            .rename(&self.directory.join(from), &self.directory.join(to), flags)
     }
 
-    /// Follow the owned inode after a successful publication or rollback rename.
-    fn set_basename(&self, basename: String) {
+    /// Atomically move the staged socket over the canonical name, exactly as
+    /// the host adapter does.
+    pub fn publish(&self, previous: Option<&Self>, canonical: &str) -> io::Result<()> {
+        let temporary = self.basename.borrow().clone();
+        if temporary == canonical || !self.owns(&temporary) {
+            return Err(Self::ownership_error());
+        }
+        match previous {
+            Some(previous) => {
+                if !self.same_directory(previous)? || !previous.owns(canonical) {
+                    return Err(Self::ownership_error());
+                }
+                self.rename(&temporary, canonical, 0)?;
+            }
+            None => {
+                if !self.absent(canonical) {
+                    return Err(Self::ownership_error());
+                }
+                self.rename(&temporary, canonical, libc::RENAME_NOREPLACE)?;
+            }
+        }
+        *self.basename.borrow_mut() = canonical.to_owned();
+        Ok(())
+    }
+
+    /// Follow the owned inode after a successful publication rename.
+    pub fn set_basename(&self, basename: String) {
         *self.basename.borrow_mut() = basename;
     }
 }
@@ -152,9 +177,7 @@ impl Drop for BoundSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::uds_endpoint::publication::{Publication, Replacement};
     use racer_io::sim::Fault;
-    use std::rc::Rc;
 
     #[test]
     fn bind_rejects_invalid_names_without_mutation() {
@@ -265,78 +288,6 @@ mod tests {
         }
         assert_eq!(sim.read_file(&directory.join("file")).unwrap(), b"foreign");
         assert!(foreign.owns("socket"));
-    }
-
-    #[test]
-    fn publication_rejects_independent_simulations() {
-        let first_sim = SimOs::new();
-        let second_sim = SimOs::new();
-        let directory = PathBuf::from("/sockets");
-        let previous =
-            Rc::new(BoundSocket::bind(first_sim.clone(), directory.clone(), "canonical").unwrap());
-        let foreign =
-            BoundSocket::bind(second_sim.clone(), directory.clone(), "canonical").unwrap();
-        let next =
-            Rc::new(BoundSocket::bind(second_sim.clone(), directory.clone(), "temporary").unwrap());
-        foreign.set_mode(0o640).unwrap();
-        let canonical = directory.join("canonical");
-        let temporary = directory.join("temporary");
-        let previous_before = first_sim.metadata(&canonical).unwrap();
-        let foreign_before = second_sim.metadata(&canonical).unwrap();
-        let next_before = second_sim.metadata(&temporary).unwrap();
-        // Equal inode numbers in separate worlds must not establish ownership.
-        assert_eq!(previous_before.0, foreign_before.0);
-        assert_eq!(
-            first_sim.metadata(&directory).unwrap().0,
-            second_sim.metadata(&directory).unwrap().0
-        );
-
-        let mut publication = Publication::default();
-        let result = Replacement::prepare(
-            next.clone(),
-            Some(previous.clone()),
-            "temporary".into(),
-            "canonical".into(),
-        )
-        .and_then(|replacement| publication.publish(replacement));
-
-        assert_eq!(second_sim.metadata(&canonical).unwrap(), foreign_before);
-        assert_eq!(second_sim.metadata(&temporary).unwrap(), next_before);
-        assert_eq!(first_sim.metadata(&canonical).unwrap(), previous_before);
-        assert_eq!(
-            result.unwrap_err().get_ref().unwrap().downcast_ref(),
-            Some(&crate::uds_endpoint::Error::OwnershipChanged)
-        );
-        assert!(!previous.same_directory(&next).unwrap());
-        assert!(!next.same_directory(&previous).unwrap());
-        drop(publication);
-        drop(next);
-        drop(previous);
-        assert_eq!(second_sim.metadata(&canonical).unwrap(), foreign_before);
-        assert!(foreign.owns("canonical"));
-    }
-
-    #[test]
-    fn publication_succeeds_with_cloned_simulation() {
-        let sim = SimOs::new();
-        let directory = PathBuf::from("/sockets");
-        let previous =
-            Rc::new(BoundSocket::bind(sim.clone(), directory.clone(), "canonical").unwrap());
-        let next = Rc::new(BoundSocket::bind(sim.clone(), directory.clone(), "temporary").unwrap());
-        let replacement = Replacement::prepare(
-            next.clone(),
-            Some(previous.clone()),
-            "temporary".into(),
-            "canonical".into(),
-        )
-        .unwrap();
-        let mut publication = Publication::default();
-        publication.publish(replacement).unwrap();
-        assert!(next.owns("canonical"));
-        assert!(previous.owns("temporary"));
-        publication.rollback();
-        assert!(next.owns("temporary"));
-        assert!(previous.owns("canonical"));
     }
 
     #[test]
@@ -510,7 +461,9 @@ mod tests {
         first.set_mode(0o666).unwrap();
         assert!(first.owns("first"));
         assert!(first.absent("second"));
-        first.rename("first", "second", Rename::NoReplace).unwrap();
+        first
+            .rename("first", "second", libc::RENAME_NOREPLACE)
+            .unwrap();
         first.set_basename("second".into());
         assert!(first.owns("second"));
         first.set_mode(0o640).unwrap();

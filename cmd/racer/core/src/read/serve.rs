@@ -27,7 +27,7 @@ pub enum Decision {
     Reject(Error),
     /// Answer `Miss` without touching storage.
     Miss,
-    /// Answer `Overloaded`: the page is hot and the requester should ask its mesh helper.
+    /// Answer `Overloaded`: the page is hot and the requester should try another owner.
     Shed,
     /// Serve local copies only; `join` when it may wait on the running local acquisition.
     CopyOnly {
@@ -123,14 +123,14 @@ impl<P: Clone + Eq + Hash> ServeDecision<P> {
         owners: &[N],
         local: &N,
         requester: &N,
-        column_mate: impl FnOnce() -> bool,
+        pool_mate: impl FnOnce() -> bool,
     ) -> bool {
         let (streaming, all) = self.streaming(page);
         shed_hot_page(
             owners,
             local,
             requester,
-            column_mate,
+            pool_mate,
             streaming,
             all,
             self.limits,
@@ -149,8 +149,8 @@ impl<P: Clone + Eq + Hash> ServeDecision<P> {
         }
     }
 
-    /// Second step with the page's ranked `owners`. `column_mate` reports whether the requester
-    /// is this node's column mate in the page's pool; it runs only when it matters.
+    /// Second step with the page's ranked `owners`. `pool_mate` reports whether the requester
+    /// is in this node's pool; it runs only when it matters.
     pub fn ranked<N: PartialEq>(
         &self,
         page: &P,
@@ -158,9 +158,9 @@ impl<P: Clone + Eq + Hash> ServeDecision<P> {
         owners: &[N],
         local: &N,
         requester: &N,
-        column_mate: impl FnOnce() -> bool,
+        pool_mate: impl FnOnce() -> bool,
     ) -> Decision {
-        if request.body && self.shed(page, owners, local, requester, column_mate) {
+        if request.body && self.shed(page, owners, local, requester, pool_mate) {
             return Decision::Shed;
         }
         match self.dispatch(request) {
@@ -235,7 +235,16 @@ mod tests {
             Step::Decided(Decision::CopyOnly { join: false })
         );
         assert_eq!(
-            m.decide(&1, request(OperationKind::Subscribe, false, false, false)),
+            m.decide(
+                &1,
+                ServeRequest {
+                    facts: ServeFacts {
+                        object_matches: false,
+                        ..page().facts
+                    },
+                    ..page()
+                }
+            ),
             Step::Decided(Decision::Reject(Error::InvalidRequest))
         );
         let mut miss = page();
@@ -283,7 +292,7 @@ mod tests {
             m.ranked(&7, page(), &owners, &5, &9, || false),
             Decision::Acquire
         );
-        // A column mate is exempt below the exempt cap.
+        // A pool mate is exempt below the exempt cap.
         assert_eq!(
             m.ranked(&7, page(), &owners, &1, &9, || true),
             Decision::Acquire
@@ -310,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn column_mates_are_shed_past_the_exempt_cap() {
+    fn pool_mates_are_shed_past_the_exempt_cap() {
         let mut m = machine(2);
         let cap = HotPageLimits::mesh(2).exempt_cap;
         let _bodies: Vec<_> = (0..cap).map(|_| m.begin_body(7)).collect();
@@ -322,7 +331,7 @@ mod tests {
             }),
             Decision::Shed
         );
-        assert!(!asked, "column mate check skipped past the cap");
+        assert!(!asked, "pool mate check skipped past the cap");
     }
 
     #[test]

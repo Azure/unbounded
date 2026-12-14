@@ -1,5 +1,5 @@
-//! Shared client/peer coordinator. Fresh admission, explicit version pins, and
-//! page-zero bootstrap use the same metadata owner and Fill flights.
+//! Shared client/peer coordinator. Fresh admission and explicit version pins use the same
+//! metadata owner and Fill flights.
 
 use self::fill::Fill;
 use self::flight::AcquisitionBudget;
@@ -35,7 +35,6 @@ pub mod candidates;
 pub mod dispatch;
 pub mod fill;
 pub mod flight;
-pub(crate) mod gpu_copies;
 pub mod metadata;
 pub mod range_stream;
 pub mod sealed;
@@ -82,13 +81,13 @@ pub struct Coordinator {
     availability: Rc<crate::control::Availability>,
 }
 
-/// Metadata/bootstrap allowance. Normal pinned client ranges admit bounded page
+/// Metadata allowance. Normal pinned client ranges admit bounded page
 /// acquisitions separately; this is not a ceiling on successful pages delivered.
 pub(crate) fn default_budget(scope: &RequestScope) -> AcquisitionBudget {
-    AcquisitionBudget::new(scope.deadline.0, 32, 96)
+    AcquisitionBudget::new(scope.deadline.0, 32)
 }
 
-/// Inherit the peer's remaining route allowance without extending its deadline.
+/// Inherit the peer's remaining attempts without extending its deadline.
 pub(crate) fn inherited_budget(
     route: &crate::topology::RouteBudget,
     scope: &RequestScope,
@@ -98,8 +97,6 @@ pub(crate) fn inherited_budget(
         scope.deadline.0,
         route.deadline.0,
         route.remaining_attempts,
-        route.remaining_links,
-        route.visited.len(),
     )
     .map_err(Error::from)
 }
@@ -110,16 +107,10 @@ impl Coordinator {
         self.fill.dependencies.candidates.drivers()
     }
 
-    /// Expose the fill's hedge owner for coordinator tests.
+    /// The coordinator's range streams, for tests.
     #[cfg(test)]
-    pub(crate) fn hedge_owner(&self) -> Option<&std::sync::Arc<candidates::Hedges>> {
-        self.fill.hedge_owner()
-    }
-
-    /// In-flight GPU fetches and requests joined to them, for tests.
-    #[cfg(test)]
-    pub(crate) fn gpu_flights(&self) -> (usize, usize) {
-        self.fill.gpu_copies.flights()
+    pub(crate) fn streams(&self) -> &Rc<RangeStreams> {
+        &self.streams
     }
 
     /// Assemble worker-local services without transferring their reactor ownership.
@@ -142,8 +133,51 @@ impl Coordinator {
         }
     }
 
+    /// Build the metadata service and range streams around `fill` and
+    /// install them as one coordinator. Metadata timers and range delivery
+    /// share `delivery`'s reactor; streams share the fill's driver queue.
+    pub fn assemble(
+        fill: Rc<Fill>,
+        index: Rc<crate::store::page_table::PageTable>,
+        snapshots: std::sync::Arc<PublicationCell<Snapshot>>,
+        availability: Rc<crate::control::Availability>,
+        delivery: Rc<crate::http::Delivery>,
+        metadata_entries: usize,
+        window: usize,
+    ) -> Rc<Self> {
+        let dependencies = &fill.dependencies;
+        let owners = dependencies.metadata_owner.clone();
+        let credentials = dependencies.credentials.clone();
+        let metadata = Rc::new(MetadataService::new(
+            dependencies.candidates.clone(),
+            dependencies.origin.clone(),
+            credentials.clone(),
+            metadata_entries,
+            metadata::MetadataDependencies {
+                index,
+                owners: owners.clone(),
+                fill: fill.clone(),
+            },
+            delivery.reactor().clone(),
+        ));
+        let streams = Rc::new(RangeStreams::new(
+            owners,
+            delivery,
+            window,
+            dependencies.candidates.drivers().clone(),
+        ));
+        Rc::new(Self::new(
+            snapshots,
+            metadata,
+            fill,
+            streams,
+            credentials,
+            availability,
+        ))
+    }
+
     /// The page's ranked owners under `membership`, or `None` when ranking
-    /// fails (successor hints are best effort).
+    /// fails.
     async fn page_owners(
         &self,
         membership: std::sync::Arc<crate::topology::Membership>,
@@ -160,102 +194,6 @@ impl Coordinator {
             .ordered;
         owners.truncate(3);
         Some(owners)
-    }
-
-    /// This node answered `requester`'s page probe without a copy: remember
-    /// that `requester` is likely to fetch the page itself. A copy-only miss
-    /// is noted without ranking (deferral checks ownership); a failed
-    /// acquisition is noted when the ranking this node's own walk cached
-    /// shows both as owners. Neither path ranks a page.
-    fn note_successor(
-        &self,
-        page: &crate::model::PageId,
-        requester: &racer_wire::control::NodeId,
-        membership: &crate::topology::Membership,
-        copy_only: bool,
-    ) {
-        // Successor hints assume the successor keeps its copy.
-        if self.fill.passthrough(&page.version.object.cache) {
-            return;
-        }
-        let candidates = &self.fill.dependencies.candidates;
-        let local = &candidates.node;
-        let owners = || {
-            candidates.owns_cached(membership, page, local)
-                && candidates.owns_cached(membership, page, requester)
-        };
-        if local == requester || !(copy_only || owners()) {
-            return;
-        }
-        self.fill
-            .dependencies
-            .candidates
-            .successors
-            .borrow_mut()
-            .note(
-                page.clone(),
-                requester.clone(),
-                self.fill.dependencies.candidates.ctx().now(),
-            );
-        self.fill
-            .metrics
-            .record(crate::telemetry::Event::SuccessorHint, 1);
-    }
-
-    /// Whether to answer a non-owner's page `Acquire` with `Miss` because
-    /// another owner fetched the page after this node answered it without a
-    /// copy. Free when no hint names the page.
-    async fn defer_to_successor(
-        &self,
-        page: &crate::model::PageId,
-        requester: &racer_wire::control::NodeId,
-        membership: std::sync::Arc<crate::topology::Membership>,
-        scope: &RequestScope,
-    ) -> bool {
-        use racer_core::read::hints::{MAX_DEFERRALS, defer_allowed, successor_deferral};
-        if self.fill.passthrough(&page.version.object.cache) {
-            return false;
-        }
-        if !defer_allowed(self.fill.dependencies.flights.acquiring(page)) {
-            return false;
-        }
-        let hints = self
-            .fill
-            .dependencies
-            .candidates
-            .successors
-            .borrow()
-            .peek_for(
-                page,
-                requester,
-                self.fill.dependencies.candidates.ctx().now(),
-            );
-        if hints.is_empty() {
-            return false;
-        }
-        let Some(owners) = self.page_owners(membership, page, scope).await else {
-            return false;
-        };
-        let local = &self.fill.dependencies.candidates.node;
-        let Some(to) = successor_deferral(hints, local, requester, &owners) else {
-            return false;
-        };
-        self.fill
-            .dependencies
-            .candidates
-            .successors
-            .borrow_mut()
-            .charge(
-                page,
-                requester.clone(),
-                &to,
-                MAX_DEFERRALS,
-                self.fill.dependencies.candidates.ctx().now(),
-            );
-        self.fill
-            .metrics
-            .record(crate::telemetry::Event::SuccessorDeferral, 1);
-        true
     }
 
     /// Whether a copy-only page request from `requester` may wait on this
@@ -285,53 +223,10 @@ impl Coordinator {
         allowed
     }
 
-    /// Send this node's due copy offers; call once per
-    /// worker service turn.
-    pub(crate) fn poll_offers(&self, now: std::time::Instant) {
+    /// Send this node's due silence pings; call once per worker service turn.
+    pub(crate) fn poll_pings(&self, now: std::time::Instant) {
         let fill = &self.fill;
-        fill.dependencies
-            .candidates
-            .poll_offers(now, |page| fill.holds(page), &fill.metrics);
-        // Silence pings share the turn.
         fill.dependencies.candidates.poll_pings(now, &fill.metrics);
-    }
-
-    /// Answer a copy offer: `requester` fetched `page` from
-    /// origin as an owner ranked after this node. Note it as a successor
-    /// hint for this node's own next acquisition (it defers no readers,
-    /// `SuccessorHints::note_offer`), unless this node holds the page or is
-    /// fetching it. Never opens credentials, acquires, or sends a
-    /// body.
-    fn serve_offer(
-        &self,
-        page: &crate::model::PageId,
-        requester: &racer_wire::control::NodeId,
-    ) -> Result<PeerResponse> {
-        let holds = self.fill.holds(page);
-        let acquiring = self.fill.dependencies.flights.acquiring(page);
-        if &self.fill.dependencies.candidates.node != requester
-            && self
-                .fill
-                .dependencies
-                .candidates
-                .successors
-                .borrow_mut()
-                .note_offer(
-                    page.clone(),
-                    requester.clone(),
-                    holds,
-                    acquiring,
-                    self.fill.dependencies.candidates.ctx().now(),
-                )
-        {
-            self.fill
-                .metrics
-                .record(crate::telemetry::Event::SuccessorHint, 1);
-            self.fill
-                .metrics
-                .record(crate::telemetry::Event::OrphanOfferNoted, 1);
-        }
-        Ok(PeerResponse::Miss)
     }
 
     /// Serve a page copy-only: a local copy or `Miss`, never acquisition.
@@ -383,7 +278,7 @@ impl Coordinator {
             let directory = self.streams.directory();
             let ClientRequest { kind, origin } = request;
             let selector = match &kind {
-                ReadKind::Subscription { pin, .. }
+                ReadKind::Get { pin, .. }
                 | ReadKind::HostRead { pin, .. }
                 | ReadKind::GpuRead { pin, .. } => pin
                     .clone()
@@ -401,27 +296,23 @@ impl Coordinator {
                 )
                 .await?;
             validate_metadata(&metadata, &origin.object, &selector)?;
-            // Direct reads have no client credits. The dataplane paces them
-            // with its own window, at least `range_window_pages`, and releases
-            // each page after writing it.
+            // Direct reads have no client read-ahead. The dataplane paces them
+            // with its own window, at least `range_window_pages`. Every read
+            // releases each page once it is written.
             let direct_window = crate::client::DIRECT_WINDOW_PAGES.max(self.streams.window_pages());
             let kind = match kind {
                 ReadKind::HostRead { range, .. } | ReadKind::GpuRead { range, .. } => {
-                    ReadKind::Subscription {
+                    ReadKind::Get {
                         pin: None,
                         range,
-                        page_credits: direct_window,
-                        byte_credits: direct_byte_credits(direct_window, snapshot.page_size),
+                        read_ahead: direct_window,
                     }
                 }
                 kind => kind,
             };
             match kind {
-                ReadKind::Subscription {
-                    range,
-                    page_credits,
-                    byte_credits,
-                    ..
+                ReadKind::Get {
+                    range, read_ahead, ..
                 } => {
                     if metadata.length == 0 && range.is_none() {
                         return Ok(ReadResponse {
@@ -434,7 +325,6 @@ impl Coordinator {
                         metadata.length,
                         snapshot.page_size,
                     )?;
-                    let passthrough = self.fill.passthrough(&origin.object.cache);
                     let mut body = self.streams.open(
                         metadata.clone(),
                         range,
@@ -442,10 +332,7 @@ impl Coordinator {
                         membership,
                         scope.clone(),
                     )?;
-                    if passthrough {
-                        body.set_passthrough();
-                    }
-                    body.configure_subscription(page_credits, byte_credits)?;
+                    body.configure_read_ahead(read_ahead)?;
                     Ok(ReadResponse {
                         metadata,
                         payload: ReadPayload::Stream(body),
@@ -455,7 +342,7 @@ impl Coordinator {
                     metadata,
                     payload: ReadPayload::Empty,
                 }),
-                // Mapped to Subscription above.
+                // Mapped to Get above.
                 ReadKind::HostRead { .. } | ReadKind::GpuRead { .. } => Err(Error::Internal),
             }
         })
@@ -555,16 +442,13 @@ impl Coordinator {
             .await?;
         Ok(match response.response() {
             PeerResponse::Prefetch(results) => PeerResponse::Prefetch(results.clone()),
-            PeerResponse::Overloaded => PeerResponse::Overloaded,
-            PeerResponse::FlightFull => PeerResponse::FlightFull,
-            PeerResponse::Unavailable => PeerResponse::Unavailable,
             PeerResponse::Miss => PeerResponse::Miss,
             PeerResponse::StaleMembership => PeerResponse::StaleMembership,
-            PeerResponse::VersionUnavailable => PeerResponse::VersionUnavailable,
-            PeerResponse::NotFound => PeerResponse::NotFound,
-            PeerResponse::OriginRejected => PeerResponse::OriginRejected,
-            PeerResponse::OriginForbidden => PeerResponse::OriginForbidden,
-            _ => return Err(Error::CorruptRecord),
+            response => response_error(response)
+                .and_then(|error| racer_core::read::Error::try_from(error).ok())
+                .and_then(racer_core::read::peer_error)
+                .and_then(response_from_kind)
+                .ok_or(Error::CorruptRecord)?,
         })
     }
 
@@ -586,7 +470,7 @@ impl Coordinator {
         Ok(metadata.immutable())
     }
 
-    /// Admit a client read using the default metadata/bootstrap allowance.
+    /// Admit a client read using the default metadata allowance.
     pub fn read<'a>(
         &'a self,
         request: ClientRequest,
@@ -606,23 +490,13 @@ impl LocalPageService for Coordinator {
         Box::pin(async move {
             scope.check()?;
             let requester = verified.origin().node().clone();
-            let request = verified.into_signed().request;
+            let request = verified.into_authenticated().request;
             crate::peer::check_membership(&request, &membership)?;
             if request.route.request != scope.request
                 || request.origin.request != request.route.request
                 || request.origin.attempt != request.route.attempt
             {
                 return Err(Error::Unauthorized);
-            }
-            if let PeerOperation::Page {
-                page,
-                mode: FetchMode::Offer,
-            } = &request.operation
-            {
-                if page.version.object != request.origin.object {
-                    return Err(Error::InvalidRequest);
-                }
-                return self.serve_offer(page, &requester);
             }
             if let PeerOperation::Page {
                 page,
@@ -640,28 +514,20 @@ impl LocalPageService for Coordinator {
                 return Ok(PeerResponse::Miss);
             }
             let object = match &request.operation {
-                PeerOperation::Subscribe { .. } => None,
-                PeerOperation::Bootstrap { object, .. } => Some(object),
-                PeerOperation::Page { page, .. } => Some(&page.version.object),
-                PeerOperation::Metadata { object, .. } => Some(object),
-                PeerOperation::Prefetch { version, .. } => Some(&version.object),
+                PeerOperation::Page { page, .. } => &page.version.object,
+                PeerOperation::Metadata { object, .. } => object,
+                PeerOperation::Prefetch { version, .. } => &version.object,
             };
-            let object_matches = object.is_some_and(|object| object == &request.origin.object);
+            let object_matches = object == &request.origin.object;
             use racer_core::read::{ServeAction, ServeFacts, serve_action};
             let facts = |cache_available| ServeFacts {
                 operation: candidates::operation_kind(&request.operation),
                 copy_only: matches!(
                     request.operation,
-                    PeerOperation::Bootstrap {
-                        mode: FetchMode::CopyOnly,
-                        ..
-                    } | PeerOperation::Page {
+                    PeerOperation::Page {
                         mode: FetchMode::CopyOnly,
                         ..
                     } | PeerOperation::Metadata {
-                        mode: FetchMode::CopyOnly,
-                        ..
-                    } | PeerOperation::Subscribe {
                         mode: FetchMode::CopyOnly,
                         ..
                     }
@@ -674,7 +540,6 @@ impl LocalPageService for Coordinator {
             if let ServeAction::Reject(error) = serve_action(facts(true)) {
                 return Err(error.into());
             }
-            let object = object.ok_or(Error::InvalidRequest)?;
             // `metadata` checks cache admission against the current publication.
             let cache_available = self.availability.metadata(&object.cache);
             let action = serve_action(facts(cache_available));
@@ -685,43 +550,9 @@ impl LocalPageService for Coordinator {
             effective.deadline.0 =
                 racer_core::read::serve_deadline(effective.deadline.0, request.route.deadline.0);
             effective.check()?;
-            // A non-owner's Acquire for a page another owner fetched after
-            // this node answered it without a copy is served copy-only: the
-            // reader asks that owner next instead of this node fetching the
-            // page again.
-            if let PeerOperation::Page {
-                page,
-                mode: FetchMode::Acquire,
-            } = &request.operation
-                && self
-                    .defer_to_successor(page, &requester, membership.clone(), &effective)
-                    .await
-            {
-                return self.serve_page_copy(page, &effective, true).await;
-            }
-            // Answers to a page probe without a copy are noted below.
-            let noted = match &request.operation {
-                PeerOperation::Page { page, mode } => {
-                    Some((page.clone(), matches!(mode, FetchMode::CopyOnly)))
-                }
-                _ => None,
-            };
-            let noted_membership = membership.clone();
-            let noted_requester = requester.clone();
             // Copy-only never opens credentials and never invokes acquisition.
             // The ingress lease is still retained while serving those bytes.
             let result = match request.operation {
-                PeerOperation::Bootstrap {
-                    object,
-                    mode: FetchMode::CopyOnly,
-                } => {
-                    let context = OriginContext {
-                        object,
-                        metadata: None,
-                        authorization: None,
-                    };
-                    self.metadata.bootstrap_copy(&context, &effective).await
-                }
                 PeerOperation::Page {
                     page,
                     mode: FetchMode::CopyOnly,
@@ -735,101 +566,19 @@ impl LocalPageService for Coordinator {
                     object,
                     selector,
                     mode: FetchMode::CopyOnly,
-                } => {
-                    let context = OriginContext {
-                        object: object.clone(),
-                        metadata: None,
-                        authorization: None,
-                    };
-                    self.metadata
-                        .copy_only(selector.clone(), &context, &effective)
-                        .await
-                        .and_then(|value| match value {
-                            Some(metadata) => {
-                                validate_metadata(&metadata, &object, &selector)?;
-                                Ok(PeerResponse::Metadata(metadata))
-                            }
-                            None => Ok(PeerResponse::Miss),
-                        })
-                }
+                } => self.serve_metadata_copy(object, selector, &effective).await,
                 operation => {
                     debug_assert_eq!(action, ServeAction::Acquire);
-                    let mut budget = inherited_budget(&request.route, &effective)?;
-                    let context = self.open_context(request.origin)?;
-                    match operation {
-                        PeerOperation::Bootstrap {
-                            mode: FetchMode::Acquire,
-                            ..
-                        } => {
-                            self.fill
-                                .metrics
-                                .record(crate::telemetry::Event::PeerBootstrap, 1);
-                            self.metadata
-                                .bootstrap_peer(membership, &context, &effective, &mut budget)
-                                .await
-                        }
-                        PeerOperation::Page {
-                            page,
-                            mode: FetchMode::Acquire,
-                        } => {
-                            // A remote demand read joining a prefetch flight
-                            // promotes it.
-                            self.streams.directory().prefetch.promote(&page);
-                            self.fill
-                                .acquire_ciphertext(
-                                    page.clone(),
-                                    membership,
-                                    &context,
-                                    &effective,
-                                    &mut budget,
-                                )
-                                .await
-                                .and_then(|page_result| {
-                                    page_result.validate_metadata()?;
-                                    Ok(PeerResponse::Page {
-                                        metadata: page_result.metadata,
-                                        ciphertext: page_result.ciphertext,
-                                    })
-                                })
-                        }
-                        PeerOperation::Metadata {
-                            object,
-                            selector,
-                            mode: FetchMode::Acquire,
-                        } => self
-                            .metadata
-                            .resolve_with_budget(
-                                selector.clone(),
-                                membership,
-                                &context,
-                                &effective,
-                                &mut budget,
-                            )
-                            .await
-                            .and_then(|metadata| {
-                                validate_metadata(&metadata, &object, &selector)?;
-                                Ok(PeerResponse::Metadata(metadata))
-                            }),
-                        PeerOperation::Prefetch { version, action } => {
-                            crate::prefetch::service::serve(
-                                self, version, action, membership, &context, &effective,
-                            )
-                            .await
-                        }
-                        _ => Err(Error::InvalidRequest),
-                    }
+                    self.serve_acquire(
+                        operation,
+                        request.origin,
+                        &request.route,
+                        membership,
+                        &effective,
+                    )
+                    .await
                 }
             };
-            if let Some((page, copy_only)) = noted {
-                let missed = match &result {
-                    Ok(PeerResponse::Miss) => copy_only,
-                    Err(_) => !copy_only,
-                    Ok(_) => false,
-                };
-                if missed {
-                    self.note_successor(&page, &noted_requester, &noted_membership, copy_only);
-                }
-            }
             match result {
                 Ok(response) => Ok(response),
                 Err(error) => {
@@ -839,6 +588,82 @@ impl LocalPageService for Coordinator {
                 }
             }
         })
+    }
+}
+
+impl Coordinator {
+    /// A copy-only metadata request: this node's retained descriptor, or a miss.
+    async fn serve_metadata_copy(
+        &self,
+        object: ObjectId,
+        selector: MetadataSelector,
+        scope: &RequestScope,
+    ) -> Result<PeerResponse> {
+        let context = OriginContext {
+            object: object.clone(),
+            metadata: None,
+            authorization: None,
+        };
+        match self
+            .metadata
+            .copy_only(selector.clone(), &context, scope)
+            .await?
+        {
+            Some(metadata) => {
+                validate_metadata(&metadata, &object, &selector)?;
+                Ok(PeerResponse::Metadata(metadata))
+            }
+            None => Ok(PeerResponse::Miss),
+        }
+    }
+
+    /// An acquiring request: open its credentials and acquire with the attempts its route
+    /// carries.
+    async fn serve_acquire(
+        &self,
+        operation: PeerOperation,
+        origin: PeerOriginContext,
+        route: &crate::topology::RouteBudget,
+        membership: std::sync::Arc<crate::topology::Membership>,
+        scope: &RequestScope,
+    ) -> Result<PeerResponse> {
+        let mut budget = inherited_budget(route, scope)?;
+        let context = self.open_context(origin)?;
+        match operation {
+            PeerOperation::Page {
+                page,
+                mode: FetchMode::Acquire,
+            } => {
+                // A remote demand read joining a prefetch flight promotes it.
+                self.streams.directory().prefetch.promote(&page);
+                let page_result = self
+                    .fill
+                    .acquire_ciphertext(page.clone(), membership, &context, scope, &mut budget)
+                    .await?;
+                page_result.validate_metadata()?;
+                Ok(PeerResponse::Page {
+                    metadata: page_result.metadata,
+                    ciphertext: page_result.ciphertext,
+                })
+            }
+            PeerOperation::Metadata {
+                object,
+                selector,
+                mode: FetchMode::Acquire,
+            } => {
+                let metadata = self
+                    .metadata
+                    .resolve_with_budget(selector.clone(), membership, &context, scope, &mut budget)
+                    .await?;
+                validate_metadata(&metadata, &object, &selector)?;
+                Ok(PeerResponse::Metadata(metadata))
+            }
+            PeerOperation::Prefetch { version, action } => {
+                crate::prefetch::service::serve(self, version, action, membership, &context, scope)
+                    .await
+            }
+            _ => Err(Error::InvalidRequest),
+        }
     }
 }
 
@@ -877,12 +702,6 @@ fn validate_metadata(
 }
 
 /// Preserve the object's length when translating an unsatisfiable client range.
-/// Byte credits for a direct read's `window` pages at the published page
-/// size, so a small-page cluster does not grant 16 MiB per page.
-fn direct_byte_credits(window: usize, page: PageSize) -> u64 {
-    (window as u64).saturating_mul(page.get())
-}
-
 fn resolve_range(range: ByteRange, length: u64, page: PageSize) -> Result<ResolvedRange> {
     range
         .resolve_paged(length, page)
@@ -892,22 +711,39 @@ fn resolve_range(range: ByteRange, length: u64, page: PageSize) -> Result<Resolv
         })
 }
 
+/// The error a peer response reports, with stale membership kept distinct for
+/// candidate walks and metadata refreshes.
+pub(crate) fn response_error(response: &PeerResponse) -> Option<Error> {
+    match response {
+        PeerResponse::StaleMembership => Some(Error::IncompatibleMembership),
+        _ => racer_core::read::errors::response_error(response.kind()).map(Error::from),
+    }
+}
+
+/// The non-payload response a response kind names.
+fn response_from_kind(kind: racer_core::read::ResponseKind) -> Option<PeerResponse> {
+    use racer_core::read::ResponseKind;
+    Some(match kind {
+        ResponseKind::Miss => PeerResponse::Miss,
+        ResponseKind::NotFound => PeerResponse::NotFound,
+        ResponseKind::VersionUnavailable => PeerResponse::VersionUnavailable,
+        ResponseKind::Unavailable => PeerResponse::Unavailable,
+        ResponseKind::Overloaded => PeerResponse::Overloaded,
+        ResponseKind::FlightFull => PeerResponse::FlightFull,
+        ResponseKind::OriginRejected => PeerResponse::OriginRejected,
+        ResponseKind::OriginForbidden => PeerResponse::OriginForbidden,
+        ResponseKind::StaleMembership => PeerResponse::StaleMembership,
+        _ => return None,
+    })
+}
+
 /// Translate expected acquisition failures without masking internal peer errors.
 fn peer_error(error: Error) -> Result<PeerResponse> {
-    use racer_core::read::ResponseKind;
-    let kind = racer_core::read::Error::try_from(error)
+    racer_core::read::Error::try_from(error)
         .ok()
-        .and_then(racer_core::read::peer_error);
-    Ok(match kind {
-        Some(ResponseKind::NotFound) => PeerResponse::NotFound,
-        Some(ResponseKind::VersionUnavailable) => PeerResponse::VersionUnavailable,
-        Some(ResponseKind::Overloaded) => PeerResponse::Overloaded,
-        Some(ResponseKind::FlightFull) => PeerResponse::FlightFull,
-        Some(ResponseKind::OriginRejected) => PeerResponse::OriginRejected,
-        Some(ResponseKind::OriginForbidden) => PeerResponse::OriginForbidden,
-        Some(ResponseKind::Unavailable) => PeerResponse::Unavailable,
-        _ => return Err(error),
-    })
+        .and_then(racer_core::read::peer_error)
+        .and_then(response_from_kind)
+        .ok_or(error)
 }
 
 #[cfg(test)]

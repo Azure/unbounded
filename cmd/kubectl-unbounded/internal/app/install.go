@@ -683,7 +683,7 @@ func (h *installHandler) waitForOperator(ctx context.Context) error {
 			if !apierrors.IsNotFound(err) {
 				return fmt.Errorf("get unbounded-operator deployment: %w", err)
 			}
-		} else if deploymentRolloutComplete(deploy) {
+		} else if deploymentAvailable(deploy) {
 			return nil
 		}
 
@@ -780,6 +780,28 @@ func deploymentRolloutComplete(deploy *appsv1.Deployment) bool {
 		deploy.Status.UpdatedReplicas == desired &&
 		deploy.Status.Replicas == desired &&
 		deploy.Status.AvailableReplicas == desired
+}
+
+// deploymentAvailable reports whether the operator Deployment can serve: the
+// controller has observed the current generation, every desired replica belongs
+// to the new ReplicaSet, and at least one replica is available. It deliberately
+// does not require every replica to be available, because host-networked
+// replicas each need their own node and a single-node cluster can run only one.
+//
+// Requiring UpdatedReplicas == desired keeps the upgrade guard: while an old
+// ReplicaSet is still available and the new one is not, the rollout is not
+// reported as ready. Once every pod is from the new ReplicaSet, one available
+// replica is enough for install to proceed.
+func deploymentAvailable(deploy *appsv1.Deployment) bool {
+	desired := int32(1)
+	if deploy.Spec.Replicas != nil {
+		desired = *deploy.Spec.Replicas
+	}
+
+	return deploy.Status.ObservedGeneration >= deploy.Generation &&
+		deploy.Status.UpdatedReplicas == desired &&
+		deploy.Status.Replicas == desired &&
+		deploy.Status.AvailableReplicas >= 1
 }
 
 func applyManifestFS(ctx context.Context, logger *slog.Logger, k8sClient client.Client, manifests fs.FS, fieldManager string, mutate func(*unstructured.Unstructured) error) error {

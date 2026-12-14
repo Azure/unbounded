@@ -13,8 +13,8 @@ pub mod delivery {
     //!
     //! Interrupted operations yield and retry. Accepted progress resets the stall
     //! clock; turns yield after 256 KiB or 32 successful calls, with 1 MiB maximum
-    //! sends. [`Observer`] selects checked scopes and observes direct bytes and
-    //! before/after-send boundaries without releasing owned resources.
+    //! sends. [`Observer`] selects checked scopes and observes accepted bytes
+    //! without releasing owned resources.
     //!
     //! Callers validate identity, framing, and the socket, call `begin_io` before the
     //! first poll, and consume HTTP framing after success. Authorization, deadline
@@ -26,7 +26,7 @@ pub mod delivery {
     use std::{io, task::Poll, time::Instant};
 
     /// Caller policy and observation at the same boundaries as the send mechanism.
-    /// Callbacks may reject a send but must not release any completion-owned resource.
+    /// Callbacks must not release any completion-owned resource.
     pub trait Observer<C: Context> {
         /// Select and check the next send scope, using last socket progress.
         fn scope(&self, stalled_at: Instant) -> Result<C, C::Scope>;
@@ -37,14 +37,6 @@ pub mod delivery {
         /// Observe every accepted byte, through a direct or owned send. Called
         /// once per cursor advance.
         fn delivered_bytes(&self, _count: usize) {}
-
-        /// Observe the next owned send and total unaccepted bytes.
-        fn before_send(&self, _count: usize, _remaining: usize) {}
-
-        /// Check a completed owned send before advancing the accepted cursor.
-        fn after_send(&self, _count: usize, _accepted: usize) -> Result<C, ()> {
-            Ok(())
-        }
     }
 
     /// Immutable bytes, their socket-accepted cursor, and stable owning views.
@@ -95,12 +87,10 @@ pub mod delivery {
                     if view.send_bytes()?.len() != count {
                         return Err(racer_io::Error::Io.into());
                     }
-                    observer.before_send(count, owner.bytes().len());
                     let completion = reactor
                         .send(connection.socket(), view, (owner, connection), &scope)
                         .await?;
                     (owner, connection) = completion.lease;
-                    observer.after_send(count, completion.bytes)?;
                     completion.bytes
                 }
                 Err(_) => return Err(racer_io::Error::Io.into()),
@@ -151,7 +141,6 @@ pub mod delivery {
     mod tests {
         use super::super::fixtures::{Failure, Key, TestScope};
         use super::*;
-        use crate::Error;
         use racer_io::scoped::Reactor;
         use std::{
             cell::{Cell, RefCell},
@@ -304,7 +293,7 @@ pub mod delivery {
                     .poll(&mut std::task::Context::from_waker(Waker::noop()))
                     .is_pending()
             );
-            assert_eq!(*observer.events.borrow(), [("before", SEND_BYTES)]);
+            assert!(observer.events.borrow().is_empty());
             assert_eq!(weak.strong_count(), 2);
             assert_eq!(reactor.in_flight(), 1);
             drop(work);
@@ -315,48 +304,12 @@ pub mod delivery {
             assert!(slot.upgrade().is_none());
         }
 
-        /// A rejected owned-send completion fails without advancing the cursor.
-        #[test]
-        fn direct_completion_rejection_does_not_advance() {
-            let reactor = Rc::new(Reactor::new(16, &racer_io::Env::host()));
-            reactor.init().unwrap();
-            let (connection, mut peer, slot) = connection();
-            while connection.socket().try_send(&[0; 8192]).is_ok() {}
-            let observer = Observe::default();
-            observer.reject.set(true);
-            let owner = Reader {
-                bytes: Rc::new(vec![5; 64]),
-                sent: 0,
-            };
-            let mut work = Box::pin(send_direct(&reactor, owner, connection, &observer));
-            assert!(
-                work.as_mut()
-                    .poll(&mut std::task::Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            assert_eq!(*observer.events.borrow(), [("before", 64)]);
-            // Drain the peer only after the owned send is in flight.
-            let reader = std::thread::spawn(move || {
-                let mut received = Vec::new();
-                let _ = peer.read_to_end(&mut received);
-            });
-            let result = drive(&reactor, work);
-            assert!(matches!(result, Err(Failure::Http(Error::Malformed))));
-            assert_eq!(*observer.events.borrow(), [("before", 64), ("after", 64)]);
-            assert_eq!(observer.delivered.get(), 0);
-            assert!(slot.upgrade().is_none());
-            assert_eq!(reactor.in_flight(), 0);
-            reader.join().unwrap();
-        }
-
-        /// Record callback order and inject scope or completion rejection.
+        /// Record callback order and inject scope rejection.
         #[derive(Default)]
         struct Observe {
             events: RefCell<Vec<(&'static str, usize)>>,
 
             delivered: Cell<usize>,
-
-            reject: Cell<bool>,
 
             scope_error: Cell<bool>,
 
@@ -381,20 +334,6 @@ pub mod delivery {
             /// Total every accepted byte.
             fn delivered_bytes(&self, count: usize) {
                 self.delivered.set(self.delivered.get() + count);
-            }
-
-            /// Record the owned send before its submission.
-            fn before_send(&self, count: usize, _: usize) {
-                self.events.borrow_mut().push(("before", count));
-            }
-
-            /// Record completion and optionally reject it before cursor advancement.
-            fn after_send(&self, _: usize, count: usize) -> Result<Caller, ()> {
-                self.events.borrow_mut().push(("after", count));
-                if self.reject.get() {
-                    return Err(Error::Malformed.into());
-                }
-                Ok(())
             }
         }
 

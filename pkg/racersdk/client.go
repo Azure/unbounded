@@ -17,20 +17,19 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Azure/unbounded/pkg/racersdk/internal/sdkhook"
 	"github.com/Azure/unbounded/pkg/racersdk/internal/wire"
 )
-
-func init() {
-	sdkhook.NewClientAt = newClient
-	sdkhook.ServeOriginAt = serveOrigin
-}
 
 // ClientConfig configures a [Client].
 type ClientConfig struct {
 	// Cache names the Racer cache, a DNS subdomain such as "blobs". The
-	// client connects to /run/racer/<Cache>/client/socket.
+	// client connects to /run/racer/<Cache>/client/socket unless SocketPath
+	// is set.
 	Cache string
+	// SocketPath optionally overrides the Unix socket path, for tests and
+	// embedders that place sockets elsewhere. Empty uses
+	// /run/racer/<Cache>/client/socket.
+	SocketPath string
 	// MaxConnections bounds concurrent [Client.Get] transfers without
 	// [ReadOptions.SmallObject]. Zero means 64. SmallObject transfers have a
 	// separate four-slot lane. [Client.Stat] and the prefetch calls share another
@@ -38,12 +37,12 @@ type ClientConfig struct {
 	// Stat. Each lane has a bounded queue; calls fail with [ErrUnavailable] if
 	// it is full or the wait times out.
 	MaxConnections int
-	// PageCredits is how many pages Racer may send ahead of the reader on
-	// each [Client.Get]. Racer's fetch window for a read is the smaller of
-	// this and the dataplane's own range window, so it bounds single-read
-	// throughput. Zero means 2; the maximum is 64. Each credit lets Racer hold
-	// one more 16 MiB page for the read.
-	PageCredits int
+	// ReadAheadPages is how many pages Racer may hold ahead of the socket
+	// on each [Client.Get]. Racer's fetch window for a read is the smaller
+	// of this and the dataplane's own range window, so it bounds single-read
+	// throughput. Zero lets Racer choose (currently 2); the maximum is 64.
+	// Each page lets Racer hold one more 16 MiB page for the read.
+	ReadAheadPages int
 }
 
 // Internal limits. Stat and small-object reads have their own lanes so they
@@ -60,11 +59,6 @@ const (
 	// and Get always dials, so a burst of Stats must not leave the pool
 	// holding the slots a later Get needs.
 	statIdleConnections = 4
-	// defaultPageCredits is the number of pages Racer may send ahead of the
-	// reader when ClientConfig.PageCredits is zero.
-	defaultPageCredits = 2
-	// maxPageCredits is the largest credit window Racer accepts.
-	maxPageCredits = 64
 )
 
 type clientLimits struct {
@@ -88,10 +82,10 @@ var defaultClientLimits = clientLimits{
 // Client reads objects from a Racer cache over its local Unix socket. It is
 // safe for concurrent use; create one per cache and share it.
 type Client struct {
-	path    string
-	limits  clientLimits
-	maxIdle int
-	credits int
+	path      string
+	limits    clientLimits
+	maxIdle   int
+	readAhead int
 
 	bulk, small, stat lane
 
@@ -122,7 +116,12 @@ func NewClient(config ClientConfig) (*Client, error) {
 		return nil, err
 	}
 
-	return newClient(config, "/run/racer/"+name+"/client/socket")
+	path := config.SocketPath
+	if path == "" {
+		path = "/run/racer/" + name + "/client/socket"
+	}
+
+	return newClient(config, path)
 }
 
 func newClient(config ClientConfig, path string) (*Client, error) {
@@ -138,26 +137,22 @@ func newClient(config ClientConfig, path string) (*Client, error) {
 		config.MaxConnections = defaultMaxConnections
 	}
 
-	if config.PageCredits < 0 || config.PageCredits > maxPageCredits {
-		return nil, invalid("client config", errors.New("PageCredits must be in [0, 64]"))
-	}
-
-	if config.PageCredits == 0 {
-		config.PageCredits = defaultPageCredits
+	if config.ReadAheadPages < 0 || config.ReadAheadPages > wire.MaxReadAhead {
+		return nil, invalid("client config", errors.New("ReadAheadPages must be in [0, 64]"))
 	}
 
 	ctx, cancel := context.WithCancelCause(context.Background())
 
 	return &Client{
-		path:    path,
-		limits:  defaultClientLimits,
-		credits: config.PageCredits,
-		maxIdle: min(statIdleConnections, config.MaxConnections),
-		bulk:    newLane(config.MaxConnections, bulkQueue),
-		small:   newLane(smallConnections, smallQueue),
-		stat:    newLane(config.MaxConnections, statQueue),
-		ctx:     ctx,
-		cancel:  cancel,
+		path:      path,
+		limits:    defaultClientLimits,
+		readAhead: config.ReadAheadPages,
+		maxIdle:   min(statIdleConnections, config.MaxConnections),
+		bulk:      newLane(config.MaxConnections, bulkQueue),
+		small:     newLane(smallConnections, smallQueue),
+		stat:      newLane(config.MaxConnections, statQueue),
+		ctx:       ctx,
+		cancel:    cancel,
 	}, nil
 }
 
@@ -353,16 +348,15 @@ func (c *Client) Get(ctx context.Context, request Request, options ...ReadOption
 	}
 
 	r.Pin = o.ETag
-	subscription := wire.SubscriptionOptions{
+	get := wire.GetOptions{
 		Offset:      uint64(o.Offset),
 		Length:      uint64(o.Length),
-		PageCredits: c.credits,
-		ByteCredits: uint64(c.credits) * PageSize,
+		ReadAhead:   c.readAhead,
 		SmallObject: o.SmallObject,
 		Pin:         o.ETag,
 	}
 
-	head, err := wire.SubscriptionHead(r, subscription)
+	head, err := wire.GetHead(r, get)
 	if err != nil {
 		return nil, invalid(op, err)
 	}
@@ -379,7 +373,7 @@ func (c *Client) Get(ctx context.Context, request Request, options ...ReadOption
 
 	ctx, done := c.bind(ctx)
 
-	object, err := c.open(ctx, head, subscription)
+	object, err := c.open(ctx, head, get)
 	if err != nil {
 		done()
 		release()
@@ -393,7 +387,7 @@ func (c *Client) Get(ctx context.Context, request Request, options ...ReadOption
 	return object, nil
 }
 
-func (c *Client) open(ctx context.Context, head []byte, o wire.SubscriptionOptions) (*Object, error) {
+func (c *Client) open(ctx context.Context, head []byte, o wire.GetOptions) (*Object, error) {
 	const op = "get"
 
 	// Each transfer gets its own connection, closed when the transfer ends.
@@ -430,7 +424,7 @@ func (c *Client) open(ctx context.Context, head []byte, o wire.SubscriptionOptio
 		return fail(err)
 	}
 
-	response, err := wire.ParseSubscriptionResponse(raw, o)
+	response, err := wire.ParseGetResponse(raw, o)
 	if err != nil {
 		return fail(err)
 	}
@@ -440,15 +434,12 @@ func (c *Client) open(ctx context.Context, head []byte, o wire.SubscriptionOptio
 	}
 
 	return &Object{
-		ctx:      ctx,
-		stop:     stop,
-		conn:     conn,
-		timeout:  c.limits.bodyTimeout,
-		metadata: fromWireMetadata(response.Metadata),
-		seq:      wire.NewSequence(response.First, response.End),
-		first:    response.First,
-		end:      response.End,
-		pages:    response.Pages,
+		ctx:       ctx,
+		stop:      stop,
+		conn:      conn,
+		timeout:   c.limits.bodyTimeout,
+		metadata:  fromWireMetadata(response.Metadata),
+		remaining: int64(response.End - response.First),
 	}, nil
 }
 

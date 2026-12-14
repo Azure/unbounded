@@ -64,16 +64,8 @@ type PrefetchSpec struct {
 
 // StatusOptions selects what [Client.PrefetchStatus] returns.
 type StatusOptions struct {
-	// Wait blocks until the ticket settles or Wait elapses, whichever is
-	// first. Racer caps it (default 60s) and rejects larger values.
-	Wait time.Duration
-	// Coverage probes owners for resident bytes of the desired set.
-	Coverage bool
 	// Refs is "", "failed", or "all" and selects per-ref outcomes.
 	Refs string
-	// Cursor continues a previous page of refs from
-	// [PrefetchStatus.NextCursor].
-	Cursor string
 }
 
 // PrefetchState is the state of a ticket.
@@ -103,12 +95,6 @@ type PrefetchBytes struct {
 	Failed            int64
 }
 
-// PrefetchCoverage reports probed residency of the desired set.
-type PrefetchCoverage struct {
-	ResidentBytes int64
-	ObservedAt    time.Time
-}
-
 // PrefetchRefStatus is the outcome of one ref.
 type PrefetchRefStatus struct {
 	// Index is the ref position in the submitted spec.
@@ -125,7 +111,7 @@ type PrefetchRefStatus struct {
 }
 
 // PrefetchStatus mirrors Racer's ticket status. List summaries leave the
-// counters, timestamps other than ExpiresAt, Coverage, and Refs zero.
+// counters, timestamps other than ExpiresAt, and Refs zero.
 type PrefetchStatus struct {
 	ID       string
 	CacheUID string
@@ -148,11 +134,8 @@ type PrefetchStatus struct {
 	RefsFailed    int64
 	RefsPending   int64
 	Bytes         PrefetchBytes
-	// Coverage is set only when requested.
-	Coverage *PrefetchCoverage
-	// Refs is set only when requested; continue with NextCursor.
-	Refs       []PrefetchRefStatus
-	NextCursor string
+	// Refs is set only when requested.
+	Refs []PrefetchRefStatus
 	// Created reports that [Client.Prefetch] created the ticket (HTTP 201).
 	Created bool
 }
@@ -246,17 +229,17 @@ func (c *Client) PrefetchStatus(ctx context.Context, id string, opts StatusOptio
 		return PrefetchStatus{}, invalid(op, err)
 	}
 
-	if opts.Wait < 0 || opts.Refs != "" && opts.Refs != "failed" && opts.Refs != "all" {
+	if opts.Refs != "" && opts.Refs != "failed" && opts.Refs != "all" {
 		return PrefetchStatus{}, invalid(op, errors.New("invalid status options"))
 	}
 
 	path := wire.PrefetchPath + "/" + id
-	if q := (wire.PrefetchQuery{Wait: opts.Wait, Coverage: opts.Coverage, Refs: opts.Refs, Cursor: opts.Cursor}).Encode(); q != "" {
+	if q := (wire.PrefetchQuery{Refs: opts.Refs}).Encode(); q != "" {
 		path += "?" + q
 	}
 
 	var out wire.PrefetchStatus
-	if _, err := c.prefetchCall(ctx, op, http.MethodGet, path, nil, nil, opts.Wait, &out); err != nil {
+	if _, err := c.prefetchCall(ctx, op, http.MethodGet, path, nil, nil, 0, &out); err != nil {
 		return PrefetchStatus{}, err
 	}
 
@@ -402,14 +385,6 @@ func fromWirePrefetch(w wire.PrefetchStatus) PrefetchStatus {
 
 	if w.Reason != nil {
 		s.Reason = *w.Reason
-	}
-
-	if w.Coverage != nil {
-		s.Coverage = &PrefetchCoverage{ResidentBytes: clamp(w.Coverage.ResidentBytes), ObservedAt: millis(w.Coverage.ObservedAtMs)}
-	}
-
-	if w.NextCursor != nil {
-		s.NextCursor = *w.NextCursor
 	}
 
 	for _, r := range w.Refs {

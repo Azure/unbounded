@@ -198,11 +198,11 @@ resources and lets the operator deploy machina and unbounded-net from
 
 ## Next Steps
 
-- **[Getting Started]({{< relref "guides/getting-started" >}})** -- The
+- **[Getting Started](https://unbounded-cloud.io/guides/getting-started/)** -- The
   quickstart bootstraps `unbounded-operator` and requests unbounded-net through
   the cluster Site.
-- **[Networking Reference]({{< relref "reference/networking" >}})** -- Full
+- **[Networking Reference](https://unbounded-cloud.io/reference/networking/)** -- Full
   CRD specifications, configuration flags, routing flows, and operational
   guides.
-- **[Architecture Reference]({{< relref "reference/architecture" >}})** --
+- **[Architecture Reference](https://unbounded-cloud.io/reference/architecture/)** --
   How networking fits into the overall system design.

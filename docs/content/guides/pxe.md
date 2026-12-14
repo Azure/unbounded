@@ -55,7 +55,7 @@ scoping is inherent to the per-site component):
 | `--health-port` | 8081 | Health/readiness probe port |
 | `--serve-url` | | External URL of this metalman instance |
 | `--default-netboot-image` | release-matched `netboot` image | Configured netboot OCI artifact used when `spec.host.netboot.netbootImage` is omitted |
-| `--experimental-container-isolation` | `false` | Enable the experimental `container` isolation mode: every agent configuration metalman renders opts in. Without it, a Machine that declares `spec.isolation: container` is not replaced and gets no agent configuration, but `grub.cfg` still chainloads its local disk when no install is pending. Not set by the operator; append it with a metalman `extraArgs` [workload override]({{< relref "reference/workload-overrides" >}}). See [Enabling the container mode]({{< relref "reference/agent/isolation#enabling-the-container-mode" >}}) |
+| `--experimental-container-isolation` | `false` | Enable the experimental `container` isolation mode: every agent configuration metalman renders opts in. Without it, a Machine that declares `spec.isolation: container` is not replaced and gets no agent configuration, but `grub.cfg` still chainloads its local disk when no install is pending. Not set by the operator; append it with a metalman `extraArgs` [workload override](https://unbounded-cloud.io/reference/workload-overrides/). See [Enabling the container mode](https://unbounded-cloud.io/reference/agent/isolation/#enabling-the-container-mode) |
 
 When `--dhcp-interface` is set, metalman binds to the interface for broadcast DHCP, and the DHCP server requires leader election. Without it, metalman accepts relayed (unicast) DHCP packets and the DHCP server responds regardless of leader status. Leader election always runs at the manager level for the reconcilers.
 
@@ -98,7 +98,7 @@ docker push ghcr.io/azure/netboot:v1
 
 Template context includes `.Machine`, `.ApiserverURL`, `.ServeURL`, `.KubernetesVersion`, and `.ClusterDNS`.
 
-See the [CRD Reference]({{< relref "/reference/machina-crd" >}}) for the full Machine spec.
+See the [CRD Reference](https://unbounded-cloud.io/reference/machina-crd/) for the full Machine spec.
 
 ## Bootstrapping without internet access
 
@@ -186,7 +186,7 @@ spec:
           key: bmc-01
 ```
 
-Store BMC passwords in a Secret referenced by `passwordRef`. `passwordRef.key` names the Secret key that holds the password and defaults to `password`. See the [CRD Reference]({{< relref "/reference/machina-crd" >}}) for all fields.
+Store BMC passwords in a Secret referenced by `passwordRef`. `passwordRef.key` names the Secret key that holds the password and defaults to `password`. See the [CRD Reference](https://unbounded-cloud.io/reference/machina-crd/) for all fields.
 
 After the Machine is created, use `kubectl unbounded machine trust` to populate
 `redfish.certFingerprint`; see [Trust Anchors](#trust-anchors).
@@ -465,13 +465,13 @@ Only Ubuntu 24.04 images are currently supported. The repave boot request timeou
 
 ## See Also
 
-- **[Bare Metal Concepts]({{< relref "concepts/bare-metal" >}})** -- Deeper
+- **[Bare Metal Concepts](https://unbounded-cloud.io/concepts/bare-metal/)** -- Deeper
   explanation of PXE boot, DHCP modes, TPM attestation, and pool isolation.
-- **[Project Overview]({{< relref "concepts/overview" >}})** -- How metalman
+- **[Project Overview](https://unbounded-cloud.io/concepts/overview/)** -- How metalman
   fits into the broader system.
-- **[CRD Reference]({{< relref "reference/machina-crd" >}})** -- Complete
+- **[CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)** -- Complete
   Machine API specification.
-- **[Architecture]({{< relref "reference/architecture" >}})** -- Internal
+- **[Architecture](https://unbounded-cloud.io/reference/architecture/)** -- Internal
   design of the PXE provisioning pipeline.
-- **[SSH Guide]({{< relref "guides/ssh" >}})** -- Alternative provisioning
+- **[SSH Guide](https://unbounded-cloud.io/guides/ssh/)** -- Alternative provisioning
   path for machines with an existing OS.

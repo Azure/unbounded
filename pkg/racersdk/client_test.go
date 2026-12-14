@@ -18,8 +18,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/Azure/unbounded/pkg/racersdk/internal/wire"
 )
 
 // writerOnly hides io.ReaderFrom so WriteTo takes its buffered path.
@@ -167,44 +165,30 @@ func TestGetRanges(t *testing.T) {
 	}
 }
 
-func TestGetPageCredits(t *testing.T) {
+func TestGetRangedBody(t *testing.T) {
 	const (
 		first = PageSize - 1
 		end   = PageSize + 2
 	)
 
 	c := rawServer(t, func(conn net.Conn, r *bufio.Reader, head []byte) {
-		if !strings.Contains(string(head), "Racer-Page-Credits: 2\r\n") ||
-			!strings.Contains(string(head), fmt.Sprintf("Racer-Byte-Credits: %d\r\n", 2*PageSize)) {
-			t.Errorf("subscription must grant two pages and 2*PageSize bytes: %q", head)
+		text := string(head)
+		if !strings.HasPrefix(text, "GET ") || strings.Contains(text, "Credits") || strings.Contains(text, "Racer-Read-Ahead") ||
+			strings.Contains(text, "Content-Length") || !strings.Contains(text, fmt.Sprintf("Range: bytes=%d-%d\r\n", first, end-1)) {
+			t.Errorf("unexpected GET head %q", head)
 			return
 		}
 
-		if _, err := io.WriteString(conn, subscriptionHead(end, first, end)); err != nil {
+		if _, err := io.WriteString(conn, getHead(end, first, end, true)); err != nil {
 			return
 		}
 
-		for number, payload := range []string{"a", "bc"} {
-			offset := uint64(first + number)
-			length := uint32(len(payload))
-
-			if err := writeFrame(conn, wire.PageFrame, uint64(number), offset, length); err != nil {
-				return
-			}
-
+		// The body arrives in pieces that do not follow page boundaries.
+		for _, payload := range []string{"a", "bc"} {
 			if _, err := io.WriteString(conn, payload); err != nil {
 				return
 			}
 		}
-
-		for number, length := range []uint32{1, 2} {
-			if err := readCredit(r, uint64(number), length); err != nil {
-				t.Error(err)
-				return
-			}
-		}
-
-		_ = writeFrame(conn, wire.CompleteFrame, 2, end-first, 0)
 	})
 
 	for _, mode := range []string{"read", "write"} {
@@ -404,73 +388,35 @@ func assertNoSentinel(t *testing.T, err error) {
 	}
 }
 
-// serveOnePage answers a subscription for a 100-byte object with one page,
-// then calls finish to write the rest.
-func serveOnePage(t *testing.T, finish func(conn net.Conn, r *bufio.Reader)) *Client {
+// serveBody answers a GET for a 100-byte object with its head, then calls
+// finish to write the body.
+func serveBody(t *testing.T, finish func(conn net.Conn)) *Client {
 	t.Helper()
 
-	return rawServer(t, func(conn net.Conn, r *bufio.Reader, _ []byte) {
-		if _, err := io.WriteString(conn, subscriptionHead(100, 0, 100)); err != nil {
+	return rawServer(t, func(conn net.Conn, _ *bufio.Reader, _ []byte) {
+		if _, err := io.WriteString(conn, getHead(100, 0, 100, false)); err != nil {
 			return
 		}
 
-		if err := writeFrame(conn, wire.PageFrame, 0, 0, 100); err != nil {
-			return
-		}
-
-		finish(conn, r)
+		finish(conn)
 	})
 }
 
 func TestObjectCompletion(t *testing.T) {
 	payload := strings.Repeat("x", 100)
 
-	t.Run("credit before completion", func(t *testing.T) {
-		c := serveOnePage(t, func(conn net.Conn, r *bufio.Reader) {
-			_, _ = io.WriteString(conn, payload)
-			// Racer may hold completion until the last credit arrives.
-			if err := readCredit(r, 0, 100); err != nil {
-				t.Error(err)
-				return
-			}
-
-			_ = writeFrame(conn, wire.CompleteFrame, 1, 100, 0)
-		})
-
-		for _, mode := range []string{"read", "write"} {
-			o, err := c.Get(t.Context(), Request{})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			var b strings.Builder
-			if mode == "read" {
-				_, err = io.Copy(writerOnly{&b}, readerOnly{o})
-			} else {
-				_, err = o.WriteTo(&b)
-			}
-
-			if err != nil || b.String() != payload {
-				t.Fatalf("%s: %d bytes, %v", mode, b.Len(), err)
-			}
-
-			closeQuietly(o)
-		}
-	})
-
 	for name, tc := range map[string]struct {
 		finish func(conn net.Conn)
 		want   error
 	}{
-		"truncated payload":  {func(conn net.Conn) { _, _ = io.WriteString(conn, payload[:50]) }, io.ErrUnexpectedEOF},
-		"missing completion": {func(conn net.Conn) { _, _ = io.WriteString(conn, payload) }, io.ErrUnexpectedEOF},
-		"wrong completion": {func(conn net.Conn) {
-			_, _ = io.WriteString(conn, payload)
-			_ = writeFrame(conn, wire.CompleteFrame, 1, 99, 0)
-		}, nil},
+		"complete":          {func(conn net.Conn) { _, _ = io.WriteString(conn, payload) }, nil},
+		"trailing bytes":    {func(conn net.Conn) { _, _ = io.WriteString(conn, payload+"extra") }, nil},
+		"truncated payload": {func(conn net.Conn) { _, _ = io.WriteString(conn, payload[:50]) }, io.ErrUnexpectedEOF},
+		"one byte short":    {func(conn net.Conn) { _, _ = io.WriteString(conn, payload[:99]) }, io.ErrUnexpectedEOF},
+		"empty body":        {func(net.Conn) {}, io.ErrUnexpectedEOF},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := serveOnePage(t, func(conn net.Conn, _ *bufio.Reader) { tc.finish(conn) })
+			c := serveBody(t, tc.finish)
 
 			for _, mode := range []string{"read", "write"} {
 				o, err := c.Get(t.Context(), Request{})
@@ -485,16 +431,18 @@ func TestObjectCompletion(t *testing.T) {
 					_, err = o.WriteTo(&b)
 				}
 
-				// The final byte is never released without completion.
-				if b.Len() >= 100 {
-					t.Fatalf("%s delivered %d bytes without completion", mode, b.Len())
-				}
-
-				if tc.want != nil {
+				if tc.want == nil {
+					// Exactly Content-Length bytes are delivered.
+					if err != nil || b.String() != payload {
+						t.Fatalf("%s: %d bytes, %v", mode, b.Len(), err)
+					}
+				} else {
 					assertIs(t, err, tc.want)
 					assertIs(t, err, ErrUnavailable)
-				} else {
-					assertNoSentinel(t, err)
+
+					if b.Len() >= 100 {
+						t.Fatalf("%s delivered %d bytes from a short body", mode, b.Len())
+					}
 				}
 
 				closeQuietly(o)
@@ -503,20 +451,21 @@ func TestObjectCompletion(t *testing.T) {
 	}
 }
 
-func TestObjectMalformedFrame(t *testing.T) {
-	c := rawServer(t, func(conn net.Conn, _ *bufio.Reader, _ []byte) {
-		_, _ = io.WriteString(conn, subscriptionHead(100, 0, 100))
-		_ = writeFrame(conn, wire.PageFrame, 0, 0, 0)
-	})
+func TestObjectMalformedHead(t *testing.T) {
+	for name, head := range map[string]string{
+		"partial for whole object": getHead(100, 0, 100, true),
+		"missing etag":             strings.Replace(getHead(100, 0, 100, false), "ETag: \"v\"\r\n", "", 1),
+		"keep-alive":               strings.Replace(getHead(100, 0, 100, false), "Connection: close", "Connection: keep-alive", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := rawServer(t, func(conn net.Conn, _ *bufio.Reader, _ []byte) {
+				_, _ = io.WriteString(conn, head)
+			})
 
-	o, err := c.Get(t.Context(), Request{})
-	if err != nil {
-		t.Fatal(err)
+			_, err := c.Get(t.Context(), Request{})
+			assertNoSentinel(t, err)
+		})
 	}
-	defer closeQuietly(o)
-
-	_, err = io.ReadAll(o)
-	assertNoSentinel(t, err)
 }
 
 func TestObjectReadEdges(t *testing.T) {
@@ -538,7 +487,7 @@ func TestObjectReadEdges(t *testing.T) {
 		}
 	}
 
-	// The last byte arrives with io.EOF once completion is validated.
+	// The last byte arrives with io.EOF.
 	if n, err := o.Read(p); n != 1 || err != io.EOF || p[0] != 2 {
 		t.Fatalf("last Read = %d, %v, %d", n, err, p[0])
 	}
@@ -609,7 +558,7 @@ func blockedObject(t *testing.T, ctx context.Context) (*Client, *Object) {
 
 	t.Cleanup(func() { close(stall) })
 
-	c := serveOnePage(t, func(net.Conn, *bufio.Reader) { <-stall })
+	c := serveBody(t, func(net.Conn) { <-stall })
 
 	o, err := c.Get(ctx, Request{})
 	if err != nil {
@@ -668,7 +617,7 @@ func TestAdmission(t *testing.T) {
 
 	t.Cleanup(func() { close(stall) })
 
-	c := serveOnePage(t, func(net.Conn, *bufio.Reader) { <-stall })
+	c := serveBody(t, func(net.Conn) { <-stall })
 	c.limits.queueTimeout = 20 * time.Millisecond
 
 	o, err := c.Get(t.Context(), Request{})
@@ -833,21 +782,16 @@ func BenchmarkGet(b *testing.B) {
 	c := rawServer(b, func(conn net.Conn, r *bufio.Reader, _ []byte) {
 		go func() { _, _ = io.Copy(io.Discard, r) }()
 
-		if _, err := io.WriteString(conn, subscriptionHead(size, 0, size)); err != nil {
+		if _, err := io.WriteString(conn, getHead(size, 0, size, false)); err != nil {
 			return
 		}
 
-		for number := range uint64(size / PageSize) {
-			if writeFrame(conn, wire.PageFrame, number, number*PageSize, PageSize) != nil {
-				return
-			}
-
+		for range size / PageSize {
 			if _, err := conn.Write(page); err != nil {
 				return
 			}
 		}
 
-		_ = writeFrame(conn, wire.CompleteFrame, size/PageSize, size, 0)
 		_, _ = io.Copy(io.Discard, r)
 	})
 

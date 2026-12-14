@@ -53,7 +53,7 @@ pub(crate) fn test_identity(names: &[&str]) -> TestIdentity {
             .unwrap();
     let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
     let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -104,28 +104,39 @@ pub(crate) fn serve(
     let address = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     let counter = accepted.clone();
+    let handler = Arc::new(std::sync::Mutex::new(handler));
     let handle = std::thread::spawn(move || {
+        // Connections are served concurrently: metadata and bulk pool classes
+        // intentionally use separate connections.
+        let mut workers = Vec::new();
         for _ in 0..connections {
             let Ok((tcp, _)) = listener.accept() else {
-                return;
+                break;
             };
             counter.fetch_add(1, Ordering::SeqCst);
-            let mut stream: Box<dyn ReadWrite> = match &tls {
-                Some(config) => Box::new(rustls::StreamOwned::new(
-                    rustls::ServerConnection::new(config.clone()).unwrap(),
-                    tcp,
-                )),
-                None => Box::new(tcp),
-            };
-            while let Some((head, body)) = read_request(&mut stream) {
-                let response = handler(&head, &body);
-                if stream.write_all(&response).is_err() || stream.flush().is_err() {
-                    break;
+            let tls = tls.clone();
+            let handler = handler.clone();
+            workers.push(std::thread::spawn(move || {
+                let mut stream: Box<dyn ReadWrite> = match &tls {
+                    Some(config) => Box::new(rustls::StreamOwned::new(
+                        rustls::ServerConnection::new(config.clone()).unwrap(),
+                        tcp,
+                    )),
+                    None => Box::new(tcp),
+                };
+                while let Some((head, body)) = read_request(&mut stream) {
+                    let response = handler.lock().unwrap()(&head, &body);
+                    if stream.write_all(&response).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    if head.to_ascii_lowercase().contains("connection: close") {
+                        break;
+                    }
                 }
-                if head.to_ascii_lowercase().contains("connection: close") {
-                    break;
-                }
-            }
+            }));
+        }
+        for worker in workers {
+            let _ = worker.join();
         }
     });
     (address, accepted, handle)
@@ -479,32 +490,4 @@ fn pooled_remote_endpoint_range_reads() {
         drop(pool);
         server.join().unwrap();
     }
-}
-
-#[test]
-fn overlapping_exchanges_each_try_every_address() {
-    let env = racer_io::Env::host();
-    let Some(reactor) = reactor(&env) else { return };
-    let endpoint = RemoteEndpoint::http("origin.example", 80).unwrap();
-    let refused: SocketAddr = "10.0.0.1:80".parse().unwrap();
-    let healthy: SocketAddr = "10.0.0.2:80".parse().unwrap();
-    let resolver = MapResolver::new(vec![refused, healthy]);
-    drive(&reactor, Box::pin(endpoint.resolve(&resolver, &scope()))).unwrap();
-    let a = endpoint.address_sequence();
-    let b = endpoint.address_sequence();
-    assert!(a == endpoint && b == endpoint);
-    // A connects first and is refused, B connects in between, then A retries:
-    // A must move on to the healthy address rather than follow the shared
-    // cursor back to the refused one.
-    assert_eq!(a.address().unwrap(), refused);
-    assert_eq!(b.address().unwrap(), healthy);
-    assert_eq!(a.address().unwrap(), healthy);
-    // Starting addresses still rotate across exchanges.
-    assert_eq!(endpoint.address().unwrap(), refused);
-    let c = endpoint.address_sequence();
-    assert_eq!(c.address().unwrap(), healthy);
-    assert_eq!(c.address().unwrap(), refused);
-    // A sequence that never connects (idle reuse) leaves the rotation alone.
-    let _unused = endpoint.address_sequence();
-    assert_eq!(endpoint.address().unwrap(), refused);
 }

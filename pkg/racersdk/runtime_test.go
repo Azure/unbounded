@@ -413,10 +413,6 @@ func TestRustSubscriptionInterop(t *testing.T) {
 			}
 			defer closeQuietly(object)
 
-			// Split every credit into one-byte writes so Rust must retain partial
-			// 12-byte control frames across reads rather than assume one recv.
-			object.conn.Conn = &fragmentedReleaseConn{Conn: object.conn.Conn}
-
 			n, err := interopCopy(mode, &offsetSink{offset: options.Offset}, object)
 			if err != nil || n != options.Length {
 				t.Fatal("partial read", n, err)
@@ -425,7 +421,7 @@ func TestRustSubscriptionInterop(t *testing.T) {
 	}
 
 	for _, closeObject := range []bool{false, true} {
-		t.Run("cancel-held-credit/close="+strconv.FormatBool(closeObject), func(t *testing.T) {
+		t.Run("cancel-mid-body/close="+strconv.FormatBool(closeObject), func(t *testing.T) {
 			requestCtx, stop := context.WithCancel(ctx)
 			defer stop()
 
@@ -435,7 +431,7 @@ func TestRustSubscriptionInterop(t *testing.T) {
 			}
 			defer closeQuietly(object)
 
-			// Read part of the first page, then stall with its credit held.
+			// Read part of the first page, then stall.
 			buffer := make([]byte, 4096)
 			if _, err := io.ReadFull(object, buffer); err != nil {
 				t.Fatal(err)
@@ -503,17 +499,3 @@ func interopCopy(mode string, w io.Writer, object *Object) (int64, error) {
 type writeFunc func([]byte) (int, error)
 
 func (f writeFunc) Write(p []byte) (int, error) { return f(p) }
-
-type fragmentedReleaseConn struct{ net.Conn }
-
-func (c *fragmentedReleaseConn) Write(p []byte) (int, error) {
-	for i := range p {
-		if _, err := c.Conn.Write(p[i : i+1]); err != nil {
-			return i, err
-		}
-
-		time.Sleep(time.Millisecond)
-	}
-
-	return len(p), nil
-}

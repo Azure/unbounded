@@ -14,8 +14,6 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/Azure/unbounded/pkg/racersdk/internal/wire"
 )
 
 // spliceDestination accepts buffered writes and fails ReadFrom, which WriteTo
@@ -162,15 +160,11 @@ func TestObjectWriteToSpliceSourceTruncated(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := rawServer(t, func(conn net.Conn, _ *bufio.Reader, _ []byte) {
-				if _, err := io.WriteString(conn, subscriptionHead(size, 0, size)); err != nil {
+				if _, err := io.WriteString(conn, getHead(size, 0, size, false)); err != nil {
 					return
 				}
 
-				if err := writeFrame(conn, wire.PageFrame, 0, 0, size); err != nil {
-					return
-				}
-
-				// Cut the page short, then close.
+				// Cut the body short, then close.
 				_, _ = io.WriteString(conn, strings.Repeat("x", sent))
 			})
 

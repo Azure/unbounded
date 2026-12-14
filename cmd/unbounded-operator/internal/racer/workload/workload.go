@@ -51,9 +51,6 @@ const (
 	// ControlPort serves the control API on seat holders.
 	ControlPort = 8443
 
-	// WebhookPort serves the object sidecar admission webhook on seat holders.
-	WebhookPort = 9443
-
 	// ControlSeatsKey is the administrator seat policy, read from
 	// racer-settings: auto picks 1 to 16 seats, or a fixed count of
 	// 1 to 16. It is never injected as explicit env so the ConfigMap wins.
@@ -71,10 +68,9 @@ const (
 type NVIDIAInjection string
 
 const (
-	// NVIDIAOff adds no NVIDIA env, CDI annotation, /run/udev mount, or cuFile log volume.
+	// NVIDIAOff adds no NVIDIA env or CDI annotation.
 	NVIDIAOff NVIDIAInjection = "off"
-	// NVIDIAEnv sets NVIDIA_VISIBLE_DEVICES and NVIDIA_DRIVER_CAPABILITIES and
-	// mounts /run/udev and a cuFile log emptyDir for cuFile.
+	// NVIDIAEnv sets NVIDIA_VISIBLE_DEVICES and NVIDIA_DRIVER_CAPABILITIES.
 	// The NVIDIA container runtime acts on the variables; runc ignores them, so they
 	// are harmless on nodes without NVIDIA.
 	NVIDIAEnv NVIDIAInjection = "env"
@@ -95,15 +91,6 @@ const (
 	CDIAllGPUs = "nvidia.com/gpu=all"
 )
 
-const (
-	// CUFileLogDirectory is the logging.dir of the cufile.json in the
-	// dataplane image (images/racer/cufile.json).
-	CUFileLogDirectory = "/var/log/cufile"
-	// CUFileLogSizeLimit bounds the cuFile log emptyDir. cuFile logs at
-	// ERROR level only, so this is far above normal use.
-	CUFileLogSizeLimit = "64Mi"
-)
-
 // ErrInvalid reports an invalid workload configuration.
 var ErrInvalid = errors.New("invalid racer dataplane configuration")
 
@@ -111,15 +98,13 @@ var ErrInvalid = errors.New("invalid racer dataplane configuration")
 type Config struct {
 	Namespace      string
 	DataplaneImage string
-	// ObjectImage is the racer-object sidecar image the webhook injects.
-	ObjectImage string
 	// Empty selects NVIDIAEnv.
 	NVIDIA NVIDIAInjection
 }
 
 // DefaultConfig returns the managed defaults for a namespace and images.
-func DefaultConfig(namespace, dataplaneImage, objectImage string) Config {
-	return Config{Namespace: namespace, DataplaneImage: dataplaneImage, ObjectImage: objectImage}
+func DefaultConfig(namespace, dataplaneImage string) Config {
+	return Config{Namespace: namespace, DataplaneImage: dataplaneImage}
 }
 
 // Validate checks names, images, and the NVIDIA injection mode.
@@ -128,8 +113,8 @@ func (c Config) Validate() error {
 		return fmt.Errorf("namespace %q: %w", c.Namespace, ErrInvalid)
 	}
 
-	if strings.TrimSpace(c.DataplaneImage) == "" || strings.TrimSpace(c.ObjectImage) == "" {
-		return fmt.Errorf("dataplane and object images are required: %w", ErrInvalid)
+	if strings.TrimSpace(c.DataplaneImage) == "" {
+		return fmt.Errorf("dataplane image is required: %w", ErrInvalid)
 	}
 
 	if mode := c.nvidiaMode(); mode != NVIDIAOff && mode != NVIDIAEnv && mode != NVIDIACDI {
@@ -289,15 +274,6 @@ func dataplaneVolumes(c Config) []corev1.Volume {
 		volumes = append(volumes, corev1.Volume{Name: mount.name, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: mount.path, Type: ptr.To(corev1.HostPathDirectoryOrCreate)}}})
 	}
 
-	// cuFile reads the filesystem type of each slab device from the udev
-	// database and refuses files it cannot classify.
-	if c.nvidiaMode() != NVIDIAOff {
-		volumes = append(volumes, corev1.Volume{Name: "udev", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/run/udev", Type: ptr.To(corev1.HostPathDirectoryOrCreate)}}})
-		// The root filesystem is read-only, so cuFile writes its
-		// cufile_<pid>_<date>.log files here.
-		volumes = append(volumes, corev1.Volume{Name: "cufile-log", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse(CUFileLogSizeLimit))}}})
-	}
-
 	return volumes
 }
 
@@ -314,9 +290,6 @@ func dataplaneContainer(c Config) corev1.Container {
 		{Name: "infiniband", MountPath: "/dev/infiniband", ReadOnly: true},
 		{Name: "devices", MountPath: "/host/dev", ReadOnly: true},
 	}
-	if c.nvidiaMode() != NVIDIAOff {
-		mounts = append(mounts, corev1.VolumeMount{Name: "udev", MountPath: "/run/udev", ReadOnly: true}, corev1.VolumeMount{Name: "cufile-log", MountPath: CUFileLogDirectory})
-	}
 
 	return corev1.Container{
 		Name:                     ContainerName,
@@ -329,7 +302,6 @@ func dataplaneContainer(c Config) corev1.Container {
 			{Name: "peer", ContainerPort: PeerPort, Protocol: corev1.ProtocolTCP},
 			{Name: "diagnostics", ContainerPort: DiagnosticsPort, Protocol: corev1.ProtocolTCP},
 			{Name: "control", ContainerPort: ControlPort, Protocol: corev1.ProtocolTCP},
-			{Name: "webhook", ContainerPort: WebhookPort, Protocol: corev1.ProtocolTCP},
 		},
 		// Readiness may wait on enrollment/recovery indefinitely without probe
 		// restarts. Membership must continue to include unready Pods.
@@ -364,16 +336,10 @@ func dataplaneEnvironment(c Config) []corev1.EnvVar {
 		fieldEnv("RACER_NODE_NAME", "spec.nodeName"),
 		// This is only a bind address, never an authority for node identity.
 		fieldEnv("RACER_POD_IP", "status.podIP"),
-		// Every Pod IP. The webhook also serves the other family, since the
-		// racer-webhook Service primary family need not match status.podIP.
-		fieldEnv("RACER_POD_IPS", "status.podIPs"),
-		{Name: "RACER_OBJECT_IMAGE", Value: c.ObjectImage},
 	}
 
 	// Ask the NVIDIA runtime for driver libraries only. The privileged
-	// container already sees /dev/nvidia*, including the GPUDirect Storage
-	// /dev/nvidia-fs* nodes that exist when the Pod starts, so NVIDIA_GDS is
-	// not needed. No GPU resource is requested.
+	// container already sees /dev/nvidia*, so no GPU resource is requested.
 	if c.nvidiaMode() != NVIDIAOff {
 		env = append(env,
 			corev1.EnvVar{Name: "NVIDIA_VISIBLE_DEVICES", Value: "all"},

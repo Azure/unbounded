@@ -1,12 +1,8 @@
 //! Caller error conversion may inspect and close the mailbox that rejected work.
 
-use racer_io::{
-    Error, Result, Scope,
-    xthread::command::{Command, Mailbox},
-};
+use racer_io::{Error, Result, Scope, xthread::command::Mailbox};
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::{Cell, RefCell},
+    cell::RefCell,
     sync::{Arc, mpsc},
     time::Duration,
 };
@@ -30,7 +26,6 @@ type TestMailbox = Mailbox<(), (), (), TestScope>;
 
 thread_local! {
     static CONVERSION_MAILBOX: RefCell<Option<Arc<TestMailbox>>> = const { RefCell::new(None) };
-    static FAIL_QUEUE_ALLOCATION: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Scope for TestScope {
@@ -55,39 +50,6 @@ impl From<Error> for ReentrantError {
         }
     }
 }
-
-/// Fail one queue-sized allocation on the test thread, not the test harness.
-struct QueueAllocator;
-
-/// Scope clones allocate only a small Arc; queue entries include the whole command.
-fn fail_queue_allocation(layout: Layout) -> bool {
-    layout.size() >= size_of::<(Arc<TestScope>, Command<(), (), (), TestScope>)>()
-        && FAIL_QUEUE_ALLOCATION
-            .try_with(|armed| armed.replace(false))
-            .unwrap_or(false)
-}
-
-// SAFETY: successful allocations and all deallocations use the same system allocator.
-unsafe impl GlobalAlloc for QueueAllocator {
-    /// Reject the selected allocation or forward its unchanged layout.
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if fail_queue_allocation(layout) {
-            std::ptr::null_mut()
-        } else {
-            // SAFETY: the caller supplies a valid allocation layout.
-            unsafe { System.alloc(layout) }
-        }
-    }
-
-    /// Forward each live allocation with its original layout.
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: successful allocations came from System with this layout.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: QueueAllocator = QueueAllocator;
 
 /// Bound a regression deadlock without blocking the test harness until its timeout.
 fn bounded(test: impl FnOnce() + Send + 'static) {
@@ -137,30 +99,5 @@ fn rejection_conversion_can_reenter_mailbox() {
             drop(receipt);
             assert_eq!(mailbox.outstanding(), 0);
         }
-    });
-}
-
-/// Failed queue growth converts outside the lock without reserving any credit.
-#[test]
-fn allocation_failure_conversion_can_reenter_mailbox() {
-    bounded(|| {
-        let mailbox = Arc::new(TestMailbox::new(1).unwrap());
-        mailbox.install().unwrap();
-        CONVERSION_MAILBOX.with(|slot| *slot.borrow_mut() = Some(mailbox.clone()));
-        FAIL_QUEUE_ALLOCATION.with(|armed| armed.set(true));
-        let result = mailbox.submit(1, (), &TestScope, None);
-        assert!(!FAIL_QUEUE_ALLOCATION.with(Cell::get));
-        assert_eq!(
-            result.err(),
-            Some(ReentrantError {
-                error: Error::Overloaded,
-                queued: false,
-                outstanding: 0,
-            })
-        );
-        assert!(!mailbox.has_queued());
-        assert_eq!(mailbox.outstanding(), 0);
-        assert_eq!(mailbox.install(), Err(Error::InvalidConfiguration));
-        mailbox.uninstall().unwrap();
     });
 }

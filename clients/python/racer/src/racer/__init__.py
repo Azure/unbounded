@@ -10,7 +10,6 @@ from .client import (
     Client,
     Metadata,
     ReadResult,
-    forget_modes,
     socket_path_for,
 )
 from .errors import (
@@ -26,7 +25,6 @@ from .errors import (
 from ._wire import PAGE_SIZE
 from .prefetch import (
     PrefetchBytes,
-    PrefetchCoverage,
     PrefetchRef,
     PrefetchRefStatus,
     PrefetchSpec,
@@ -48,7 +46,6 @@ __all__ = [
     "Metadata",
     "NotFound",
     "PrefetchBytes",
-    "PrefetchCoverage",
     "PrefetchError",
     "PrefetchRef",
     "PrefetchRefStatus",
@@ -64,7 +61,6 @@ __all__ = [
     "UnsatisfiableRange",
     "VersionUnavailable",
     "canonical_json",
-    "forget_modes",
     "object_key",
     "object_request",
     "socket_path_for",
