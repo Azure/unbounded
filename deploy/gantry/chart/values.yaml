@@ -10,6 +10,12 @@ namespace:
 
 manager: helm
 
+# To change pod priority, use a new class name. gantry-low also records which
+# installer owns Gantry and stays at -1000.
+priorityClass:
+  name: gantry-low
+  value: -1000
+
 # Rollout strategy for the agent DaemonSet. Lower maxUnavailable on large
 # clusters to bound how many nodes lose the local mirror at once.
 updateStrategy:
