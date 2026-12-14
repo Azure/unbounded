@@ -370,7 +370,7 @@ selects where the node stack runs is:
 | `--isolation` | string | empty (`nspawn`) | `nspawn`, `none`, or `container`. Other values are rejected; `container` needs `--experimental-container-isolation`. |
 | `--experimental-container-isolation` | bool | `false` | Opts the generated agent configuration in to the experimental `container` mode (`Experimental.ContainerIsolation`), for `--isolation container` or a later change to it. |
 
-See [Selecting a mode]({{< relref "reference/agent/isolation#selecting-a-mode" >}}).
+See [Selecting a mode](https://unbounded-cloud.io/reference/agent/isolation/#selecting-a-mode).
 
 ---
 
@@ -562,7 +562,7 @@ These commands do not create `MachineOperation` resources.
 
 Inspect the component workload overrides the operator reads from the
 `unbounded-component-overrides` ConfigMap. See
-**[Workload Overrides]({{< relref "reference/workload-overrides" >}})** for the
+**[Workload Overrides](https://unbounded-cloud.io/reference/workload-overrides/)** for the
 document format and the security model.
 
 | Command | Description |
@@ -606,17 +606,17 @@ isolation mode:
 | `unbounded-agent logs [--unit NAME] [--follow] [--lines N]` | Stream the journal of a unit in the node stack. |
 | `unbounded-agent supports-isolation MODE` | Exit zero if this agent binary can operate the isolation mode. Agent upgrades and the daemon's recovery use it. |
 
-See [Running commands and reading logs]({{< relref "reference/agent/isolation#running-commands-and-reading-logs" >}}).
+See [Running commands and reading logs](https://unbounded-cloud.io/reference/agent/isolation/#running-commands-and-reading-logs).
 
 ## See Also
 
-- **[Isolation Modes]({{< relref "reference/agent/isolation" >}})** -- Where the
+- **[Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/)** -- Where the
   node stack runs, and how to choose and change between modes.
-- **[Getting Started]({{< relref "guides/getting-started" >}})** -- Walks
+- **[Getting Started](https://unbounded-cloud.io/guides/getting-started/)** -- Walks
   through `site init` and `machine register` step by step.
-- **[SSH Guide]({{< relref "guides/ssh" >}})** -- Detailed SSH provisioning
+- **[SSH Guide](https://unbounded-cloud.io/guides/ssh/)** -- Detailed SSH provisioning
   walkthrough with examples.
-- **[Workload Overrides]({{< relref "reference/workload-overrides" >}})** --
+- **[Workload Overrides](https://unbounded-cloud.io/reference/workload-overrides/)** --
   Customizing the Deployments and DaemonSets the operator generates.
-- **[CRD Reference]({{< relref "reference/machina-crd" >}})** -- Full Machine
+- **[CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)** -- Full Machine
   and Image API specification.

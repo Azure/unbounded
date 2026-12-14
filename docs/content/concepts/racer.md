@@ -43,10 +43,10 @@ another fetch.
   OCI registries. Racer runs on Linux nodes in any cloud, on-premises, or at
   the edge.
 - **No code changes for most apps.** The
-  [`racer-object` sidecar]({{< relref "reference/racer-object" >}}) serves an
+  [`racer-object` sidecar](https://unbounded-cloud.io/reference/racer-object/) serves an
   S3 or Azure Blob API on pod loopback. A webhook adds it to labeled pods.
   Existing S3 and Azure SDK clients change only settings: the endpoint, plus
-  [path-style addressing and checksum settings]({{< relref "reference/racer-object#s3-api" >}})
+  [path-style addressing and checksum settings](https://unbounded-cloud.io/reference/racer-object/#s3-api)
   for S3. vLLM and
   containerd have their own integrations.
 - **Encrypted and verified data.** Pages are encrypted and authenticated with
@@ -81,7 +81,7 @@ scale with the cluster instead of running a separate cache tier.
 | Rate-limited, throttled, or costly sources | Only page owners read from the source, and Racer does not silently send reads to the source when the cache fails. Source load stays bounded during both rollouts and failures. |
 | Data that must stay encrypted and verified | Pages are encrypted on node disks and on the wire, and a read only completes if every page passed checks. |
 | Container images, models, and datasets in one cluster | One cache layer serves all three. Priority decides how they share node capacity. |
-| Fast model loads on NVIDIA GPU nodes | The [vLLM integration]({{< relref "guides/racer-vllm" >}}) reads weights straight into GPU memory, and RDMA speeds node-to-node transfers. |
+| Fast model loads on NVIDIA GPU nodes | The [vLLM integration](https://unbounded-cloud.io/guides/racer-vllm/) reads weights straight into GPU memory, and RDMA speeds node-to-node transfers. |
 
 ### Racer Compared With a Dedicated Cache Tier
 
@@ -101,7 +101,7 @@ scale with the cluster instead of running a separate cache tier.
   space on the filesystem that holds its slab files; and threads from the
   CPUs it may run on. `RACER_DISK_PERCENT` overrides the disk share and
   `RACER_MAX_THREADS` caps the threads; see the
-  [dataplane settings]({{< relref "reference/racer#dataplane-configuration" >}}).
+  [dataplane settings](https://unbounded-cloud.io/reference/racer/#dataplane-configuration).
   The `exclude` label keeps Racer off a node: no dataplane runs there and the
   node is not a cache member.
 - Once every node reports its usable cache capacity, each node holds pages in
@@ -171,13 +171,13 @@ and recreating it gives it a new cache identity.
 
 Optional `spec.priority` (0 to 1000, default 500) sets how a cache shares each
 node's capacity with other caches. It is a relative weight, not a quota. See
-[Priority]({{< relref "reference/racer" >}}#priority).
+[Priority](https://unbounded-cloud.io/reference/racer/#priority).
 
 Optional `spec.passthrough` turns off caching: Racer proxies reads to the
 origin and keeps no data. Its `route` is `Peers` (default; owner nodes read
 from their origins and share reads cluster-wide) or `Local` (each node reads
 from its own origin). See
-[Passthrough]({{< relref "reference/racer" >}}#passthrough).
+[Passthrough](https://unbounded-cloud.io/reference/racer/#passthrough).
 
 ### Objects, Keys, and Versions
 
@@ -207,7 +207,7 @@ Racer runs the origin on each such node, usually as a DaemonSet
 that mounts the cache's origin socket directory. For Azure Blob, the dataplane
 reads the container named in the ClusterCache's `spec.origin` itself, so no
 origin DaemonSet is needed; see the
-[Azure Blob cache guide]({{< relref "guides/azure-blob-cache" >}}).
+[Azure Blob cache guide](https://unbounded-cloud.io/guides/azure-blob-cache/).
 
 The client can pass `Metadata` and `Authorization` values with each read. Racer
 forwards them to the origin unchanged on a cache miss. Use them to tell the
@@ -307,7 +307,7 @@ protections:
 
 ## See Also
 
-- **[Gantry Guide]({{< relref "guides/gantry" >}})** -- Container image
+- **[Gantry Guide](https://unbounded-cloud.io/guides/gantry/)** -- Container image
   distribution with Gantry.
-- **[Architecture]({{< relref "reference/architecture" >}})** -- Unbounded's
+- **[Architecture](https://unbounded-cloud.io/reference/architecture/)** -- Unbounded's
   components and deployment model.

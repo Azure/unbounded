@@ -602,7 +602,7 @@ takes one of two forms:
 Fallback selection never chooses `latest`. Registry searches are anonymous;
 failure to discover a valid server version or a matching registry tag leaves
 managed kube-proxy unstarted instead of guessing an image. See
-[Managed kube-proxy]({{< relref "reference/networking/configuration#managed-kube-proxy" >}})
+[Managed kube-proxy](https://unbounded-cloud.io/reference/networking/configuration/#managed-kube-proxy)
 for lookup limits and failure handling.
 
 The operator passes the image to the net controller as its

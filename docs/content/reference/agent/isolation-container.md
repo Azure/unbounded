@@ -6,14 +6,14 @@ description: "Experimental mode that runs the Kubernetes node stack in a privile
 
 `container` mode runs the node stack in a privileged OCI container on hosts that
 cannot run systemd-nspawn or install host packages, such as Azure Container
-Linux. See [Isolation Modes]({{< relref "reference/agent/isolation" >}}) to
+Linux. See [Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/) to
 compare.
 
 {{< callout type="warning" >}}
 `container` mode is experimental and has not yet been validated on real hosts or
 on Azure Container Linux. Details here may change. Do not rely on it for
 production hosts. It is off unless you enable it: see
-[Enabling the container mode]({{< relref "reference/agent/isolation#enabling-the-container-mode" >}}).
+[Enabling the container mode](https://unbounded-cloud.io/reference/agent/isolation/#enabling-the-container-mode).
 {{< /callout >}}
 
 ## Target host
@@ -46,7 +46,7 @@ that have not been checked on a node.
 - Ignition provisioning (`ProvisioningFormat: ignition`). No new format is added.
 
 Select it as described in
-[Selecting a mode]({{< relref "reference/agent/isolation#selecting-a-mode" >}}).
+[Selecting a mode](https://unbounded-cloud.io/reference/agent/isolation/#selecting-a-mode).
 
 ## How it works
 
@@ -109,11 +109,11 @@ are not used by this mode.
 | Stop | Stop the in-container units, then stop and disable the container unit, and wait for `runc` to report the container gone. A container that outlives the stop is killed; one that survives that is an error. |
 | Soft reboot (`NodeReboot`) | Restart the container unit, which reruns the lifecycle hooks. The host does not reboot. |
 | Repave and upgrade | Blue/green. The alternate slot is built beside the running one, then the old container is stopped, host networking is cleaned, the pod mounts below `/var/lib/kubelet` are unmounted and the previous kubelet credentials removed when a bootstrap token is used, and the new container is started and waited on. The kubelet, containerd, CNI (including `/opt/cni/bin`) and LocalDNS files both slots share on the host are saved first (in `/etc/unbounded/agent/container-upgrade-config`). If the new slot does not come up it is removed and, once its container is confirmed gone, the saved files are put back and the old container is started again; the error says whether that worked. If the new container cannot be removed the old one is left stopped and the error says the node needs attention. The applied config moves to the new slot only after it is healthy, then the old slot is removed. |
-| Mode change | To and from `nspawn` in place; to and from `none` by a reprovision. See [Changing the mode]({{< relref "reference/agent/isolation#changing-the-mode" >}}). |
+| Mode change | To and from `nspawn` in place; to and from `none` by a reprovision. See [Changing the mode](https://unbounded-cloud.io/reference/agent/isolation/#changing-the-mode). |
 | Reset and delete | Runs only on a host that has container traces (the layout directory or a slot's unit). Stop the containers, remove the bundle, rootfs, unit and bpffs of each slot, then, once every slot is gone, unmount the pod mounts below `/var/lib/kubelet` and remove the shared kubelet, CNI and image directories and the host runtime, then the host-global cleanup in the usual order. A container that is still alive keeps its slot and the shared directories, and the error says so. If a pod mount below `/var/lib/kubelet` cannot be unmounted the kubelet directory is kept, so a volume mounted there is never deleted through the mount. |
 | Health | The container is running, kubelet is healthy, and LocalDNS answers when enabled. |
-| Exec and logs | `unbounded-agent exec` runs through `runc exec`. `unbounded-agent logs` runs `journalctl` in the container. See [Running commands and reading logs]({{< relref "reference/agent/isolation#running-commands-and-reading-logs" >}}). |
-| GPU and devices | The grants become OCI mounts and devices, and the container runs with every device allowed. The `node-lifecycle` hooks wire NVIDIA. Experimental; see [NVIDIA]({{< relref "reference/gpu/nvidia" >}}) and [AMD]({{< relref "reference/gpu/amd" >}}). |
+| Exec and logs | `unbounded-agent exec` runs through `runc exec`. `unbounded-agent logs` runs `journalctl` in the container. See [Running commands and reading logs](https://unbounded-cloud.io/reference/agent/isolation/#running-commands-and-reading-logs). |
+| GPU and devices | The grants become OCI mounts and devices, and the container runs with every device allowed. The `node-lifecycle` hooks wire NVIDIA. Experimental; see [NVIDIA](https://unbounded-cloud.io/reference/gpu/nvidia/) and [AMD](https://unbounded-cloud.io/reference/gpu/amd/). |
 | LocalDNS | CoreDNS runs in the container. The LocalDNS network unit is the same as in the other modes; the container unit requires it, so it is restarted only when its files change. |
 
 ## Limits
@@ -126,7 +126,7 @@ are not used by this mode.
   host devices that were not granted, are not in it. The exception is a
   device directory mounted whole, such as `/dev/infiniband` (bound
   automatically when it exists, as in
-  [nspawn]({{< relref "reference/agent/nspawn" >}})) or an
+  [nspawn](https://unbounded-cloud.io/reference/agent/nspawn/)) or an
   `AdditionalHostMounts` entry with `DeviceAllow`: it is a bind of the host
   directory, so nodes created in it later appear in the container, and the
   container's allow-all device policy makes them usable. CSI drivers and device
@@ -141,7 +141,7 @@ are not used by this mode.
   node provisioned without NVIDIA devices stays CPU-only, because adding a GPU
   to it needs a new rootfs. A host that reports NVIDIA devices with incomplete
   driver state fails the start, as in `nspawn`. See
-  [NVIDIA]({{< relref "reference/gpu/nvidia" >}}).
+  [NVIDIA](https://unbounded-cloud.io/reference/gpu/nvidia/).
 - **Runtime.** The OCI runtime is `runc`. Starting a node whose runtime is missing
   fails with an error that names it.
 - **Read-only binds.** A read-only bind (the kernel modules directory, a read-only
@@ -165,7 +165,7 @@ are not used by this mode.
 
 | Symptom | Check |
 |---|---|
-| Config or bootstrap refused as experimental | Set `"Experimental": {"ContainerIsolation": true}` in the agent config, or enable the mode in machina or `kubectl`; see [Enabling the container mode]({{< relref "reference/agent/isolation#enabling-the-container-mode" >}}). |
+| Config or bootstrap refused as experimental | Set `"Experimental": {"ContainerIsolation": true}` in the agent config, or enable the mode in machina or `kubectl`; see [Enabling the container mode](https://unbounded-cloud.io/reference/agent/isolation/#enabling-the-container-mode). |
 | Preflight fails on the runtime | An existing `/opt/unbounded/runtime/runc` cannot execute. Check that `/opt/unbounded` is writable and not mounted `noexec`. A missing runtime is not an error at preflight, since bootstrap installs it. |
 | Unit `unbounded-node-<slot>.service` keeps restarting, or is failed | `journalctl -u unbounded-node-kube1`. The pre-start hook regenerates the bundle and the post-start hook waits for the runtime to report it running. A unit that hit its start limit stays failed until the agent starts it again, or `systemctl reset-failed`. |
 | Pre-start refuses: the other slot is still running | `runc state unbounded-kube2` (or `kube1`). A container that outlived its unit holds the shared paths; stop it with `runc kill` and `runc delete --force`. |

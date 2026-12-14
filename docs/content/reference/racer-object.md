@@ -7,20 +7,20 @@ description: "Flags, deployment requirements, supported requests, and the securi
 {{< callout type="warning" >}}
 Racer is pre-release. Its APIs, flags, and on-disk formats may change without a
 migration path. Cached data is disposable; Racer is not durable storage. Start
-with the [Azure Blob cache guide]({{< relref "guides/azure-blob-cache" >}}).
+with the [Azure Blob cache guide](https://unbounded-cloud.io/guides/azure-blob-cache/).
 {{< /callout >}}
 
 `racer-object` is a read-only object API sidecar for Racer. It serves an S3 or an
 Azure Blob API on pod loopback and reads through the Racer cache. For a working
 setup, start with
-[Cache Azure Blob Storage with Racer]({{< relref "guides/azure-blob-cache" >}}).
+[Cache Azure Blob Storage with Racer](https://unbounded-cloud.io/guides/azure-blob-cache/).
 
 The binary has one command, `sidecar`. It runs in the application pod. A webhook
 adds it to labeled pods. See [Automatic Injection](#automatic-injection).
 
 The read path is application -> sidecar -> Racer -> Azure Blob. The Racer
 dataplane reads the container set in the ClusterCache `spec.origin`. See
-[Azure origin]({{< relref "reference/racer" >}}#azure-origin). The sidecar
+[Azure origin](https://unbounded-cloud.io/reference/racer/#azure-origin). The sidecar
 keeps no cache and holds no upstream credentials, and it never falls back to the
 upstream when a cache read fails.
 

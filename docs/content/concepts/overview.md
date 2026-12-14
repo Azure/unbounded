@@ -39,7 +39,7 @@ GPU devices, prepares the host, and creates a `systemd-nspawn` machine to run
 the worker node components (kubelet, containerd, etc.) inside of it. Its
 behavior is configured through a JSON config file.
 
-See the [Agent guide]({{< relref "guides/agent" >}}) for a hands-on walkthrough
+See the [Agent guide](https://unbounded-cloud.io/guides/agent/) for a hands-on walkthrough
 and implementation details.
 
 ### machina -- SSH Provisioning Controller
@@ -60,8 +60,8 @@ deployed by `unbounded-operator` whenever at least one Site exists.
 Install the operator first with
 `kubectl unbounded install`, then `kubectl unbounded site init` creates the Site.
 
-See the [SSH guide]({{< relref "guides/ssh" >}}) for a hands-on walkthrough
-and the [Architecture reference]({{< relref "reference/architecture" >}}) for
+See the [SSH guide](https://unbounded-cloud.io/guides/ssh/) for a hands-on walkthrough
+and the [Architecture reference](https://unbounded-cloud.io/reference/architecture/) for
 implementation details.
 
 ### Cloud API Provisioning -- Karpenter-based Controller
@@ -78,7 +78,7 @@ create instances, injecting a **cloud-init user-data** script that installs the
 unbounded-kube agent on first boot. The agent contacts the API server and the
 node joins the cluster automatically.
 
-See the [Cloud API guide]({{< relref "guides/cloud-api" >}}) for the full flow.
+See the [Cloud API guide](https://unbounded-cloud.io/guides/cloud-api/) for the full flow.
 
 ### metalman -- Bare-Metal PXE Controller
 
@@ -94,8 +94,8 @@ cluster. It bundles four servers into a single binary:
 metalman integrates with **Redfish BMCs** for remote power management and
 **TPM 2.0** for secure, attestation-based bootstrap token delivery.
 
-See the [Bare Metal concepts]({{< relref "concepts/bare-metal" >}}) for a
-deeper explanation and the [PXE guide]({{< relref "guides/pxe" >}}) for the
+See the [Bare Metal concepts](https://unbounded-cloud.io/concepts/bare-metal/) for a
+deeper explanation and the [PXE guide](https://unbounded-cloud.io/guides/pxe/) for the
 hands-on walkthrough.
 
 ### unbounded-net -- Multi-Site Networking
@@ -110,9 +110,9 @@ connectivity across sites by:
   tunnels (WireGuard, GENEVE, VXLAN, IPIP, or direct routing).
 - Running an eBPF dataplane on each node to program routes.
 
-See the [Networking concepts]({{< relref "concepts/networking" >}}) for an
+See the [Networking concepts](https://unbounded-cloud.io/concepts/networking/) for an
 introduction and the
-[Networking reference]({{< relref "reference/networking" >}}) for full
+[Networking reference](https://unbounded-cloud.io/reference/networking/) for full
 configuration and CRD details.
 
 ## Key Custom Resources
@@ -127,8 +127,8 @@ The system is driven by Kubernetes custom resources:
 | **SitePeering** | `net.unbounded-cloud.io` | Cluster | Enables direct node-to-node tunnels between sites |
 
 For full API specifications, see the
-[CRD Reference]({{< relref "reference/machina-crd" >}}) (Machine) and
-[Networking CRDs]({{< relref "reference/networking/custom-resources" >}})
+[CRD Reference](https://unbounded-cloud.io/reference/machina-crd/) (Machine) and
+[Networking CRDs](https://unbounded-cloud.io/reference/networking/custom-resources/)
 (Site/GatewayPool/SitePeering and related resources).
 
 ## What Happens When You Add a Node
@@ -169,13 +169,13 @@ The flow varies by provisioning path, but all paths share the same final steps:
 
 ## Next Steps
 
-- **[Getting Started]({{< relref "guides/getting-started" >}})** -- Install
+- **[Getting Started](https://unbounded-cloud.io/guides/getting-started/)** -- Install
   the plugin and join your first node in under 10 minutes.
-- **[Cloud API Guide]({{< relref "guides/cloud-api" >}})** -- Provision GPU
+- **[Cloud API Guide](https://unbounded-cloud.io/guides/cloud-api/)** -- Provision GPU
   instances from third-party clouds automatically.
-- **[Networking Concepts]({{< relref "concepts/networking" >}})** -- Understand
+- **[Networking Concepts](https://unbounded-cloud.io/concepts/networking/)** -- Understand
   sites, gateways, and tunnel types.
-- **[Bare Metal Concepts]({{< relref "concepts/bare-metal" >}})** -- Learn how
+- **[Bare Metal Concepts](https://unbounded-cloud.io/concepts/bare-metal/)** -- Learn how
   PXE boot and TPM attestation work.
-- **[Architecture Reference]({{< relref "reference/architecture" >}})** -- Deep
+- **[Architecture Reference](https://unbounded-cloud.io/reference/architecture/)** -- Deep
   dive into component internals.
