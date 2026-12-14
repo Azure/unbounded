@@ -8,6 +8,9 @@ on:
     paths:
       - cmd/agent/**
       - cmd/metalman/**
+      - cmd/machina/**
+      - pkg/machineops/fanout/**
+      - deploy/machina/*.tmpl
       - api/machina/v1alpha3/**
       - deploy/machina/crd/**
       - images/agent-ubuntu2404/**
@@ -26,6 +29,9 @@ on:
     paths:
       - cmd/agent/**
       - cmd/metalman/**
+      - cmd/machina/**
+      - pkg/machineops/fanout/**
+      - deploy/machina/*.tmpl
       - api/machina/v1alpha3/**
       - deploy/machina/crd/**
       - images/agent-ubuntu2404/**
