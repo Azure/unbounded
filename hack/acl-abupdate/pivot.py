@@ -305,6 +305,7 @@ class Session:
                 try:
                     threading.Event().wait()
                 except KeyboardInterrupt:
+                    # Ctrl-C is how serve stops: the front shuts down as the command returns.
                     pass
         elif command == "site":
             print(json.dumps(demo.site_settings(env.kubectl_json("get", "site", e2e.SITE)), indent=2))
