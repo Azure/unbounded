@@ -57,7 +57,8 @@ roleRef:
   kind: ClusterRole
   name: centerpivot
 ---
-# Leader election, and the Sites' CA ConfigMaps.
+# Leader election, which also records an Event on its Lease, and the Sites' CA
+# ConfigMaps.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -69,6 +70,9 @@ rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get"]

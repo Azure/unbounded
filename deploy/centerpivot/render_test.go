@@ -15,8 +15,8 @@ import (
 	"github.com/Azure/unbounded/hack/cmd/render-manifests/render"
 )
 
-// TestRenderedRBAC holds the two ClusterRoles to what each account needs. The
-// admission policies narrow the Node and Machine writes further.
+// TestRenderedRBAC holds the two ClusterRoles and the Role to what each account
+// needs. The admission policies narrow the Node and Machine writes further.
 func TestRenderedRBAC(t *testing.T) {
 	output := t.TempDir()
 	if err := render.Render(".", output, map[string]string{"Namespace": "operator-ns"}); err != nil {
@@ -36,13 +36,13 @@ func TestRenderedRBAC(t *testing.T) {
 			t.Fatalf("parse RBAC document: %v", err)
 		}
 
-		if role.Kind == "ClusterRole" {
-			roles[role.Name] = role.Rules
+		if role.Kind == "ClusterRole" || role.Kind == "Role" {
+			roles[role.Kind+" "+role.Name] = role.Rules
 		}
 	}
 
 	want := map[string][]rbacv1.PolicyRule{
-		"centerpivot": {
+		"ClusterRole centerpivot": {
 			{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list", "watch", "patch"}},
 			{APIGroups: []string{"unbounded-cloud.io"}, Resources: []string{"machines"}, Verbs: []string{"get", "list", "watch", "patch"}},
 			{APIGroups: []string{"unbounded-cloud.io"}, Resources: []string{"sites", "machineoperations", "machineconfigurationversions"}, Verbs: []string{"get", "list", "watch"}},
@@ -51,8 +51,15 @@ func TestRenderedRBAC(t *testing.T) {
 			{APIGroups: []string{"apps"}, Resources: []string{"daemonsets", "deployments", "replicasets", "statefulsets"}, Verbs: []string{"get"}},
 			{APIGroups: []string{"events.k8s.io"}, Resources: []string{"events"}, Verbs: []string{"create", "patch"}},
 		},
-		"centerpivot-node-info": {
+		"ClusterRole centerpivot-node-info": {
 			{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "patch"}},
+		},
+		// Leader election records its Events through the core API, the
+		// reconciler through events.k8s.io.
+		"Role centerpivot": {
+			{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"get", "list", "watch", "create", "patch", "update"}},
+			{APIGroups: []string{""}, Resources: []string{"events"}, Verbs: []string{"create", "patch"}},
+			{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}},
 		},
 	}
 
@@ -68,7 +75,7 @@ func TestRenderedRBAC(t *testing.T) {
 		}
 
 		if string(got) != string(expected) {
-			t.Errorf("ClusterRole %s rules:\n%s\nwant:\n%s", name, got, expected)
+			t.Errorf("%s rules:\n%s\nwant:\n%s", name, got, expected)
 		}
 	}
 }
