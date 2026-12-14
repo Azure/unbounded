@@ -31,6 +31,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -1005,6 +1006,13 @@ class E2E:
 
     def site(self, center_pivot_spec: dict[str, Any]) -> None:
         self.apply(site_manifest(self.spec, center_pivot_spec))
+
+    def stop_new_updates(self) -> None:
+        """Give no new update slots, leaving the rest of the Site's settings to an update under way:
+        another app would have the node admission policy refuse its next request, and shorter
+        deadlines could hold it."""
+        patch = {"spec": {"components": {"centerPivot": {"maxUnavailable": 0}}}}
+        self.kubectl("patch", "site", SITE, "--type=merge", "--request-timeout=30s", "-p", json.dumps(patch))
 
     def drain_budget(self, *, block: bool) -> None:
         spec = {"minAvailable": None, "maxUnavailable": 0} if block else {"maxUnavailable": None, "minAvailable": 1}
@@ -2025,40 +2033,70 @@ def run_scenarios(names: list[str]) -> int:
 
 def run_held(e2e: E2E, names: list[str]) -> int:
     """Run the scenarios, with the environment held."""
-    e2e.cluster.ensure()
-    e2e.nebraska.start()
-    tls = serve.make_tls(TLS_DIR, [f"IP:{e2e.spec.gateway}"], run=host_run, log=log)
     run_dir = RUNS / stamp()
     results: list[dict[str, Any]] = []
-    with serve.Front(host=e2e.spec.gateway, port=FRONT_PORT, tls=tls, upstream=e2e.nebraska.url,
-                     public_host=e2e.spec.gateway, log=log) as front:
-        front.serve_image(e2e.record["update"]["filename"], Path(e2e.record["update"]["path"]))
-        for name in names:
-            description, func = SCENARIOS[name]
-            log(f"scenario {name}: {description}")
-            ctx = Context(e2e, front, name, run_dir / name)
-            started = time.monotonic()
-            try:
-                ctx.reset()
-                func(ctx)
-            except StepError as error:
-                ctx.expect(False, "the scenario ran to its end", str(error))
-            finally:
-                ctx.write()
-                if ctx.failed():
-                    e2e.collect(ctx.directory / "diagnostics")
-                else:
-                    e2e.collect(ctx.directory / "diagnostics", vms=False)
-            log(f"scenario {name}: {'FAILED' if ctx.failed() else 'passed'} in {int(time.monotonic() - started) // 60}m")
-            results.extend(ctx.results)
+    stopped = False
+
+    def stop() -> None:
+        """After an interrupt, or anything else that ends the run early, give no new update slots,
+        as the Site may still give them, as after a walk. An update under way keeps its app and
+        deadlines, so it can finish."""
+        nonlocal stopped
+        if stopped:
+            return
+        stopped = True
+        try:
+            e2e.stop_new_updates()
+        except StepError as error:
+            log(f"warning: new updates may still start: {error}")
+
+    try:
+        e2e.cluster.ensure()
+        e2e.nebraska.start()
+        tls = serve.make_tls(TLS_DIR, [f"IP:{e2e.spec.gateway}"], run=host_run, log=log)
+        with serve.Front(host=e2e.spec.gateway, port=FRONT_PORT, tls=tls, upstream=e2e.nebraska.url,
+                         public_host=e2e.spec.gateway, log=log) as front:
+            front.serve_image(e2e.record["update"]["filename"], Path(e2e.record["update"]["path"]))
+            for name in names:
+                description, func = SCENARIOS[name]
+                log(f"scenario {name}: {description}")
+                ctx = Context(e2e, front, name, run_dir / name)
+                started = time.monotonic()
+                try:
+                    ctx.reset()
+                    func(ctx)
+                except StepError as error:
+                    ctx.expect(False, "the scenario ran to its end", str(error))
+                except BaseException:
+                    # Before the diagnostics, which take a while.
+                    stop()
+                    raise
+                finally:
+                    ctx.write()
+                    if ctx.failed():
+                        e2e.collect(ctx.directory / "diagnostics")
+                    else:
+                        e2e.collect(ctx.directory / "diagnostics", vms=False)
+                log(f"scenario {name}: {'FAILED' if ctx.failed() else 'passed'} in {int(time.monotonic() - started) // 60}m")
+                results.extend(ctx.results)
         # Turning centerpivot off through the operator would uninstall it.
-        e2e.site(e2e.paused_site() if e2e.operator else {"enabled": False})
+        try:
+            e2e.site(e2e.paused_site() if e2e.operator else {"enabled": False})
+            paused = True
+        except StepError as error:
+            log(f"error: centerpivot is still on: {error}")
+            paused = False
+    except BaseException:
+        stop()
+        raise
+    finally:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "results.json").write_text(json.dumps(results, indent=1) + "\n")
     failed = [result for result in results if not result["ok"]]
-    (run_dir / "results.json").write_text(json.dumps(results, indent=1) + "\n")
     log(f"{len(results) - len(failed)} of {len(results)} checks passed; the artifacts are in {run_dir}")
     for result in failed:
         log(f"FAIL: {result['scenario']}: {result['check']}: {result['detail']}")
-    return 1 if failed else 0
+    return 1 if failed or not paused else 0
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -2108,7 +2146,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def terminated(signum: int, _frame: object) -> None:
+    """Unwind on SIGTERM, as on Ctrl-C, so a run stops new updates and releases what it holds."""
+    raise SystemExit(128 + signum)
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, terminated)
     args = build_parser().parse_args()
     try:
         args.func(args)

@@ -15,11 +15,13 @@ import datetime
 import fcntl
 import json
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import unittest
 import unittest.mock
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -631,6 +633,101 @@ class StateDirTest(unittest.TestCase):
                 e2e.cmd_up(argparse.Namespace())
             up.assert_called_once()
 
+
+    def run_held(self, environment: unittest.mock.MagicMock, second: Callable[[object], None]) -> int:
+        """run_held, with fake scenarios: the first passes, and the second does what second does."""
+        environment.record["update"] = {"filename": "update.cosi", "path": "/cache/update.cosi"}
+        environment.operator = True
+        context = unittest.mock.MagicMock(results=[self.result])
+        context.failed.return_value = False
+        scenarios = {"first": ("passes", lambda _: None), "second": ("does something else", second)}
+        with unittest.mock.patch.object(e2e, "Context", return_value=context), \
+                unittest.mock.patch.object(e2e.serve, "Front"), unittest.mock.patch.object(e2e.serve, "make_tls"), \
+                unittest.mock.patch.dict(e2e.SCENARIOS, scenarios, clear=True):
+            return e2e.run_held(environment, ["first", "second"])
+
+    result = {"scenario": "first", "check": "it ran", "ok": True, "detail": ""}
+
+    def written(self) -> list[dict[str, object]]:
+        path = sorted(self.state.glob("runs/*/results.json"))[-1]
+        results = json.loads(path.read_text())
+        path.unlink()
+        return results
+
+    def test_an_interrupted_run_stops_new_updates_and_keeps_the_app(self) -> None:
+        def interrupt(_: object) -> None:
+            raise KeyboardInterrupt
+
+        def terminate(_: object) -> None:
+            e2e.terminated(signal.SIGTERM, None)
+
+        for name, second in (("Ctrl-C", interrupt), ("SIGTERM", terminate)):
+            for stop_fails in (False, True):
+                with self.subTest(name, stop_fails=stop_fails):
+                    environment = self.environment()
+                    environment.stop_new_updates.side_effect = StepError("the API server is gone") if stop_fails else None
+                    with self.assertRaises((KeyboardInterrupt, SystemExit)):
+                        self.run_held(environment, second)
+                    environment.stop_new_updates.assert_called_once_with()
+                    # An update under way keeps its app, which the node admission policy allows.
+                    environment.site.assert_not_called()
+                    calls = [call[0] for call in environment.mock_calls]
+                    self.assertLess(calls.index("stop_new_updates"), len(calls) - 1 - calls[::-1].index("collect"),
+                                    "new updates stop before the diagnostics")
+                    self.assertEqual(self.written(), [self.result], "the scenarios that finished")
+
+    def test_a_run_stopped_outside_a_scenario_stops_new_updates(self) -> None:
+        # While Nebraska starts, as SIGTERM ends it: a walk may have left the Site giving slots.
+        environment = self.environment()
+        environment.nebraska.start.side_effect = SystemExit(128 + signal.SIGTERM)
+        with self.assertRaises(SystemExit):
+            self.run_held(environment, lambda _: None)
+        environment.stop_new_updates.assert_called_once_with()
+        self.assertEqual(self.written(), [])
+        # While the run pauses centerpivot at its end.
+        environment = self.environment()
+        environment.site.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_held(environment, lambda _: None)
+        environment.stop_new_updates.assert_called_once_with()
+        self.assertEqual(self.written(), [self.result, self.result])
+
+    def test_a_run_that_ends_pauses_centerpivot(self) -> None:
+        environment = self.environment()
+        self.assertEqual(self.run_held(environment, lambda _: None), 0)
+        environment.site.assert_called_once_with(environment.paused_site.return_value)
+        environment.stop_new_updates.assert_not_called()
+        self.assertEqual(self.written(), [self.result, self.result])
+        # Its checks passed, but centerpivot is still on.
+        environment = self.environment()
+        environment.site.side_effect = StepError("the API server is gone")
+        self.assertEqual(self.run_held(environment, lambda _: None), 1)
+        self.assertEqual(self.written(), [self.result, self.result])
+
+    def test_sigterm_unwinds(self) -> None:
+        previous = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        parser = unittest.mock.MagicMock()
+        parser.parse_args.return_value = argparse.Namespace(func=lambda _: None)
+        with unittest.mock.patch.object(e2e, "build_parser", return_value=parser):
+            e2e.main()
+        self.assertIs(signal.getsignal(signal.SIGTERM), e2e.terminated)
+        # A real SIGTERM, in a process of its own, runs what's in finally, as Ctrl-C does.
+        unwound = self.state / "unwound"
+        program = ("import pathlib, signal, sys, time\n"
+                   f"sys.path.insert(0, {str(Path(e2e.__file__).parent)!r})\n"
+                   "import centerpivot_e2e\n"
+                   "signal.signal(signal.SIGTERM, centerpivot_e2e.terminated)\n"
+                   "try:\n"
+                   "    print('ready', flush=True)\n"
+                   "    time.sleep(60)\n"
+                   "finally:\n"
+                   f"    pathlib.Path({str(unwound)!r}).write_text('yes')\n")
+        with subprocess.Popen([sys.executable, "-c", program], stdout=subprocess.PIPE, text=True) as child:
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            child.send_signal(signal.SIGTERM)
+            self.assertEqual(child.wait(timeout=30), 128 + signal.SIGTERM)
+        self.assertEqual(unwound.read_text(), "yes")
 
 class ResetTest(unittest.TestCase):
     """Each scenario, and each walk of the demo, starts from the joined snapshot."""

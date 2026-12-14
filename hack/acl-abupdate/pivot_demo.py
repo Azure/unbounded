@@ -190,7 +190,7 @@ def enable(env: e2e.E2E, preset: str) -> None:
     settings = PRESETS[preset]
     if preset == "paused" and has_demo_app(spec) and spec.get("enabled"):
         # Only the slots: an update under way keeps the deadlines it started with.
-        pause(env)
+        env.stop_new_updates()
         print(f"Site {e2e.SITE} paused: no new updates start.")
         return
     front = active_front(env)
@@ -208,16 +208,10 @@ def enable(env: e2e.E2E, preset: str) -> None:
     print(f"Site {e2e.SITE} enabled: {preset}, maxUnavailable={settings['maxUnavailable']}")
 
 
-def pause(env: e2e.E2E) -> None:
-    """No new slots, leaving the Site's app and deadlines as they are."""
-    patch = {"spec": {"components": {"centerPivot": {"maxUnavailable": 0}}}}
-    env.kubectl("patch", "site", e2e.SITE, "--type=merge", "-p", json.dumps(patch))
-
-
 def disable(env: e2e.E2E) -> None:
     if env.operator:
         # Through the operator, turning centerpivot off would uninstall it.
-        pause(env)
+        env.stop_new_updates()
         print(f"Site {e2e.SITE} paused: no new updates start. Turning centerpivot off would uninstall it.")
         return
     patch = {"spec": {"components": {"centerPivot": {"enabled": False}}}}
