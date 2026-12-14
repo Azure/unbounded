@@ -68,6 +68,9 @@ const (
 	// staleRetry is how soon a pass that read a Machine from before this
 	// process's write of it is tried again, in case no event brings it.
 	staleRetry = time.Second
+	// conflictRetry is how soon a pass whose Node write found the Node changed
+	// is tried again, in case the change's event doesn't bring it first.
+	conflictRetry = time.Second
 )
 
 // Reconciler takes each node with an update slot through its update, one
@@ -173,7 +176,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// answered. The end of the pass tries again. A request isn't written yet,
 	// in case its deadline has passed since the pass that recorded it.
 	if err := r.syncNode(ctx, p.node, p.state, false); err != nil {
-		log.FromContext(ctx).Error(err, "Bringing the Node up to date failed; trying again after this pass")
+		logNodeWriteFailure(ctx, err, "Bringing the Node up to date failed; trying again after this pass")
 	}
 
 	// A grant left to end is ended first, and again at each pass until
@@ -229,7 +232,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	if err := r.syncNode(ctx, p.node, next, true); err != nil {
-		return reconcile.Result{}, err
+		if !apierrors.IsConflict(err) {
+			return reconcile.Result{}, err
+		}
+
+		// The Node changed since this pass read it, as it does often: the next
+		// pass writes it.
+		logNodeWriteFailure(ctx, err, "The Node changed during the pass; writing it again")
+
+		if endErr != nil {
+			return reconcile.Result{}, endErr
+		}
+
+		return reconcile.Result{RequeueAfter: conflictRetry}, nil
 	}
 
 	if endErr != nil {
@@ -1149,6 +1164,19 @@ func (r *Reconciler) patchNode(ctx context.Context, node, patched *corev1.Node) 
 	*node = *patched
 
 	return nil
+}
+
+// logNodeWriteFailure logs a Node write that failed. A conflict, a Node that
+// changed since the pass read it, is routine, and the next pass writes the
+// Node, so it's logged only at debug level.
+func logNodeWriteFailure(ctx context.Context, err error, msg string) {
+	if apierrors.IsConflict(err) {
+		log.FromContext(ctx).V(1).Info(msg, "err", err)
+
+		return
+	}
+
+	log.FromContext(ctx).Error(err, msg)
 }
 
 func (r *Reconciler) event(p *pass, eventType, reason, note string) {

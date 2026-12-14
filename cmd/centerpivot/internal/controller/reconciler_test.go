@@ -1588,6 +1588,66 @@ func TestAStepPastItsDeadlineIsntRequested(t *testing.T) {
 	assert.NotContains(t, h.node().Annotations, Keys.Request)
 }
 
+// TestANodeThatChangedDuringAPassIsWrittenByTheNext checks that a Node patch
+// refused because the Node changed since the pass read it, which happens often,
+// isn't reported as an error: the pass asks to run again soon, and the next one
+// writes the Node. An error ending a grant in the same pass still is.
+func TestANodeThatChangedDuringAPassIsWrittenByTheNext(t *testing.T) {
+	t.Parallel()
+
+	t.Run("the next pass writes the Node", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseDraining)
+
+		h.patchErr = nodeConflict
+		result, err := h.r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "acl-1"}})
+		require.NoError(t, err)
+		assert.Equal(t, conflictRetry, result.RequeueAfter)
+		require.Equal(t, PhaseFinalizing, stateOf(t, h.client, "acl-1").Phase)
+		require.Equal(t, contract.OperationStage, h.request().Operation, "the finalize hasn't reached the Node")
+
+		h.patchErr = nil
+		assert.Equal(t, PhaseFinalizing, h.reconcile().Phase)
+		assert.Equal(t, contract.OperationFinalize, h.request().Operation)
+	})
+
+	t.Run("a grant that couldn't be ended is still an error", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseStaging)
+		h.agentAnswers(Keys.Status, contract.CodeOperationFailed)
+
+		state := h.reconcile()
+		require.NotNil(t, state.EndGrant)
+		require.NotContains(t, h.node().Annotations, Keys.Request)
+
+		// A request the update left behind, which the pass removes.
+		h.updateNode(func(node *corev1.Node) { node.Annotations[Keys.Request] = "{}" })
+		h.nebraska.reportErr = assert.AnError
+		h.patchErr = nodeConflict
+		h.wait(time.Minute)
+		require.ErrorIs(t, h.tryReconcile(), assert.AnError)
+
+		h.nebraska.reportErr = nil
+		h.patchErr = nil
+		assert.Nil(t, h.reconcile().EndGrant)
+		assert.NotContains(t, h.node().Annotations, Keys.Request)
+	})
+}
+
+// nodeConflict fails every Node patch with a conflict, as when the Node
+// changed after the pass read it.
+func nodeConflict(obj client.Object) error {
+	if _, ok := obj.(*corev1.Node); ok {
+		return apierrors.NewConflict(schema.GroupResource{Resource: "nodes"}, obj.GetName(), errors.New("changed"))
+	}
+
+	return nil
+}
+
 // TestAPassDoesntActOnAStateFromBeforeItsWrite checks that a pass that reads a
 // Machine from before the service's last write of it, as when a Node's
 // update brings it before the cache has the Machine's, does nothing, rather
