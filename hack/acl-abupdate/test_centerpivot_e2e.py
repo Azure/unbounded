@@ -14,6 +14,7 @@ import contextlib
 import datetime
 import fcntl
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -443,6 +444,36 @@ class ImagesTest(unittest.TestCase):
     def test_the_update_needs_another_version(self) -> None:
         with self.assertRaisesRegex(StepError, "has to differ"):
             self.images(("20261128.1", "3.20261128.1"), ("20261129.1", "3.20261128.1"))
+
+
+class OperatorChartTest(unittest.TestCase):
+    """up installs the operator from its own chart, with the image it loads into kind."""
+
+    def test_one_replica_of_the_loaded_image(self) -> None:
+        # Rendered with a Helm that's here already, so the test never downloads one.
+        found = [c for c in (str(e2e.REPO / "bin" / "helm"), shutil.which("helm")) if c and Path(c).is_file()]
+        if not found:
+            self.skipTest("no Helm in bin/ or on PATH")
+        must = e2e.must
+
+        def build(cmd: list[str], **kwargs: object) -> str:
+            # Everything but the image build runs.
+            return "" if cmd[0] == "podman" else must(cmd, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch.object(e2e, "BUILD", Path(directory)), \
+                unittest.mock.patch.object(e2e, "helm", return_value=found[0]), \
+                unittest.mock.patch.object(e2e, "must", side_effect=build):
+            e2e.E2E(e2e.cluster.ClusterSpec(user="tester"), {}).build_operator()
+            output = Path(directory) / "manifests" / "unbounded-operator"
+            deployment = (output / "04-deployment.yaml").read_text()
+            configmap = (output / "03-configmap.yaml").read_text()
+        self.assertRegex(deployment, r"\n  replicas: 1\n")
+        self.assertIn(f"image: {e2e.OPERATOR_IMAGE}\n", deployment)
+        self.assertIn("imagePullPolicy: IfNotPresent\n", deployment)
+        # The API server the VMs reach, which machina gives the nodes it joins.
+        server = e2e.cluster.ClusterSpec(user="tester").api_server
+        self.assertIn(f'UNBOUNDED_API_SERVER_ENDPOINT: "https://{server}"', configmap)
 
 
 class StateDirTest(unittest.TestCase):

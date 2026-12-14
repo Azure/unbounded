@@ -822,8 +822,8 @@ class E2E:
     def build_operator(self) -> None:
         """The operator's image, from its own Containerfile, which renders the manifests of the
         components the operator embeds and builds it as `make` does, with version e2e; and its
-        chart, rendered as `kubectl unbounded install` applies it, but with the image loaded
-        rather than pulled, and the API server the VMs reach."""
+        chart, rendered as `kubectl unbounded install` applies it, but with one replica, the image
+        loaded rather than pulled, and the API server the VMs reach."""
         log("building unbounded-operator's image; the first build downloads its Go modules")
         must(["podman", "build", "-q", "--build-arg", f"VERSION={IMAGE_TAG}", "-t", OPERATOR_IMAGE,
               "-f", str(REPO / "images" / "unbounded-operator" / "Containerfile"), str(REPO)], timeout=3600)
@@ -833,12 +833,14 @@ class E2E:
         work.mkdir(parents=True)
         # As the Makefile does: --set-file passes the endpoint verbatim.
         (work / "api-server-endpoint").write_text(self.api_server)
+        # One replica: with host networking, a second can't share the kind node, and the VMs, where it
+        # would go, don't have the operator's image.
         must([helm(), "template", "unbounded-operator", str(chart), "--namespace", NAMESPACE,
               "--values", str(chart / "values-static.yaml"), "--skip-schema-validation",
               "--set-string", f"image.reference={OPERATOR_IMAGE}", "--set-string", "image.pullPolicy=IfNotPresent",
               "--set-string", f"imageRegistry={IMAGE_REGISTRY}",
               "--set-file", f"apiServerEndpoint={work / 'api-server-endpoint'}",
-              "--set", "reapLegacyResources=false", "--output-dir", str(work / "out")], timeout=600)
+              "--set", "reapLegacyResources=false", "--set", "replicas=1", "--output-dir", str(work / "out")], timeout=600)
         output = BUILD / "manifests" / "unbounded-operator"
         shutil.rmtree(output, ignore_errors=True)
         output.mkdir(parents=True)
