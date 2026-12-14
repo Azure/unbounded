@@ -692,6 +692,8 @@ Apply ValidatingAdmissionPolicy/unbounded-daemon-machine-trust-restriction
 Apply ValidatingAdmissionPolicyBinding/unbounded-daemon-machine-trust-restriction
 Apply Role/unbounded-system/unbounded-node-registry-auth-policy
 Apply RoleBinding/unbounded-system/unbounded-node-registry-auth-policy
+Apply ValidatingAdmissionPolicy/unbounded-machineoperation-parent-status
+Apply ValidatingAdmissionPolicyBinding/unbounded-machineoperation-parent-status
 `
 
 	if got := plan.Summary(); got != want {
@@ -721,7 +723,9 @@ func TestExecutionOrderGolden(t *testing.T) {
 	}
 
 	// Identity, then the config the Deployment mounts, then the Deployment,
-	// then the Service that fronts it.
+	// then the Service that fronts it. Admission policies come last, as for
+	// every component; the one here guards the status of selector
+	// MachineOperations that the fan-out controller in the Deployment keeps.
 	want := `Apply ServiceAccount/unbounded-system/machina-controller
 Apply Role/unbounded-system/machina-controller
 Apply RoleBinding/unbounded-system/machina-controller
@@ -738,6 +742,8 @@ Apply Deployment/unbounded-system/machina-controller
 Apply ValidatingAdmissionPolicy/unbounded-daemon-machine-trust-restriction
 Apply ValidatingAdmissionPolicyBinding/unbounded-daemon-machine-trust-restriction
 Apply ClusterRoleBinding/unbounded-daemon-controller-machine
+Apply ValidatingAdmissionPolicy/unbounded-machineoperation-parent-status
+Apply ValidatingAdmissionPolicyBinding/unbounded-machineoperation-parent-status
 `
 
 	if got != want {
