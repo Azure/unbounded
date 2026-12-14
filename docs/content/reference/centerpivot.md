@@ -20,7 +20,7 @@ The name comes from center-pivot irrigation, common on Nebraska's farms, which
 waters a field one section at a time.
 
 For step-by-step setup, see the
-[centerpivot guide]({{< relref "guides/centerpivot" >}}).
+[centerpivot guide](https://unbounded-cloud.io/guides/centerpivot/).
 
 ### Parts
 
@@ -73,7 +73,7 @@ centerpivot doesn't:
    and runs its node stack in an nspawn machine.
 3. Roll back a version a node has committed.
 4. Upgrade Kubernetes or the node's rootfs. That's a
-   [MachineConfiguration change and a rebuild]({{< relref "guides/operations/node-operations#node-recreation" >}}).
+   [MachineConfiguration change and a rebuild](https://unbounded-cloud.io/guides/operations/node-operations/#node-recreation).
 5. Force pods off a node. It evicts them through the eviction API, so
    PodDisruptionBudgets always apply.
 
@@ -793,7 +793,7 @@ counts holds and grants of Machines in Sites that enable centerpivot.
 | `False` | `GrantsNotEnded` | centerpivot hasn't been able to end a node's grant for 10 minutes. The message names the Machine, the Nebraska's host, since when, and how many grants. `UpdatesHeld` takes precedence. |
 
 The condition can also carry the reasons every operator component shares, such
-as `OverrideNotApplied` when a [workload override]({{< relref "reference/workload-overrides" >}})
+as `OverrideNotApplied` when a [workload override](https://unbounded-cloud.io/reference/workload-overrides/)
 can't be applied.
 
 `kubectl get sites -o wide` shows whether each Site enables centerpivot, in its
@@ -954,7 +954,7 @@ DaemonSet, their RBAC, and the admission policies.
 
 So turn a Site off only when no update is under way and no node has a grant
 left to end, which its state's `endGrant` shows, not merely when every node is
-Idle. The [guide]({{< relref "guides/centerpivot#turn-centerpivot-off" >}})
+Idle. The [guide](https://unbounded-cloud.io/guides/centerpivot/#turn-centerpivot-off)
 shows how.
 
 ## Requirements
@@ -1011,8 +1011,8 @@ This needs:
 
 1. **nspawn isolation.** The host agent does this, and binds the host's machine
    ID into the node's machine, only for the
-   [nspawn]({{< relref "reference/agent/nspawn" >}}) isolation mode. Don't label
-   nodes in [container]({{< relref "reference/agent/isolation-container" >}}) or
+   [nspawn](https://unbounded-cloud.io/reference/agent/nspawn/) isolation mode. Don't label
+   nodes in [container](https://unbounded-cloud.io/reference/agent/isolation-container/) or
    `none` isolation managed.
 2. **A bootstrap token.** kubelet must join with a bootstrap token, which leaves
    it a client certificate the agent can use. With a direct kubeconfig or an
@@ -1050,10 +1050,10 @@ service account token, which Kubernetes 1.30 and later provide.
 
 ## See also
 
-- [Update Azure Container Linux Nodes with centerpivot]({{< relref "guides/centerpivot" >}})
-- [Workload Overrides]({{< relref "reference/workload-overrides" >}}), for the
+- [Update Azure Container Linux Nodes with centerpivot](https://unbounded-cloud.io/guides/centerpivot/)
+- [Workload Overrides](https://unbounded-cloud.io/reference/workload-overrides/), for the
   `centerpivot` Deployment and `centerpivot-node-info` DaemonSet
-- [nspawn isolation]({{< relref "reference/agent/nspawn" >}})
-- [Node Operations]({{< relref "guides/operations/node-operations" >}})
+- [nspawn isolation](https://unbounded-cloud.io/reference/agent/nspawn/)
+- [Node Operations](https://unbounded-cloud.io/guides/operations/node-operations/)
 - [Trident's annotation contract](https://github.com/microsoft/trident/blob/main/docs/Explanation/Trident-ACL-Agent.md#the-annotation-contract)
 - [Nebraska](https://github.com/flatcar/nebraska)

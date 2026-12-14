@@ -14,7 +14,7 @@ node until you look.
 
 This guide sets centerpivot up, shows how to watch a rollout and recover from a
 failure, and runs a demo on local VMs. The
-[centerpivot reference]({{< relref "reference/centerpivot" >}}) explains each
+[centerpivot reference](https://unbounded-cloud.io/reference/centerpivot/) explains each
 step in depth.
 
 ## Prerequisites
@@ -22,7 +22,7 @@ step in depth.
 - An Unbounded cluster with the operator installed, at least one Site, and
   Kubernetes 1.30 or later.
 - ACL nodes joined through Unbounded's host agent, with their node stack in an
-  [nspawn machine]({{< relref "reference/agent/nspawn" >}}), the default.
+  [nspawn machine](https://unbounded-cloud.io/reference/agent/nspawn/), the default.
   centerpivot doesn't update nodes in `container` or `none` isolation.
 - kubelet on those nodes joined with a bootstrap token, which leaves it the
   client certificate `trident-acl-agent` uses.
@@ -97,7 +97,7 @@ list every label the nodes need, not just centerpivot's.
 {{< /callout >}}
 
 Assign the configuration to each Machine, then
-[recreate the node]({{< relref "guides/operations/node-operations#node-recreation" >}})
+[recreate the node](https://unbounded-cloud.io/guides/operations/node-operations/#node-recreation)
 so kubelet registers it with the new labels:
 
 ```bash
@@ -194,7 +194,7 @@ spec:
       movePodsWithNoController: false
 ```
 
-The reference's [Settings]({{< relref "reference/centerpivot#settings" >}})
+The reference's [Settings](https://unbounded-cloud.io/reference/centerpivot/#settings)
 explains each one.
 
 The API server refuses a Site whose deadlines don't fit in `updateTimeout`:
@@ -307,7 +307,7 @@ isn't a valid percentage, and centerpivot gives such a Site no slots.
 `maxUnavailable` counts every managed node that's out of service, not only
 those centerpivot is updating: nodes that aren't Ready, are cordoned, are being
 rebuilt or deleted, or have an unfinished MachineOperation all use a slot. See
-[What counts as unavailable]({{< relref "reference/centerpivot#what-counts-as-unavailable" >}}).
+[What counts as unavailable](https://unbounded-cloud.io/reference/centerpivot/#what-counts-as-unavailable).
 
 ### A private CA for Nebraska
 
@@ -454,7 +454,7 @@ Look for `UpdateGranted` and `Updated` as nodes update; `UpdateEnded`,
 Nebraska; and the Warning Events `DrainBlocked`, `DrainDeadline`,
 `NebraskaUnreachable`, `NebraskaCAUnusable`, `WorkloadsNotRecovered`, and
 `GrantNotEnded`. The reference lists
-[every Event]({{< relref "reference/centerpivot#events" >}}).
+[every Event](https://unbounded-cloud.io/reference/centerpivot/#events).
 
 ## Clear a hold
 
@@ -843,7 +843,7 @@ artifacts. To bring it up, run every scenario, and tear it down in one go, run
 
 ## See also
 
-- [centerpivot reference]({{< relref "reference/centerpivot" >}})
-- [Node Operations]({{< relref "guides/operations/node-operations" >}})
-- [Workload Overrides]({{< relref "reference/workload-overrides" >}})
+- [centerpivot reference](https://unbounded-cloud.io/reference/centerpivot/)
+- [Node Operations](https://unbounded-cloud.io/guides/operations/node-operations/)
+- [Workload Overrides](https://unbounded-cloud.io/reference/workload-overrides/)
 - [Nebraska](https://github.com/flatcar/nebraska)
