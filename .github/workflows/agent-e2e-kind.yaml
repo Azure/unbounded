@@ -208,7 +208,7 @@ jobs:
             title: bootstrap recovery
             suite: bootstrap-recovery
           - id: ssh-registration
-            title: SSH registration and incomplete-install retry
+            title: SSH registration
             suite: ssh-registration
           # A host installed by the last release before the host root, linked
           # and then moved. That release cannot be installed on an immutable

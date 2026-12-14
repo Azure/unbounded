@@ -19,6 +19,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -42,7 +43,7 @@ const (
 
 	// RequeueAfterJoining is the requeue interval for machines in
 	// Joining phase. Short interval because we are waiting for the
-	// Node to appear with the matching label.
+	// Node to appear with the expected name.
 	RequeueAfterJoining = 30 * time.Second
 
 	// TODO: Make this configurable
@@ -358,6 +359,13 @@ func (r *MachineReconciler) reconcileProvisioning(ctx context.Context, machine *
 
 		return r.updateStatus(ctx, machine, unboundedv1alpha3.MachinePhaseFailed,
 			fmt.Sprintf("Provisioning timed out after %s", r.provisioningTimeout()))
+	}
+
+	// Kubelet also uses the Node name as its default kubernetes.io/hostname label.
+	if errs := validation.IsValidLabelValue(machine.NodeName()); len(errs) > 0 {
+		return r.updateStatus(ctx, machine, unboundedv1alpha3.MachinePhaseFailed,
+			fmt.Sprintf("Invalid Node name %q for kubelet's kubernetes.io/hostname label: %s; use a shorter Machine name or set a valid spec.kubernetes.nodeRef.name",
+				machine.NodeName(), strings.Join(errs, "; ")))
 	}
 
 	// An experimental mode is provisioned only when machina enables it.
@@ -839,13 +847,7 @@ func (r *MachineReconciler) findMachineForNode(ctx context.Context, obj client.O
 func (r *MachineReconciler) reconcileNodeJoin(ctx context.Context, machine *unboundedv1alpha3.Machine) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
-	// Determine the node name to look for. If the machine has a nodeRef in
-	// its kubernetes spec, use that; otherwise look up by machine name
-	// (machine name == node name by convention).
-	nodeName := machine.Name
-	if machine.Spec.Kubernetes != nil && machine.Spec.Kubernetes.NodeRef != nil {
-		nodeName = machine.Spec.Kubernetes.NodeRef.Name
-	}
+	nodeName := machine.NodeName()
 
 	var nodeList corev1.NodeList
 
@@ -874,7 +876,7 @@ func (r *MachineReconciler) reconcileNodeJoin(ctx context.Context, machine *unbo
 			"machine", machine.Name, "node", node.Name)
 
 		// Update nodeRef in the kubernetes spec if not already set.
-		if machine.Spec.Kubernetes != nil && machine.Spec.Kubernetes.NodeRef == nil {
+		if machine.Spec.Kubernetes != nil && (machine.Spec.Kubernetes.NodeRef == nil || machine.Spec.Kubernetes.NodeRef.Name == "") {
 			machine.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: node.Name}
 
 			if err := r.Update(ctx, machine); err != nil {

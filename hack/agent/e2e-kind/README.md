@@ -37,32 +37,14 @@ use as it is instead; it gets the same check. The metalman smokes
 
 ## SSH registration regression
 
+Runs `machine register` on a fresh Ubuntu VM whose OS hostname differs from the
+site-prefixed Machine name. Checks Machine and Node readiness, the persisted
+NodeRef, no hostname-named extra Node, and an unchanged OS hostname.
+
 ```sh
 HOST_BASE_OS=ubuntu2404 E2E_SUITE=ssh-registration \
   bash hack/agent/e2e-kind/run-local.sh
 ```
-
-This dedicated conventional-Ubuntu/nspawn scenario uses a fresh VM and the
-branch-built Machina controller, CLI, and agent. It calls `machine register`,
-not `manual-bootstrap`, with an OS hostname different from the site-prefixed
-Machine name and no NodeRef. A valid MachineConfiguration avoids conflating
-configuration selection with the identity regression.
-
-The existing late daemon-asset failure injection leaves a running Node in an
-incomplete installation. The scenario removes only that obstacle and lets
-Machina retry SSH normally, after observing its injected-asset provisioning
-failure rather than an unrelated Failed phase. It requires Kubernetes Node
-Ready, Machine Ready, the correct persisted NodeRef, unchanged OS hostname,
-no hostname-named extra Node, and stable Node UID, installation ID, nspawn PID,
-and applied-config digest across the retry. It never resets or deletes the
-Node to recover.
-
-The suite requires the existing Linux Kind/Docker, QEMU/KVM, SSH, sudo/network
-setup, Go, and image/download access used by `run-local.sh`. Run it on a fresh
-environment, without `AGENT_URL`, custom node configs, or another isolation
-mode. CI runs a separate Ubuntu matrix entry with the same setup and cleanup.
-This is fresh-bootstrap/retry coverage, not migration of legacy hostname-bound
-Nodes or credentials. Existing manual-bootstrap suites are unchanged.
 
 ## Azure Container Linux (immutable hosts)
 

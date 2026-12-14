@@ -137,7 +137,7 @@ with a `.tmpl` suffix are Go templates rendered per-machine at serve time. A
 
 ### Resource relationships
 
-![Resource relationships: Secrets and OCI Images referenced by Machine spec fields, with bidirectional Node-Machine link via label](../../img/architecture-resource-relationships.svg)
+![Resource relationships: Secrets and OCI Images referenced by Machine spec fields, with Node-Machine matching by Node reference or Machine name](../../img/architecture-resource-relationships.svg)
 
 ## Network Architecture
 
