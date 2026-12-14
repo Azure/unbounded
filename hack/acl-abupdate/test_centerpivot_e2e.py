@@ -452,10 +452,11 @@ class OperatorChartTest(unittest.TestCase):
     """up installs the operator from its own chart, with the image it loads into kind."""
 
     def test_one_replica_of_the_loaded_image(self) -> None:
-        # Rendered with a Helm that's here already, so the test never downloads one.
-        found = [c for c in (str(e2e.REPO / "bin" / "helm"), shutil.which("helm")) if c and Path(c).is_file()]
+        # Rendered with a Helm that's here already, and runs, so the test never downloads one.
+        found = [c for c in (str(e2e.REPO / "bin" / "helm"), shutil.which("helm"))
+                 if c and Path(c).is_file() and e2e.host_run([c, "version", "--short"]).returncode == 0]
         if not found:
-            self.skipTest("no Helm in bin/ or on PATH")
+            self.skipTest("no working Helm in bin/ or on PATH")
         must = e2e.must
 
         def build(cmd: list[str], **kwargs: object) -> str:
