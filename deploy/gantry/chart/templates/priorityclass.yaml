@@ -1,0 +1,15 @@
+{{- with .Values.priorityClass }}
+{{- if ne .name "gantry-low" }}
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ .name | quote }}
+  labels:
+    {{- include "gantry.labels" $ | nindent 4 }}
+value: {{ .value | int64 }}
+globalDefault: false
+description: "Scheduling priority for Gantry pods."
+{{- else if ne (int64 .value) (int64 -1000) }}
+{{- fail "gantry-low is reserved at -1000; set priorityClass.name to a new name to use a different priorityClass.value" }}
+{{- end }}
+{{- end }}

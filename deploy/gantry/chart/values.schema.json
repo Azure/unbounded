@@ -71,6 +71,24 @@
         "helm"
       ]
     },
+    "priorityClass": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "value"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+          "not": { "pattern": "^system-" }
+        },
+        "value": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 1000000000
+        }
+      }
+    },
     "updateStrategy": {
       "type": "object",
       "additionalProperties": false,
