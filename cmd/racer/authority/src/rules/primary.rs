@@ -19,6 +19,7 @@ use crate::{
         keyring::{self, Policy},
         members::{self, NodeInfo, Ownership, PodInfo},
         pools,
+        prefills::{self, PrefillInfo, PrefillStatusReport},
         publication::{self, Image, Record},
         state::{self, StateError, StateRecord, Writer},
     },
@@ -38,8 +39,12 @@ pub struct Inventory {
     pub pods: BTreeMap<String, PodInfo>,
     /// By ClusterCache UID.
     pub caches: BTreeMap<String, CacheInfo>,
+    /// By CachePrefill UID.
+    pub prefills: BTreeMap<String, PrefillInfo>,
     /// ClusterCaches listed at least once, or the CRD is absent.
     pub caches_synced: bool,
+    /// CachePrefills listed at least once, or the CRD is absent.
+    pub prefills_synced: bool,
     pub nodes_synced: bool,
     pub pods_synced: bool,
 }
@@ -47,7 +52,7 @@ pub struct Inventory {
 impl Inventory {
     /// Every collection listed at least once.
     pub fn synced(&self) -> bool {
-        self.nodes_synced && self.pods_synced && self.caches_synced
+        self.nodes_synced && self.pods_synced && self.caches_synced && self.prefills_synced
     }
 }
 
@@ -109,6 +114,8 @@ pub struct PassPlan {
     /// Names of ClusterCaches left out for an invalid `spec.nodeSelector` or
     /// `spec.origin`, or a node pool larger than a full mesh allows.
     pub rejected_caches: Vec<String>,
+    /// Unscheduled CachePrefill status updates owned by the primary.
+    pub pending_prefill_statuses: Vec<PrefillStatusReport>,
 }
 
 fn record_of(r: Option<&StateRecord>) -> Record {
@@ -194,6 +201,7 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
         .map_err(|_| StateError::TooLarge)?;
 
     // Without a full observation, keep the committed publication.
+    let mut pending_prefill_statuses = Vec::new();
     let (member_count, prepared) = match (&members, i.synced, &catalog) {
         (Ok(m), true, Some(catalog)) => {
             // With a known catalog, evaluate selectors against member Node
@@ -232,12 +240,41 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
                     .map(|im| pools::from_publication(&im.publication))
                     .unwrap_or_default(),
             };
-            let p = publication::prepare(
+            let p = publication::prepare_with_prefills(
                 &previous_record,
                 cluster,
                 m.members.values().cloned(),
                 catalog,
                 &plans,
+                |caches, resolved_pools, member_count| match &admitted {
+                    Some(_) => {
+                        let outcome = prefills::admit(
+                            &inv.prefills,
+                            caches,
+                            &rejected_caches,
+                            resolved_pools,
+                            member_count,
+                        );
+                        pending_prefill_statuses = outcome.pending_status_updates;
+                        outcome.published
+                    }
+                    None => previous_image
+                        .map(|im| {
+                            im.publication
+                                .prefills
+                                .iter()
+                                .filter(|p| {
+                                    caches.iter().any(|c| {
+                                        c.id == p.cache
+                                            && !c.mode.passthrough()
+                                            && c.origin.is_some()
+                                    })
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                },
             )
             .map_err(|_| StateError::TooLarge)?;
             // Held joiners count: seats must not shrink while they wait.
@@ -295,6 +332,7 @@ pub fn plan_pass(i: &PassInputs<'_>, rng: &mut dyn Entropy) -> Result<PassPlan, 
         eligible,
         changed,
         rejected_caches,
+        pending_prefill_statuses,
     })
 }
 
@@ -421,6 +459,7 @@ mod tests {
             nodes_synced: true,
             pods_synced: true,
             caches_synced: true,
+            prefills_synced: true,
             ..Default::default()
         };
         for i in 0..n {

@@ -58,6 +58,7 @@ pub enum FailCode {
     OriginError = 4,
     Overloaded = 5,
     Unavailable = 6,
+    InsufficientCapacity = 7,
 }
 
 impl FailCode {
@@ -70,6 +71,7 @@ impl FailCode {
             4 => Self::OriginError,
             5 => Self::Overloaded,
             6 => Self::Unavailable,
+            7 => Self::InsufficientCapacity,
             _ => return None,
         })
     }

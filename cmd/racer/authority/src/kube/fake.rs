@@ -440,6 +440,12 @@ impl Store {
         if str_at(&object, &["metadata", "name"]).is_empty() {
             object["metadata"]["name"] = path.rsplit('/').next().unwrap_or_default().into();
         }
+        if str_at(&object, &["metadata", "namespace"]).is_empty()
+            && let Some((_, rest)) = path.split_once("/namespaces/")
+            && let Some((ns, _)) = rest.split_once('/')
+        {
+            object["metadata"]["namespace"] = ns.into();
+        }
         self.objects.insert(path.into(), object.clone());
         let kind = if existed {
             EventKind::Modified
@@ -489,13 +495,37 @@ impl Store {
         self.faults.extend(statuses.iter().copied());
     }
 
-    /// Direct children of `collection`, optionally with this name.
+    fn in_collection(collection: &str, key: &str) -> bool {
+        if key
+            .strip_prefix(collection)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|rest| !rest.contains('/'))
+        {
+            return true;
+        }
+        if !collection.contains("/namespaces/")
+            && let Some((parent, plural)) = collection.rsplit_once('/')
+            && !parent.is_empty()
+            && !plural.is_empty()
+            && let Some(rest) = key
+                .strip_prefix(parent)
+                .and_then(|s| s.strip_prefix("/namespaces/"))
+            && let Some((ns, tail)) = rest.split_once('/')
+            && !ns.is_empty()
+            && let Some(name) = tail.strip_prefix(plural).and_then(|s| s.strip_prefix('/'))
+            && !name.is_empty()
+            && !name.contains('/')
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Items in `collection` (including cluster-wide list of namespaced objects), optionally with this name.
     pub fn list(&self, collection: &str, name: Option<&str>) -> Vec<Value> {
-        let prefix = format!("{collection}/");
         self.objects
-            .range(prefix.clone()..)
-            .take_while(|(k, _)| k.starts_with(&prefix))
-            .filter(|(k, _)| !k[prefix.len()..].contains('/'))
+            .iter()
+            .filter(|(k, _)| Self::in_collection(collection, k))
             .filter(|(_, v)| name.is_none_or(|n| str_at(v, &["metadata", "name"]) == n))
             .map(|(_, v)| v.clone())
             .collect()
@@ -536,6 +566,12 @@ impl Store {
         let name = field_name(query.unwrap_or(""));
         match method {
             "GET" => {
+                if let Some(base) = path.strip_suffix("/status") {
+                    return match self.objects.get(base).cloned() {
+                        Some(o) => (200, o),
+                        None => (404, json!({"code":404})),
+                    };
+                }
                 if let Some(o) = self.objects.get(path).cloned() {
                     return (200, o);
                 }
@@ -549,6 +585,18 @@ impl Store {
                 )
             }
             "PUT" => {
+                if let Some(base) = path.strip_suffix("/status") {
+                    let Some(current) = self.object(base).cloned() else {
+                        return (404, json!({}));
+                    };
+                    let rv = str_at(request, &["metadata", "resourceVersion"]);
+                    if rv != str_at(&current, &["metadata", "resourceVersion"]) {
+                        return (409, json!({"code":409}));
+                    }
+                    let mut next = current;
+                    next["status"] = request.get("status").cloned().unwrap_or(Value::Null);
+                    return (200, self.put_object(base, next));
+                }
                 let Some(current) = self.object(path) else {
                     return (404, json!({}));
                 };
@@ -596,13 +644,12 @@ impl Store {
         if from < self.compacted {
             return Err(Gone);
         }
-        let prefix = format!("{collection}/");
         Ok(self
             .log
             .iter()
             .filter(|e| {
                 e.version > from
-                    && e.path.starts_with(&prefix)
+                    && Self::in_collection(collection, &e.path)
                     && name.is_none_or(|n| str_at(&e.object, &["metadata", "name"]) == n)
             })
             .cloned()

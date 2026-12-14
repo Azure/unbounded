@@ -161,6 +161,8 @@ pub struct Segments {
 
     open: Cell<Option<usize>>,
 
+    pinned_open: Cell<Option<usize>>,
+
     free: RefCell<BTreeSet<usize>>,
 
     evicting: Cell<usize>,
@@ -181,6 +183,7 @@ impl Segments {
             table: TableIdentity::new(),
             restore_epoch: Cell::new(0),
             open: Cell::new(None),
+            pinned_open: Cell::new(None),
             free: RefCell::new(BTreeSet::new()),
             evicting: Cell::new(0),
             usage: RefCell::new(Vec::new()),
@@ -374,6 +377,76 @@ impl Segments {
         Ok((lease, extent))
     }
 
+    /// Reserve an aligned range in a dedicated pinned segment so pinned records
+    /// pack together rather than mixing with evictable writes in [`Self::open`].
+    ///
+    /// Pinned segments stay in [`SegmentState::Sealed`] so at most one segment
+    /// in any snapshot is [`SegmentState::Open`]; caller-level pin tracking in
+    /// the page table prevents eviction while any pinned record remains stored.
+    pub fn append_pinned(&self, length: usize) -> Result<(SegmentLease, Extent)> {
+        let alignment = self.geometry().ok_or(Error::Unavailable)?.alignment();
+        if length == 0
+            || length as u64 > self.segment_bytes
+            || alignment.extent(0, length)?.length() != length
+        {
+            return Err(Error::InvalidConfiguration);
+        }
+        let mut slots = self.slots_mut();
+        let usable_pinned = self.pinned_open.get().filter(|&position| {
+            slots[position].image.state == SegmentState::Sealed
+                && self.segment_bytes - slots[position].image.used_bytes >= length as u64
+        });
+        let position = match usable_pinned {
+            Some(position) => position,
+            None => match self.free.borrow().first() {
+                Some(&position) => position,
+                None => {
+                    self.pinned_open.set(None);
+                    return Err(Error::Busy);
+                }
+            },
+        };
+        let slot = &slots[position];
+        let offset = slot
+            .image
+            .id
+            .0
+            .checked_mul(self.segment_bytes)
+            .and_then(|v| v.checked_add(slot.image.used_bytes))
+            .ok_or(Error::InvalidConfiguration)?;
+        let extent = alignment.extent(offset, length)?;
+        let used_bytes = slot
+            .image
+            .used_bytes
+            .checked_add(length as u64)
+            .ok_or(Error::InvalidConfiguration)?;
+        let lease = self.take_lease(slot, used_bytes)?;
+        if usable_pinned.is_none() {
+            self.free.borrow_mut().remove(&position);
+        }
+        self.pinned_open
+            .set((used_bytes < self.segment_bytes).then_some(position));
+        let slot = &mut slots[position];
+        slot.image.state = SegmentState::Sealed;
+        slot.image.used_bytes = used_bytes;
+        self.usage.borrow_mut()[slot.usage_group].1 += length as u64;
+        Ok((lease, extent))
+    }
+
+    /// Unused bytes remaining in the active pinned segment, if any.
+    pub fn pinned_open_remaining(&self) -> u64 {
+        let Some(position) = self.pinned_open.get() else {
+            return 0;
+        };
+        let slots = self.slots.borrow();
+        slots
+            .get(position)
+            .filter(|slot| slot.image.state == SegmentState::Sealed)
+            .map_or(0, |slot| {
+                self.segment_bytes.saturating_sub(slot.image.used_bytes)
+            })
+    }
+
     /// Seal the open segment, if any, so reclaim may evict it. Used when
     /// every reclaimable record lives in the open tail. Returns whether a
     /// segment was sealed.
@@ -435,13 +508,17 @@ impl Segments {
 
     /// Enter eviction before the clock invokes any caller index removal.
     fn begin_eviction(&self, id: SegmentId) -> Result<()> {
+        let pos = Self::position(id)?;
         let mut slots = self.slots_mut();
-        let slot = slots.get_mut(Self::position(id)?).ok_or(Error::Corrupt)?;
+        let slot = slots.get_mut(pos).ok_or(Error::Corrupt)?;
         if !matches!(
             slot.image.state,
             SegmentState::Sealed | SegmentState::Evicting
         ) {
             return Err(Error::Busy);
+        }
+        if self.pinned_open.get() == Some(pos) {
+            self.pinned_open.set(None);
         }
         if slot.image.state != SegmentState::Evicting {
             self.evicting.set(self.evicting.get() + 1);
@@ -561,6 +638,7 @@ impl Segments {
         let epoch = self.validate_restore_epoch(&images)?;
         let mut slots = self.slots_mut();
         self.open.set(None);
+        self.pinned_open.set(None);
         self.free.borrow_mut().clear();
         self.evicting.set(0);
         let mut usage = self.usage.borrow_mut();
@@ -1046,5 +1124,52 @@ mod tests {
         assert_eq!(s.validate_restore(&before), Err(Error::Unavailable));
         assert_eq!(s.restore(before.clone()), Err(Error::Unavailable));
         assert_eq!(s.snapshot(), before);
+    }
+
+    #[test]
+    fn append_pinned_packs_separately_and_preserves_snapshot_invariants() {
+        let s = segments(1024, 4);
+        let (l1, e1) = s.append(512).unwrap();
+        let (p1, pe1) = s.append_pinned(512).unwrap();
+        assert_eq!(l1.id(), SegmentId(0));
+        assert_eq!(p1.id(), SegmentId(1));
+        assert_eq!(e1.offset(), 0);
+        assert_eq!(pe1.offset(), 1024);
+        drop(l1);
+        drop(p1);
+
+        // Second pinned write packs into the same dedicated pinned segment.
+        let (p2, pe2) = s.append_pinned(512).unwrap();
+        assert_eq!(p2.id(), SegmentId(1));
+        assert_eq!(pe2.offset(), 1536);
+        assert_eq!(s.pinned_open.get(), None);
+        drop(p2);
+
+        // Next pinned write opens a new dedicated segment while unpinned open stays separate.
+        let (p3, _) = s.append_pinned(512).unwrap();
+        assert_eq!(p3.id(), SegmentId(2));
+        assert_eq!(s.pinned_open.get(), Some(2));
+        drop(p3);
+
+        let snap = s.snapshot();
+        assert_eq!(
+            snap.iter()
+                .filter(|seg| seg.state == SegmentState::Open)
+                .count(),
+            1
+        );
+        assert_eq!(s.validate_restore(&snap), Ok(()));
+
+        // Evicting a partially filled pinned segment after pins are dropped clears pinned_open.
+        s.begin_evict(SegmentId(2)).unwrap();
+        assert_eq!(s.pinned_open.get(), None);
+        s.recycle(SegmentId(2)).unwrap();
+        let (p4, _) = s.append_pinned(512).unwrap();
+        assert_eq!(p4.id(), SegmentId(2));
+        drop(p4);
+
+        let snap = s.snapshot();
+        s.restore(snap).unwrap();
+        assert_eq!(s.pinned_open.get(), None);
     }
 }

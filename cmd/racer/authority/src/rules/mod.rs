@@ -27,6 +27,7 @@ pub mod election;
 pub mod keyring;
 pub mod members;
 pub mod pools;
+pub mod prefills;
 pub mod primary;
 pub mod publication;
 pub mod rails;

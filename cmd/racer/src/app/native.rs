@@ -833,6 +833,7 @@ mod tests {
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let mut publication = racer_wire::control::Publication {
             pools: Vec::new(),
+            prefills: Vec::new(),
             schema_version: racer_wire::control::SCHEMA_VERSION,
             cluster: app.config.cluster.clone(),
             sequence: PublicationSequence(2),
@@ -1664,6 +1665,7 @@ mod tests {
             .apply(
                 Publication {
                     pools: Vec::new(),
+                    prefills: Vec::new(),
                     schema_version: racer_wire::control::SCHEMA_VERSION,
                     cluster: app.config.cluster.clone(),
                     sequence: PublicationSequence(1),
@@ -1744,6 +1746,7 @@ mod tests {
             .apply(
                 Publication {
                     pools: Vec::new(),
+                    prefills: Vec::new(),
                     schema_version: racer_wire::control::SCHEMA_VERSION,
                     cluster: app.config.cluster.clone(),
                     sequence: PublicationSequence(2),
@@ -1942,6 +1945,7 @@ mod tests {
             .apply(
                 Publication {
                     pools: Vec::new(),
+                    prefills: Vec::new(),
                     schema_version: racer_wire::control::SCHEMA_VERSION,
                     cluster: app.config.cluster.clone(),
                     sequence: PublicationSequence(sequence),
@@ -2010,6 +2014,7 @@ mod tests {
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let publication = racer_wire::control::Publication {
             pools: Vec::new(),
+            prefills: Vec::new(),
             schema_version: racer_wire::control::SCHEMA_VERSION,
             cluster: app.config.cluster.clone(),
             sequence: PublicationSequence(2),
@@ -2105,6 +2110,7 @@ mod tests {
             .apply(
                 Publication {
                     pools: Vec::new(),
+                    prefills: Vec::new(),
                     schema_version: racer_wire::control::SCHEMA_VERSION,
                     cluster: app.config.cluster.clone(),
                     sequence: PublicationSequence(2),
@@ -2152,6 +2158,7 @@ mod tests {
             .apply(
                 Publication {
                     pools: Vec::new(),
+                    prefills: Vec::new(),
                     schema_version: racer_wire::control::SCHEMA_VERSION,
                     cluster: app.config.cluster.clone(),
                     sequence: PublicationSequence(2),
@@ -2191,6 +2198,7 @@ mod tests {
             .apply(
                 Publication {
                     pools: Vec::new(),
+                    prefills: Vec::new(),
                     schema_version: racer_wire::control::SCHEMA_VERSION,
                     cluster: app.config.cluster.clone(),
                     sequence: PublicationSequence(2),
@@ -2218,6 +2226,7 @@ mod tests {
             .apply(
                 Publication {
                     pools: Vec::new(),
+                    prefills: Vec::new(),
                     schema_version: racer_wire::control::SCHEMA_VERSION,
                     cluster: app.config.cluster.clone(),
                     sequence: PublicationSequence(3),

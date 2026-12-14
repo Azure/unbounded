@@ -375,19 +375,22 @@ pub(crate) fn outcome_of(result: PageResult) -> UnitOutcome {
             FailCode::Forbidden => UnitOutcome::Failed(RefError::Forbidden),
             FailCode::OriginError => UnitOutcome::Failed(RefError::OriginError),
             FailCode::Overloaded => UnitOutcome::Retry(RetryKind::Overloaded, None),
-            FailCode::Unavailable => UnitOutcome::Retry(RetryKind::Unavailable, None),
+            FailCode::Unavailable | FailCode::InsufficientCapacity => {
+                UnitOutcome::Retry(RetryKind::Unavailable, None)
+            }
             FailCode::NotResident => UnitOutcome::Retry(RetryKind::Unsupported, None),
         },
     }
 }
 
 /// Owner-side failure code for a page error.
-fn fail_code(error: Error) -> FailCode {
+pub(crate) fn fail_code(error: Error) -> FailCode {
     match error {
         Error::VersionUnavailable => FailCode::VersionChanged,
         Error::NotFound => FailCode::NotFound,
         Error::OriginRejected | Error::OriginForbidden | Error::Forbidden => FailCode::Forbidden,
         Error::Overloaded | Error::FlightFull => FailCode::Overloaded,
+        Error::InsufficientPinCapacity => FailCode::InsufficientCapacity,
         Error::CorruptRecord | Error::BadGateway | Error::Internal => FailCode::OriginError,
         _ => FailCode::Unavailable,
     }
@@ -467,7 +470,7 @@ pub(crate) async fn serve_fill(
 }
 
 /// Owner side of `prefetch probe`.
-async fn serve_probe(
+pub(crate) async fn serve_probe(
     local: &Coordinator,
     version: &ObjectVersion,
     pages: &[u64],
@@ -481,6 +484,94 @@ async fn serve_probe(
         };
         async move {
             match directory.probe_page(page, scope).await {
+                Ok(true) => PageResult::Resident,
+                _ => PageResult::Failed(FailCode::NotResident),
+            }
+        }
+    });
+    futures::future::join_all(probes).await
+}
+
+/// Owner side of `prefetch pin-fill`: fill and hard-pin pages for `prefill`
+/// up to the owner budget.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_pin_fill(
+    local: &Coordinator,
+    prefill: &racer_wire::control::PrefillId,
+    version: &ObjectVersion,
+    pages: &[u64],
+    metadata: &VersionMetadata,
+    priority: Priority,
+    membership: Arc<Membership>,
+    context: &OriginContext,
+    scope: &RequestScope,
+) -> Vec<PageResult> {
+    let directory = local.prefetch_directory();
+    let prefetch = &directory.prefetch;
+    if local.cache_passthrough(&version.object.cache) {
+        return vec![PageResult::Failed(FailCode::Unavailable); pages.len()];
+    }
+    let size = match local.page_size() {
+        Ok(size) => size,
+        Err(error) => return vec![PageResult::Failed(fail_code(error)); pages.len()],
+    };
+    let fills = pages.iter().map(|&number| {
+        let page = PageId {
+            version: version.clone(),
+            number: PageNumber(number),
+        };
+        let prefill = prefill.clone();
+        let membership = membership.clone();
+        async move {
+            match directory
+                .pin_probe_page(prefill.clone(), page.clone(), scope)
+                .await
+            {
+                Ok(true) => return PageResult::Resident,
+                Ok(false) => {}
+                Err(error) => return PageResult::Failed(fail_code(error)),
+            }
+            let _fill = match prefetch.owner_admit(
+                &page,
+                page_length(metadata.length, number, size),
+                priority,
+            ) {
+                Ok(fill) => fill,
+                Err(deferred) => return deferred,
+            };
+            let result = directory
+                .pin_fill_page(
+                    prefill,
+                    page.clone(),
+                    metadata.clone(),
+                    membership,
+                    context,
+                    scope,
+                )
+                .await;
+            result.unwrap_or_else(|error| PageResult::Failed(fail_code(error)))
+        }
+    });
+    futures::future::join_all(fills).await
+}
+
+/// Owner side of `prefetch pin-probe`.
+pub(crate) async fn serve_pin_probe(
+    local: &Coordinator,
+    prefill: &racer_wire::control::PrefillId,
+    version: &ObjectVersion,
+    pages: &[u64],
+    scope: &RequestScope,
+) -> Vec<PageResult> {
+    let directory = local.prefetch_directory();
+    let probes = pages.iter().map(|&number| {
+        let page = PageId {
+            version: version.clone(),
+            number: PageNumber(number),
+        };
+        let prefill = prefill.clone();
+        async move {
+            match directory.pin_probe_page(prefill, page, scope).await {
                 Ok(true) => PageResult::Resident,
                 _ => PageResult::Failed(FailCode::NotResident),
             }
@@ -514,6 +605,9 @@ pub(crate) async fn serve(
     }
     Ok(PeerResponse::Prefetch(match action {
         PrefetchAction::Probe { pages } => serve_probe(local, &version, &pages, scope).await,
+        PrefetchAction::PinProbe { prefill, pages } => {
+            serve_pin_probe(local, &prefill, &version, &pages, scope).await
+        }
         PrefetchAction::Fill {
             pages,
             length,
@@ -532,6 +626,27 @@ pub(crate) async fn serve(
             };
             serve_fill(
                 local, &version, &pages, &metadata, priority, membership, context, scope,
+            )
+            .await
+        }
+        PrefetchAction::PinFill {
+            prefill,
+            pages,
+            length,
+            content_type,
+            priority,
+            page_size,
+        } => {
+            if local.page_size()? != page_size {
+                return Err(Error::InvalidRequest);
+            }
+            let metadata = VersionMetadata {
+                content_type,
+                version: version.clone(),
+                length,
+            };
+            serve_pin_fill(
+                local, &prefill, &version, &pages, &metadata, priority, membership, context, scope,
             )
             .await
         }

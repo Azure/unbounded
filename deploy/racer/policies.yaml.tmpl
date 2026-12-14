@@ -277,3 +277,62 @@ metadata:
 spec:
   policyName: racer-state
   validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: racer-cacheprefill-status
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["racer.unbounded-cloud.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["UPDATE"]
+        resources: ["cacheprefills", "cacheprefills/status"]
+  matchConditions:
+    - name: racer
+      expression: request.userInfo.username == {{ $user }}
+  variables:
+    - name: extra
+      expression: "has(request.userInfo.extra) ? request.userInfo.extra : {}"
+    - name: podName
+      expression: >-
+        'authentication.kubernetes.io/pod-name' in variables.extra && size(variables.extra['authentication.kubernetes.io/pod-name']) == 1 ?
+        variables.extra['authentication.kubernetes.io/pod-name'][0] : ''
+    - name: podUID
+      expression: >-
+        'authentication.kubernetes.io/pod-uid' in variables.extra && size(variables.extra['authentication.kubernetes.io/pod-uid']) == 1 ?
+        variables.extra['authentication.kubernetes.io/pod-uid'][0] : ''
+  validations:
+    - expression: "variables.podName.matches('^racer-[a-z0-9]{5}$') && variables.podUID != ''"
+      message: Racer CachePrefill status writes require a bound Racer DaemonSet Pod token
+      reason: Forbidden
+    - expression: "request.subResource == 'status'"
+      message: Racer may only update the CachePrefill status subresource
+      reason: Forbidden
+    - expression: >-
+        !has(object.status) || !has(object.status.conditions) ||
+        object.status.conditions.all(c, c.type == 'Ready')
+      message: Racer may only set the Ready condition on CachePrefill status
+      reason: Forbidden
+    - expression: >-
+        dyn(object).all(k, k in ['metadata', 'status'] || (k in dyn(oldObject) && dyn(object)[k] == dyn(oldObject)[k])) &&
+        dyn(oldObject).all(k, k in ['metadata', 'status'] || (k in dyn(object) && dyn(oldObject)[k] == dyn(object)[k]))
+      message: Racer may not change CachePrefill fields outside status
+      reason: Forbidden
+    - expression: >-
+        dyn(object.metadata).all(k, k in ['managedFields', 'resourceVersion'] ||
+          (k in dyn(oldObject.metadata) && dyn(object.metadata)[k] == dyn(oldObject.metadata)[k])) &&
+        dyn(oldObject.metadata).all(k, k in ['managedFields', 'resourceVersion'] ||
+          (k in dyn(object.metadata) && dyn(oldObject.metadata)[k] == dyn(object.metadata)[k]))
+      message: Racer may not change CachePrefill metadata
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: racer-cacheprefill-status
+spec:
+  policyName: racer-cacheprefill-status
+  validationActions: [Deny]

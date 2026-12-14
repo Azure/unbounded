@@ -2652,6 +2652,7 @@ fn production_snapshot_replacement_rejects_old_backlog_uid_with_503() {
     ));
     let mut publication = Publication {
         pools: Vec::new(),
+        prefills: Vec::new(),
         schema_version: racer_wire::control::SCHEMA_VERSION,
         cluster: keys.cluster().clone(),
         sequence: PublicationSequence(1),

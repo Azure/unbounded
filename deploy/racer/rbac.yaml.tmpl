@@ -17,10 +17,14 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
-  # The primary watches ClusterCaches.
+  # The primary watches ClusterCaches and CachePrefills; primary and pool
+  # coordinators update CachePrefill status.
   - apiGroups: ["racer.unbounded-cloud.io"]
-    resources: ["clustercaches"]
+    resources: ["clustercaches", "cacheprefills"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["racer.unbounded-cloud.io"]
+    resources: ["cacheprefills/status"]
+    verbs: ["update"]
   # Seats authenticate dataplane Pods from their racer-control audience token.
   - apiGroups: ["authentication.k8s.io"]
     resources: ["tokenreviews"]

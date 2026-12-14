@@ -87,6 +87,55 @@ pub fn target(url: &AzureContainerUrl, object: &AzureObject) -> String {
     target
 }
 
+/// Origin-form request target for `List Blobs` (`?restype=container&comp=list`).
+pub fn list_target(url: &AzureContainerUrl, prefix: &str, marker: Option<&str>) -> String {
+    let mut target =
+        String::with_capacity(96 + prefix.len() * 3 + marker.map_or(0, |m| m.len() * 3));
+    target.push('/');
+    if let Some(account) = url.account_path() {
+        target.push_str(account);
+        target.push('/');
+    }
+    target.push_str(url.container());
+    target.push_str("?comp=list&maxresults=5000&prefix=");
+    query_escape(&mut target, prefix);
+    target.push_str("&restype=container");
+    if let Some(marker) = marker.filter(|m| !m.is_empty()) {
+        target.push_str("&marker=");
+        query_escape(&mut target, marker);
+    }
+    target
+}
+
+/// Build one `List Blobs` request head. `bearer` is the raw access token, never logged.
+pub fn list_head(
+    url: &AzureContainerUrl,
+    prefix: &str,
+    marker: Option<&str>,
+    bearer: Option<&[u8]>,
+    now: SystemTime,
+) -> Result<MessageHead> {
+    let mut headers = Vec::with_capacity(5);
+    headers.push(Header::new("Host", url.host_header().as_bytes()));
+    headers.push(Header::new("x-ms-version", AZURE_SERVICE_VERSION));
+    let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    headers.push(Header::new("x-ms-date", http_date(now).as_bytes()));
+    headers.push(Header::new("User-Agent", b"racer"));
+    if let Some(token) = bearer {
+        let mut value = Vec::with_capacity(7 + token.len());
+        value.extend_from_slice(b"Bearer ");
+        value.extend_from_slice(token);
+        headers.push(Header::new("Authorization", &value));
+    }
+    Ok(MessageHead {
+        start: StartLine::Request {
+            method: "GET".to_owned(),
+            target: list_target(url, prefix, marker),
+        },
+        headers,
+    })
+}
+
 /// Format seconds since the Unix epoch as an RFC 1123 IMF-fixdate, for
 /// example `Tue, 03 Nov 2026 20:47:23 GMT`. Uses the civil-from-days
 /// algorithm so no date crate is needed.

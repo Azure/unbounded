@@ -18,6 +18,7 @@ use crate::{
         election::{self, LeaseObservation, Observer},
         keyring::Policy,
         members::{NodeInfo, Ownership, PodInfo},
+        prefills::{self, PrefillInfo, PrefillStatusReport},
         publication::Image,
         shell::{Effect, Event, PutResult, Shell},
         state::{self, StateError, StateRecord, Term},
@@ -178,7 +179,7 @@ async fn lead(shared: &Rc<Shared>, seat: &Rc<Seat>, object: Value, started: Inst
     shared.is_primary.set(true);
     shared.changed.notify();
     let _ = rt::spawn(renew(t.clone()));
-    for kind in [Kind::Nodes, Kind::Pods, Kind::Caches] {
+    for kind in [Kind::Nodes, Kind::Pods, Kind::Caches, Kind::Prefills] {
         let _ = rt::spawn(watch(t.clone(), kind));
     }
     let mut next = crate::rt::now();
@@ -354,6 +355,7 @@ enum Kind {
     Nodes,
     Pods,
     Caches,
+    Prefills,
 }
 
 fn collection(t: &Term_, kind: Kind) -> String {
@@ -361,6 +363,7 @@ fn collection(t: &Term_, kind: Kind) -> String {
         Kind::Nodes => paths::NODES.into(),
         Kind::Pods => paths::pods(&t.shared.config.namespace),
         Kind::Caches => paths::CACHES.into(),
+        Kind::Prefills => paths::PREFILLS.into(),
     }
 }
 
@@ -391,6 +394,13 @@ fn apply(inv: &mut Inventory, kind: Kind, event: &str, v: &Value) {
                 inv.caches.insert(key, CacheInfo::from_json(v));
             }
         }
+        Kind::Prefills => {
+            if deleted {
+                inv.prefills.remove(&key);
+            } else {
+                inv.prefills.insert(key, PrefillInfo::from_json(v));
+            }
+        }
     }
 }
 
@@ -401,12 +411,21 @@ async fn watch(t: Rc<Term_>, kind: Kind) {
     while t.alive.get() {
         let (items, mut rv) = match t.shared.api.list(&path, "").await {
             Ok(r) => r,
-            Err(KubeError::NotFound) if kind == Kind::Caches => {
-                // CRD not installed: an empty catalog.
+            Err(KubeError::NotFound) if matches!(kind, Kind::Caches | Kind::Prefills) => {
+                // CRD not installed: an empty collection.
                 {
                     let mut inv = t.inventory.borrow_mut();
-                    inv.caches.clear();
-                    inv.caches_synced = true;
+                    match kind {
+                        Kind::Caches => {
+                            inv.caches.clear();
+                            inv.caches_synced = true;
+                        }
+                        Kind::Prefills => {
+                            inv.prefills.clear();
+                            inv.prefills_synced = true;
+                        }
+                        Kind::Nodes | Kind::Pods => unreachable!(),
+                    }
                 }
                 t.changed.notify();
                 rt::sleep(RESYNC).await;
@@ -425,6 +444,7 @@ async fn watch(t: Rc<Term_>, kind: Kind) {
                 Kind::Nodes => inv.nodes.clear(),
                 Kind::Pods => inv.pods.clear(),
                 Kind::Caches => inv.caches.clear(),
+                Kind::Prefills => inv.prefills.clear(),
             }
             for v in &items {
                 apply(&mut inv, kind, "ADDED", v);
@@ -433,6 +453,7 @@ async fn watch(t: Rc<Term_>, kind: Kind) {
                 Kind::Nodes => inv.nodes_synced = true,
                 Kind::Pods => inv.pods_synced = true,
                 Kind::Caches => inv.caches_synced = true,
+                Kind::Prefills => inv.prefills_synced = true,
             }
         }
         drop(items);
@@ -544,10 +565,7 @@ fn live_seats(t: &Term_, s: &SeatSnapshot) -> BTreeMap<usize, LeaseObservation> 
 /// One reconcile pass and, when needed, one commit.
 async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
     let shared = &t.shared;
-    let ready = {
-        let inv = t.inventory.borrow();
-        inv.nodes_synced && inv.pods_synced && inv.caches_synced
-    };
+    let ready = t.inventory.borrow().synced();
     let seats = read_seats(t).await;
     let live = live_seats(t, &seats);
     *shared.seat_holders.borrow_mut() = live
@@ -594,7 +612,7 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
     let mut secret = Value::Null;
     // (sequence, membership version) of the record the last read returned.
     let mut read_counters: Option<(u64, u64)> = None;
-    let mut planned: Option<(Option<Image>, usize, usize)> = None;
+    let mut planned: Option<(Option<Image>, usize, usize, Vec<PrefillStatusReport>)> = None;
     let mut effect = t.shell.borrow_mut().begin();
     loop {
         effect = match effect {
@@ -655,9 +673,10 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
                     desired,
                     eligible,
                     changed,
+                    pending_prefill_statuses,
                     ..
                 } = plan;
-                planned = Some((image, desired, eligible));
+                planned = Some((image, desired, eligible, pending_prefill_statuses));
                 t.shell.borrow_mut().on(Event::Planned {
                     now: crate::rt::now(),
                     next: changed.then_some(next),
@@ -698,7 +717,8 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
                 confirmed,
                 committed,
             } => {
-                let (image, desired, eligible) = planned.take().unwrap_or((None, 0, 0));
+                let (image, desired, eligible, pending_prefill_statuses) =
+                    planned.take().unwrap_or((None, 0, 0, Vec::new()));
                 if let Some(record) = record {
                     if committed {
                         if read_counters.is_none_or(|(_, m)| m != record.membership_version) {
@@ -714,6 +734,14 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
                     install_image(shared, image);
                 }
                 update_discovery(t, &live, desired, eligible);
+                for status in &pending_prefill_statuses {
+                    if !t.shell.borrow().fresh(crate::rt::now()) {
+                        break;
+                    }
+                    let _ =
+                        rt::timeout(limits::API_TIMEOUT, put_prefill_status(&shared.api, status))
+                            .await;
+                }
                 return Ok(());
             }
             Effect::Done => return Ok(()),
@@ -769,6 +797,30 @@ pub(crate) fn seat_ready(ready: Option<&str>, current: Option<u64>, previous: Op
         return false;
     };
     seat <= current && seat >= previous.unwrap_or(current).min(current)
+}
+
+/// Update one CachePrefill's `/status` subresource when its UID matches and
+/// its observed status differs. Returns `Ok(false)` on a `resourceVersion`
+/// conflict so callers can retry.
+pub(crate) async fn put_prefill_status(
+    api: &crate::kube::Kube,
+    report: &PrefillStatusReport,
+) -> Result<bool, KubeError> {
+    let path = paths::prefill_status(&report.namespace, &report.name);
+    let obj = match api.get(&path).await {
+        Ok(v) => v,
+        Err(KubeError::NotFound) => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let now = prefills::rfc3339_secs(unix_now());
+    let Some(body) = prefills::with_status(&obj, report, &now) else {
+        return Ok(true);
+    };
+    match api.put(&path, &body).await {
+        Ok(_) | Err(KubeError::NotFound) => Ok(true),
+        Err(KubeError::Conflict) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]

@@ -903,3 +903,116 @@ fn reused_connection_closed_before_response_retries_on_fresh_connection() {
     drop(f);
     server.join().unwrap();
 }
+
+#[test]
+fn list_with_paginates_chunked_xml_and_decodes_entities() {
+    let env = racer_io::Env::host();
+    let Some(reactor) = reactor(&env) else { return };
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let (address, _, server) = serve(None, 1, move |head, _| {
+        let step = seen.fetch_add(1, Ordering::SeqCst);
+        let xml = if step == 0 {
+            assert!(
+                head.starts_with(
+                    "GET /account/models?comp=list&maxresults=5000&prefix=weights%2F&restype=container HTTP/1.1\r\n"
+                ),
+                "unexpected first request: {head}"
+            );
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                "<EnumerationResults><Blobs>",
+                "<Blob><Name>weights/shard&amp;01 &lt;a&gt;.safetensors</Name>",
+                "<Properties><Content-Length>33554437</Content-Length>",
+                "<Etag>0x8DC0001</Etag>",
+                "<Content-Type>application/octet-stream</Content-Type>",
+                "<BlobType>BlockBlob</BlobType></Properties></Blob>",
+                "<Blob><Name>weights/empty.marker</Name>",
+                "<Properties><Content-Length>0</Content-Length>",
+                "<Etag>\"empty-v1\"</Etag>",
+                "<BlobType>BlockBlob</BlobType></Properties></Blob>",
+                "</Blobs><NextMarker>page-2&amp;tok</NextMarker></EnumerationResults>"
+            )
+        } else {
+            assert!(
+                head.starts_with(
+                    "GET /account/models?comp=list&maxresults=5000&prefix=weights%2F&restype=container&marker=page-2%26tok HTTP/1.1\r\n"
+                ),
+                "unexpected marker request: {head}"
+            );
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                "<EnumerationResults><Blobs>",
+                "<Blob><Name>weights/config.json</Name>",
+                "<Properties><Content-Length>42</Content-Length>",
+                "<Etag>\"cfg-v1\"</Etag>",
+                "<Content-Type>application/json</Content-Type>",
+                "<BlobType>BlockBlob</BlobType></Properties></Blob>",
+                "</Blobs><NextMarker /></EnumerationResults>"
+            )
+        };
+        let bytes = xml.as_bytes();
+        let mid = bytes.len() / 2;
+        let first_chunk = &bytes[..mid];
+        let second_chunk = &bytes[mid..];
+        let mut response = Vec::new();
+        response.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        response.extend_from_slice(format!("{:x}\r\n", first_chunk.len()).as_bytes());
+        response.extend_from_slice(first_chunk);
+        response.extend_from_slice(b"\r\n");
+        response.extend_from_slice(format!("{:x}\r\n", second_chunk.len()).as_bytes());
+        response.extend_from_slice(second_chunk);
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        response
+    });
+    let url = format!("http://127.0.0.1:{}/account/models", address.port());
+    let f = fixture(
+        reactor,
+        &url,
+        AzureCredential::Anonymous,
+        MapResolver::new(vec![]),
+        TrustRoots::unavailable("/nonexistent/racer-bundle.pem".into()),
+        AnonymousOnly,
+    );
+    let scope = scope();
+    let page1 = drive(
+        &f.reactor,
+        Box::pin(
+            f.origin
+                .list_with(&f.definition, &cache(), "weights/", None, &scope),
+        ),
+    )
+    .unwrap();
+    assert_eq!(page1.blobs.len(), 2);
+    assert_eq!(page1.next_marker.as_deref(), Some("page-2&tok"));
+    assert_eq!(page1.blobs[0].key, "weights/shard&01 <a>.safetensors");
+    assert_eq!(page1.blobs[0].length, 33_554_437);
+    assert_eq!(page1.blobs[0].etag.as_bytes(), b"\"0x8DC0001\"");
+    let (expected_meta, expected_hash) =
+        identity::canonical("models", "weights/shard&01 <a>.safetensors", "").unwrap();
+    assert_eq!(page1.blobs[0].canonical_metadata, expected_meta);
+    assert_eq!(page1.blobs[0].cache_key, expected_hash);
+    assert_eq!(page1.blobs[1].key, "weights/empty.marker");
+    assert_eq!(page1.blobs[1].length, 0);
+
+    let page2 = drive(
+        &f.reactor,
+        Box::pin(f.origin.list_with(
+            &f.definition,
+            &cache(),
+            "weights/",
+            page1.next_marker.as_deref(),
+            &scope,
+        )),
+    )
+    .unwrap();
+    assert_eq!(page2.blobs.len(), 1);
+    assert_eq!(page2.next_marker, None);
+    assert_eq!(page2.blobs[0].key, "weights/config.json");
+    assert_eq!(page2.blobs[0].length, 42);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    drop(f);
+    server.join().unwrap();
+}

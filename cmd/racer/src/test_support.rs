@@ -461,6 +461,7 @@ impl ReadWorker {
             .apply(
                 Publication {
                     pools: Vec::new(),
+                    prefills: Vec::new(),
                     schema_version: racer_wire::control::SCHEMA_VERSION,
                     cluster: keys.cluster().clone(),
                     sequence: PublicationSequence(1),

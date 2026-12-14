@@ -27,6 +27,7 @@ use page_alloc::SegmentId;
 use page_alloc::Segments;
 use racer_wire::control::CacheId;
 use racer_wire::control::KeyId;
+use racer_wire::control::PrefillId;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -74,6 +75,9 @@ pub struct PageTable {
 
     /// Segments backing the page table, bound when the segment clock starts.
     segments: RefCell<Option<Rc<Segments>>>,
+
+    /// Free segment reserve maintained by the segment clock.
+    free_reserve: Cell<usize>,
 
     /// Bumped on every mutable borrow of `state` through [`Self::state_mut`];
     /// see [`Self::generation`].
@@ -207,6 +211,174 @@ struct State {
     order: VecDeque<ObjectVersion>,
 
     current: IndexMap<ObjectId, CurrentVersion, FixedHash>,
+
+    /// Reference-counted `CachePrefill` pins keeping pages in pinned segments.
+    pins: PrefillPins,
+}
+
+const PIN_CAPACITY_PERCENT: usize = 50;
+
+#[derive(Clone, Debug)]
+struct PagePin {
+    holders: usize,
+    unstored: bool,
+}
+
+#[derive(Default)]
+struct PrefillPins {
+    by_prefill: IndexMap<PrefillId, IndexSet<PageId, FixedHash>, FixedHash>,
+    by_page: IndexMap<PageId, PagePin, FixedHash>,
+    unstored_pages: usize,
+}
+
+impl PrefillPins {
+    fn contains(&self, page: &PageId) -> bool {
+        self.by_page.contains_key(page)
+    }
+
+    fn has_holder(&self, prefill: &PrefillId, page: &PageId) -> bool {
+        self.by_prefill
+            .get(prefill)
+            .is_some_and(|pages| pages.contains(page))
+    }
+
+    fn attach(&mut self, prefill: &PrefillId, page: &PageId, already_stored_pinned: bool) -> bool {
+        let added = self
+            .by_prefill
+            .entry(prefill.clone())
+            .or_default()
+            .insert(page.clone());
+        match self.by_page.get_mut(page) {
+            Some(pin) => {
+                if added {
+                    pin.holders += 1;
+                }
+                if already_stored_pinned && pin.unstored {
+                    pin.unstored = false;
+                    self.unstored_pages -= 1;
+                }
+            }
+            None => {
+                debug_assert!(added);
+                let unstored = !already_stored_pinned;
+                if unstored {
+                    self.unstored_pages += 1;
+                }
+                self.by_page.insert(
+                    page.clone(),
+                    PagePin {
+                        holders: 1,
+                        unstored,
+                    },
+                );
+            }
+        }
+        added
+    }
+
+    fn mark_stored(&mut self, page: &PageId) {
+        if let Some(pin) = self.by_page.get_mut(page)
+            && pin.unstored
+        {
+            pin.unstored = false;
+            self.unstored_pages -= 1;
+        }
+    }
+
+    fn detach_holder(&mut self, prefill: &PrefillId, page: &PageId) -> bool {
+        let removed = if let Some(pages) = self.by_prefill.get_mut(prefill) {
+            let was_present = pages.shift_remove(page);
+            if pages.is_empty() {
+                self.by_prefill.shift_remove(prefill);
+            }
+            was_present
+        } else {
+            false
+        };
+        if !removed {
+            return false;
+        }
+        if let Some(pin) = self.by_page.get_mut(page) {
+            pin.holders -= 1;
+            if pin.holders == 0 {
+                if pin.unstored {
+                    self.unstored_pages -= 1;
+                }
+                self.by_page.shift_remove(page);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove_prefill(&mut self, prefill: &PrefillId) -> Vec<PageId> {
+        let Some(pages) = self.by_prefill.shift_remove(prefill) else {
+            return Vec::new();
+        };
+        let mut unpinned = Vec::new();
+        for page in pages {
+            if let Some(pin) = self.by_page.get_mut(&page) {
+                pin.holders -= 1;
+                if pin.holders == 0 {
+                    if pin.unstored {
+                        self.unstored_pages -= 1;
+                    }
+                    self.by_page.shift_remove(&page);
+                    unpinned.push(page);
+                }
+            }
+        }
+        unpinned
+    }
+
+    fn purge_page(&mut self, page: &PageId) {
+        let Some(pin) = self.by_page.shift_remove(page) else {
+            return;
+        };
+        if pin.unstored {
+            self.unstored_pages -= 1;
+        }
+        self.by_prefill.retain(|_, pages| {
+            pages.shift_remove(page);
+            !pages.is_empty()
+        });
+    }
+}
+
+/// Outcome of reserving a `CachePrefill` pin for one page.
+pub enum PinReservation {
+    /// Page is already stored in a pinned segment and now holds `prefill`.
+    Resident,
+    /// Page must be persisted via `StoreWriter::persist_pinned` and committed.
+    Guard(PinGuard),
+}
+
+/// RAII reservation of a `CachePrefill` pin while its record is persisted.
+pub struct PinGuard {
+    index: Rc<PageTable>,
+    prefill: PrefillId,
+    page: PageId,
+    added_holder: bool,
+    committed: bool,
+}
+
+impl PinGuard {
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        if self.committed || !self.added_holder {
+            return;
+        }
+        let mut state = self.index.state_mut();
+        if state.is_stored_pinned(&self.page) {
+            return;
+        }
+        state.pins.detach_holder(&self.prefill, &self.page);
+    }
 }
 
 /// A reserved publication of one page in the arena of `epoch`: the slot
@@ -265,6 +437,7 @@ impl PageTicket {
             self.reservation = Some(state.reserve(page)?);
         }
         state.append(
+            page,
             self.reservation.as_mut().expect("reserved page"),
             segments,
             length,
@@ -345,6 +518,7 @@ impl PageTable {
                 Retention::new(256 * 1024, clock.clone()).expect("valid bounded retention"),
             )),
             segments: RefCell::new(None),
+            free_reserve: Cell::new(1),
             generation: Cell::new(0),
             key_sweep: Cell::default(),
         }
@@ -369,8 +543,149 @@ impl PageTable {
     }
 
     /// Bind the segments used for capacity accounting.
-    pub(super) fn bind_segments(&self, segments: Rc<Segments>) {
+    pub(super) fn bind_segments(&self, segments: Rc<Segments>, free_reserve: usize) {
+        self.free_reserve.set(free_reserve.max(1));
         *self.segments.borrow_mut() = Some(segments);
+    }
+
+    /// Whether `page` currently has at least one `CachePrefill` pin (stored or in-flight).
+    pub fn is_pinned(&self, page: &PageId) -> bool {
+        self.state.borrow().pins.contains(page)
+    }
+
+    /// Whether `page` is readable and durably stored in a pinned segment.
+    pub fn has_pinned_resident(&self, page: &PageId) -> Result<bool> {
+        let state = self.state.borrow();
+        let Some((_, slot, _)) = state.slot(page) else {
+            return Ok(false);
+        };
+        let arena = state.arena.as_ref().expect("slot implies arena");
+        if !self
+            .availability
+            .page(&page.version.object.cache, arena.keys[slot.0 as usize])
+        {
+            return Ok(false);
+        }
+        Ok(arena.disk.is_pinned(slot))
+    }
+
+    /// Whether `page` is durably stored in a pinned segment AND holds `prefill`.
+    pub fn has_prefill_resident(&self, prefill: &PrefillId, page: &PageId) -> Result<bool> {
+        if !self.state.borrow().pins.has_holder(prefill, page) {
+            return Ok(false);
+        }
+        self.has_pinned_resident(page)
+    }
+
+    /// Reserve or attach a `CachePrefill` pin for `page` whose slab record is `record_bytes`.
+    pub fn reserve_pin(
+        self: &Rc<Self>,
+        prefill: &PrefillId,
+        page: &PageId,
+        record_bytes: usize,
+    ) -> Result<PinReservation> {
+        if !self.available(&page.version.object.cache) {
+            return Err(Error::Unavailable);
+        }
+        if self.has_pinned_resident(page)? {
+            let mut state = self.state_mut();
+            if state.is_stored_pinned(page) {
+                state.pins.attach(prefill, page, true);
+                return Ok(PinReservation::Resident);
+            }
+        }
+        let mut state = self.state_mut();
+        if !state.pins.contains(page) {
+            let max_pages = self.page_capacity.get() * PIN_CAPACITY_PERCENT / 100;
+            if max_pages == 0 || state.pins.by_page.len() + 1 > max_pages {
+                return Err(Error::InsufficientPinCapacity);
+            }
+            if let Some(segments) = self.segments.borrow().as_ref() {
+                let total = segments.count();
+                let max_segments = (total * PIN_CAPACITY_PERCENT / 100)
+                    .min(total.saturating_sub(self.free_reserve.get().max(1)));
+                if max_segments == 0 {
+                    return Err(Error::InsufficientPinCapacity);
+                }
+                let record_upper = (record_bytes.max(1) as u64).min(segments.segment_bytes());
+                let per_segment = (segments.segment_bytes() / record_upper).max(1) as usize;
+                let open_slots = (segments.pinned_open_remaining() / record_upper) as usize;
+                let unstored = state.pins.unstored_pages + 1;
+                let overflow = unstored.saturating_sub(open_slots);
+                let extra_segments = overflow.div_ceil(per_segment);
+                if state.pinned_segments() + extra_segments > max_segments {
+                    return Err(Error::InsufficientPinCapacity);
+                }
+            }
+        }
+        let added_holder = state.pins.attach(prefill, page, false);
+        Ok(PinReservation::Guard(PinGuard {
+            index: self.clone(),
+            prefill: prefill.clone(),
+            page: page.clone(),
+            added_holder,
+            committed: false,
+        }))
+    }
+
+    /// Release one `CachePrefill`'s pins on this worker.
+    pub fn release_prefill(&self, prefill: &PrefillId) {
+        self.state_mut().release_prefill(prefill);
+    }
+
+    /// Release pins of any `PrefillId` not present in `active`.
+    pub fn retain_prefills<S: std::hash::BuildHasher>(
+        &self,
+        active: &std::collections::HashSet<PrefillId, S>,
+    ) {
+        let stale: Vec<PrefillId> = self
+            .state
+            .borrow()
+            .pins
+            .by_prefill
+            .keys()
+            .filter(|id| !active.contains(*id))
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut state = self.state_mut();
+        for id in &stale {
+            state.release_prefill(id);
+        }
+    }
+
+    /// Release pins of any page for which `keep` returns `false` (for example,
+    /// when pool scale-out moved the page's primary owner to another node).
+    pub fn retain_owned_pins(&self, mut keep: impl FnMut(&PageId) -> bool) {
+        let stale: Vec<PageId> = self
+            .state
+            .borrow()
+            .pins
+            .by_page
+            .keys()
+            .filter(|page| !keep(page))
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let mut state = self.state_mut();
+        for page in &stale {
+            state.pins.purge_page(page);
+            if let Some(arena) = state.arena.as_mut()
+                && let Some(slot) = arena.slots.get(page)
+                && arena.disk.get(slot).is_some()
+            {
+                let _ = arena.disk.set_pinned(slot, false);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_segments(&self) -> usize {
+        self.state.borrow().pinned_segments()
     }
 
     /// Worker time for this index's freshness and expiry decisions.
@@ -935,10 +1250,10 @@ pub const FOREGROUND_RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     mapping_removals: 256,
 };
 impl PageTable {
-    /// Whether no write in flight keeps `segment`.
+    /// Whether no write in flight or prefill pin keeps `segment`.
     #[cfg(test)]
     pub(crate) fn can_evict(&self, segment: SegmentId) -> bool {
-        self.state.borrow().can_reclaim(segment)
+        self.state.borrow().can_evict(segment)
     }
     /// Test helper: remove up to `budget` pages of an evictable `segment`.
     #[cfg(test)]
@@ -975,7 +1290,7 @@ impl SegmentClock {
         free_reserve: usize,
         budget: ReclaimBudget,
     ) -> Self {
-        index.bind_segments(segments.clone());
+        index.bind_segments(segments.clone(), free_reserve);
         Self {
             index,
             free_reserve,
@@ -1053,6 +1368,7 @@ impl State {
             metadata: IndexMap::default(),
             order: VecDeque::new(),
             current: IndexMap::default(),
+            pins: PrefillPins::default(),
         }
     }
 
@@ -1205,12 +1521,37 @@ impl State {
     }
 
     #[cfg(test)]
-    /// Whether no in-flight write targets `segment`.
-    fn can_reclaim(&self, segment: SegmentId) -> bool {
+    /// Whether no in-flight write or prefill pin keeps `segment`.
+    fn can_evict(&self, segment: SegmentId) -> bool {
         self.arena.as_ref().is_none_or(|arena| {
             // Segments beyond the table have never been appended to.
-            arena.disk.can_reclaim(segment) || segment.0 >= arena.disk.segment_count() as u64
+            arena.disk.can_evict(segment) || segment.0 >= arena.disk.segment_count() as u64
         })
+    }
+
+    fn is_stored_pinned(&self, page: &PageId) -> bool {
+        self.slot(page)
+            .is_some_and(|(arena, slot, _)| arena.disk.is_pinned(slot))
+    }
+
+    fn pinned_segments(&self) -> usize {
+        self.arena
+            .as_ref()
+            .map_or(0, |arena| arena.disk.pinned_segments())
+    }
+
+    fn release_prefill(&mut self, prefill: &PrefillId) {
+        let unpinned = self.pins.remove_prefill(prefill);
+        let Some(arena) = self.arena.as_mut() else {
+            return;
+        };
+        for page in unpinned {
+            if let Some(slot) = arena.slots.get(&page)
+                && arena.disk.get(slot).is_some()
+            {
+                let _ = arena.disk.set_pinned(slot, false);
+            }
+        }
     }
 
     fn intern(&mut self, page: &PageId) -> Result<(PageSlot, slots::CacheKey)> {
@@ -1246,6 +1587,7 @@ impl State {
     /// unchanged and may be retried.
     fn append(
         &mut self,
+        page: &PageId,
         reservation: &mut Reservation,
         segments: &Segments,
         length: usize,
@@ -1253,13 +1595,14 @@ impl State {
         if reservation.epoch != self.epoch {
             return Err(Error::Unavailable);
         }
+        let pinned = self.pins.contains(page);
         let disk = &mut self.arena.as_mut().expect("reserved arena").disk;
         disk.ensure_segments(segments.count())?;
         let Stage::Reserved(ticket) = std::mem::replace(&mut reservation.stage, Stage::Taken)
         else {
             return Err(Error::InvalidConfiguration);
         };
-        match disk.append(segments, ticket, length) {
+        match disk.append_mode(segments, ticket, length, pinned) {
             Ok((lease, writing)) => {
                 let location = writing.location();
                 reservation.stage = Stage::Writing(writing);
@@ -1347,6 +1690,10 @@ impl State {
                 .or_insert_with(|| (metadata, 0))
                 .1 += 1;
         }
+        if self.pins.contains(page) {
+            arena.disk.set_pinned(slot, true).map_err(Error::from)?;
+            self.pins.mark_stored(page);
+        }
         Ok(true)
     }
 
@@ -1388,16 +1735,22 @@ impl State {
                 .or_insert_with(|| (metadata, 0))
                 .1 += 1;
         }
+        if self.pins.contains(&page) {
+            arena.disk.set_pinned(slot, true).map_err(Error::from)?;
+            self.pins.mark_stored(&page);
+        }
         Ok(())
     }
 
     fn forget(
         versions: &mut IndexMap<ObjectVersion, (VersionMetadata, usize), FixedHash>,
+        pins: &mut PrefillPins,
         arena: &mut Arena,
         slot: PageSlot,
     ) {
         arena.charges[slot.0 as usize] = None;
-        let page = arena.slots.key(slot).expect("interned page");
+        let page = arena.slots.key(slot).expect("interned page").clone();
+        pins.purge_page(&page);
         if let Some((_, count)) = versions.get_mut(&page.version) {
             *count -= 1;
             if *count == 0 {
@@ -1426,18 +1779,31 @@ impl State {
             return false;
         }
         self.stored -= 1;
-        Self::forget(&mut self.versions, arena, slot);
+        Self::forget(&mut self.versions, &mut self.pins, arena, slot);
         true
     }
 
     /// Remove every page of `caches` (cache lists only; no full scan). A
     /// cache with writes in flight finishes draining when they end.
     fn remove_caches<'a>(&mut self, caches: impl IntoIterator<Item = &'a CacheId>) {
+        let removed_caches: Vec<CacheId> = caches.into_iter().cloned().collect();
+        if !removed_caches.is_empty() {
+            let purge: Vec<PageId> = self
+                .pins
+                .by_page
+                .keys()
+                .filter(|p| removed_caches.contains(&p.version.object.cache))
+                .cloned()
+                .collect();
+            for page in purge {
+                self.pins.purge_page(&page);
+            }
+        }
         let Some(arena) = self.arena.as_mut() else {
             return;
         };
         let mut any = false;
-        for cache in caches {
+        for cache in &removed_caches {
             any |= arena.caches.remove(cache);
         }
         if any {
@@ -1458,7 +1824,7 @@ impl State {
             .drain(&mut arena.disk, usize::MAX, |slot, _| removed.push(slot));
         self.stored -= removed.len();
         for slot in removed {
-            Self::forget(&mut self.versions, arena, slot);
+            Self::forget(&mut self.versions, &mut self.pins, arena, slot);
         }
     }
 
@@ -1544,7 +1910,7 @@ impl State {
         for slot in removed {
             let page = arena.slots.key(slot).expect("interned page");
             evicted(page, &self.versions[&page.version].0);
-            Self::forget(&mut self.versions, arena, slot);
+            Self::forget(&mut self.versions, &mut self.pins, arena, slot);
         }
         self.settle();
         result.map_err(Into::into)
@@ -2391,8 +2757,8 @@ mod state_tests {
         let (mut pages, segments) = reservation_fixture();
         let a = page("c", "a", 0);
         let mut reservation = pages.reserve(&a).unwrap();
-        let (lease, location) = pages.append(&mut reservation, &segments, 512).unwrap();
-        assert!(!pages.can_reclaim(location.segment));
+        let (lease, location) = pages.append(&a, &mut reservation, &segments, 512).unwrap();
+        assert!(!pages.can_evict(location.segment));
         drop(lease);
         assert_eq!(
             pages.publish(reservation, &a, written(&a, location)),
@@ -2413,11 +2779,11 @@ mod state_tests {
         pages.release(reservation);
         assert!(!pages.arena.as_ref().unwrap().disk.references(PageSlot(0)));
         let mut reservation = pages.reserve(&a).unwrap();
-        let (lease, location) = pages.append(&mut reservation, &segments, 512).unwrap();
+        let (lease, location) = pages.append(&a, &mut reservation, &segments, 512).unwrap();
         pages.release(reservation);
         drop(lease);
         assert!(!pages.arena.as_ref().unwrap().disk.references(PageSlot(0)));
-        assert!(pages.can_reclaim(location.segment));
+        assert!(pages.can_evict(location.segment));
         // Capacity 1 is free again.
         let b = page("c", "b", 0);
         let reservation = pages.reserve(&b).unwrap();
@@ -2431,7 +2797,7 @@ mod state_tests {
         let (mut pages, segments) = reservation_fixture();
         let a = page("c", "a", 0);
         let mut reservation = pages.reserve(&a).unwrap();
-        let (lease, location) = pages.append(&mut reservation, &segments, 512).unwrap();
+        let (lease, location) = pages.append(&a, &mut reservation, &segments, 512).unwrap();
         drop(lease);
         // A restore replaces the arena while the write is in flight.
         pages = State {
@@ -2445,7 +2811,7 @@ mod state_tests {
         assert!(pages.get(&a).is_none());
         // The new arena reserves and appends independently.
         let mut fresh = pages.reserve(&a).unwrap();
-        let (_lease, location) = pages.append(&mut fresh, &segments, 512).unwrap();
+        let (_lease, location) = pages.append(&a, &mut fresh, &segments, 512).unwrap();
         assert_eq!(pages.publish(fresh, &a, written(&a, location)), Ok(true));
         pages.arena.as_ref().unwrap().disk.check_invariants();
         pages.check();

@@ -242,7 +242,7 @@ func TestInstallCreatesStateBeforeDataplane(t *testing.T) {
 
 	policies := &admissionv1.ValidatingAdmissionPolicyList{}
 	require.NoError(t, env.Client.List(t.Context(), policies))
-	require.Len(t, policies.Items, 3)
+	require.Len(t, policies.Items, 4)
 
 	for _, policy := range policies.Items {
 		require.Contains(t, policy.Spec.MatchConditions[0].Expression, "system:serviceaccount:custom-system:racer")
@@ -264,7 +264,7 @@ func TestBindingsAndDataplaneWaitForPolicies(t *testing.T) {
 		}
 	}
 
-	require.Len(t, guards, 6)
+	require.Len(t, guards, 8)
 
 	for _, op := range plan.Operations {
 		switch op.Object.GetKind() {

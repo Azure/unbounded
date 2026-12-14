@@ -64,8 +64,29 @@ func TestRacerBootstrapUsesClusterScopedClusterCache(t *testing.T) {
 		}
 	}
 
+	prefillCRD := desired["cacheprefills.racer.unbounded-cloud.io"]
+	if prefillCRD == nil {
+		t.Fatal("CachePrefill CRD is not bootstrapped")
+	}
+
+	for _, field := range []struct {
+		path []string
+		want string
+	}{
+		{path: []string{"spec", "scope"}, want: "Namespaced"},
+		{path: []string{"spec", "names", "kind"}, want: "CachePrefill"},
+		{path: []string{"spec", "group"}, want: "racer.unbounded-cloud.io"},
+	} {
+		got, _, err := unstructured.NestedString(prefillCRD.Object, field.path...)
+		if err != nil || got != field.want {
+			t.Fatalf("CachePrefill %v = %q, %v; want %q", field.path, got, err, field.want)
+		}
+	}
+
 	for name := range desired {
-		if strings.HasSuffix(name, ".racer.unbounded-cloud.io") && name != "clustercaches.racer.unbounded-cloud.io" {
+		if strings.HasSuffix(name, ".racer.unbounded-cloud.io") &&
+			name != "clustercaches.racer.unbounded-cloud.io" &&
+			name != "cacheprefills.racer.unbounded-cloud.io" {
 			t.Fatalf("unexpected Racer CRD %q is bootstrapped", name)
 		}
 	}
@@ -187,7 +208,7 @@ func TestOperatorRacerRBAC(t *testing.T) {
 		}
 	}
 
-	for _, resource := range []string{"clustercaches", "clustercaches/status"} {
+	for _, resource := range []string{"clustercaches", "clustercaches/status", "cacheprefills", "cacheprefills/status"} {
 		for _, verb := range []string{"create", "patch", "update", "delete", "deletecollection"} {
 			if clusterRoleGrants(role, "racer.unbounded-cloud.io", resource, verb) {
 				t.Fatalf("unexpected %s %s", resource, verb)

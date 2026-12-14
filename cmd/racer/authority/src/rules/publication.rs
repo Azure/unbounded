@@ -7,8 +7,8 @@
 
 use super::pools::{self, PoolPlan};
 use racer_wire::control::{
-    self as wire, CacheDefinition, ClusterId, Member, MembershipVersion, Publication,
-    PublicationSequence,
+    self as wire, CacheDefinition, ClusterId, Member, MembershipVersion, Pool, PrefillDefinition,
+    Publication, PublicationSequence,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -51,6 +51,19 @@ pub fn prepare(
     caches: Vec<CacheDefinition>,
     pools: &[PoolPlan],
 ) -> Result<Prepared, wire::Error> {
+    prepare_with_prefills(prev, cluster, members, caches, pools, |_, _, _| Vec::new())
+}
+
+/// Build the next publication from `prev` counters, evaluating `prefills`
+/// against the resolved catalog, pools, and active member count.
+pub fn prepare_with_prefills(
+    prev: &Record,
+    cluster: &str,
+    members: impl IntoIterator<Item = Member>,
+    caches: Vec<CacheDefinition>,
+    pools: &[PoolPlan],
+    prefills: impl FnOnce(&[CacheDefinition], &[Pool], usize) -> Vec<PrefillDefinition>,
+) -> Result<Prepared, wire::Error> {
     let mut p = Publication {
         schema_version: wire::SCHEMA_VERSION,
         cluster: ClusterId(cluster.into()),
@@ -59,10 +72,12 @@ pub fn prepare(
         members: members.into_iter().collect(),
         caches,
         pools: Vec::new(),
+        prefills: Vec::new(),
     };
     p.members.sort_by(|a, b| a.node.cmp(&b.node));
     let nodes: Vec<&str> = p.members.iter().map(|m| m.node.0.as_str()).collect();
     p.pools = pools::resolve(pools, &nodes);
+    p.prefills = prefills(&p.caches, &p.pools, p.members.len());
     let (content, membership) = hashes(&p)?;
     let mut record = prev.clone();
     if content != prev.content_hash {
@@ -89,8 +104,8 @@ pub fn prepare(
     })
 }
 
-/// Members by Node UID, and the cache and pool lists, as encoded.
-type Parts = (Value, Value, BTreeMap<String, Value>);
+/// Members by Node UID, and the cache, pool, and optional prefill lists, as encoded.
+type Parts = (Value, Value, Option<Value>, BTreeMap<String, Value>);
 
 fn members_json(p: &Publication) -> Result<Parts, wire::Error> {
     let mut v: Value = serde_json::from_slice(&wire::encode_publication(p)?)
@@ -103,20 +118,21 @@ fn members_json(p: &Publication) -> Result<Parts, wire::Error> {
         .into_iter()
         .map(|m| (m["node"].as_str().unwrap_or_default().to_owned(), m))
         .collect();
-    Ok((v["caches"].take(), v["pools"].take(), map))
+    let prefills = v.as_object_mut().and_then(|o| o.remove("prefills"));
+    Ok((v["caches"].take(), v["pools"].take(), prefills, map))
 }
 
 /// Delta from `base` to `next`, in the old controller's format.
 pub fn encode_delta(base: &Publication, next: &Publication) -> Result<Vec<u8>, wire::Error> {
-    let (_, _, old) = members_json(base)?;
-    let (caches, pools, new) = members_json(next)?;
+    let (_, _, _, old) = members_json(base)?;
+    let (caches, pools, prefills, new) = members_json(next)?;
     let upsert: Vec<&Value> = new
         .iter()
         .filter(|(k, v)| old.get(*k) != Some(v))
         .map(|(_, v)| v)
         .collect();
     let remove: Vec<&String> = old.keys().filter(|k| !new.contains_key(*k)).collect();
-    let d = json!({
+    let mut d = json!({
         "delta_version": wire::DELTA_VERSION,
         "cluster": next.cluster.0,
         "base_sequence": base.sequence.0.to_string(),
@@ -129,6 +145,9 @@ pub fn encode_delta(base: &Publication, next: &Publication) -> Result<Vec<u8>, w
         "caches": caches,
         "pools": pools,
     });
+    if let Some(prefills) = prefills {
+        d["prefills"] = prefills;
+    }
     let b = serde_json::to_vec(&d).map_err(|_| wire::Error::InvalidRequest)?;
     if b.len() > MAX_DELTA_BYTES {
         return Err(wire::Error::Overloaded);
