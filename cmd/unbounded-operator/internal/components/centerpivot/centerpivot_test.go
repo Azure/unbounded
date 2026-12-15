@@ -142,7 +142,7 @@ func TestPlanWarnsOnDisable(t *testing.T) {
 	deleting.DeletionTimestamp = ptr.To(metav1.Now())
 	deleting.Finalizers = []string{"example.com/cleanup"}
 	grant := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
-		Name: "acl-2", Finalizers: []string{"centerpivot.unbounded-cloud.io/grant"},
+		Name: "acl-2", Finalizers: []string{operatorapi.GrantFinalizer},
 		Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Staging","grant":{"server":"https://example.com/secret"}}`},
 	}}
 	held := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
@@ -152,11 +152,17 @@ func TestPlanWarnsOnDisable(t *testing.T) {
 		Name: "acl-0", Finalizers: []string{"example.com/grant"},
 		Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Idle"}`},
 	}}
+	withoutFinalizer := func(name, state string) client.Object {
+		return &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Annotations: map[string]string{operatorapi.StateAnnotation: state},
+		}}
+	}
 
 	for _, tt := range []struct {
 		name    string
 		objects []client.Object
 		noSites bool
+		getErr  error
 		listErr error
 		lists   int
 		want    []string
@@ -166,18 +172,48 @@ func TestPlanWarnsOnDisable(t *testing.T) {
 		{name: "nothing stranded", objects: []client.Object{deployment, idle}, lists: 1},
 		{
 			name: "last Site disabled", objects: []client.Object{deployment, grant, idle, held}, lists: 1,
-			want: []string{`"grantFinalizers":1`, `"holds":1`, `"firstMachine":"acl-1"`},
+			want: []string{
+				`"grantFinalizers":1`, `"holds":1`, `"firstMachine":"acl-1"`,
+				"update requests, taints or autoscaler protections", "before manual cleanup",
+			},
 		},
 		{
-			name: "last Site deleted", objects: []client.Object{deployment, grant}, noSites: true, lists: 1,
+			name: "last Site deleted with a finalizer alone", noSites: true, lists: 1,
+			objects: []client.Object{deployment, &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
+				Name: "acl-2", Finalizers: []string{"centerpivot.unbounded-cloud.io/grant"},
+			}}},
 			want: []string{`"grantFinalizers":1`, `"holds":0`, `"firstMachine":"acl-2"`},
+		},
+		{
+			name: "unfinished work without grants", lists: 1,
+			objects: []client.Object{
+				deployment, idle,
+				withoutFinalizer("acl-3", `{"phase":"Checking"}`),
+				withoutFinalizer("acl-4", `{"phase":"Recovering"}`),
+				withoutFinalizer("acl-5", `{"phase":"Idle","workloads":[{"name":"web"}]}`),
+			},
+			want: []string{`"unfinished":3`, `"grantFinalizers":0`, `"holds":0`, `"firstMachine":"acl-3"`},
+		},
+		{
+			name: "pending report without finalizer", lists: 1,
+			objects: []client.Object{deployment, withoutFinalizer("acl-6", `{"phase":"Idle","endGrant":{"server":"https://example.com/secret"}}`)},
+			want:    []string{`"unfinished":1`, `"grantFinalizers":0`},
+		},
+		{
+			name: "unreadable state", lists: 1,
+			objects: []client.Object{deployment, withoutFinalizer("acl-6", `{`), withoutFinalizer("acl-7", `{}`)},
+			want:    []string{`"holds":2`},
 		},
 		{
 			name: "hold alone", objects: []client.Object{deployment, held}, lists: 1,
 			want: []string{`"grantFinalizers":0`, `"holds":1`},
 		},
 		{
-			name: "cache read failed", objects: []client.Object{deployment}, lists: 1, listErr: assert.AnError,
+			name: "deployment cache read failed", getErr: assert.AnError,
+			want: []string{"couldn't read the Deployment"},
+		},
+		{
+			name: "machine cache read failed", objects: []client.Object{deployment}, lists: 1, listErr: assert.AnError,
 			want: []string{"without checking"},
 		},
 	} {
@@ -187,6 +223,13 @@ func TestPlanWarnsOnDisable(t *testing.T) {
 			ctx := log.IntoContext(t.Context(), zap.New(zap.WriteTo(&logs)))
 			lists := 0
 			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if tt.getErr != nil {
+						return tt.getErr
+					}
+
+					return c.Get(ctx, key, obj, opts...)
+				},
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 					lists++
 
@@ -359,7 +402,7 @@ func TestPlanReportsGrantsNotEnded(t *testing.T) {
 			wantReason: ReasonGrantsNotEnded,
 			want: []string{
 				"Machine acl-1's Nebraska grant on nebraska.example.com since 2026-11-18T09:45:00Z",
-				"correct the duplicate mapping", "including the timeout check",
+				"may block updates", "correct the duplicate mapping", "can't report the grant or remove the finalizer",
 			},
 		},
 		{

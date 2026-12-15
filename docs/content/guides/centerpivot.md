@@ -378,31 +378,33 @@ come back by `restartDeadline` is held, and stops its app.
 ### Node states
 
 Each Machine's `centerpivot.unbounded-cloud.io/state` annotation records where
-its node is in its update. List them:
+its node is in its update. The full state and free text in `reason`, Events,
+logs and condition messages can include the Nebraska URL and its secret.
+Inspect them privately and redact sensitive values before sharing. List the
+phases and target versions:
 
 ```bash
 kubectl get machines -o json | jq -r '
   .items[]
   | (.metadata.annotations["centerpivot.unbounded-cloud.io/state"] // "{\"phase\":\"Idle\"}"
-     | try fromjson catch {phase: "Unreadable"}) as $s
-  | [.metadata.name, $s.phase, ($s.targetVersion // "-"), ($s.reason // "")]
+     | try (fromjson | if type == "object" then . else {} end) catch {}) as $s
+  | [.metadata.name, ($s.phase // "Unreadable"), ($s.targetVersion // "-")]
   | @tsv'
 ```
 
 ```
-acl-1   Idle       3.20261129.1   updated to 3.20261129.1
-acl-2   Draining   3.20261129.1   2 pods left to move
+acl-1   Idle       3.20261129.1
+acl-2   Draining   3.20261129.1
 acl-3   Idle       -
 ```
 
 A node moves through Checking, Staging, Draining, Finalizing, Restarting, and
 Recovering, then back to Idle. `reason` says what its last step found, or why
-it's held. Inspect one node without printing the Nebraska URL, which may
-contain a secret:
+it's held. Inspect one node's progress without printing free text or URLs:
 
 ```bash
 kubectl get machine acl-2 -o jsonpath='{.metadata.annotations.centerpivot\.unbounded-cloud\.io/state}' \
-  | jq '{phase, since, site, lastCheck, targetVersion, attempts, reason, keepTaint, workloads,
+  | jq '{phase, since, site, lastCheck, targetVersion, attempts, keepTaint, workloads,
          grantAt: .grant.at, confirmAt: .confirm.at, endGrantAt: .endGrant.at, endingSince}'
 ```
 
@@ -416,6 +418,10 @@ runs.
 ```bash
 kubectl get site edge -o jsonpath='{.status.conditions[?(@.type=="CenterPivotReady")]}' | jq .
 ```
+
+The table assumes one Machine per Node. With [duplicate mappings](#duplicate-machine-mappings),
+a grant may block updates, but the condition alone doesn't tell you whether
+other nodes are still blocked. Check `centerpivot_updates_blocked` too.
 
 | Status and reason | Meaning |
 |---|---|
@@ -517,13 +523,19 @@ and doesn't retry it until you clear the hold. List the held nodes:
 ```bash
 kubectl get machines -o json | jq -r '
   .items[]
-  | (.metadata.annotations["centerpivot.unbounded-cloud.io/state"] // "{}"
-     | try fromjson catch {phase: "Held", reason: "the state annotation cannot be read"}) as $s
-  | select($s.phase == "Held")
-  | [.metadata.name, $s.site, $s.targetVersion, ($s.heldApp // "this node only"),
-     (if $s.keepTaint then "tainted" else "" end), ($s.reason // "")]
-  | @tsv'
+  | .metadata.annotations["centerpivot.unbounded-cloud.io/state"] as $raw
+  | select($raw != null)
+  | (try ($raw | fromjson) catch null) as $s
+  | if ($s | type) != "object" or ($s.phase | type) != "string" or $s.phase == "" then
+      [.metadata.name, "Unreadable"]
+    elif $s.phase == "Held" then
+      [.metadata.name, $s.site, $s.targetVersion, ($s.heldApp // "this node only"),
+       (if $s.keepTaint then "tainted" else "" end)]
+    else empty end | @tsv'
 ```
+
+Treat `Unreadable` as a hold. Investigate the host and any outstanding grant
+before removing an annotation that can't be read.
 
 There are two kinds of hold:
 
@@ -560,7 +572,7 @@ Then:
 
    ```bash
    kubectl get machine acl-2 -o jsonpath='{.metadata.annotations.centerpivot\.unbounded-cloud\.io/state}' \
-     | jq '{phase, reason, heldApp, keepTaint, endingGrant: (.endGrant != null), workloads}'
+     | jq '{phase, heldApp, keepTaint, endingGrant: (.endGrant != null), workloads}'
    ```
 
 2. Remove the state annotation:
@@ -642,9 +654,9 @@ MachineConfiguration; the host agent removes its configuration the next time
 each node's machine starts.
 
 When planning to remove the Deployment, the operator logs counts and an
-example Machine if it sees grant finalizers or holds. This warning doesn't
-block removal or clean up Machines. Check the operator logs even if the last
-Site was deleted:
+example Machine if it sees unfinished work, grant finalizers or holds. The
+warning doesn't block removal or clean up Machines. Check the operator logs
+even if the last Site was deleted:
 
 ```bash
 kubectl -n unbounded-system logs -l app.kubernetes.io/name=unbounded-operator --since=1h --tail=-1 \
@@ -739,9 +751,17 @@ For failures across clusters, pause the affected Nebraska group too. Work in
 progress can still finish. Compare `journalctl -u trident-acl-agent --since '1 hour ago'`
 on affected and healthy hosts. Check the shared package, download path and
 host trust store for stage failures, or PodDisruptionBudgets and spare capacity
-for repeated drain failures. Fix the cause, [clear a hold](#clear-a-hold)
-and verify the fix on a [canary track](#canaries) before resuming broadly.
-Restore each Site's prior budget (merge patch with `null` if omitted).
+for repeated drain failures. After fixing the cause:
+
+1. Isolate one node on a [canary track](#canaries). Keep the main group off
+   or [pause](#pause-a-node) the other nodes. Clear the canary's hold once safe.
+2. Enable the canary's Nebraska group and give its Site enough budget for one
+   free slot after accounting for unavailable nodes. `maxUnavailable: 0`
+   prevents even the canary from starting.
+3. Verify the canary is Ready on the target version, its workloads have
+   recovered and its grant has ended. Then restore the groups, node labels
+   and Site budgets (merge patch with `null` for an omitted budget), and
+   [resolve remaining holds](#clear-a-hold) individually.
 
 ### DrainBlocked
 
@@ -789,7 +809,7 @@ healthy, then clear the hold.
 
 ### GrantsNotEnded
 
-An `endGrant` in an enabled Site blocks new checks in **every Site using the
+An `endGrant` in an enabled Site may block new checks in **every Site using the
 same Nebraska URL**. After 10 minutes from `endingSince`, the condition names
 the oldest stuck grant unless an app hold takes precedence. Find all pending
 reports, including on Idle or Held Machines:
@@ -805,16 +825,17 @@ kubectl get events -n default --field-selector reason=GrantNotEnded
 
 Check the [leader's logs](#metrics), connectivity to the original Nebraska
 endpoint and the Site's `caConfigMap`. Don't send an update check as a probe:
-it can take a grant. A successful failure report produces `UpdateEnded`. If
-reporting still fails, centerpivot lets go on a pass after `updateTimeout`
-from **`endGrant.at`**, not `endingSince`, and emits `GrantNotEnded`. Nebraska
-may still count it until the group's own timeout. If the Site is disabled,
-the grant is set aside instead. If retries never happen, check the mapping.
+it can take a grant. A successful failure report produces `UpdateEnded`.
+With one Machine per Node, if reporting still fails, centerpivot lets go on a
+pass after `updateTimeout` from **`endGrant.at`**, not `endingSince`, and emits
+`GrantNotEnded`. Nebraska may still count it until the group's own timeout.
+If the Site is disabled, the grant is set aside instead. If retries never
+happen, check the mapping.
 
 ### Duplicate Machine mappings
 
-If two Machines name one Node, centerpivot skips it, including grant retries,
-timeout handling and finalizer removal. This can also stall an update **before**
+If two Machines name one Node, centerpivot can't report its grant or remove
+the finalizer, even after `updateTimeout`. This can stall an update **before**
 there's an `endGrant`, so `GrantsNotEnded` need not appear. Check across Sites,
 including deleting Machines. This prints each ambiguous Node and its Machines:
 
