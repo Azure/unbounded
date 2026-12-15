@@ -339,6 +339,11 @@ a scale-down. A workload that's been deleted has recovered. Once every workload
 has recovered, centerpivot waits `settleTime` without looking at them again: a
 dip during the settle time isn't the update's doing.
 
+If centerpivot can't read a workload's availability, it retries the read
+without repeating a successful confirmation or delaying the end of a grant.
+If the read still fails past `recoveryDeadline`, centerpivot treats the
+workload as not recovered.
+
 For applications, this means:
 
 1. Two or more replicas and a PodDisruptionBudget keep an application available

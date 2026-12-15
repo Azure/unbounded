@@ -185,18 +185,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	endErr := r.endGrant(ctx, p)
 
 	var (
-		next  State
-		after time.Duration
+		next       State
+		after      time.Duration
+		advanceErr error
 	)
 
 	if machine.DeletionTimestamp.IsZero() {
-		next, after, err = r.advance(ctx, p)
+		next, after, advanceErr = r.advance(ctx, p)
 	} else {
 		next = r.deleting(p)
-	}
-
-	if err != nil {
-		return reconcile.Result{}, err
 	}
 
 	next.endingSince(before, p.now)
@@ -230,6 +227,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	if before.UsesSlot() && !next.UsesSlot() {
 		r.Wake.Signal()
+	}
+
+	// Save grant changes before retrying a failed workload read. Repeating
+	// a successful confirmation could take another grant.
+	if advanceErr != nil {
+		return reconcile.Result{}, errors.Join(advanceErr, endErr)
 	}
 
 	if err := r.syncNode(ctx, p.node, next, true); err != nil {
@@ -289,7 +292,8 @@ func (r *Reconciler) settingsFor(ctx context.Context, siteName string) (Settings
 }
 
 // advance takes the step of the node's phase, and returns its next state, and
-// when to look again if nothing changes before.
+// when to look again if nothing changes before. Even on error the returned
+// state is written, so the next pass can pick up where this one stopped.
 func (r *Reconciler) advance(ctx context.Context, p *pass) (State, time.Duration, error) {
 	switch p.state.Phase {
 	case PhaseChecking:
@@ -974,15 +978,19 @@ const (
 func (r *Reconciler) settle(ctx context.Context, p *pass, s *State) (settleOutcome, time.Duration, error) {
 	if s.RecoveredAt.IsZero() {
 		recovered, err := r.Drainer.Recovered(ctx, s.Workloads)
+		if (err != nil || !recovered) && p.now.Sub(s.Since) > p.settings.RecoveryDeadline {
+			if err != nil {
+				log.FromContext(ctx).Error(err, "Couldn't verify workload recovery by the deadline")
+			}
+
+			return notRecovered, 0, nil
+		}
+
 		if err != nil {
 			return settling, 0, err
 		}
 
 		if !recovered {
-			if p.now.Sub(s.Since) > p.settings.RecoveryDeadline {
-				return notRecovered, 0, nil
-			}
-
 			return settling, pollInterval, nil
 		}
 
