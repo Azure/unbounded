@@ -268,6 +268,26 @@ class SampleTest(unittest.TestCase):
         self.assertTrue(empty["endGrant"])
         self.assertFalse(e2e.settled_hold(empty))
         self.assertEqual(e2e.state_of({"metadata": {"annotations": {e2e.STATE_ANNOTATION: "{"}}})["phase"], "Unreadable")
+        self.assertEqual(view["protections"], [])
+
+    def test_protections_on(self) -> None:
+        self.assertEqual(e2e.protections_on(None), [])
+        both = {"karpenter.sh/do-not-disrupt": "true", f"{e2e.PREFIX}/do-not-disrupt": "true",
+                "cluster-autoscaler.kubernetes.io/scale-down-disabled": "true", f"{e2e.PREFIX}/scale-down-disabled": "true",
+                "other": "x"}
+        self.assertEqual(e2e.protections_on({"metadata": {"annotations": both}}), e2e.ALL_PROTECTIONS)
+        # Something else's, without centerpivot's marker.
+        self.assertEqual(e2e.protections_on({"metadata": {"annotations": {"karpenter.sh/do-not-disrupt": "true"}}}),
+                         ["karpenter.sh/do-not-disrupt"])
+        # The autoscalers honor only "true".
+        self.assertEqual(e2e.protections_on({"metadata": {"annotations": {**both, "karpenter.sh/do-not-disrupt": "false"}}}),
+                         [key for key in e2e.ALL_PROTECTIONS if key != "karpenter.sh/do-not-disrupt"])
+
+    def test_unprotected(self) -> None:
+        self.assertTrue(e2e.unprotected({"metadata": {"annotations": {"other": "x"}}}))
+        self.assertFalse(e2e.unprotected(None), "a Node that's gone proves nothing")
+        self.assertFalse(e2e.unprotected({"metadata": {"annotations": {f"{e2e.PREFIX}/scale-down-disabled": "false"}}}),
+                         "any value")
 
     def test_updated(self) -> None:
         def view(phase: str, version: str, reason: str = "") -> dict:
@@ -759,6 +779,11 @@ class ResetTest(unittest.TestCase):
         # As joined: managed and app; a canary, a pause, or a track someone set go, as does a rebuild's label.
         self.assertEqual(labels, {e2e.MANAGED_LABEL: "true", e2e.APP_LABEL: "acl", e2e.CANARY_LABEL: None,
                                   e2e.PAUSED_LABEL: None, e2e.TRACK_LABEL: None, e2e.CONFIG_VERSION_LABEL: None})
+        # A held node's autoscaler annotations go too, which the nodes joined without.
+        annotations = json.loads(patches[0][-1])["metadata"]["annotations"]
+        self.assertEqual(annotations, {"karpenter.sh/do-not-disrupt": None, f"{e2e.PREFIX}/do-not-disrupt": None,
+                                       "cluster-autoscaler.kubernetes.io/scale-down-disabled": None,
+                                       f"{e2e.PREFIX}/scale-down-disabled": None})
         env.site.assert_called_once_with(env.paused_site())
 
     def test_a_reset_turns_a_direct_install_off(self) -> None:

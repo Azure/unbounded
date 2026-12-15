@@ -116,6 +116,11 @@ UPDATING_TAINT = f"{PREFIX}/updating"
 AGENT_INFO = f"{PREFIX}/agent-info"
 STATE_ANNOTATION = f"{PREFIX}/state"
 REQUEST_ANNOTATION = f"{PREFIX}/update-request"
+# The annotations that keep Karpenter and the Cluster Autoscaler from removing a node, each with the
+# marker that shows centerpivot set it.
+AUTOSCALER_PROTECTIONS = (("karpenter.sh/do-not-disrupt", f"{PREFIX}/do-not-disrupt"),
+                          ("cluster-autoscaler.kubernetes.io/scale-down-disabled", f"{PREFIX}/scale-down-disabled"))
+ALL_PROTECTIONS = sorted(key for pair in AUTOSCALER_PROTECTIONS for key in pair)
 TRIDENT_AGENT = "trident-acl-agent.service"
 # The MachineConfiguration the VMs' labels come from, as the design asks, rather than the Machines'
 # own nodeLabels, and the label its later versions add, so a repave changes nothing else.
@@ -485,7 +490,22 @@ def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None) -> di
         "version": info.get("currentVersion", ""),
         "machineId": info.get("machineId", ""),
         "request": annotations.get(REQUEST_ANNOTATION, ""),
+        "protections": protections_on(node),
     }
+
+
+def protections_on(node: dict[str, Any] | None) -> list[str]:
+    """Which of the annotations that keep autoscalers from removing it, and their markers, the
+    Node carries as "true", the only value the autoscalers honor."""
+    annotations = ((node or {}).get("metadata", {}).get("annotations")) or {}
+    return [key for key in ALL_PROTECTIONS if annotations.get(key) == "true"]
+
+
+def unprotected(node: dict[str, Any] | None) -> bool:
+    """Whether the Node exists, and carries none of those annotations or markers, whatever their
+    values."""
+    annotations = ((node or {}).get("metadata", {}).get("annotations")) or {}
+    return node is not None and not any(key in annotations for key in ALL_PROTECTIONS)
 
 
 def sample_of(names: list[str], nodes: dict[str, Any], machines: dict[str, Any],
@@ -1530,7 +1550,10 @@ class Context:
             for vm in e2e.vms:
                 e2e.assign_configuration(vm, configuration["version"])
         parallel(lambda vm: vm.abupdate("snapshot", "restore", SNAPSHOT, "--hold", timeout=1800), e2e.vms)
-        labels = json.dumps({"metadata": {"labels": {**joined_labels(e2e.record), CONFIG_VERSION_LABEL: None}}})
+        # The nodes joined without the autoscalers' annotations. One a held node kept would stay
+        # without its marker, which the reset removes with centerpivot's other annotations.
+        labels = json.dumps({"metadata": {"labels": {**joined_labels(e2e.record), CONFIG_VERSION_LABEL: None},
+                                          "annotations": {key: None for key in ALL_PROTECTIONS}}})
         for vm in e2e.vms:
             if e2e.cluster.node(vm.name) is not None:
                 e2e.cluster.reset_to(vm.name, e2e.record["nodes"][vm.name], PREFIX)
@@ -1744,6 +1767,17 @@ def rolling(ctx: Context) -> None:
                    and operations == {"stage", "finalize"},
                    f"{vm.name} staged, drained, finalized, restarted, and recovered",
                    f"phases {seen}, requests {sorted(operations)}")
+    for vm in (ctx.a, ctx.b):
+        draining = [s["nodes"][vm.name]["protections"] for s in samples if s["nodes"][vm.name]["phase"] == "Draining"]
+        ctx.expect(ALL_PROTECTIONS in draining,
+                   f"{vm.name} kept Karpenter and the Cluster Autoscaler from removing it while it drained",
+                   f"annotations while it drained: {draining[:3]}")
+        # The pass that makes the node Idle writes its Node after its state.
+        cleared = poll(60, lambda name=vm.name: unprotected(ctx.e2e.cluster.node(name)))
+        node = ctx.e2e.cluster.node(vm.name)
+        ctx.expect(cleared, f"{vm.name} carries neither once it updated",
+                   "no Node" if node is None else str({key: value for key, value in node["metadata"].get("annotations", {}).items()
+                                                       if key in ALL_PROTECTIONS}))
     ctx.check_one_instance_each([ctx.a, ctx.b])
     ctx.check_ready("True", "Reconciled", "CenterPivotReady is True, with no node held", excludes="held")
 
