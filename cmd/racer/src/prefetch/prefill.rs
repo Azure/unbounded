@@ -212,6 +212,25 @@ struct Manifest {
     ready_for: Option<(u64, u64)>,
 }
 
+fn record_page(
+    ready_for: &mut Option<(u64, u64)>,
+    progress: &mut Progress,
+    outcome: UnitOutcome,
+    bytes: u64,
+) -> bool {
+    // A successful repair still means the previous pass lost residency.
+    if outcome != UnitOutcome::Resident {
+        *ready_for = None;
+    }
+    if matches!(outcome, UnitOutcome::Resident | UnitOutcome::Admitted) {
+        progress.resident_bytes += bytes;
+        true
+    } else {
+        progress.reason = "FillFailed";
+        false
+    }
+}
+
 impl Manifest {
     fn charge(&mut self, bytes: usize) -> Result<()> {
         self.charge += bytes;
@@ -305,13 +324,8 @@ impl Manifest {
                     pages: (start..end).collect(),
                 };
                 for (key, result, _) in dispatch(local, batch, Some(&job.uid)).await {
-                    if matches!(result, UnitOutcome::Resident | UnitOutcome::Admitted) {
-                        progress.resident_bytes += (metadata.length - key.page * size).min(size);
-                    } else {
-                        complete = false;
-                        self.ready_for = None;
-                        progress.reason = "FillFailed";
-                    }
+                    let bytes = (metadata.length - key.page * size).min(size);
+                    complete &= record_page(&mut self.ready_for, &mut progress, result, bytes);
                 }
                 start = end;
                 if self.ready_for.is_none() && !desired.update(job, progress.clone()) {
@@ -603,6 +617,25 @@ mod tests {
             manifest.begin_pass((1, 100));
             assert_eq!(manifest.ready_for, None);
         }
+    }
+
+    #[test]
+    fn repairing_a_ready_prefill_resumes_partial_progress() {
+        let mut ready_for = Some((1, 100));
+        let mut progress = Progress {
+            reason: "Filling",
+            total_bytes: 100,
+            ..Default::default()
+        };
+        let mut record = |outcome| {
+            assert!(record_page(&mut ready_for, &mut progress, outcome, 25));
+            ready_for
+        };
+        assert_eq!(record(UnitOutcome::Resident), Some((1, 100)));
+        assert_eq!(record(UnitOutcome::Admitted), None);
+        assert_eq!(record(UnitOutcome::Resident), None);
+        assert_eq!(progress.reason, "Filling");
+        assert_eq!(progress.resident_bytes, 75);
     }
 
     #[test]
