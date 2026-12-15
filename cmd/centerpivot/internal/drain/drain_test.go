@@ -158,6 +158,37 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestCheckReportsConflictWhenPodIsReplaced(t *testing.T) {
+	t.Parallel()
+
+	original := pod("db-0", owned("StatefulSet", "db"), false)
+	replacement := original.DeepCopy()
+	replacement.UID = "replacement"
+	replacement.Spec.NodeName = "acl-2"
+	client := fake.NewClientset(original)
+	log := evictions(client)
+
+	// Replace the listed pod just before the eviction reactor checks its UID.
+	client.PrependReactor("create", "pods/eviction", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if len(log.requests) == 0 {
+			require.NoError(t, client.Tracker().Delete(action.GetResource(), original.Namespace, original.Name))
+			require.NoError(t, client.Tracker().Create(action.GetResource(), replacement, replacement.Namespace))
+		}
+
+		return false, nil, nil
+	})
+
+	err := (&Drainer{Client: client}).Check(t.Context(), node, Options{})
+	require.True(t, apierrors.IsConflict(err), "expected a UID conflict, got %v", err)
+	require.Len(t, log.requests, 1, "never retry by name")
+	assert.Equal(t, []string{metav1.DryRunAll}, log.requests[0].DeleteOptions.DryRun)
+	assert.Empty(t, log.evicted)
+
+	current, err := client.CoreV1().Pods(original.Namespace).Get(t.Context(), original.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, replacement.UID, current.UID)
+}
+
 func TestEvictUntilTheNodeIsEmpty(t *testing.T) {
 	t.Parallel()
 
