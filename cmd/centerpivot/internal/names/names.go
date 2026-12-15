@@ -50,6 +50,13 @@ const (
 	// DoNotDisruptAnnotation marks a KarpenterDoNotDisrupt the service set,
 	// so it removes only its own.
 	DoNotDisruptAnnotation = Prefix + "/do-not-disrupt"
+	// ClusterAutoscalerScaleDownDisabled keeps the Kubernetes Cluster
+	// Autoscaler from scaling a node down, when "true". The service sets it
+	// with KarpenterDoNotDisrupt, for the same reason.
+	ClusterAutoscalerScaleDownDisabled = "cluster-autoscaler.kubernetes.io/scale-down-disabled"
+	// ScaleDownDisabledAnnotation marks a ClusterAutoscalerScaleDownDisabled
+	// the service set, so it removes only its own.
+	ScaleDownDisabledAnnotation = Prefix + "/scale-down-disabled"
 )
 
 // VersionKey is the os-release key that holds an ACL image's version, such as

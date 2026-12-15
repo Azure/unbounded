@@ -618,12 +618,16 @@ To make a stop visible:
    nodes whose Machine has an unfinished MachineOperation that isn't held, or
    is being rebuilt or deleted. While a node updates, and after, while it
    still uses its slot or is held, its Node carries Karpenter's
-   `karpenter.sh/do-not-disrupt`: a drained node is empty, which
-   consolidation looks for, and deleting a held node's Machine would take its
-   hold with it, so the next node would update without anyone looking. The
-   service sets it with a marker of its own, and removes only one it set.
-   When Unbounded defines such a claim, the service takes it for each update,
-   and Unbounded's Karpenter plugin should respect it.
+   `karpenter.sh/do-not-disrupt` and the Kubernetes Cluster Autoscaler's
+   `cluster-autoscaler.kubernetes.io/scale-down-disabled`: a drained node is
+   empty, which both look for, and an autoscaler that removes a held node can
+   delete its Machine, and the hold with it, so the next node would update
+   without anyone looking. The service sets each with a marker of its own,
+   and removes only one it set, so one something else set stays, whichever
+   autoscaler it's for; one set to anything but `"true"`, which is all the
+   autoscalers honor, leaves the node to that autoscaler, as before. When
+   Unbounded defines such a claim, the service takes it for each update, and
+   Unbounded's Karpenter plugin should respect it.
 4. **Deleted Machines.** The grant an update holds, or has left to end, is
    recorded in the Machine's `state`, so a finalizer,
    `centerpivot.unbounded-cloud.io/grant`, keeps the Machine while the state
@@ -636,8 +640,8 @@ To make a stop visible:
    its finalizer stays until the duplicate is corrected.
 5. **Turning the component off.** Updates past `finalize` finish on the node.
    The service's taint stays on a node it was draining until the component is
-   turned on again or a person removes it, as does Karpenter's
-   `do-not-disrupt` on a node that used a slot or was held. Grants left to end
+   turned on again or a person removes it, as do the autoscalers'
+   annotations on a node that used a slot or was held. Grants left to end
    in a Site turned off are set aside until it's turned on again: nothing ends
    them, and they don't keep other Sites that use the same Nebraska from
    updating. So turn it off when no update is under way and no node has a
@@ -927,6 +931,8 @@ changed with a workload override, but only together with the agent's.
 | `centerpivot.unbounded-cloud.io/agent-info` | Node annotation | the agent, or the temporary DaemonSet | Section 4.3 |
 | `karpenter.sh/do-not-disrupt` | Node annotation | the service, while the node uses a slot or is held | Karpenter doesn't choose to disrupt the node (section 4.10). |
 | `centerpivot.unbounded-cloud.io/do-not-disrupt` | Node annotation | the service | It set `karpenter.sh/do-not-disrupt`, so it removes it when the node gives its slot back and isn't held. |
+| `cluster-autoscaler.kubernetes.io/scale-down-disabled` | Node annotation | the service, while the node uses a slot or is held | The Cluster Autoscaler doesn't scale the node down (section 4.10). |
+| `centerpivot.unbounded-cloud.io/scale-down-disabled` | Node annotation | the service | It set `cluster-autoscaler.kubernetes.io/scale-down-disabled`, so it removes it when the node gives its slot back and isn't held. |
 | `centerpivot.unbounded-cloud.io/state` | Machine annotation | the service | The node's state (section 4.5) |
 | `centerpivot.unbounded-cloud.io/grant` | Machine finalizer | the service | The state records a Nebraska grant (section 4.10). |
 
@@ -988,8 +994,9 @@ form as `grant`, is the node at the new version while it's held after its
    StatefulSets; create Events; get ConfigMaps and use a Lease in its own
    namespace. The DaemonSet's account can get and patch Nodes.
 2. Admission policies narrow what can be written:
-   1. The service's account may change only its taint, `update-request`, and
-      Karpenter's `do-not-disrupt`, with its own marker, on Nodes, and `state`
+   1. The service's account may change only its taint, `update-request`,
+      Karpenter's `do-not-disrupt`, and the Cluster Autoscaler's
+      `scale-down-disabled`, each with its own marker, on Nodes, and `state`
       and its finalizer on Machines. A request must name the Nebraska URL and
       one of the app IDs of a Site that enables the service.
    2. The DaemonSet's account may change only `agent-info`, on its own Node,

@@ -325,20 +325,29 @@ takes effect at once. While it, or its `ca.crt`, is missing, no node is checked.
 `trident-acl-agent` doesn't read this ConfigMap: it runs on the host. Each ACL
 host must trust the CA in its own system certificate store too.
 
-### Clusters with Karpenter
+### Clusters with Karpenter or the Cluster Autoscaler
 
 There's nothing to set. A drained node is empty, which Karpenter's
-consolidation looks for, and consolidating a held node would delete its
-Machine, and the hold with it. So centerpivot sets
-`karpenter.sh/do-not-disrupt: "true"` on a node, with its marker
-`centerpivot.unbounded-cloud.io/do-not-disrupt`, while the node uses its Site's
-update slot, and while it's held, until you clear the hold. It removes both
-afterward. If something removes `karpenter.sh/do-not-disrupt` while centerpivot's
-marker is still there, centerpivot sets it again. If you set
-`karpenter.sh/do-not-disrupt` on a node yourself, centerpivot leaves it alone.
+consolidation and the Kubernetes Cluster Autoscaler's scale-down both look for,
+and an autoscaler that removes a held node can delete its Machine, and the hold
+with it. So while a node uses its
+Site's update slot, and while it's held, until you clear the hold, centerpivot
+sets both autoscalers' annotations on it, each with a marker of its own:
 
-A held node therefore stays out of Karpenter's hands until you
-[clear the hold](#clear-a-hold).
+- `karpenter.sh/do-not-disrupt: "true"`, with
+  `centerpivot.unbounded-cloud.io/do-not-disrupt`;
+- `cluster-autoscaler.kubernetes.io/scale-down-disabled: "true"`, with
+  `centerpivot.unbounded-cloud.io/scale-down-disabled`.
+
+Each autoscaler reads only its own. centerpivot removes each afterward. If
+something removes one while centerpivot's marker for it is still there,
+centerpivot sets it again. If you set one on a node yourself, centerpivot
+leaves that one alone, even set to `"false"`, which leaves the node to that
+autoscaler: each honors only `"true"`.
+
+A held node therefore stays out of the autoscalers' consolidation and
+scale-down until you [clear the hold](#clear-a-hold), unless you set one of
+their annotations to something else.
 
 ### Shorter update timeouts
 
@@ -491,8 +500,9 @@ version on its own, since `trident-acl-agent` resumes a finalize it began. If it
 does, centerpivot ends any grant the agent's report of the update took in
 Nebraska, with a `LateUpdateEnded` Event, and the node stays held.
 
-Every held node keeps Karpenter's `karpenter.sh/do-not-disrupt` until you clear
-the hold, so Karpenter doesn't remove it, and its Machine, before you've looked.
+Every held node keeps the autoscalers' annotations until you clear the hold, so
+neither Karpenter's consolidation nor the Cluster Autoscaler's scale-down
+removes it before you've looked.
 
 Then:
 
@@ -512,8 +522,8 @@ Then:
    kubectl annotate machine acl-2 centerpivot.unbounded-cloud.io/state-
    ```
 
-centerpivot removes the node's taint, and the `karpenter.sh/do-not-disrupt` it
-set, and checks the node again as soon as a slot is free, starting its attempts
+centerpivot removes the node's taint, and the autoscalers' annotations it set,
+and checks the node again as soon as a slot is free, starting its attempts
 from zero. Only centerpivot may set or change the state annotation; you can only
 remove it.
 
@@ -524,9 +534,9 @@ a grant left to end in Nebraska, not merely when every node is Idle: an Idle or
 Held node may still be reporting a stopped update to Nebraska. When a Site is
 turned off, centerpivot leaves its nodes as they are:
 
-- A node partway through an update keeps its taint, and Karpenter's
-  `do-not-disrupt`.
-- A held node keeps its taint, if it has one, and Karpenter's `do-not-disrupt`.
+- A node partway through an update keeps its taint, and the autoscalers'
+  annotations.
+- A held node keeps its taint, if it has one, and the autoscalers' annotations.
 - The Site's grants left to end are set aside: nothing reports them to Nebraska
   until the Site is on again, and Nebraska counts them as in progress until the
   group's update timeout. They don't keep other Sites that use the same
@@ -554,9 +564,9 @@ turned off, centerpivot leaves its nodes as they are:
    If a grant stays, see [GrantsNotEnded](#grantsnotended): centerpivot lets it
    go once it's older than the Site's `updateTimeout`.
 
-3. Clear any holds you want gone, so centerpivot removes their taints and their
-   `karpenter.sh/do-not-disrupt`. A hold you leave keeps them while centerpivot
-   is off.
+3. Clear any holds you want gone, so centerpivot removes their taints and the
+   autoscalers' annotations. A hold you leave keeps them while centerpivot is
+   off.
 4. Turn it off:
 
    ```bash
@@ -576,11 +586,12 @@ counts a stopped update as timed out once the group's update timeout passes.
 kubectl taint node acl-2 centerpivot.unbounded-cloud.io/updating:NoSchedule-
 kubectl annotate node acl-2 centerpivot.unbounded-cloud.io/update-request-
 kubectl annotate node acl-2 karpenter.sh/do-not-disrupt- centerpivot.unbounded-cloud.io/do-not-disrupt-
+kubectl annotate node acl-2 cluster-autoscaler.kubernetes.io/scale-down-disabled- centerpivot.unbounded-cloud.io/scale-down-disabled-
 ```
 
-Only remove `karpenter.sh/do-not-disrupt` where centerpivot's
-`centerpivot.unbounded-cloud.io/do-not-disrupt` marker shows centerpivot set
-it.
+Only remove an autoscaler's annotation where centerpivot's marker for it,
+`centerpivot.unbounded-cloud.io/do-not-disrupt` or
+`centerpivot.unbounded-cloud.io/scale-down-disabled`, shows centerpivot set it.
 
 ## Troubleshooting
 

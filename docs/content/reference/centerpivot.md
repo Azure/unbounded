@@ -224,8 +224,9 @@ request was written; every other deadline counts from when the node entered its
 phase. Where a failure counts an [attempt](#attempts), the third holds the node
 instead of returning it to Idle. An Idle or Held node carries no update request,
 so an agent that starts late finds nothing to do. While the node uses a slot or
-is held, its Node also carries Karpenter's `karpenter.sh/do-not-disrupt` (see
-[Karpenter](#karpenter)).
+is held, its Node also carries the annotations that keep Karpenter and the
+Cluster Autoscaler from removing it (see
+[Karpenter and the Cluster Autoscaler](#karpenter-and-the-cluster-autoscaler)).
 
 If the Node is rebuilt during Staging, Draining, or Finalizing, see
 [Rebuilds](#rebuilds).
@@ -475,8 +476,9 @@ restart. It stays drained and free of new pods, so it's out of service, and it
 keeps its Site's update slot until the hold is cleared. Any held node that was
 drained keeps its slot until the workloads it moved recover. An app hold after
 the workloads didn't recover gives its slot back at once. Every held node keeps
-Karpenter's `karpenter.sh/do-not-disrupt` until the hold is cleared (see
-[Karpenter](#karpenter)).
+the annotations that keep Karpenter and the Cluster Autoscaler from removing it
+until the hold is cleared (see
+[Karpenter and the Cluster Autoscaler](#karpenter-and-the-cluster-autoscaler)).
 
 ### A late restart
 
@@ -507,8 +509,8 @@ A person clears a hold by removing the Machine's state annotation:
 kubectl annotate machine <machine> centerpivot.unbounded-cloud.io/state-
 ```
 
-centerpivot then removes its taint, and Karpenter's `do-not-disrupt` if it set
-it, from the Node, and treats the node as Idle and never checked: its next
+centerpivot then removes its taint, and the autoscalers' annotations it set,
+from the Node, and treats the node as Idle and never checked: its next
 update uses new request IDs, and its attempts start from zero. centerpivot never
 clears a hold itself. A node hold needs a person to fix what kept the update
 from running. An app hold needs a person to decide about the version: after a
@@ -667,7 +669,7 @@ stopped for a while, or a stage started over after the channel moved.
 ## Labels, taints, annotations, and finalizers
 
 All of centerpivot's keys start with `centerpivot.unbounded-cloud.io/`, except
-Karpenter's.
+Karpenter's and the Cluster Autoscaler's.
 
 | Key | On | Written by | Meaning |
 |---|---|---|---|
@@ -683,6 +685,8 @@ Karpenter's.
 | `centerpivot.unbounded-cloud.io/agent-info` | Node annotation | `centerpivot-node-info` | The node's [Nebraska identity](#node-identity). |
 | `karpenter.sh/do-not-disrupt` | Node annotation | centerpivot, while the node uses a slot or is held | Keeps Karpenter from choosing to disrupt the node. |
 | `centerpivot.unbounded-cloud.io/do-not-disrupt` | Node annotation | centerpivot | Marks a `karpenter.sh/do-not-disrupt` centerpivot set, so it removes only its own, when the node gives its slot back and isn't held. |
+| `cluster-autoscaler.kubernetes.io/scale-down-disabled` | Node annotation | centerpivot, while the node uses a slot or is held | Keeps the Cluster Autoscaler from scaling the node down. |
+| `centerpivot.unbounded-cloud.io/scale-down-disabled` | Node annotation | centerpivot | Marks a `cluster-autoscaler.kubernetes.io/scale-down-disabled` centerpivot set, so it removes only its own, when the node gives its slot back and isn't held. |
 | `centerpivot.unbounded-cloud.io/state` | Machine annotation | centerpivot | The node's state. |
 | `centerpivot.unbounded-cloud.io/grant` | Machine finalizer | centerpivot | The state records a Nebraska grant, which goes with the Machine. |
 
@@ -858,7 +862,7 @@ The admission policies:
 
 | Policy | Applies to | Allows |
 |---|---|---|
-| `centerpivot-node-restriction` | `centerpivot`'s updates of Nodes | Only its own taint, as `NoSchedule` with no value; the `update-request` annotation; and `karpenter.sh/do-not-disrupt`, only together with its own marker: set to `"true"`, with the marker `"true"`, where Karpenter's isn't set, even if the marker is left from before; or removed, with the marker, where its marker is. One something else set stays. A request must name the Nebraska URL and one of the app IDs of a Site that enables centerpivot. The operator keeps this list in step with the Sites. |
+| `centerpivot-node-restriction` | `centerpivot`'s updates of Nodes | Only its own taint, as `NoSchedule` with no value; the `update-request` annotation; and `karpenter.sh/do-not-disrupt` and `cluster-autoscaler.kubernetes.io/scale-down-disabled`, each only together with its own marker: set to `"true"`, with the marker `"true"`, where it isn't set, even if the marker is left from before; or removed, with the marker, where its marker is. One something else set stays. A request must name the Nebraska URL and one of the app IDs of a Site that enables centerpivot. The operator keeps this list in step with the Sites. |
 | `centerpivot-machine-restriction` | `centerpivot`'s updates of Machines | Only the state annotation, and its own finalizer. |
 | `centerpivot-machine-state-protection` | Everyone else's creates and updates of Machines | No one but centerpivot may set or change a Machine's state annotation. Anyone may remove it, which clears a hold. So credentials that can create Machines, as the host agent's can, can't forge a state. |
 | `centerpivot-node-info-restriction` | `centerpivot-node-info`'s updates of Nodes | Only the `agent-info` annotation, and only on the Node its pod's token is bound to, by name and UID. |
@@ -873,19 +877,28 @@ read the Site, or a managed Node's annotations, can read the secret.
 
 ## Interaction with the rest of Unbounded
 
-### Karpenter
+### Karpenter and the Cluster Autoscaler
 
-A drained node is empty, which Karpenter's consolidation looks for, and
-consolidating a held node would delete its Machine, and the hold with it, so the
-next node would update without anyone looking. So while a node uses a slot,
-including while the workloads a stopped update moved recover, and while it's
-held, until a person clears the hold, centerpivot sets
-`karpenter.sh/do-not-disrupt: "true"` on the Node, with its own
-`centerpivot.unbounded-cloud.io/do-not-disrupt` marker. It removes both once the
-node gives its slot back and isn't held. If something else removes
-`karpenter.sh/do-not-disrupt` while centerpivot's marker is still there,
-centerpivot sets it again. If something else set `karpenter.sh/do-not-disrupt`
-in the first place, centerpivot leaves it alone, and never removes it.
+A drained node is empty, which Karpenter's consolidation and the Kubernetes
+Cluster Autoscaler's scale-down both look for, and an autoscaler that removes a
+held node can delete its Machine, and the hold with it, so the next node would
+update without anyone looking.
+So while a node uses a slot, including while the workloads a stopped update
+moved recover, and while it's held, until a person clears the hold, centerpivot
+sets two annotations on the Node, each with a marker of its own:
+
+| Annotation | centerpivot's marker | Keeps |
+|---|---|---|
+| `karpenter.sh/do-not-disrupt: "true"` | `centerpivot.unbounded-cloud.io/do-not-disrupt` | Karpenter from choosing to disrupt the node |
+| `cluster-autoscaler.kubernetes.io/scale-down-disabled: "true"` | `centerpivot.unbounded-cloud.io/scale-down-disabled` | The Cluster Autoscaler from scaling the node down |
+
+It sets both, whichever autoscaler the cluster runs: each reads only its own.
+It removes each, with its marker, once the node gives its slot back and isn't
+held. If something else removes one while centerpivot's marker for it is still
+there, centerpivot sets it again. If something else set one in the first place,
+centerpivot leaves that one alone, and never removes it. Each autoscaler honors
+only `"true"`, so one something else set to another value, such as `"false"`,
+leaves the node to that autoscaler.
 
 ### Rebuilds
 
@@ -944,7 +957,7 @@ have taken unless Nebraska's answer shows none is open (see
 
 When a Site stops enabling centerpivot, centerpivot leaves its nodes as they
 are. An update past its `finalize` finishes on the node. The taint stays on a
-node centerpivot was draining or holding, and Karpenter's `do-not-disrupt` on a
+node centerpivot was draining or holding, and the autoscalers' annotations on a
 node that used a slot or was held, until the Site enables centerpivot again or a
 person cleans up. Grants left to end in the Site are set aside: nothing ends
 them until the Site enables centerpivot again, the operator doesn't report

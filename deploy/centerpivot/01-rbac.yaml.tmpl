@@ -15,8 +15,8 @@ metadata:
 rules:
   # The centerpivot-node-restriction and centerpivot-machine-restriction
   # admission policies limit the Node and Machine changes to the updating
-  # taint, the update request, Karpenter's do-not-disrupt, the state, and the
-  # Machine's finalizer.
+  # taint, the update request, Karpenter's do-not-disrupt, the Cluster
+  # Autoscaler's scale-down-disabled, the state, and the Machine's finalizer.
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch", "patch"]

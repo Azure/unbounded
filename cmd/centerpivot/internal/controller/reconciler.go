@@ -1135,19 +1135,33 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 		delete(patched.Annotations, Keys.Request)
 	}
 
-	_, karpenters := patched.Annotations[names.KarpenterDoNotDisrupt]
-	_, ours := patched.Annotations[names.DoNotDisruptAnnotation]
+	for _, protection := range autoscalerProtections {
+		_, set := patched.Annotations[protection.annotation]
+		_, ours := patched.Annotations[protection.marker]
 
-	switch keep := state.DoNotDisrupt(); {
-	case keep && !karpenters:
-		patched.Annotations[names.KarpenterDoNotDisrupt] = "true"
-		patched.Annotations[names.DoNotDisruptAnnotation] = "true"
-	case !keep && ours:
-		delete(patched.Annotations, names.KarpenterDoNotDisrupt)
-		delete(patched.Annotations, names.DoNotDisruptAnnotation)
+		switch keep := state.DoNotDisrupt(); {
+		case keep && !set:
+			patched.Annotations[protection.annotation] = "true"
+			patched.Annotations[protection.marker] = "true"
+		case !keep && ours:
+			delete(patched.Annotations, protection.annotation)
+			delete(patched.Annotations, protection.marker)
+		}
 	}
 
 	return r.patchNode(ctx, node, patched)
+}
+
+// autoscalerProtection is a Node annotation that keeps an autoscaler from
+// removing the node, and the marker that shows the service set it.
+type autoscalerProtection struct{ annotation, marker string }
+
+// autoscalerProtections keep Karpenter and the Cluster Autoscaler from removing
+// a node that updates or is held. Each is set and removed on its own, so one
+// something else set stays, whichever autoscaler it's for.
+var autoscalerProtections = []autoscalerProtection{
+	{annotation: names.KarpenterDoNotDisrupt, marker: names.DoNotDisruptAnnotation},
+	{annotation: names.ClusterAutoscalerScaleDownDisabled, marker: names.ScaleDownDisabledAnnotation},
 }
 
 // patchNode writes the changes from node to patched, if any. The patch

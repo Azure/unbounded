@@ -195,15 +195,49 @@ func TestNodePolicy(t *testing.T) {
 
 		return annotations
 	}
-	blocked := with(names.KarpenterDoNotDisrupt, "true", names.DoNotDisruptAnnotation, "true")
 
-	tests := []struct {
+	type nodePolicyCase struct {
 		name           string
 		user           string
 		before, after  map[string]any
 		wantAdmitted   bool
 		changeMetadata func(map[string]any)
-	}{
+	}
+
+	// protects returns the cases for an annotation that keeps an autoscaler
+	// from removing a node, which centerpivot sets and removes with marker.
+	protects := func(autoscaler, annotation, marker string) []nodePolicyCase {
+		blocked := with(annotation, "true", marker, "true")
+
+		return []nodePolicyCase{
+			{name: "keep " + autoscaler + " from removing the node", before: node(info), after: node(blocked), wantAdmitted: true},
+			{name: "let " + autoscaler + " remove it again", before: node(blocked), after: node(info), wantAdmitted: true},
+			{name: autoscaler + "'s annotation without its marker", before: node(info), after: node(with(annotation, "true"))},
+			{name: autoscaler + "'s annotation set to anything but true", before: node(info), after: node(with(annotation, "false", marker, "true"))},
+			{name: "remove " + autoscaler + "'s annotation something else set", before: node(with(annotation, "true")), after: node(info)},
+			{name: "claim " + autoscaler + "'s annotation something else set", before: node(with(annotation, "true")), after: node(blocked)},
+			{
+				// Something else removed the annotation, and left the marker.
+				name:   "set " + autoscaler + "'s annotation again where its marker stayed",
+				before: node(with(marker, "true")), after: node(blocked),
+				wantAdmitted: true,
+			},
+			{
+				name:   "set " + autoscaler + "'s annotation with a marker that isn't true",
+				before: node(with(marker, "true")), after: node(with(annotation, "true", marker, "false")),
+			},
+			{
+				name:   "remove " + autoscaler + "'s marker left without its annotation",
+				before: node(with(marker, "true")), after: node(info),
+				wantAdmitted: true,
+			},
+		}
+	}
+
+	both := with(names.KarpenterDoNotDisrupt, "true", names.DoNotDisruptAnnotation, "true",
+		names.ClusterAutoscalerScaleDownDisabled, "true", names.ScaleDownDisabledAnnotation, "true")
+
+	tests := []nodePolicyCase{
 		{name: "add its taint", before: node(info, gpu), after: node(info, gpu, updating("NoSchedule")), wantAdmitted: true},
 		{name: "remove its taint", before: node(info, updating("NoSchedule"), gpu), after: node(info, gpu), wantAdmitted: true},
 		{name: "its taint with another effect", before: node(info), after: node(info, updating("NoExecute"))},
@@ -219,39 +253,26 @@ func TestNodePolicy(t *testing.T) {
 		{name: "a request mixing two Sites' Nebraska", before: node(info), after: node(withRequest(request(t, server, otherAppID)))},
 		{name: "a request to a lookalike URL", before: node(info), after: node(withRequest(request(t, server+".evil.example.com", appID)))},
 		{name: "another annotation", before: node(info), after: node(map[string]any{names.AgentInfoAnnotation: "forged"})},
-		{name: "keep Karpenter from disrupting the node", before: node(info), after: node(blocked), wantAdmitted: true},
-		{name: "let Karpenter disrupt it again", before: node(blocked), after: node(info), wantAdmitted: true},
+		{name: "keep both autoscalers from removing the node, as centerpivot does", before: node(info), after: node(both), wantAdmitted: true},
+		{name: "let both remove it again", before: node(both), after: node(info), wantAdmitted: true},
 		{
-			name:   "Karpenter's do-not-disrupt without its marker",
-			before: node(info), after: node(with(names.KarpenterDoNotDisrupt, "true")),
+			name:   "Karpenter's marker doesn't let it set the Cluster Autoscaler's annotation",
+			before: node(info),
+			after: node(with(names.KarpenterDoNotDisrupt, "true", names.DoNotDisruptAnnotation, "true",
+				names.ClusterAutoscalerScaleDownDisabled, "true")),
 		},
 		{
-			name:   "Karpenter's do-not-disrupt set to anything but true",
-			before: node(info), after: node(with(names.KarpenterDoNotDisrupt, "false", names.DoNotDisruptAnnotation, "true")),
-		},
-		{
-			name:   "remove a do-not-disrupt something else set",
-			before: node(with(names.KarpenterDoNotDisrupt, "true")), after: node(info),
-		},
-		{
-			name:   "claim a do-not-disrupt something else set",
-			before: node(with(names.KarpenterDoNotDisrupt, "true")), after: node(blocked),
-		},
-		{
-			// Something else removed Karpenter's, and left the marker.
-			name:   "set Karpenter's do-not-disrupt again where its marker stayed",
-			before: node(with(names.DoNotDisruptAnnotation, "true")), after: node(blocked),
+			name: "remove Karpenter's it set, leaving the Cluster Autoscaler's something else set",
+			before: node(with(names.KarpenterDoNotDisrupt, "true", names.DoNotDisruptAnnotation, "true",
+				names.ClusterAutoscalerScaleDownDisabled, "true")),
+			after:        node(with(names.ClusterAutoscalerScaleDownDisabled, "true")),
 			wantAdmitted: true,
 		},
 		{
-			name:   "set Karpenter's do-not-disrupt with a marker that isn't true",
-			before: node(with(names.DoNotDisruptAnnotation, "true")),
-			after:  node(with(names.KarpenterDoNotDisrupt, "true", names.DoNotDisruptAnnotation, "false")),
-		},
-		{
-			name:   "remove a marker left without Karpenter's do-not-disrupt",
-			before: node(with(names.DoNotDisruptAnnotation, "true")), after: node(info),
-			wantAdmitted: true,
+			name: "remove the Cluster Autoscaler's something else set, with Karpenter's it set",
+			before: node(with(names.KarpenterDoNotDisrupt, "true", names.DoNotDisruptAnnotation, "true",
+				names.ClusterAutoscalerScaleDownDisabled, "true")),
+			after: node(info),
 		},
 		{
 			name: "a label", before: node(info), after: node(info),
@@ -269,6 +290,9 @@ func TestNodePolicy(t *testing.T) {
 		},
 		{name: "anyone else", user: "system:node:acl-1", before: node(info), after: node(withRequest("anything")), wantAdmitted: true},
 	}
+	tests = append(tests, protects("Karpenter", names.KarpenterDoNotDisrupt, names.DoNotDisruptAnnotation)...)
+	tests = append(tests, protects("the Cluster Autoscaler", names.ClusterAutoscalerScaleDownDisabled, names.ScaleDownDisabledAnnotation)...)
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

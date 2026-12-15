@@ -1197,18 +1197,51 @@ func TestTheMachineKeepsAFinalizerWhileItsStateRecordsAGrant(t *testing.T) {
 	assert.False(t, finalized(h))
 }
 
-// TestKarpenterLeavesANodeAloneWhileItUpdates checks that a node carries
-// Karpenter's do-not-disrupt while it updates, since a drained node is empty,
-// which consolidation looks for, and after, while it uses its slot or is held,
-// since deleting its Machine would take the hold with it; and that the service
-// removes only one it set.
-func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
+// TestAutoscalersLeaveANodeAloneWhileItUpdates checks that a node carries the
+// annotations that keep Karpenter and the Cluster Autoscaler from removing it
+// while it updates, since a drained node is empty, which both look for, and
+// after, while it uses its slot or is held, since removing it would take the
+// hold with it; and that the service removes only the ones it set, each on its
+// own.
+func TestAutoscalersLeaveANodeAloneWhileItUpdates(t *testing.T) {
 	t.Parallel()
 
-	blocked := func(h *harness) (string, bool) {
-		value, ok := h.node().Annotations[names.KarpenterDoNotDisrupt]
+	// protected reports whether the node carries every autoscaler's annotation,
+	// with the service's marker.
+	protected := func(h *harness) bool {
+		annotations := h.node().Annotations
+		for _, p := range autoscalerProtections {
+			if annotations[p.annotation] != "true" || annotations[p.marker] != "true" {
+				return false
+			}
+		}
 
-		return value, ok
+		return true
+	}
+
+	// unprotected reports whether the node carries none of them, nor a marker.
+	unprotected := func(h *harness) bool {
+		annotations := h.node().Annotations
+		for _, p := range autoscalerProtections {
+			if _, ok := annotations[p.annotation]; ok {
+				return false
+			}
+
+			if _, ok := annotations[p.marker]; ok {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	// finish takes a node that's recovering to Idle.
+	finish := func(h *harness) {
+		h.runTo(PhaseRecovering)
+		h.drainer.recovered = true
+		h.reconcile()
+		h.wait(DefaultSettleTime)
+		require.Equal(t, PhaseIdle, h.reconcile().Phase)
 	}
 
 	for name, tt := range map[string]struct {
@@ -1223,7 +1256,7 @@ func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 			phase: PhaseRestarting, fail: func(h *harness) { h.agentRestartsInto(running, contract.CodeTargetBootFailed) },
 		},
 	} {
-		t.Run(name+" keeps it until the hold is cleared", func(t *testing.T) {
+		t.Run(name+" keeps them until the hold is cleared", func(t *testing.T) {
 			t.Parallel()
 
 			h := newHarness(t)
@@ -1231,9 +1264,7 @@ func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 			tt.fail(h)
 			require.Equal(t, PhaseHeld, h.reconcile().Phase)
 			require.Equal(t, tt.tainted, h.tainted())
-
-			_, ok := blocked(h)
-			assert.True(t, ok, "once held")
+			assert.True(t, protected(h), "once held")
 
 			// Nebraska acknowledges the grant's end, and the workloads the
 			// drain moved recover.
@@ -1241,18 +1272,13 @@ func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 			require.Nil(t, h.reconcile().EndGrant)
 			h.wait(DefaultSettleTime)
 			require.Empty(t, h.reconcile().Workloads)
-
-			_, ok = blocked(h)
-			assert.True(t, ok, "while it's held")
+			assert.True(t, protected(h), "while it's held")
 
 			machine := machineOf(t, h.client, "acl-1")
 			delete(machine.Annotations, names.StateAnnotation)
 			require.NoError(t, h.client.Update(t.Context(), machine))
 			require.Equal(t, PhaseIdle, h.reconcile().Phase)
-
-			_, ok = blocked(h)
-			assert.False(t, ok, "once a person clears the hold")
-			assert.NotContains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+			assert.True(t, unprotected(h), "once a person clears the hold")
 		})
 	}
 
@@ -1266,30 +1292,13 @@ func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 		state := h.reconcile()
 		require.Equal(t, PhaseIdle, state.Phase)
 		require.NotEmpty(t, state.Workloads)
-
-		_, ok := blocked(h)
-		assert.True(t, ok, "it still uses its slot")
+		assert.True(t, protected(h), "it still uses its slot")
 
 		h.drainer.recovered = true
 		h.reconcile()
 		h.wait(DefaultSettleTime)
 		require.Empty(t, h.reconcile().Workloads)
-
-		_, ok = blocked(h)
-		assert.False(t, ok)
-	})
-
-	t.Run("set again where something else removed it", func(t *testing.T) {
-		t.Parallel()
-
-		h := newHarness(t)
-		h.runTo(PhaseStaging)
-		h.updateNode(func(node *corev1.Node) { delete(node.Annotations, names.KarpenterDoNotDisrupt) })
-		h.reconcile()
-
-		value, ok := blocked(h)
-		assert.True(t, ok)
-		assert.Equal(t, "true", value)
+		assert.True(t, unprotected(h))
 	})
 
 	t.Run("set while it updates", func(t *testing.T) {
@@ -1297,36 +1306,68 @@ func TestKarpenterLeavesANodeAloneWhileItUpdates(t *testing.T) {
 
 		h := newHarness(t)
 		h.runTo(PhaseStaging)
+		assert.True(t, protected(h))
 
-		value, ok := blocked(h)
-		assert.True(t, ok)
-		assert.Equal(t, "true", value)
-
-		h.runTo(PhaseRecovering)
-		h.drainer.recovered = true
-		h.reconcile()
-		h.wait(DefaultSettleTime)
-		require.Equal(t, PhaseIdle, h.reconcile().Phase)
-
-		_, ok = blocked(h)
-		assert.False(t, ok)
-		assert.NotContains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+		finish(h)
+		assert.True(t, unprotected(h))
 	})
 
-	t.Run("one something else set stays", func(t *testing.T) {
-		t.Parallel()
+	for _, p := range autoscalerProtections {
+		t.Run(p.annotation+" set again where something else removed it", func(t *testing.T) {
+			t.Parallel()
 
-		h := newHarness(t)
-		h.updateNode(func(node *corev1.Node) { node.Annotations[names.KarpenterDoNotDisrupt] = "true" })
-		h.nebraska.result = omaha.Result{Kind: omaha.NoUpdate}
-		h.recordCheck()
-		require.Equal(t, PhaseIdle, h.reconcile().Phase)
+			h := newHarness(t)
+			h.runTo(PhaseStaging)
+			h.updateNode(func(node *corev1.Node) { delete(node.Annotations, p.annotation) })
+			h.reconcile()
+			assert.True(t, protected(h))
+		})
 
-		value, ok := blocked(h)
-		assert.True(t, ok)
-		assert.Equal(t, "true", value)
-		assert.NotContains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
-	})
+		t.Run(p.annotation+" something else set stays", func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.updateNode(func(node *corev1.Node) { node.Annotations[p.annotation] = "true" })
+			h.nebraska.result = omaha.Result{Kind: omaha.NoUpdate}
+			h.recordCheck()
+			require.Equal(t, PhaseIdle, h.reconcile().Phase)
+			assert.Equal(t, "true", h.node().Annotations[p.annotation])
+			assert.NotContains(t, h.node().Annotations, p.marker)
+		})
+
+		t.Run(p.annotation+" something else set stays through an update", func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.updateNode(func(node *corev1.Node) { node.Annotations[p.annotation] = "true" })
+			h.runTo(PhaseStaging)
+
+			// The service sets the other autoscaler's, and leaves this one.
+			annotations := h.node().Annotations
+			assert.Equal(t, "true", annotations[p.annotation])
+			assert.NotContains(t, annotations, p.marker)
+
+			for _, other := range autoscalerProtections {
+				if other != p {
+					assert.Equal(t, "true", annotations[other.annotation])
+					assert.Equal(t, "true", annotations[other.marker])
+				}
+			}
+
+			finish(h)
+
+			annotations = h.node().Annotations
+			assert.Equal(t, "true", annotations[p.annotation], "it isn't the service's to remove")
+			assert.NotContains(t, annotations, p.marker)
+
+			for _, other := range autoscalerProtections {
+				if other != p {
+					assert.NotContains(t, annotations, other.annotation)
+					assert.NotContains(t, annotations, other.marker)
+				}
+			}
+		})
+	}
 }
 
 // TestALateRestartEndsTheGrantTheAgentsReportTook checks that a node held

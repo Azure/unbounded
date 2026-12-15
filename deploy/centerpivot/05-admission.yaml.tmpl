@@ -50,11 +50,13 @@ spec:
     - expression: >-
         object.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/update-request' ||
           k == 'karpenter.sh/do-not-disrupt' || k == 'centerpivot.unbounded-cloud.io/do-not-disrupt' ||
+          k == 'cluster-autoscaler.kubernetes.io/scale-down-disabled' || k == 'centerpivot.unbounded-cloud.io/scale-down-disabled' ||
           (k in oldObject.metadata.?annotations.orValue({}) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) &&
         oldObject.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/update-request' ||
           k == 'karpenter.sh/do-not-disrupt' || k == 'centerpivot.unbounded-cloud.io/do-not-disrupt' ||
+          k == 'cluster-autoscaler.kubernetes.io/scale-down-disabled' || k == 'centerpivot.unbounded-cloud.io/scale-down-disabled' ||
           (k in object.metadata.?annotations.orValue({}) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))
-      message: "centerpivot may only change a Node's update-request annotation, and Karpenter's do-not-disrupt"
+      message: "centerpivot may only change a Node's update-request annotation, and the annotations that keep Karpenter and the Cluster Autoscaler from removing it"
     # Karpenter's do-not-disrupt changes only together with centerpivot's own
     # marker: set to "true", with the marker "true", where Karpenter's isn't,
     # or removed where the marker says centerpivot set it. One something else
@@ -72,6 +74,20 @@ spec:
           !('karpenter.sh/do-not-disrupt' in object.metadata.?annotations.orValue({})) &&
           !('centerpivot.unbounded-cloud.io/do-not-disrupt' in object.metadata.?annotations.orValue({})))
       message: "centerpivot may only set karpenter.sh/do-not-disrupt with its own marker, and remove only one it set"
+    # The Cluster Autoscaler's scale-down-disabled, by the same rule, with its
+    # own marker.
+    - expression: >-
+        (object.metadata.?annotations.orValue({})[?'cluster-autoscaler.kubernetes.io/scale-down-disabled'] ==
+            oldObject.metadata.?annotations.orValue({})[?'cluster-autoscaler.kubernetes.io/scale-down-disabled'] &&
+          object.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/scale-down-disabled'] ==
+            oldObject.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/scale-down-disabled']) ||
+        (!('cluster-autoscaler.kubernetes.io/scale-down-disabled' in oldObject.metadata.?annotations.orValue({})) &&
+          object.metadata.?annotations.orValue({})[?'cluster-autoscaler.kubernetes.io/scale-down-disabled'].orValue('') == 'true' &&
+          object.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/scale-down-disabled'].orValue('') == 'true') ||
+        ('centerpivot.unbounded-cloud.io/scale-down-disabled' in oldObject.metadata.?annotations.orValue({}) &&
+          !('cluster-autoscaler.kubernetes.io/scale-down-disabled' in object.metadata.?annotations.orValue({})) &&
+          !('centerpivot.unbounded-cloud.io/scale-down-disabled' in object.metadata.?annotations.orValue({})))
+      message: "centerpivot may only set cluster-autoscaler.kubernetes.io/scale-down-disabled with its own marker, and remove only one it set"
     - expression: >-
         !('centerpivot.unbounded-cloud.io/update-request' in object.metadata.?annotations.orValue({})) ||
         object.metadata.annotations['centerpivot.unbounded-cloud.io/update-request'] ==
