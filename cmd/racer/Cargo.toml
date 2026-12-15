@@ -55,6 +55,7 @@ indexmap = "2"
 io-uring = "0.7"
 libc = "0.2"
 prometheus-client = "0.23"
+quick-xml = { version = "0.42", features = ["serialize"] }
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-pemfile = "2"

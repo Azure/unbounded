@@ -111,7 +111,7 @@ pub enum Operation {
         mode: FetchMode,
     },
     /// Prefetch fill or residency probe sent directly to the pages' rank-0
-    /// owner. Carries no lease: the owner persists normally, without holds.
+    /// owner. Only a prefill may request a hold.
     Prefetch {
         version: ObjectVersion,
         action: PrefetchAction,
@@ -125,6 +125,7 @@ pub enum PrefetchAction {
     /// are the requester's admitted immutable metadata; the owner refuses a
     /// copy that disagrees.
     Fill {
+        pin: Option<String>,
         pages: Vec<u64>,
         length: u64,
         content_type: Option<crate::model::ContentType>,
@@ -139,6 +140,7 @@ pub enum PrefetchAction {
 impl PrefetchAction {
     fn name(&self) -> &'static str {
         match self {
+            Self::Fill { pin: Some(_), .. } => "pin",
             Self::Fill { .. } => "fill",
             Self::Probe { .. } => "probe",
         }
@@ -332,6 +334,7 @@ pub fn request_head(clock: &racer_io::Clock, request: &PeerRequest) -> Result<Me
                 racer_core::prefetch::encode_pages(action.pages()).ok_or(Error::InvalidRequest)?;
             push_binary(&mut head, "racer-prefetch-pages", &pages);
             if let PrefetchAction::Fill {
+                pin,
                 pages,
                 length,
                 content_type,
@@ -339,6 +342,10 @@ pub fn request_head(clock: &racer_io::Clock, request: &PeerRequest) -> Result<Me
                 page_size,
             } = action
             {
+                if let Some(uid) = pin {
+                    uuid(uid)?;
+                    push(&mut head, "racer-prefill-uid", uid);
+                }
                 if !prefetch_fill_in_range(pages, *length, *page_size) {
                     return Err(Error::InvalidRequest);
                 }
@@ -407,7 +414,7 @@ fn prefetch_action(head: &MessageHead) -> Result<PrefetchAction> {
     let pages = racer_core::prefetch::decode_pages(&bytes(head, "racer-prefetch-pages")?)
         .ok_or(Error::InvalidRequest)?;
     Ok(match field(head, "racer-prefetch-action")?.as_str() {
-        "fill" => {
+        action @ ("fill" | "pin") => {
             let length = number(head, "racer-object-length")?;
             let page_size =
                 racer_wire::object::PageSize::from_wire(number(head, "racer-page-size")?)
@@ -416,6 +423,13 @@ fn prefetch_action(head: &MessageHead) -> Result<PrefetchAction> {
                 return Err(Error::InvalidRequest);
             }
             PrefetchAction::Fill {
+                pin: if action == "pin" {
+                    let uid = field(head, "racer-prefill-uid")?;
+                    uuid(&uid)?;
+                    Some(uid)
+                } else {
+                    None
+                },
                 pages,
                 length,
                 page_size,

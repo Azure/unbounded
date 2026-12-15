@@ -426,6 +426,28 @@ impl PageTable {
             .filter(|e| self.availability.page(&page.version.object.cache, e.key_id))
             .map(PageView::into_entry))
     }
+    /// Pin only a readable record, before the clock commits to its eviction.
+    pub(crate) fn pin(&self, page: &PageId, uid: &str) -> Result<bool> {
+        let Some(entry) = self.lookup(page)? else {
+            return Ok(false);
+        };
+        if let Some(segments) = self.segments.borrow().as_ref()
+            && segments.state(entry.location.segment)? == page_alloc::SegmentState::Evicting
+        {
+            return Ok(false);
+        }
+        let mut state = self.state.borrow_mut();
+        let (_, slot, _) = state.slot(page).ok_or(Error::Unavailable)?;
+        state.arena_mut()?.disk.pin(slot, uid);
+        Ok(true)
+    }
+
+    pub(crate) fn retain_pins(&self, live: impl FnMut(&str) -> bool) {
+        if let Some(arena) = self.state.borrow_mut().arena.as_mut() {
+            arena.disk.retain_pins(live);
+        }
+    }
+
     /// Allocation-free capacity preflight, not a slot reservation. Replacements
     /// remain admissible at capacity; new pages require an existing free slot.
     pub fn preflight_capacity(&self, page: &PageId) -> Result<()> {
@@ -935,7 +957,7 @@ pub const FOREGROUND_RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     mapping_removals: 256,
 };
 impl PageTable {
-    /// Whether no write in flight keeps `segment`.
+    /// Whether no write or prefill keeps `segment`.
     #[cfg(test)]
     pub(crate) fn can_evict(&self, segment: SegmentId) -> bool {
         self.state.borrow().can_reclaim(segment)
@@ -1205,11 +1227,11 @@ impl State {
     }
 
     #[cfg(test)]
-    /// Whether no in-flight write targets `segment`.
+    /// Whether no write or prefill keeps `segment`.
     fn can_reclaim(&self, segment: SegmentId) -> bool {
         self.arena.as_ref().is_none_or(|arena| {
             // Segments beyond the table have never been appended to.
-            arena.disk.can_reclaim(segment) || segment.0 >= arena.disk.segment_count() as u64
+            arena.disk.can_evict(segment) || segment.0 >= arena.disk.segment_count() as u64
         })
     }
 

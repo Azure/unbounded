@@ -244,6 +244,8 @@ struct SegmentMeta {
 
     writes: u32,
 
+    pins: usize,
+
     heat: u32,
 }
 
@@ -289,6 +291,9 @@ enum List {
 /// See the module docs.
 #[derive(Debug)]
 pub struct Slots {
+    // A segment is the unit of eviction. Track individual slots so a
+    // replacement moves its holds and slot reuse cannot inherit them.
+    pins: std::collections::BTreeMap<String, std::collections::HashSet<u32>>,
     entries: Vec<Entry>,
 
     capacity: usize,
@@ -317,6 +322,7 @@ impl Slots {
             return Err(Error::InvalidConfiguration);
         }
         Ok(Self {
+            pins: Default::default(),
             entries: vec![Entry::EMPTY; slots as usize],
             capacity,
             occupied: 0,
@@ -430,7 +436,37 @@ impl Slots {
         });
     }
 
+    pub fn pin(&mut self, slot: PageSlot, uid: &str) {
+        let pins = self.pins.entry(uid.to_owned()).or_default();
+        if pins.insert(slot.0) {
+            self.segments[self.entries[slot.0 as usize].segment as usize].pins += 1;
+        }
+    }
+
+    pub fn retain_pins(&mut self, mut live: impl FnMut(&str) -> bool) {
+        self.pins.retain(|uid, slots| {
+            if live(uid) {
+                return true;
+            }
+            for &slot in slots.iter() {
+                self.segments[self.entries[slot as usize].segment as usize].pins -= 1;
+            }
+            false
+        });
+    }
+
+    fn replace(&mut self, slot: PageSlot, next: SegmentId) -> Option<Removed> {
+        if !self.entries[slot.0 as usize].stored() {
+            return None;
+        }
+        Some(self.unlink_record(slot, Some(next)))
+    }
+
     fn unstore(&mut self, slot: PageSlot) -> Removed {
+        self.unlink_record(slot, None)
+    }
+
+    fn unlink_record(&mut self, slot: PageSlot, next: Option<SegmentId>) -> Removed {
         self.update(slot, |this| {
             this.unlink(slot.0, List::Segment);
             this.unlink(slot.0, List::Cache);
@@ -443,6 +479,18 @@ impl Slots {
             };
             entry.flags &= !STORED;
             let length = u64::from(entry.length);
+            if this.segments[entry.segment as usize].pins != 0 {
+                for pins in this.pins.values_mut() {
+                    if pins.contains(&slot.0) {
+                        this.segments[entry.segment as usize].pins -= 1;
+                        if let Some(id) = next {
+                            this.segments[id.0 as usize].pins += 1;
+                        } else {
+                            pins.remove(&slot.0);
+                        }
+                    }
+                }
+            }
             let segment = &mut this.segments[entry.segment as usize];
             segment.entries -= 1;
             segment.bytes -= length;
@@ -751,9 +799,7 @@ impl Slots {
         if !live {
             return Err(Error::Stale);
         }
-        let previous = self.entries[slot.0 as usize]
-            .stored()
-            .then(|| self.unstore(slot));
+        let previous = self.replace(slot, location.segment);
         self.store(slot, cache.idx, location);
         Ok(previous)
     }
@@ -814,9 +860,7 @@ impl Slots {
         }
         self.ensure_segments(index.checked_add(1).ok_or(Error::Corrupt)?)
             .map_err(|_| Error::Corrupt)?;
-        let previous = self.entries[slot.0 as usize]
-            .stored()
-            .then(|| self.unstore(slot));
+        let previous = self.replace(slot, segment);
         self.store(
             slot,
             cache.idx,
@@ -838,9 +882,9 @@ impl Slots {
             .is_some_and(|meta| meta.writes == 0)
     }
 
-    /// Whether `segment` may be evicted: no write is in flight.
+    /// Whether `segment` may be evicted: no write or prefill holds it.
     pub fn can_evict(&self, segment: SegmentId) -> bool {
-        self.can_reclaim(segment)
+        self.can_reclaim(segment) && self.segments[segment.0 as usize].pins == 0
     }
 
     /// Stored entries in `segment`, most recently stored first. Callers bound

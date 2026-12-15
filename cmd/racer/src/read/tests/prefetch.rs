@@ -136,6 +136,65 @@ fn put_fills_every_page_through_the_owner_and_reports_success() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // Real disk writes need wall time.
+fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
+    use crate::prefetch::{
+        Priority,
+        registry::{Batch, UnitContext, UnitOutcome},
+        service::dispatch,
+    };
+    let env = racer_io::Env::host();
+    let signers = network(&env, 1);
+    let mut f = fixture_with(&env, PAGE_BYTES + 7, None);
+    f.reactor.init().unwrap();
+    let membership = local_membership(&signers[0]);
+    let (local, mut endpoint, _publication) =
+        coordinator(&env, &f, &signers[0], &membership, NoPeer::requester(&env));
+    let index = f.fill.dependencies.writer.index().clone();
+    for uid in ["first", "second"] {
+        let batch = Batch {
+            dispatcher: (f.context.object.cache.clone(), uid.into()),
+            priority: Priority::Normal,
+            metadata: f.origin.metadata.immutable(),
+            context: std::sync::Arc::new(UnitContext {
+                metadata: None,
+                authorization: None,
+            }),
+            pages: vec![0, 1],
+        };
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut future = Box::pin(dispatch(&local, batch, Some(uid)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let results = loop {
+            if let Poll::Ready(results) = future.as_mut().poll(&mut cx) {
+                break results;
+            }
+            assert!(std::time::Instant::now() < deadline, "owner fill timed out");
+            pump_worker(&mut endpoint, &mut f.engine, &f.crypto, &f.reactor);
+        };
+        assert_eq!(results.len(), 2);
+        index.retain_pins(|id| id == uid);
+        for (key, outcome, _) in results {
+            assert_eq!(
+                outcome,
+                if uid == "first" {
+                    UnitOutcome::Admitted
+                } else {
+                    UnitOutcome::Resident
+                }
+            );
+            let page = PageId {
+                version: key.version,
+                number: PageNumber(key.page),
+            };
+            let segment = index.lookup(&page).unwrap().unwrap().location.segment;
+            assert!(!index.can_evict(segment));
+        }
+    }
+    endpoint.uninstall().unwrap();
+}
+
+#[test]
 fn put_to_a_passthrough_cache_is_409_passthrough() {
     let env = racer_io::Env::host();
     for mode in [CacheMode::PassthroughPeers, CacheMode::PassthroughLocal] {
@@ -259,6 +318,7 @@ fn a_node_that_left_the_cache_pool_refuses_retained_membership_requests() {
     for action in [
         crate::peer::protocol::PrefetchAction::Probe { pages: vec![0] },
         crate::peer::protocol::PrefetchAction::Fill {
+            pin: None,
             page_size: crate::model::PageSize::DEFAULT,
             pages: vec![0],
             length: PAGE_BYTES + 7,
@@ -301,6 +361,7 @@ fn owner_refuses_a_fill_cut_at_another_page_size() {
         &local,
         f.page.version.clone(),
         crate::peer::protocol::PrefetchAction::Fill {
+            pin: None,
             page_size: crate::model::PageSize::new(64 << 10).unwrap(),
             pages: vec![0],
             length: PAGE_BYTES + 7,
@@ -377,6 +438,7 @@ fn a_node_outside_the_cache_pool_refuses_tickets_and_fills() {
     for action in [
         crate::peer::protocol::PrefetchAction::Probe { pages: vec![0] },
         crate::peer::protocol::PrefetchAction::Fill {
+            pin: None,
             page_size: crate::model::PageSize::DEFAULT,
             pages: vec![0],
             length: PAGE_BYTES + 7,

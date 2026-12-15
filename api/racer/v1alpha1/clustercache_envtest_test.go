@@ -40,6 +40,38 @@ func withOrigin(mutate func(map[string]any)) map[string]any {
 	return origin
 }
 
+func TestEnvtestClusterCachePrefill(t *testing.T) {
+	assets := os.Getenv("KUBEBUILDER_ASSETS")
+	if assets == "" {
+		t.Skip("set KUBEBUILDER_ASSETS for real API validation tests")
+	}
+
+	environment := &envtest.Environment{BinaryAssetsDirectory: assets, CRDDirectoryPaths: []string{"crd"}, ErrorIfCRDPathMissing: true}
+	rc, err := environment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, AddToScheme(scheme))
+	c, err := client.New(rc, client.Options{Scheme: scheme})
+	require.NoError(t, err)
+
+	prefill := &ClusterCachePrefill{ObjectMeta: metav1.ObjectMeta{Name: "models"}, Spec: ClusterCachePrefillSpec{CacheName: "azure", Prefixes: []string{""}}}
+	require.True(t, apierrors.IsInvalid(c.Create(t.Context(), prefill)))
+	prefill.Spec.Prefixes = []string{"v1/", "v1/weights/"}
+	require.NoError(t, c.Create(t.Context(), prefill))
+	changed := prefill.DeepCopy()
+	changed.Spec.Prefixes[0] = "v2/"
+	require.True(t, apierrors.IsInvalid(c.Update(t.Context(), changed)))
+
+	prefill.Status = ClusterCachePrefillStatus{CacheCapacityBytes: 1 << 40, TotalBytes: 99, ResidentBytes: 42}
+	require.NoError(t, c.Status().Update(t.Context(), prefill))
+
+	stored := &ClusterCachePrefill{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(prefill), stored))
+	require.Equal(t, prefill.Status, stored.Status)
+}
+
 func TestEnvtestClusterCacheOriginValidation(t *testing.T) {
 	assets := os.Getenv("KUBEBUILDER_ASSETS")
 	if assets == "" {

@@ -170,7 +170,8 @@ func TestRBACGrantsExactly(t *testing.T) {
 	clusterRole := convert[rbacv1.ClusterRole](t, objects[0])
 	require.Equal(t, []rbacv1.PolicyRule{
 		{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list", "watch"}},
-		{APIGroups: []string{"racer.unbounded-cloud.io"}, Resources: []string{"clustercaches"}, Verbs: []string{"get", "list", "watch"}},
+		{APIGroups: []string{"racer.unbounded-cloud.io"}, Resources: []string{"clustercaches", "clustercacheprefills"}, Verbs: []string{"get", "list", "watch"}},
+		{APIGroups: []string{"racer.unbounded-cloud.io"}, Resources: []string{"clustercacheprefills/status"}, Verbs: []string{"patch"}},
 		{APIGroups: []string{"authentication.k8s.io"}, Resources: []string{"tokenreviews"}, Verbs: []string{"create"}},
 	}, clusterRole.Rules)
 

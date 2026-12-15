@@ -65,6 +65,27 @@ mod index_pressure {
         id
     }
     #[test]
+    fn index_pressure_respects_overlapping_prefills_until_last_release() {
+        let env = racer_io::Env::host();
+        let f = fixture(&env, 1);
+        let index = f.store.writer.index();
+        let first = persist(&env, &f, 1);
+        for uid in ["a", "a", "b"] {
+            assert!(index.pin(&first, uid).unwrap());
+        }
+        index.retain_pins(|uid| uid == "b");
+        let segment = index.lookup(&first).unwrap().unwrap().location.segment;
+        assert!(!index.can_evict(segment));
+        let clock = SegmentClock::new(index.clone(), f.segments.clone(), 1);
+        let _ = clock.reclaim_entries();
+        assert!(index.lookup(&first).unwrap().is_some());
+        index.retain_pins(|_| false);
+        assert!(index.can_evict(segment));
+        persist(&env, &f, 2);
+        assert!(!index.pin(&first, "b").unwrap());
+    }
+
+    #[test]
     fn small_records_turn_over_sealed_open_segment_and_checkpoint_recovers_only_live_mappings() {
         let env = racer_io::Env::host();
         let f = fixture(&env, 2);

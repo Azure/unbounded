@@ -1,0 +1,519 @@
+//! Reconcile stable Azure prefixes through the ordinary page owners. The
+//! coordinator keeps the listing locally; only its digest goes to Kubernetes.
+
+use super::Priority;
+use super::registry::{Batch, UnitContext, UnitOutcome};
+use super::service::{Prefetch, dispatch};
+use crate::control::Snapshot;
+use crate::error::{Error, Result};
+use crate::model::{ContentType, ObjectId, ObjectVersion, StrongEtag, VersionMetadata};
+use crate::origin::azure::{AzureNode, AzureTokenSource, identity, request, tokens::AzureTokens};
+use crate::read::Coordinator;
+use crate::remote::{DnsResolver, RemoteEndpoint, SmallRequest, exchange_small};
+use crate::runtime::Reactor;
+use racer_authority::prefill::{Job, Prefills, Progress};
+use racer_wire::control::{CacheId, OriginDefinition};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+pub(crate) struct Worker {
+    desired: Arc<Prefills>,
+    next: Instant,
+    // None while the job is running. Never overlap two passes for a UID.
+    listings: Rc<RefCell<BTreeMap<String, Option<Manifest>>>>,
+}
+
+impl Worker {
+    pub fn new(desired: Arc<Prefills>, next: Instant) -> Self {
+        Self {
+            desired,
+            next,
+            listings: Default::default(),
+        }
+    }
+
+    pub fn due(&mut self, now: Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now + Duration::from_secs(5);
+        true
+    }
+
+    pub fn cache(&self, uid: &str) -> Option<CacheId> {
+        self.desired.cache(uid).map(CacheId)
+    }
+
+    pub fn run(
+        &self,
+        snapshot: &Snapshot,
+        local: &Rc<Coordinator>,
+        azure: &AzureNode,
+        reactor: &Rc<Reactor>,
+    ) {
+        let jobs = self.desired.jobs();
+        self.listings
+            .borrow_mut()
+            .retain(|uid, _| jobs.iter().any(|j| j.uid == *uid));
+        for job in jobs {
+            if job.sequence != snapshot.sequence.0
+                || matches!(self.listings.borrow().get(&job.uid), Some(None))
+            {
+                continue;
+            }
+            let cache = CacheId(job.cache.clone());
+            let Some(origin) = snapshot.caches.find(&cache).and_then(|c| c.origin.clone()) else {
+                continue;
+            };
+            let Ok(permit) = local.drivers().reserve() else {
+                break;
+            };
+            let listings = self.listings.clone();
+            let cached = listings
+                .borrow_mut()
+                .insert(job.uid.clone(), None)
+                .flatten();
+            let desired = self.desired.clone();
+            let local = local.clone();
+            let azure = azure.clone();
+            let reactor = reactor.clone();
+            permit.submit_detached(Box::pin(async move {
+                let prefetch = &local.prefetch_directory().prefetch;
+                let mut manifest = match cached {
+                    Some(manifest) => manifest,
+                    None => match list(
+                        &job,
+                        || desired.current(&job),
+                        &origin,
+                        &azure,
+                        &reactor,
+                        prefetch,
+                    )
+                    .await
+                    {
+                        Ok(manifest) => manifest,
+                        Err(_) => {
+                            desired.update(
+                                &job,
+                                Progress {
+                                    reason: "ListingFailed",
+                                    ..Default::default()
+                                },
+                            );
+                            listings.borrow_mut().remove(&job.uid);
+                            return;
+                        }
+                    },
+                };
+                manifest.fill(&job, &desired, &local).await;
+                listings.borrow_mut().insert(job.uid, Some(manifest));
+            }));
+        }
+    }
+}
+
+#[derive(Default)]
+struct Manifest {
+    blobs: BTreeMap<String, VersionMetadata>,
+    bytes: u64,
+    hash: String,
+    ready: bool,
+}
+
+impl Manifest {
+    fn finish(&mut self) -> Result<()> {
+        let mut hash = Sha256::new();
+        for metadata in self.blobs.values() {
+            hash.update(metadata.version.object.key.0);
+            hash.update(metadata.version.etag.as_bytes());
+            hash.update(metadata.length.to_be_bytes());
+            self.bytes = self
+                .bytes
+                .checked_add(metadata.length)
+                .filter(|&n| n <= i64::MAX as u64)
+                .ok_or(Error::InvalidRequest)?;
+        }
+        self.hash = format!("{:x}", hash.finalize());
+        Ok(())
+    }
+
+    async fn fill(&mut self, job: &Job, desired: &Prefills, local: &Coordinator) {
+        if !job.manifest.is_empty() && job.manifest != self.hash {
+            desired.update(
+                job,
+                Progress {
+                    reason: "PrefixChanged",
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+        let mut progress = Progress {
+            reason: "Filling",
+            manifest: self.hash.clone(),
+            total_blobs: self.blobs.len() as u64,
+            total_bytes: self.bytes,
+            ..Default::default()
+        };
+        if self.blobs.is_empty() {
+            progress.reason = "NoMatches";
+            desired.update(job, progress);
+            return;
+        }
+        if self.bytes > job.capacity {
+            progress.reason = "InsufficientCapacity";
+            desired.update(job, progress);
+            return;
+        }
+        let Ok(size) = local.page_size() else { return };
+        let size = size.get();
+        let width = (local
+            .prefetch_directory()
+            .prefetch
+            .config()
+            .concurrent_fills as usize)
+            .clamp(1, racer_core::prefetch::MAX_OPERATION_PAGES) as u64;
+        if !self.ready && !desired.update(job, progress.clone()) {
+            return;
+        }
+        for (identity, metadata) in &self.blobs {
+            let pages = metadata.length.div_ceil(size);
+            let context = Arc::new(UnitContext {
+                metadata: Some(identity.clone()),
+                authorization: None,
+            });
+            let mut complete = true;
+            let mut start = 0;
+            while start < pages {
+                if !desired.current(job) {
+                    return;
+                }
+                let end = (start + width).min(pages);
+                let batch = Batch {
+                    dispatcher: (metadata.version.object.cache.clone(), job.uid.clone()),
+                    priority: Priority::Normal,
+                    metadata: metadata.clone(),
+                    context: context.clone(),
+                    pages: (start..end).collect(),
+                };
+                for (key, result, _) in dispatch(local, batch, Some(&job.uid)).await {
+                    if matches!(result, UnitOutcome::Resident | UnitOutcome::Admitted) {
+                        progress.resident_bytes += (metadata.length - key.page * size).min(size);
+                    } else {
+                        complete = false;
+                        self.ready = false;
+                        progress.reason = "FillFailed";
+                    }
+                }
+                start = end;
+                if !self.ready && !desired.update(job, progress.clone()) {
+                    return;
+                }
+            }
+            progress.resident_blobs += u64::from(complete);
+        }
+        self.ready = progress.resident_blobs == progress.total_blobs
+            && progress.resident_bytes == self.bytes;
+        if self.ready {
+            progress.reason = "Resident";
+        }
+        desired.update(job, progress);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Listing {
+    blobs: Blobs,
+    next_marker: String,
+}
+
+#[derive(Deserialize)]
+struct Blobs {
+    #[serde(rename = "Blob", default)]
+    items: Vec<Blob>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Blob {
+    name: Name,
+    properties: Properties,
+}
+
+#[derive(Deserialize)]
+struct Name {
+    #[serde(rename = "@Encoded", default)]
+    encoded: bool,
+    #[serde(rename = "$text")]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct Properties {
+    #[serde(rename = "Etag", alias = "ETag")]
+    etag: String,
+    #[serde(rename = "Content-Length")]
+    length: u64,
+    #[serde(rename = "Content-Type")]
+    content_type: Option<String>,
+    #[serde(rename = "BlobType")]
+    kind: String,
+}
+
+fn append(
+    manifest: &mut Manifest,
+    cache: &CacheId,
+    container: &str,
+    prefix: &str,
+    xml: &[u8],
+) -> Result<String> {
+    let listing: Listing = quick_xml::de::from_reader(xml).map_err(|_| Error::InvalidRequest)?;
+    for blob in listing.blobs.items {
+        let p = blob.properties;
+        if blob.name.encoded || !blob.name.text.starts_with(prefix) || p.kind != "BlockBlob" {
+            return Err(Error::InvalidRequest);
+        }
+        let (raw, key) = identity::canonical(container, &blob.name.text, "")?;
+        let identity = String::from_utf8(raw).map_err(|_| Error::InvalidRequest)?;
+        let quoted = if p.etag.starts_with('"') {
+            p.etag
+        } else {
+            format!("\"{}\"", p.etag)
+        };
+        let etag = StrongEtag::parse(quoted.as_bytes())?;
+        let content_type = p
+            .content_type
+            .map(|s| ContentType::parse(s.as_bytes()))
+            .transpose()?;
+        let version = ObjectVersion {
+            object: ObjectId {
+                cache: cache.clone(),
+                key,
+            },
+            etag,
+        };
+        let metadata = VersionMetadata {
+            version,
+            length: p.length,
+            content_type,
+        };
+        if manifest
+            .blobs
+            .insert(identity, metadata.clone())
+            .is_some_and(|previous| previous != metadata)
+        {
+            return Err(Error::InvalidRequest);
+        }
+    }
+    Ok(listing.next_marker)
+}
+
+async fn list(
+    job: &Job,
+    current: impl Fn() -> bool,
+    origin: &OriginDefinition,
+    azure: &AzureNode,
+    reactor: &Rc<Reactor>,
+    prefetch: &Prefetch,
+) -> Result<Manifest> {
+    let cache = CacheId(job.cache.clone());
+    let url = &origin.azure.container_url;
+    let endpoint = if url.scheme_is_https() {
+        RemoteEndpoint::https(url.host(), url.port(), azure.trust.config()?)?
+    } else {
+        RemoteEndpoint::http(url.host(), url.port())?
+    };
+    let dns = DnsResolver::new(reactor.clone());
+    let tokens = AzureTokens::new(azure.tokens.clone(), reactor.clone());
+    let credential = &origin.azure.credential;
+    let mut manifest = Manifest::default();
+    // Bound the accumulated manifest as well as each individual response.
+    let mut remaining = 64 * 1024 * 1024usize;
+    let mut prefixes = job.prefixes.iter().collect::<Vec<_>>();
+    prefixes.sort_unstable();
+    prefixes.dedup_by(|next, prev| next.starts_with(prev.as_str()));
+    for prefix in prefixes {
+        let mut marker = String::new();
+        loop {
+            if !current() {
+                return Err(Error::Unavailable);
+            }
+            let mut target = String::from("/");
+            if let Some(account) = url.account_path() {
+                target.push_str(account);
+                target.push('/');
+            }
+            target.push_str(url.container());
+            target.push_str("?restype=container&comp=list&maxresults=256&prefix=");
+            request::query_escape(&mut target, prefix);
+            if !marker.is_empty() {
+                target.push_str("&marker=");
+                request::query_escape(&mut target, &marker);
+            }
+            let _permit = azure
+                .limits
+                .acquire(&cache, origin.max_concurrent_requests)?;
+            let scope = prefetch.scope(prefetch.now() + origin.request_timeout)?;
+            let token = tokens.bearer(credential, &scope).await?;
+            let date = request::http_date(
+                scope
+                    .clock()
+                    .wall_now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            );
+            let mut headers = vec![
+                (
+                    "x-ms-version",
+                    std::str::from_utf8(request::AZURE_SERVICE_VERSION).unwrap(),
+                ),
+                ("x-ms-date", &date),
+            ];
+            let bearer;
+            if let Some(token) = &token {
+                bearer = Zeroizing::new(format!(
+                    "Bearer {}",
+                    std::str::from_utf8(token.as_bytes()).map_err(|_| Error::InvalidRequest)?
+                ));
+                headers.push(("Authorization", bearer.as_str()));
+            }
+            let request = SmallRequest {
+                method: "GET",
+                target: &target,
+                headers: &headers,
+                body: &[],
+            };
+            let response =
+                exchange_small(reactor, &dns, &endpoint, &request, 2 * 1024 * 1024, &scope).await?;
+            if response.status == 401 {
+                tokens.rejected(
+                    credential,
+                    response.header("WWW-Authenticate").map(str::as_bytes),
+                    token.as_ref().map(|t| t.as_bytes()),
+                );
+            }
+            if response.status != 200 {
+                return Err(Error::Unavailable);
+            }
+            remaining = remaining
+                .checked_sub(response.body.len())
+                .ok_or(Error::InvalidRequest)?;
+            let next = append(
+                &mut manifest,
+                &cache,
+                url.container(),
+                prefix,
+                &response.body,
+            )?;
+            if next.is_empty() {
+                break;
+            }
+            if next == marker {
+                return Err(Error::InvalidRequest);
+            }
+            marker = next;
+        }
+    }
+    manifest.finish()?;
+    Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XML: &str = r#"<EnumerationResults><Blobs><Blob><Name>v1/a &amp; b</Name>
+        <Properties><Etag>0x42</Etag><Content-Length>9</Content-Length>
+        <Content-Type>application/octet-stream</Content-Type><BlobType>BlockBlob</BlobType>
+        </Properties></Blob></Blobs><NextMarker>a+b=</NextMarker></EnumerationResults>"#;
+
+    #[test]
+    fn overlapping_listings_use_the_read_identity_and_count_once() {
+        let cache = CacheId("cache".into());
+        let mut manifest = Manifest::default();
+        for prefix in ["v", "v1/"] {
+            assert_eq!(
+                append(&mut manifest, &cache, "data", prefix, XML.as_bytes()).unwrap(),
+                "a+b="
+            );
+        }
+        let last = b"<EnumerationResults><Blobs/><NextMarker/></EnumerationResults>";
+        assert!(
+            append(&mut manifest, &cache, "data", "v", last)
+                .unwrap()
+                .is_empty()
+        );
+        manifest.finish().unwrap();
+        assert_eq!(manifest.bytes, 9);
+        assert_eq!(manifest.blobs.len(), 1);
+        let (raw, key) = identity::canonical("data", "v1/a & b", "").unwrap();
+        let version = &manifest.blobs[std::str::from_utf8(&raw).unwrap()].version;
+        assert_eq!(version.object.key, key);
+        assert_eq!(version.etag.as_bytes(), b"\"0x42\"");
+    }
+
+    #[test]
+    fn follows_escaped_markers_and_skips_nested_prefixes() {
+        use crate::test_support::enrollment::{drive, reactor};
+        use racer_wire::control::{AzureContainerUrl, AzureCredential};
+        let env = racer_io::Env::host();
+        let Some(reactor) = reactor(&env) else { return };
+        let (addr, _, server) = crate::remote::tests::serve(None, 2, |head, _| {
+            assert!(head.starts_with(
+                "GET /account/data?restype=container&comp=list&maxresults=256&prefix=v1%2F"
+            ));
+            let body = if head.contains("&marker=a%2Bb%3D") {
+                XML.replace("a &amp; b", "c").replace("a+b=", "")
+            } else {
+                XML.to_owned()
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        });
+        let url = AzureContainerUrl::parse(&format!("http://{addr}/account/data")).unwrap();
+        let origin = OriginDefinition::azure(url, AzureCredential::Anonymous);
+        let job = Job {
+            uid: "id".into(),
+            cache: "cache".into(),
+            sequence: 1,
+            prefixes: vec!["v1/a".into(), "v1/".into()],
+            manifest: String::new(),
+            capacity: 100,
+        };
+        let azure = AzureNode::unconfigured();
+        let prefetch = Prefetch::new(racer_io::WorkerCtx::host());
+        let manifest = drive(
+            &reactor,
+            Box::pin(list(&job, || true, &origin, &azure, &reactor, &prefetch)),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(manifest.blobs.len(), 2);
+        assert_eq!(manifest.bytes, 18);
+    }
+
+    #[test]
+    fn malformed_or_changing_listings_cannot_complete() {
+        let mut manifest = Manifest::default();
+        let cache = CacheId("cache".into());
+        append(&mut manifest, &cache, "data", "v", XML.as_bytes()).unwrap();
+        for xml in [
+            XML.replace("0x42", "0x43"),
+            XML.replace("BlockBlob", "PageBlob"),
+            "<bad/>".into(),
+        ] {
+            assert!(append(&mut manifest, &cache, "data", "v", xml.as_bytes()).is_err());
+        }
+    }
+}

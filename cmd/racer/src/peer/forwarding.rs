@@ -918,6 +918,7 @@ mod tests {
     }
     fn prefetch_fill(pages: Vec<u64>) -> crate::peer::protocol::PrefetchAction {
         crate::peer::protocol::PrefetchAction::Fill {
+            pin: None,
             page_size: crate::model::PageSize::DEFAULT,
             pages,
             length: 8 * PAGE_BYTES + 1,
@@ -942,6 +943,7 @@ mod tests {
             &env,
             31,
             crate::peer::protocol::PrefetchAction::Fill {
+                pin: Some("11111111-1111-4111-8111-111111111111".into()),
                 page_size: crate::model::PageSize::DEFAULT,
                 pages: (0..racer_core::prefetch::MAX_OPERATION_PAGES as u64).collect(),
                 length: racer_core::prefetch::MAX_OPERATION_PAGES as u64 * PAGE_BYTES,
@@ -1013,7 +1015,17 @@ mod tests {
             PageResult::Resident,
             PageResult::Failed(FailCode::NotResident),
         ];
+        let mut pinned = prefetch_fill(vec![3]);
+        if let PrefetchAction::Fill { pin, .. } = &mut pinned {
+            *pin = Some("00000000-1111-4000-8000-000000000000".into());
+        }
         for (id, action, good, wrong) in [
+            (
+                24,
+                pinned,
+                PeerResponse::Prefetch(vec![PageResult::Resident]),
+                PeerResponse::Prefetch(vec![PageResult::Failed(FailCode::NotResident)]),
+            ),
             (
                 21,
                 prefetch_fill(vec![0, 2, 5, 8]),
@@ -1102,6 +1114,7 @@ mod tests {
         use crate::peer::protocol::request_head;
         let env = racer_io::Env::host();
         let fill = |pages: Vec<u64>, length| PrefetchAction::Fill {
+            pin: None,
             page_size: crate::model::PageSize::DEFAULT,
             pages,
             length,
@@ -1207,6 +1220,7 @@ mod tests {
         use crate::peer::protocol::{PrefetchAction, SecurityCodec, request_head};
         let small = crate::model::PageSize::new(64 << 10).unwrap();
         let fill = |pages: Vec<u64>| PrefetchAction::Fill {
+            pin: None,
             page_size: small,
             pages,
             length: 2 * small.get() + 1,

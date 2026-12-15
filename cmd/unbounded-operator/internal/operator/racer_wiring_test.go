@@ -64,8 +64,13 @@ func TestRacerBootstrapUsesClusterScopedClusterCache(t *testing.T) {
 		}
 	}
 
+	prefill := desired["clustercacheprefills.racer.unbounded-cloud.io"]
+	if prefill == nil {
+		t.Fatal("ClusterCachePrefill CRD is not bootstrapped")
+	}
+
 	for name := range desired {
-		if strings.HasSuffix(name, ".racer.unbounded-cloud.io") && name != "clustercaches.racer.unbounded-cloud.io" {
+		if strings.HasSuffix(name, ".racer.unbounded-cloud.io") && name != crd.GetName() && name != prefill.GetName() {
 			t.Fatalf("unexpected Racer CRD %q is bootstrapped", name)
 		}
 	}
