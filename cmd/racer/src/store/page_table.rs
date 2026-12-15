@@ -491,10 +491,10 @@ impl PageTable {
         if arena.needs_validation[slot.0 as usize] && validated.is_none() {
             return Ok(false);
         }
-        arena.needs_validation[slot.0 as usize] = false;
-        if arena.disk.pin(slot, uid, sequence) {
+        if arena.disk.pin(slot, uid, sequence)? {
             self.mark_changed();
         }
+        arena.needs_validation[slot.0 as usize] = false;
         Ok(true)
     }
 
@@ -922,6 +922,12 @@ impl IndexSnapshot {
         if snapshot.entries.len() > page_capacity || snapshot.metadata.len() > metadata_capacity {
             return Err(Error::CorruptRecord);
         }
+        let mut remaining = slots::pin_capacity(page_capacity);
+        for (_, entry) in &snapshot.entries {
+            remaining = remaining
+                .checked_sub(entry.pins.len())
+                .ok_or(Error::CorruptRecord)?;
+        }
         snapshot.validate_metadata()?;
         for m in snapshot
             .metadata
@@ -1183,11 +1189,10 @@ impl State {
         if slot_count == u32::MAX || (slot_count as usize) < self.len() {
             return Err(Error::InvalidConfiguration);
         }
-        if self
-            .arena
-            .as_ref()
-            .is_some_and(|arena| arena.disk.len() != self.stored)
-        {
+        if self.arena.as_ref().is_some_and(|arena| {
+            arena.disk.len() != self.stored
+                || arena.disk.pin_count() > slots::pin_capacity(slot_count as usize)
+        }) {
             return Err(Error::Overloaded);
         }
         let entries = self.drain_all();
@@ -1465,6 +1470,13 @@ impl State {
         }
         let (slot, cache) = self.intern(&page)?;
         let arena = self.arena.as_mut().expect("initialized page table");
+        if !arena
+            .disk
+            .can_pin(slot, pins.iter().map(|(uid, _)| uid.as_str()))
+        {
+            arena.slots.release_unused(&arena.disk, slot);
+            return Err(Error::Overloaded);
+        }
         let placed = arena.disk.place(
             slot,
             cache,
@@ -1480,7 +1492,7 @@ impl State {
             }
         };
         for (uid, sequence) in pins {
-            arena.disk.pin(slot, &uid, sequence);
+            arena.disk.pin(slot, &uid, sequence)?;
         }
         arena.keys[slot.0 as usize] = key_id;
         self.page_size = page_size;
@@ -2109,6 +2121,78 @@ mod tests {
         assert_eq!(index.preflight_capacity(&other), Ok(()));
         index.publish(other, other_entry).unwrap();
     }
+    #[test]
+    fn pin_budget_is_shared_and_released_on_sweep_and_removal() {
+        let env = racer_io::Env::host();
+        let index = index(&env, 1);
+        index.set_page_capacity(2).unwrap();
+        let (page, entry) = indexed(descriptor("first", 17), 0);
+        let (other, second) = indexed(descriptor("second", 17), 1);
+        index.publish(page.clone(), entry.clone()).unwrap();
+        for i in 0..slots::pin_capacity(2) {
+            assert!(index.pin(&page, &i.to_string(), 1, None).unwrap());
+        }
+        assert_eq!(index.set_page_capacity(1), Err(Error::Overloaded));
+        index.publish(other.clone(), second).unwrap();
+        let (_, mut replacement) = indexed(entry.metadata, 2);
+        replacement.pins.push(("extra".into(), 1));
+        assert_eq!(
+            index.publish(page.clone(), replacement.clone()),
+            Err(Error::Overloaded)
+        );
+        assert_eq!(
+            index.lookup(&page).unwrap().unwrap().location,
+            entry.location
+        );
+        replacement.pins = vec![("0".into(), 1)];
+        index.publish(page.clone(), replacement.clone()).unwrap();
+        assert!(index.pin(&page, "0", 2, None).unwrap());
+        let generation = index.generation();
+        assert!(index.pin(&page, "0", 2, None).unwrap());
+        assert!(index.pin(&page, "0", 1, None).unwrap());
+        assert_eq!(index.pin(&page, "extra", 1, None), Err(Error::Overloaded));
+        assert_eq!(index.pin(&other, "0", 1, None), Err(Error::Overloaded));
+        assert_eq!(index.generation(), generation);
+
+        index.retain_pins(|uid| (uid != "1").then_some(1));
+        assert!(index.pin(&other, "0", 1, None).unwrap());
+        assert_eq!(index.pin(&other, "extra", 1, None), Err(Error::Overloaded));
+        index.remove_if_matches(&page, &replacement.location);
+        for i in 1..slots::pin_capacity(2) {
+            assert!(index.pin(&other, &i.to_string(), 1, None).unwrap());
+        }
+        assert_eq!(index.pin(&other, "extra", 1, None), Err(Error::Overloaded));
+    }
+
+    #[test]
+    fn restored_pins_consume_budget_and_require_validation_before_ack() {
+        let env = racer_io::Env::host();
+        let index = index(&env, 1);
+        index.set_page_capacity(1).unwrap();
+        let (page, mut entry) = indexed(descriptor("first", 17), 0);
+        entry.pins = (0..slots::pin_capacity(1))
+            .map(|i| (i.to_string(), 1))
+            .collect();
+        let mut snapshot = IndexSnapshot {
+            entries: vec![(page.clone(), entry.clone())],
+            metadata: vec![],
+        };
+        index.restore(snapshot.clone()).unwrap();
+        snapshot.entries[0].1.pins.push(("extra".into(), 1));
+        assert_eq!(index.restore(snapshot), Err(Error::CorruptRecord));
+        let token = super::super::ReadToken {
+            page: page.clone(),
+            location: entry.location,
+        };
+        assert_eq!(
+            index.pin(&page, "extra", 1, Some(&token)),
+            Err(Error::Overloaded)
+        );
+        assert!(!index.pin(&page, "0", 1, None).unwrap());
+        assert!(index.pin(&page, "0", 1, Some(&token)).unwrap());
+        assert_eq!(index.snapshot().unwrap().entries[0].1.pins, entry.pins);
+    }
+
     #[test]
     fn restore_is_atomic_and_drops_freshness() {
         let env = racer_io::Env::host();

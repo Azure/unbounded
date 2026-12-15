@@ -784,7 +784,9 @@ Wait for `kubectl wait --for=condition=Ready clustercacheprefill/model-v1`.
 distributed copy. `status.residentBlobs` and `status.residentBytes` track
 progress against `totalBlobs` and `totalBytes`. `cacheCapacityBytes` is the
 pool's shared disk capacity, not free space. Placement and segment boundaries
-can prevent a fill even when the dataset is smaller than the pool.
+can prevent a fill even when the dataset is smaller than the pool. Each worker
+also limits the total number of pins to four times its page capacity. Each
+prefill that holds a page uses one pin, even when the data is shared.
 
 Racer checks the set of keys, versions, and sizes against its original digest
 if it has to rebuild it. Use a new resource for a new dataset version.

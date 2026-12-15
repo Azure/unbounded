@@ -290,10 +290,17 @@ enum List {
     Cache,
 }
 
+/// Worker-wide budget for both ownership indexes. Allow four full overlapping
+/// prefills, or more owners when they cover only part of the worker.
+pub(super) fn pin_capacity(pages: usize) -> usize {
+    pages.saturating_mul(4)
+}
+
 #[derive(Debug, Default)]
 struct PrefillPins {
     // Last routing publication to acknowledge each slot on this owner.
-    slots: HashMap<u32, u64>,
+    // Release nodes on partial sweeps instead of keeping each UID's peak capacity.
+    slots: BTreeMap<u32, u64>,
     // Skip full scans between handoffs. A late arrival can lower this bound.
     floor: u64,
 }
@@ -305,6 +312,7 @@ pub struct Slots {
     // Both indexes share the UID and record its latest sequence per slot.
     pins: BTreeMap<Rc<str>, PrefillPins>,
     owners: HashMap<u32, BTreeMap<Rc<str>, u64>>,
+    pin_count: usize,
     entries: Vec<Entry>,
 
     capacity: usize,
@@ -335,6 +343,7 @@ impl Slots {
         Ok(Self {
             pins: Default::default(),
             owners: Default::default(),
+            pin_count: 0,
             entries: vec![Entry::EMPTY; slots as usize],
             capacity,
             occupied: 0,
@@ -448,6 +457,25 @@ impl Slots {
         });
     }
 
+    pub fn pin_count(&self) -> usize {
+        self.pin_count
+    }
+
+    /// Preflight a single hold or a whole restored batch before inserting anything.
+    pub fn can_pin<'a>(
+        &self,
+        slot: PageSlot,
+        uids: impl ExactSizeIterator<Item = &'a str>,
+    ) -> bool {
+        let free = pin_capacity(self.capacity) - self.pin_count;
+        if uids.len() <= free {
+            return true;
+        }
+        self.owners
+            .get(&slot.0)
+            .is_some_and(|owners| uids.filter(|uid| !owners.contains_key(*uid)).count() <= free)
+    }
+
     /// Preflight the whole checkpoint without probing every UID for each page.
     pub fn pin_counts(&self) -> impl Iterator<Item = (&str, usize)> {
         self.pins
@@ -464,17 +492,21 @@ impl Slots {
             .map(|(uid, &seq)| (uid.as_ref(), seq))
     }
 
-    /// Return whether the checkpointed ownership changed.
-    pub fn pin(&mut self, slot: PageSlot, uid: &str, sequence: u64) -> bool {
+    /// Return whether the checkpointed ownership changed. Renewals need no credit.
+    pub fn pin(&mut self, slot: PageSlot, uid: &str, sequence: u64) -> Result<bool> {
+        if !self.can_pin(slot, std::iter::once(uid)) {
+            return Err(Error::Busy);
+        }
         let entry = self.pins.entry(Rc::from(uid));
         let owner = Rc::clone(entry.key());
         let pins = entry.or_default();
         if let Some(previous) = pins.slots.get_mut(&slot.0) {
             if *previous >= sequence {
-                return false;
+                return Ok(false);
             }
             *previous = sequence;
         } else {
+            self.pin_count += 1;
             pins.floor = pins.floor.min(sequence);
             pins.slots.insert(slot.0, sequence);
             self.segments[self.entries[slot.0 as usize].segment as usize].pins += 1;
@@ -483,7 +515,7 @@ impl Slots {
             .entry(slot.0)
             .or_default()
             .insert(owner, sequence);
-        true
+        Ok(true)
     }
 
     pub fn retain_pins(&mut self, mut floor: impl FnMut(&str) -> Option<u64>) -> bool {
@@ -503,6 +535,7 @@ impl Slots {
                     self.owners.remove(&slot);
                 }
                 self.segments[self.entries[slot as usize].segment as usize].pins -= 1;
+                self.pin_count -= 1;
                 changed = true;
                 false
             });
@@ -543,6 +576,7 @@ impl Slots {
                 if let Some(id) = next {
                     this.segments[id.0 as usize].pins += owners.len();
                 } else {
+                    this.pin_count -= owners.len();
                     for uid in owners.keys() {
                         let pins = this.pins.get_mut(uid).expect("pinned prefill");
                         pins.slots.remove(&slot.0);
@@ -1179,11 +1213,11 @@ mod tests {
             write(&mut index, &segments, slot, cache, 512).unwrap();
         }
         let (a, b, c) = (PageSlot(0), PageSlot(1), PageSlot(2));
-        index.pin(a, "z", 1);
-        index.pin(b, "b", 2);
-        index.pin(a, "a", 1);
-        assert!(index.pin(a, "z", 3));
-        assert!(!index.pin(a, "z", 2));
+        index.pin(a, "z", 1).unwrap();
+        index.pin(b, "b", 2).unwrap();
+        index.pin(a, "a", 1).unwrap();
+        assert!(index.pin(a, "z", 3).unwrap());
+        assert!(!index.pin(a, "z", 2).unwrap());
         assert_eq!(index.pins(a).collect::<Vec<_>>(), [("a", 1), ("z", 3)]);
         assert_eq!(index.pins(b).collect::<Vec<_>>(), [("b", 2)]);
         assert_eq!(index.pins(c).next(), None);
@@ -1221,13 +1255,13 @@ mod tests {
                     Extent::new(0, 512).unwrap(),
                 )
                 .unwrap();
-            index.pin(PageSlot(slot), "a", 1);
+            index.pin(PageSlot(slot), "a", 1).unwrap();
         }
-        index.pin(PageSlot(1), "b", 1);
+        index.pin(PageSlot(1), "b", 1).unwrap();
 
         // Only page 2 still ranks here. A late request must not undo its renewal.
-        index.pin(PageSlot(2), "a", 2);
-        index.pin(PageSlot(2), "a", 1);
+        index.pin(PageSlot(2), "a", 2).unwrap();
+        index.pin(PageSlot(2), "a", 1).unwrap();
         index.retain_pins(|_| Some(0));
         assert!(!index.can_evict(SegmentId(0)));
         index.retain_pins(|uid| Some(if uid == "a" { 2 } else { 0 }));
@@ -1236,7 +1270,7 @@ mod tests {
         assert!(!index.can_evict(SegmentId(2)));
 
         // An old fill finishing after the sweep is obsolete on the next pass.
-        index.pin(PageSlot(0), "a", 1);
+        index.pin(PageSlot(0), "a", 1).unwrap();
         index.retain_pins(|_| Some(2));
         assert!(index.can_evict(SegmentId(0)));
         assert!(index.can_evict(SegmentId(1)));
