@@ -11,6 +11,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+
+	racerv1 "github.com/Azure/unbounded/api/racer/v1alpha1"
 )
 
 const (
@@ -55,6 +59,41 @@ func TestObjectCacheFromAzureOrigin(t *testing.T) {
 		t.Logf("verifying %s API fetches in %s", api, ns)
 		h.waitFetch(ns)
 	}
+}
+
+func TestPrefillFromAzureOrigin(t *testing.T) {
+	const (
+		key  = "train-labels-idx1-ubyte.gz"
+		size = 28881
+	)
+
+	requireAzureEgress(t, containerURL+"/"+key)
+	h := cluster(t)
+	h.applyCache()
+	h.installRacer()
+	h.apply(fmt.Sprintf(`apiVersion: racer.unbounded-cloud.io/v1alpha1
+kind: ClusterCachePrefill
+metadata:
+  name: labels
+spec:
+  cacheName: %s
+  prefixes: [%s]
+`, cacheName, key))
+	t.Cleanup(func() { h.kubectl("delete", "clustercacheprefill/labels") })
+
+	h.waitFor("labels prefill to report residency", 3*time.Minute, func() (bool, string) {
+		out := h.kubectl("get", "clustercacheprefill/labels", "-o", "json")
+
+		var prefill racerv1.ClusterCachePrefill
+		if err := json.Unmarshal([]byte(out), &prefill); err != nil {
+			t.Fatal(err)
+		}
+
+		s := prefill.Status
+
+		return meta.IsStatusConditionTrue(s.Conditions, "Ready") && s.CacheCapacityBytes >= size &&
+			s.TotalBlobs == 1 && s.ResidentBlobs == 1 && s.TotalBytes == size && s.ResidentBytes == size, out
+	})
 }
 
 // checkDataplaneHardware reads /debug/hardware from a racer pod

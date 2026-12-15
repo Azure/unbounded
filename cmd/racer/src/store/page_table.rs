@@ -138,6 +138,8 @@ impl Walk {
 /// A stored page borrowed from the table.
 #[derive(Clone)]
 struct PageView<'a> {
+    disk: &'a Slots,
+    slot: PageSlot,
     page: &'a PageId,
     page_size: racer_wire::object::PageSize,
     location: RecordLocation,
@@ -152,11 +154,30 @@ impl PageView<'_> {
             location: self.location,
             metadata: self.metadata.clone(),
             key_id: self.key_id,
+            pins: Vec::new(),
         }
     }
 
     fn into_owned(self) -> (PageId, IndexedPage) {
         (self.page.clone(), self.into_entry())
+    }
+
+    fn checkpoint_bytes(&self) -> usize {
+        self.disk.pins(self.slot).fold(
+            super::checkpoint::snapshot_entry_bytes(self.metadata),
+            |bytes, (uid, _)| bytes.saturating_add(super::checkpoint::snapshot_pin_bytes(uid)),
+        )
+    }
+
+    fn into_checkpoint(self) -> (PageId, IndexedPage) {
+        let pins = self
+            .disk
+            .pins(self.slot)
+            .map(|(uid, seq)| (uid.to_owned(), seq))
+            .collect();
+        let (page, mut entry) = self.into_owned();
+        entry.pins = pins;
+        (page, entry)
     }
 }
 
@@ -167,6 +188,9 @@ struct Arena {
     slots: Interner,
     caches: CacheTable<CacheId>,
     keys: Vec<KeyId>,
+    /// A checkpoint can outlive the record at its location. Check it on the
+    /// first prefill pin, even if the checkpoint already contains that pin.
+    needs_validation: Vec<bool>,
     /// Indexed payload charge of each stored page, released when the
     /// page leaves the table.
     charges: Vec<Option<Payload>>,
@@ -178,6 +202,7 @@ impl Arena {
             slots: Interner::with_hasher(slots, hash_key),
             caches: CacheTable::default(),
             keys: vec![KeyId([0; 16]); slots as usize],
+            needs_validation: vec![false; slots as usize],
             charges: (0..slots).map(|_| None).collect(),
         })
     }
@@ -291,6 +316,9 @@ pub struct IndexedPage {
     pub page_size: racer_wire::object::PageSize,
     pub metadata: VersionMetadata,
     pub key_id: KeyId,
+    /// Prefill UID and last acknowledged routing sequence in UID order.
+    /// Only checkpoint and rebuild walks copy these, never ordinary reads.
+    pub pins: Vec<(String, u64)>,
 }
 #[derive(Clone)]
 pub struct IndexSnapshot {
@@ -352,8 +380,12 @@ impl PageTable {
     /// Mutable page state. Every caller counts as a mutation of checkpoint
     /// content, so a periodic checkpoint cannot skip a changed index.
     fn state_mut(&self) -> std::cell::RefMut<'_, State> {
-        self.generation.set(self.generation.get().wrapping_add(1));
+        self.mark_changed();
         self.state.borrow_mut()
+    }
+
+    fn mark_changed(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
     }
 
     /// Mutable page state for updates that never change checkpoint content:
@@ -426,6 +458,78 @@ impl PageTable {
             .filter(|e| self.availability.page(&page.version.object.cache, e.key_id))
             .map(PageView::into_entry))
     }
+    pub(crate) fn needs_pin_validation(&self, page: &PageId) -> bool {
+        self.state
+            .borrow()
+            .slot(page)
+            .is_some_and(|(arena, slot, _)| arena.needs_validation[slot.0 as usize])
+    }
+
+    /// Pin only the validated mapping. The read and tag check can yield to
+    /// eviction or replacement, even by a fresh write of the same page.
+    pub(crate) fn pin(
+        &self,
+        page: &PageId,
+        uid: &str,
+        sequence: u64,
+        validated: Option<&super::ReadToken>,
+    ) -> Result<bool> {
+        let Some(entry) = self.lookup(page)? else {
+            return Ok(false);
+        };
+        if validated.is_some_and(|token| token.page != *page || token.location != entry.location) {
+            return Ok(false);
+        }
+        if let Some(segments) = self.segments.borrow().as_ref()
+            && segments.state(entry.location.segment)? == page_alloc::SegmentState::Evicting
+        {
+            return Ok(false);
+        }
+        let mut state = self.state.borrow_mut();
+        let (_, slot, _) = state.slot(page).ok_or(Error::Unavailable)?;
+        let arena = state.arena_mut()?;
+        if arena.needs_validation[slot.0 as usize] && validated.is_none() {
+            return Ok(false);
+        }
+        if arena.disk.pin(slot, uid, sequence)? {
+            self.mark_changed();
+        }
+        arena.needs_validation[slot.0 as usize] = false;
+        Ok(true)
+    }
+
+    pub(crate) fn stale_pins(&self, sequence: u64) -> Vec<(Rc<str>, PageId)> {
+        let mut state = self.state_cursor();
+        let Some(arena) = state.arena.as_mut() else {
+            return Vec::new();
+        };
+        arena
+            .disk
+            .stale_pins(sequence)
+            .into_iter()
+            .map(|(uid, slot)| (uid, arena.slots.key(slot).expect("pinned page").clone()))
+            .collect()
+    }
+
+    /// Re-resolve the page after peer I/O: its slot may have been reused or its pin renewed.
+    pub(crate) fn release_stale_pin(&self, page: &PageId, uid: &str, sequence: u64) {
+        if let Some(arena) = self.state.borrow_mut().arena.as_mut()
+            && let Some(slot) = arena.slots.get(page)
+            && arena.disk.release_stale_pin(slot, uid, sequence)
+        {
+            self.mark_changed();
+        }
+    }
+
+    /// Keep holds at or above each prefill's ready sequence, or none for a removed UID.
+    pub(crate) fn retain_pins(&self, floor: impl FnMut(&str) -> Option<u64>) {
+        if let Some(arena) = self.state.borrow_mut().arena.as_mut()
+            && arena.disk.retain_pins(floor)
+        {
+            self.mark_changed();
+        }
+    }
+
     /// Allocation-free capacity preflight, not a slot reservation. Replacements
     /// remain admissible at capacity; new pages require an existing free slot.
     pub fn preflight_capacity(&self, page: &PageId) -> Result<()> {
@@ -521,7 +625,7 @@ impl PageTable {
         if inserted != Ok(true) {
             return inserted.map(drop);
         }
-        state.charge(&page, payload);
+        state.attach(&page, payload, false);
         Ok(())
     }
     /// Look in both the standalone catalog and retained page entries for this exact
@@ -715,7 +819,7 @@ impl PageTable {
     pub fn snapshot(&self) -> Result<IndexSnapshot> {
         let s = self.state.borrow();
         Ok(IndexSnapshot {
-            entries: s.iter().map(|view| view.into_owned()).collect(),
+            entries: s.iter().map(PageView::into_checkpoint).collect(),
             metadata: s.metadata.values().cloned().collect(),
         })
     }
@@ -735,6 +839,14 @@ impl PageTable {
     /// Reject an already oversized cut without pausing writes or cloning state.
     pub(super) fn preflight_snapshot(&self, remaining: &mut usize) -> Result<()> {
         let state = self.state.borrow();
+        if let Some(arena) = &state.arena {
+            for (uid, count) in arena.disk.pin_counts() {
+                let bytes = super::checkpoint::snapshot_pin_bytes(uid)
+                    .checked_mul(count)
+                    .ok_or(Error::Overloaded)?;
+                *remaining = remaining.checked_sub(bytes).ok_or(Error::Overloaded)?;
+            }
+        }
         for bytes in state
             .iter()
             .map(|view| super::checkpoint::snapshot_entry_bytes(view.metadata))
@@ -776,12 +888,10 @@ impl PageTable {
         let result =
             self.state_cursor()
                 .walk(Walk::Checkpoint, after, limit, |view| {
-                    match remaining
-                        .checked_sub(super::checkpoint::snapshot_entry_bytes(view.metadata))
-                    {
+                    match remaining.checked_sub(view.checkpoint_bytes()) {
                         Some(left) => {
                             *remaining = left;
-                            Some(view.into_owned())
+                            Some(view.into_checkpoint())
                         }
                         None => {
                             over = true;
@@ -815,6 +925,9 @@ impl PageTable {
             replacement.publish_version(m)?;
         }
         let mut restored = replacement.state.into_inner();
+        if let Some(arena) = restored.arena.as_mut() {
+            arena.needs_validation.fill(true);
+        }
         let mut state = self.state_mut();
         // Reservations of the replaced arena must not match the new one.
         restored.epoch = state.epoch.wrapping_add(1);
@@ -831,6 +944,12 @@ impl IndexSnapshot {
         // Reject downsized cuts before allocating descriptor/duplicate tables.
         if snapshot.entries.len() > page_capacity || snapshot.metadata.len() > metadata_capacity {
             return Err(Error::CorruptRecord);
+        }
+        let mut remaining = slots::pin_capacity(page_capacity);
+        for (_, entry) in &snapshot.entries {
+            remaining = remaining
+                .checked_sub(entry.pins.len())
+                .ok_or(Error::CorruptRecord)?;
         }
         snapshot.validate_metadata()?;
         for m in snapshot
@@ -935,7 +1054,7 @@ pub const FOREGROUND_RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     mapping_removals: 256,
 };
 impl PageTable {
-    /// Whether no write in flight keeps `segment`.
+    /// Whether no write or prefill keeps `segment`.
     #[cfg(test)]
     pub(crate) fn can_evict(&self, segment: SegmentId) -> bool {
         self.state.borrow().can_reclaim(segment)
@@ -1093,11 +1212,10 @@ impl State {
         if slot_count == u32::MAX || (slot_count as usize) < self.len() {
             return Err(Error::InvalidConfiguration);
         }
-        if self
-            .arena
-            .as_ref()
-            .is_some_and(|arena| arena.disk.len() != self.stored)
-        {
+        if self.arena.as_ref().is_some_and(|arena| {
+            arena.disk.len() != self.stored
+                || arena.disk.pin_count() > slots::pin_capacity(slot_count as usize)
+        }) {
             return Err(Error::Overloaded);
         }
         let entries = self.drain_all();
@@ -1105,18 +1223,17 @@ impl State {
         self.arena = None;
         self.epoch = self.epoch.wrapping_add(1);
         self.stored = 0;
-        for (page, entry, charge) in entries {
+        for (page, entry, charge, needs_validation) in entries {
             self.insert(page.clone(), entry)?;
             if let Some(charge) = charge {
-                self.charge(&page, charge);
+                self.attach(&page, charge, needs_validation);
             }
         }
         Ok(())
     }
 
-    /// Attach the indexed payload charge of stored `page`, replacing any
-    /// previous charge. Ignored when `page` is not stored.
-    fn charge(&mut self, page: &PageId, charge: Payload) {
+    /// Attach the payload charge and validation state to this mapping.
+    fn attach(&mut self, page: &PageId, charge: Payload, needs_validation: bool) {
         let Some(arena) = self.arena.as_mut() else {
             return;
         };
@@ -1125,10 +1242,11 @@ impl State {
         };
         if arena.disk.get(slot).is_some() {
             arena.charges[slot.0 as usize] = Some(charge);
+            arena.needs_validation[slot.0 as usize] = needs_validation;
         }
     }
 
-    fn drain_all(&mut self) -> Vec<(PageId, IndexedPage, Option<Payload>)> {
+    fn drain_all(&mut self) -> Vec<(PageId, IndexedPage, Option<Payload>, bool)> {
         let Some(arena) = self.arena.as_mut() else {
             return Vec::new();
         };
@@ -1137,6 +1255,7 @@ impl State {
             disk,
             slots,
             keys,
+            needs_validation,
             charges,
             ..
         } = arena;
@@ -1151,8 +1270,13 @@ impl State {
                         location: view.location,
                         metadata: self.versions[&page.version].0.clone(),
                         key_id: keys[slot.0 as usize],
+                        pins: disk
+                            .pins(slot)
+                            .map(|(uid, seq)| (uid.to_owned(), seq))
+                            .collect(),
                     },
                     charges[slot.0 as usize].take(),
+                    needs_validation[slot.0 as usize],
                 )
             })
             .collect();
@@ -1177,6 +1301,8 @@ impl State {
     fn view<'a>(&'a self, arena: &'a Arena, slot: PageSlot, view: &EntryView) -> PageView<'a> {
         let page = arena.slots.key(slot).expect("interned page");
         PageView {
+            disk: &arena.disk,
+            slot,
             page,
             page_size: self.page_size,
             location: view.location,
@@ -1205,11 +1331,11 @@ impl State {
     }
 
     #[cfg(test)]
-    /// Whether no in-flight write targets `segment`.
+    /// Whether no write or prefill keeps `segment`.
     fn can_reclaim(&self, segment: SegmentId) -> bool {
         self.arena.as_ref().is_none_or(|arena| {
             // Segments beyond the table have never been appended to.
-            arena.disk.can_reclaim(segment) || segment.0 >= arena.disk.segment_count() as u64
+            arena.disk.can_evict(segment) || segment.0 >= arena.disk.segment_count() as u64
         })
     }
 
@@ -1304,6 +1430,7 @@ impl State {
             location,
             metadata,
             key_id,
+            ..
         } = entry;
         if !self.accepts(page_size) {
             self.release(reservation);
@@ -1359,12 +1486,20 @@ impl State {
             location,
             metadata,
             key_id,
+            pins,
         } = entry;
         if !self.accepts(page_size) {
             return Err(Error::InvalidRequest);
         }
         let (slot, cache) = self.intern(&page)?;
         let arena = self.arena.as_mut().expect("initialized page table");
+        if !arena
+            .disk
+            .can_pin(slot, pins.iter().map(|(uid, _)| uid.as_str()))
+        {
+            arena.slots.release_unused(&arena.disk, slot);
+            return Err(Error::Overloaded);
+        }
         let placed = arena.disk.place(
             slot,
             cache,
@@ -1379,6 +1514,9 @@ impl State {
                 return Err(error.into());
             }
         };
+        for (uid, sequence) in pins {
+            arena.disk.pin(slot, &uid, sequence)?;
+        }
         arena.keys[slot.0 as usize] = key_id;
         self.page_size = page_size;
         if replaced.is_none() {
@@ -1684,6 +1822,7 @@ mod tests {
                 number: crate::model::PageNumber(0),
             },
             IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 metadata,
                 key_id: crate::model::key_id_from_generation(1, 1).unwrap(),
@@ -2006,6 +2145,78 @@ mod tests {
         index.publish(other, other_entry).unwrap();
     }
     #[test]
+    fn pin_budget_is_shared_and_released_on_sweep_and_removal() {
+        let env = racer_io::Env::host();
+        let index = index(&env, 1);
+        index.set_page_capacity(2).unwrap();
+        let (page, entry) = indexed(descriptor("first", 17), 0);
+        let (other, second) = indexed(descriptor("second", 17), 1);
+        index.publish(page.clone(), entry.clone()).unwrap();
+        for i in 0..slots::pin_capacity(2) {
+            assert!(index.pin(&page, &i.to_string(), 1, None).unwrap());
+        }
+        assert_eq!(index.set_page_capacity(1), Err(Error::Overloaded));
+        index.publish(other.clone(), second).unwrap();
+        let (_, mut replacement) = indexed(entry.metadata, 2);
+        replacement.pins.push(("extra".into(), 1));
+        assert_eq!(
+            index.publish(page.clone(), replacement.clone()),
+            Err(Error::Overloaded)
+        );
+        assert_eq!(
+            index.lookup(&page).unwrap().unwrap().location,
+            entry.location
+        );
+        replacement.pins = vec![("0".into(), 1)];
+        index.publish(page.clone(), replacement.clone()).unwrap();
+        assert!(index.pin(&page, "0", 2, None).unwrap());
+        let generation = index.generation();
+        assert!(index.pin(&page, "0", 2, None).unwrap());
+        assert!(index.pin(&page, "0", 1, None).unwrap());
+        assert_eq!(index.pin(&page, "extra", 1, None), Err(Error::Overloaded));
+        assert_eq!(index.pin(&other, "0", 1, None), Err(Error::Overloaded));
+        assert_eq!(index.generation(), generation);
+
+        index.retain_pins(|uid| (uid != "1").then_some(1));
+        assert!(index.pin(&other, "0", 1, None).unwrap());
+        assert_eq!(index.pin(&other, "extra", 1, None), Err(Error::Overloaded));
+        index.remove_if_matches(&page, &replacement.location);
+        for i in 1..slots::pin_capacity(2) {
+            assert!(index.pin(&other, &i.to_string(), 1, None).unwrap());
+        }
+        assert_eq!(index.pin(&other, "extra", 1, None), Err(Error::Overloaded));
+    }
+
+    #[test]
+    fn restored_pins_consume_budget_and_require_validation_before_ack() {
+        let env = racer_io::Env::host();
+        let index = index(&env, 1);
+        index.set_page_capacity(1).unwrap();
+        let (page, mut entry) = indexed(descriptor("first", 17), 0);
+        entry.pins = (0..slots::pin_capacity(1))
+            .map(|i| (i.to_string(), 1))
+            .collect();
+        let mut snapshot = IndexSnapshot {
+            entries: vec![(page.clone(), entry.clone())],
+            metadata: vec![],
+        };
+        index.restore(snapshot.clone()).unwrap();
+        snapshot.entries[0].1.pins.push(("extra".into(), 1));
+        assert_eq!(index.restore(snapshot), Err(Error::CorruptRecord));
+        let token = super::super::ReadToken {
+            page: page.clone(),
+            location: entry.location,
+        };
+        assert_eq!(
+            index.pin(&page, "extra", 1, Some(&token)),
+            Err(Error::Overloaded)
+        );
+        assert!(!index.pin(&page, "0", 1, None).unwrap());
+        assert!(index.pin(&page, "0", 1, Some(&token)).unwrap());
+        assert_eq!(index.snapshot().unwrap().entries[0].1.pins, entry.pins);
+    }
+
+    #[test]
     fn restore_is_atomic_and_drops_freshness() {
         let env = racer_io::Env::host();
         let index = index(&env, 2);
@@ -2227,6 +2438,7 @@ mod accounting_tests {
                 number: crate::model::PageNumber(0),
             },
             IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 metadata,
                 key_id: crate::model::key_id_from_generation(1, 1).unwrap(),
@@ -2352,6 +2564,7 @@ mod state_tests {
 
     fn entry(page: &PageId, segment: u64) -> IndexedPage {
         IndexedPage {
+            pins: vec![],
             page_size: racer_wire::object::PageSize::DEFAULT,
             location: RecordLocation {
                 segment: SegmentId(segment),

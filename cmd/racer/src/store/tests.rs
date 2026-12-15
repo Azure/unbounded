@@ -65,6 +65,27 @@ mod index_pressure {
         id
     }
     #[test]
+    fn index_pressure_respects_overlapping_prefills_until_last_release() {
+        let env = racer_io::Env::host();
+        let f = fixture(&env, 1);
+        let index = f.store.writer.index();
+        let first = persist(&env, &f, 1);
+        for uid in ["a", "a", "b"] {
+            assert!(index.pin(&first, uid, 1, None).unwrap());
+        }
+        index.retain_pins(|uid| (uid == "b").then_some(1));
+        let segment = index.lookup(&first).unwrap().unwrap().location.segment;
+        assert!(!index.can_evict(segment));
+        let clock = SegmentClock::new(index.clone(), f.segments.clone(), 1);
+        let _ = clock.reclaim_entries();
+        assert!(index.lookup(&first).unwrap().is_some());
+        index.retain_pins(|_| None);
+        assert!(index.can_evict(segment));
+        persist(&env, &f, 2);
+        assert!(!index.pin(&first, "b", 1, None).unwrap());
+    }
+
+    #[test]
     fn small_records_turn_over_sealed_open_segment_and_checkpoint_recovers_only_live_mappings() {
         let env = racer_io::Env::host();
         let f = fixture(&env, 2);
@@ -135,6 +156,7 @@ mod index_pressure {
         persist(&env, &f, 1);
         let replacement = index.lookup(&first).unwrap().unwrap().location;
         assert_ne!(old, replacement);
+        assert!(!index.pin(&first, "job", 1, Some(&token)).unwrap());
         f.store.reader.invalidate(&token).unwrap();
         assert_eq!(index.lookup(&first).unwrap().unwrap().location, replacement);
         assert_eq!(index.lookup(&second).unwrap().unwrap().location, neighbor);
@@ -1752,6 +1774,7 @@ fn allocator_integration_validates_reader_charges_before_submission() {
         .publish(
             id.clone(),
             page_table::IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 location: page_table::RecordLocation {
                     segment: lease.id(),
@@ -1858,6 +1881,7 @@ fn index_capacity_rejection_preserves_segments_and_releases_all_charges_without_
         .publish(
             retained_id.clone(),
             page_table::IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 location,
                 metadata: retained.metadata.immutable(),
@@ -4154,6 +4178,7 @@ mod checkpoint {
             .publish(
                 page,
                 IndexedPage {
+                    pins: vec![],
                     page_size: racer_wire::object::PageSize::DEFAULT,
                     location: RecordLocation {
                         segment: allocation.id,
@@ -4714,6 +4739,9 @@ mod checkpoint {
         let mut bad = image(&env, 1);
         let duplicate = bad.shards[0].index.entries[0].clone();
         bad.shards[0].index.entries.push(duplicate);
+        assert!(checkpoint_format::encode(&bad).is_err());
+        let mut bad = image(&env, 1);
+        bad.shards[0].index.entries[0].1.pins = vec![("uid".into(), 1), ("uid".into(), 2)];
         assert!(checkpoint_format::encode(&bad).is_err());
         let mut bad = image(&env, 1);
         bad.shards[0].index.metadata.push(descriptor("v1", 18));

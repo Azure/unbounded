@@ -92,6 +92,7 @@ pub type Report = Arc<dyn Fn(u64, Vec<wire::RailMapping>) + Send + Sync>;
 /// Managed-mode bindings from the embedded authority service.
 #[derive(Clone)]
 pub struct Managed {
+    pub prefills: std::sync::Arc<racer_authority::prefill::Prefills>,
     /// Elected endpoints refreshed by discovery; read on every connection checkout.
     pub endpoints: rest::DiscoveredEndpoints,
 

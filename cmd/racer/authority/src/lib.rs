@@ -57,6 +57,7 @@ mod kube;
 mod lease;
 pub mod limits;
 mod pki;
+pub mod prefill;
 mod primary;
 mod rt;
 pub mod rules;

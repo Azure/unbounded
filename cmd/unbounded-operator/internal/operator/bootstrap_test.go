@@ -298,6 +298,7 @@ func TestRequiredCRDNames(t *testing.T) {
 		"sitepeerings.net.unbounded-cloud.io",
 		"gatewaypoolpeerings.net.unbounded-cloud.io",
 		"clustercaches.racer.unbounded-cloud.io",
+		"clustercacheprefills.racer.unbounded-cloud.io",
 	}
 
 	if crds.Names != want {

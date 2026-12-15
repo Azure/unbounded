@@ -737,6 +737,64 @@ Racer-Destination-Length: <length>
   that fail later. The difference is time spent writing pages to the GPU and
   sending frames. The host-read latency series do not include gpu-reads.
 
+### Prefill
+
+Create a cluster-scoped `ClusterCachePrefill` to keep a stable set of objects
+on disk. For **any origin**, specify up to 1,024 exact Racer keys. Use the
+same 64 lowercase hex characters and optional `Racer-Metadata` value as an
+ordinary read. Racer resolves each object's version and size through the
+cache's origin. The origin must be able to serve these requests without a
+client `Authorization` header.
+
+```yaml
+apiVersion: racer.unbounded-cloud.io/v1alpha1
+kind: ClusterCachePrefill
+metadata:
+  name: weights
+spec:
+  cacheName: custom
+  keys:
+    - key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      metadata: "model/v1/weights.bin"
+```
+
+With a native **Azure Blob** origin you can also specify `prefixes`, alone
+or alongside `keys`. Only prefix expansion needs permission to list the
+container. Prefixes match literal blob names relative to the container.
+Overlapping matches count once. If no objects match,
+`Ready` stays false with reason `NoMatches`. Listing responses are limited to
+2 MiB per page and 64 MiB in total per prefill. Racer budgets up to 128 MiB
+per parsed listing and 256 MiB across listings on a coordinator. It can
+discard idle listings and rebuild them later without releasing the pins.
+
+```yaml
+apiVersion: racer.unbounded-cloud.io/v1alpha1
+kind: ClusterCachePrefill
+metadata:
+  name: model-v1
+spec:
+  cacheName: models
+  prefixes:
+    - model/v1/weights/
+    - model/v1/tokenizer/
+```
+
+Wait for `kubectl wait --for=condition=Ready clustercacheprefill/model-v1`.
+`Ready` means every matching page is pinned on its normal owner, giving one
+distributed copy. `status.residentBlobs` and `status.residentBytes` track
+progress against `totalBlobs` and `totalBytes`. `cacheCapacityBytes` is the
+pool's shared disk capacity, not free space. Placement and segment boundaries
+can prevent a fill even when the dataset is smaller than the pool. Each worker
+also limits the total number of pins to four times its page capacity. Each
+prefill that holds a page uses one pin, even when the data is shared.
+
+Racer checks the set of keys, versions, and sizes against its original digest
+if it has to rebuild it. Use a new resource for a new dataset version.
+Pins prevent eviction under pressure. If an owner is lost, Racer clears
+readiness and retries the fill.
+Deleting the prefill releases its pins. Pages become eligible for eviction
+when no other prefill holds them.
+
 ### Prefetch
 
 Prefetch asks Racer to load object ranges into the cache before a job reads

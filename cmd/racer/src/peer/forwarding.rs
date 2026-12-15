@@ -435,7 +435,10 @@ fn response_matches(response: &MessageHead, request: &MessageHead) -> Result<()>
         }
         let pages = decode_binary(field(request, "racer-prefetch-pages")?.as_bytes())?;
         let results = decode_binary(field(response, "racer-prefetch-results")?.as_bytes())?;
-        let probe = field(request, "racer-prefetch-action")? == "probe";
+        let probe = matches!(
+            field(request, "racer-prefetch-action")?.as_str(),
+            "probe" | "handoff"
+        );
         let pages = racer_core::prefetch::decode_pages(&pages).ok_or(Error::Unauthorized)?;
         let results = racer_core::prefetch::decode_results(&results).ok_or(Error::Unauthorized)?;
         if !racer_core::prefetch::results_answer(&results, pages.len(), probe) {
@@ -918,6 +921,7 @@ mod tests {
     }
     fn prefetch_fill(pages: Vec<u64>) -> crate::peer::protocol::PrefetchAction {
         crate::peer::protocol::PrefetchAction::Fill {
+            pin: None,
             page_size: crate::model::PageSize::DEFAULT,
             pages,
             length: 8 * PAGE_BYTES + 1,
@@ -942,6 +946,11 @@ mod tests {
             &env,
             31,
             crate::peer::protocol::PrefetchAction::Fill {
+                pin: Some(crate::peer::protocol::PrefillPin {
+                    uid: "11111111-1111-4111-8111-111111111111".into(),
+                    sequence: u64::MAX,
+                    resident_only: true,
+                }),
                 page_size: crate::model::PageSize::DEFAULT,
                 pages: (0..racer_core::prefetch::MAX_OPERATION_PAGES as u64).collect(),
                 length: racer_core::prefetch::MAX_OPERATION_PAGES as u64 * PAGE_BYTES,
@@ -1013,7 +1022,31 @@ mod tests {
             PageResult::Resident,
             PageResult::Failed(FailCode::NotResident),
         ];
+        let mut pinned = prefetch_fill(vec![3]);
+        if let PrefetchAction::Fill { pin, .. } = &mut pinned {
+            *pin = Some(crate::peer::protocol::PrefillPin {
+                uid: "00000000-1111-4000-8000-000000000000".into(),
+                sequence: 42,
+                resident_only: false,
+            });
+        }
+        let mut handoff = pinned.clone();
+        if let PrefetchAction::Fill { pin: Some(pin), .. } = &mut handoff {
+            pin.resident_only = true;
+        }
         for (id, action, good, wrong) in [
+            (
+                26,
+                handoff,
+                PeerResponse::Prefetch(vec![PageResult::Failed(FailCode::NotResident)]),
+                PeerResponse::Prefetch(vec![PageResult::Admitted]),
+            ),
+            (
+                24,
+                pinned,
+                PeerResponse::Prefetch(vec![PageResult::Resident]),
+                PeerResponse::Prefetch(vec![PageResult::Failed(FailCode::NotResident)]),
+            ),
             (
                 21,
                 prefetch_fill(vec![0, 2, 5, 8]),
@@ -1102,6 +1135,7 @@ mod tests {
         use crate::peer::protocol::request_head;
         let env = racer_io::Env::host();
         let fill = |pages: Vec<u64>, length| PrefetchAction::Fill {
+            pin: None,
             page_size: crate::model::PageSize::DEFAULT,
             pages,
             length,
@@ -1207,6 +1241,7 @@ mod tests {
         use crate::peer::protocol::{PrefetchAction, SecurityCodec, request_head};
         let small = crate::model::PageSize::new(64 << 10).unwrap();
         let fill = |pages: Vec<u64>| PrefetchAction::Fill {
+            pin: None,
             page_size: small,
             pages,
             length: 2 * small.get() + 1,

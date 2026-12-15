@@ -12,7 +12,7 @@ use crate::model::{
     MetadataSelector, ObjectId, ObjectVersion, PageId, PageNumber, PageSize, RequestId,
     VersionMetadata,
 };
-use crate::peer::protocol::{Operation as PeerOperation, PeerResponse, PrefetchAction};
+use crate::peer::protocol::{Operation as PeerOperation, PeerResponse, PrefetchAction, PrefillPin};
 use crate::read::Coordinator;
 use crate::runtime::RequestScope;
 use crate::security::{Authorization, OpaqueMetadata, OriginContext};
@@ -66,6 +66,7 @@ struct Pump {
 
 /// Node-wide prefetch state shared by every worker.
 pub struct Prefetch {
+    pub(crate) prefills: OnceLock<Arc<racer_authority::prefill::Prefills>>,
     registry: Mutex<Registry>,
     owner: Mutex<OwnerBudget<PageId>>,
     /// Promoted prefetch fills: priority and when demand joined.
@@ -87,6 +88,7 @@ impl Prefetch {
         // A failed draw keeps a fixed scheduler seed; it only orders ties.
         let seed = ctx.rng.next_u64().unwrap_or_default();
         Self {
+            prefills: OnceLock::new(),
             registry: Mutex::new(Registry::new(config, seed, ctx.clock.clone())),
             owner: Mutex::new(OwnerBudget::new(config.concurrent_fills as usize, 0)),
             promoted: Mutex::new(HashMap::new()),
@@ -100,7 +102,7 @@ impl Prefetch {
         }
     }
 
-    fn now(&self) -> Instant {
+    pub(super) fn now(&self) -> Instant {
         self.ctx.now()
     }
 
@@ -112,7 +114,7 @@ impl Prefetch {
     }
 
     /// A fresh scope on this node's clock.
-    fn scope(&self, deadline: Instant) -> Result<RequestScope> {
+    pub(super) fn scope(&self, deadline: Instant) -> Result<RequestScope> {
         RequestScope::with_clock(self.request_id(), deadline, self.ctx.clock.clone())
     }
 
@@ -419,6 +421,7 @@ fn page_length(length: u64, page: u64, size: PageSize) -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_fill(
     local: &Coordinator,
+    pin: Option<&PrefillPin>,
     version: &ObjectVersion,
     pages: &[u64],
     metadata: &VersionMetadata,
@@ -443,8 +446,11 @@ pub(crate) async fn serve_fill(
         };
         let membership = membership.clone();
         async move {
-            match directory.probe_page(page.clone(), scope).await {
+            match directory.probe_page(page.clone(), pin, scope).await {
                 Ok(true) => return PageResult::Resident,
+                _ if pin.is_some_and(|p| p.resident_only) => {
+                    return PageResult::Failed(FailCode::NotResident);
+                }
                 Ok(false) => {}
                 Err(error) => return PageResult::Failed(fail_code(error)),
             }
@@ -460,6 +466,12 @@ pub(crate) async fn serve_fill(
             let result = directory
                 .prefetch_page(page.clone(), metadata.clone(), membership, context, scope)
                 .await;
+            if pin.is_some()
+                && matches!(result, Ok(PageResult::Admitted | PageResult::Resident))
+                && !matches!(directory.probe_page(page, pin, scope).await, Ok(true))
+            {
+                return PageResult::Failed(FailCode::Unavailable);
+            }
             result.unwrap_or_else(|error| PageResult::Failed(fail_code(error)))
         }
     });
@@ -480,7 +492,7 @@ async fn serve_probe(
             number: PageNumber(number),
         };
         async move {
-            match directory.probe_page(page, scope).await {
+            match directory.probe_page(page, None, scope).await {
                 Ok(true) => PageResult::Resident,
                 _ => PageResult::Failed(FailCode::NotResident),
             }
@@ -515,12 +527,25 @@ pub(crate) async fn serve(
     Ok(PeerResponse::Prefetch(match action {
         PrefetchAction::Probe { pages } => serve_probe(local, &version, &pages, scope).await,
         PrefetchAction::Fill {
+            pin,
             pages,
             length,
             content_type,
             priority,
             page_size,
         } => {
+            // A peer's request can race the watch on this owner, or arrive
+            // after deletion. Never relabel a retained route with a newer assignment.
+            if let Some(pin) = &pin
+                && !local
+                    .prefetch_directory()
+                    .prefetch
+                    .prefills
+                    .get()
+                    .is_some_and(|p| p.assigned(&pin.uid, &version.object.cache.0, pin.sequence))
+            {
+                return Ok(PeerResponse::Unavailable);
+            }
             // Pages are numbered at the sender's page size; the cluster has one.
             if local.page_size()? != page_size {
                 return Err(Error::InvalidRequest);
@@ -531,7 +556,15 @@ pub(crate) async fn serve(
                 length,
             };
             serve_fill(
-                local, &version, &pages, &metadata, priority, membership, context, scope,
+                local,
+                pin.as_ref(),
+                &version,
+                &pages,
+                &metadata,
+                priority,
+                membership,
+                context,
+                scope,
             )
             .await
         }
@@ -539,9 +572,10 @@ pub(crate) async fn serve(
 }
 
 /// Dispatch one batch to the pages' rank-0 owners.
-async fn dispatch(
+pub(crate) async fn dispatch(
     local: &Coordinator,
     batch: Batch,
+    pin: Option<PrefillPin>,
 ) -> Vec<(UnitKey, UnitOutcome, Option<NodeId>)> {
     let version = batch.metadata.version.clone();
     let unit = |page| UnitKey {
@@ -559,10 +593,20 @@ async fn dispatch(
     let Ok(scope) = prefetch.scope(prefetch.now() + DISPATCH_TIMEOUT) else {
         return all(UnitOutcome::Retry(RetryKind::Unavailable, None));
     };
-    let membership = match local.cache_membership(&version.object.cache) {
-        Ok(membership) => membership,
+    let (membership, sequence) = match local.cache_membership(&version.object.cache) {
+        Ok(route) => route,
         Err(error) => return all(classify(error)),
     };
+    // Capture the publication before ranking or yielding. An old pass cannot
+    // count work on a different publication toward its readiness.
+    if let Some(p) = &pin
+        && (p.sequence != sequence
+            || prefetch.prefills.get().is_some_and(|prefills| {
+                !prefills.assigned(&p.uid, &version.object.cache.0, sequence)
+            }))
+    {
+        return all(UnitOutcome::Retry(RetryKind::Unavailable, None));
+    }
     let context = match origin_context(&version.object, &batch.context) {
         Ok(context) => context,
         Err(_) => return all(UnitOutcome::Failed(RefError::OriginError)),
@@ -591,6 +635,7 @@ async fn dispatch(
     }
     let groups = groups.into_iter().map(|(owner, pages)| {
         let membership = membership.clone();
+        let pin = pin.as_ref();
         let context = &context;
         let scope = &scope;
         let me = &me;
@@ -600,6 +645,7 @@ async fn dispatch(
             let outcomes: Vec<UnitOutcome> = if &owner == me {
                 serve_fill(
                     local,
+                    pin,
                     &batch.metadata.version,
                     &pages,
                     &batch.metadata,
@@ -616,6 +662,7 @@ async fn dispatch(
                 let operation = PeerOperation::Prefetch {
                     version: batch.metadata.version.clone(),
                     action: PrefetchAction::Fill {
+                        pin: pin.cloned(),
                         pages: pages.clone(),
                         length: batch.metadata.length,
                         content_type: batch.metadata.content_type.clone(),
@@ -690,7 +737,7 @@ async fn run_pump(prefetch: Arc<Prefetch>, local: Rc<Coordinator>) {
                     break;
                 };
                 let local = local.clone();
-                inflight.push(Box::pin(async move { dispatch(&local, batch).await }));
+                inflight.push(Box::pin(async move { dispatch(&local, batch, None).await }));
             }
         }
         if inflight.is_empty() {
@@ -733,19 +780,18 @@ async fn run_pump(prefetch: Arc<Prefetch>, local: Rc<Coordinator>) {
     }
 }
 
-/// Resolve each distinct ref version with the ticket's credentials.
-async fn resolve(
+/// Resolve each distinct ref version through the cache's configured origin.
+pub(super) async fn resolve(
     local: &Coordinator,
     cache: &CacheId,
     membership: &Arc<Membership>,
-    spec: &api::Spec,
+    refs: &[api::Ref],
     authorization: Option<&Arc<Zeroizing<Vec<u8>>>>,
 ) -> Vec<Resolution> {
     type Distinct = (crate::model::CacheKey, Option<String>, Option<String>);
     let mut distinct: Vec<Distinct> = Vec::new();
     let mut index: HashMap<Distinct, usize> = HashMap::new();
-    let positions: Vec<usize> = spec
-        .refs
+    let positions: Vec<usize> = refs
         .iter()
         .map(|r| {
             let key = (
@@ -884,7 +930,7 @@ async fn handle_inner(
         PrefetchRequest::Put {
             id, authorization, ..
         } => {
-            let membership = local
+            let (membership, _) = local
                 .cache_membership(cache)
                 .map_err(|_| unavailable("cache is not ready"))?;
             if local.cache_passthrough(cache) {
@@ -901,7 +947,14 @@ async fn handle_inner(
             {
                 return Ok(json(200, &*status));
             }
-            let resolved = resolve(local, cache, &membership, &spec, authorization.as_ref()).await;
+            let resolved = resolve(
+                local,
+                cache,
+                &membership,
+                &spec.refs,
+                authorization.as_ref(),
+            )
+            .await;
             scope.check().map_err(|_| unavailable("request expired"))?;
             // The cluster adopts one page size and never changes it.
             let page_size = local
