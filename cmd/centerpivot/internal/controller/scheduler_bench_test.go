@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"testing"
 	"time"
@@ -24,6 +25,12 @@ import (
 
 // BenchmarkSchedule measures one pass, except for NoUpdate, which measures five
 // consecutive passes as each check immediately gives the only slot back.
+//
+// machines-listed/s counts Machine entries returned by List, including repeats,
+// divided by total scheduling wall time, including sorting, patching and Writes
+// bookkeeping. Each iteration starts with a fresh Writes tracker, so it misses
+// the cost of write history accumulated in production. The small fixture objects
+// and fresh tracker make these results unsuitable for production sizing.
 func BenchmarkSchedule(b *testing.B) {
 	percent := intstr.FromString("10%")
 	held := &State{Phase: PhaseHeld, HeldApp: aclApp}
@@ -180,8 +187,11 @@ func newScheduleCache(b *testing.B, size, sites int, limit *intstr.IntOrString, 
 		agent, err := info.Marshal()
 		require.NoError(b, err)
 
+		nodeLabels := maps.Clone(labels)
+		nodeLabels[corev1.LabelArchStable] = "amd64"
+
 		c.nodes.Items = append(c.nodes.Items, corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: map[string]string{names.AgentInfoAnnotation: agent}},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: nodeLabels, Annotations: map[string]string{names.AgentInfoAnnotation: agent}},
 			Status:     corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}},
 		})
 	}
