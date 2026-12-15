@@ -4,6 +4,8 @@
 package centerpivot
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"slices"
 	"testing"
@@ -11,12 +13,16 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/operatorapi"
@@ -122,6 +128,140 @@ func TestPlanRemovesEverythingWhenNoSiteEnablesIt(t *testing.T) {
 	slices.Sort(applied)
 	slices.Sort(deleted)
 	assert.Equal(t, applied, deleted, "cleanup deletes exactly what install applies")
+}
+
+func TestPlanWarnsOnDisable(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, unboundedv1alpha3.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: component.DefaultNamespace}}
+	deleting := deployment.DeepCopy()
+	deleting.DeletionTimestamp = ptr.To(metav1.Now())
+	deleting.Finalizers = []string{"example.com/cleanup"}
+	grant := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
+		Name: "acl-2", Finalizers: []string{operatorapi.GrantFinalizer},
+		Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Staging","grant":{"server":"https://example.com/secret"}}`},
+	}}
+	held := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
+		Name: "acl-1", Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Held","reason":"secret"}`},
+	}}
+	idle := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
+		Name: "acl-0", Finalizers: []string{"example.com/grant"},
+		Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Idle"}`},
+	}}
+	withoutFinalizer := func(name, state string) client.Object {
+		return &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Annotations: map[string]string{operatorapi.StateAnnotation: state},
+		}}
+	}
+
+	for _, tt := range []struct {
+		name    string
+		objects []client.Object
+		noSites bool
+		getErr  error
+		listErr error
+		lists   int
+		want    []string
+	}{
+		{name: "already off", objects: []client.Object{grant, held}},
+		{name: "already removing", objects: []client.Object{deleting, grant}},
+		{name: "nothing stranded", objects: []client.Object{deployment, idle}, lists: 1},
+		{
+			name: "last Site disabled", objects: []client.Object{deployment, grant, idle, held}, lists: 1,
+			want: []string{
+				`"grantFinalizers":1`, `"holds":1`, `"firstMachine":"acl-1"`,
+				"update requests, taints or autoscaler protections", "before manual cleanup",
+			},
+		},
+		{
+			name: "last Site deleted with a finalizer alone", noSites: true, lists: 1,
+			objects: []client.Object{deployment, &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
+				Name: "acl-2", Finalizers: []string{"centerpivot.unbounded-cloud.io/grant"},
+			}}},
+			want: []string{`"grantFinalizers":1`, `"holds":0`, `"firstMachine":"acl-2"`},
+		},
+		{
+			name: "unfinished work without grants", lists: 1,
+			objects: []client.Object{
+				deployment, idle,
+				withoutFinalizer("acl-3", `{"phase":"Checking"}`),
+				withoutFinalizer("acl-4", `{"phase":"Recovering"}`),
+				withoutFinalizer("acl-5", `{"phase":"Idle","workloads":[{"name":"web"}]}`),
+			},
+			want: []string{`"unfinished":3`, `"grantFinalizers":0`, `"holds":0`, `"firstMachine":"acl-3"`},
+		},
+		{
+			name: "pending report without finalizer", lists: 1,
+			objects: []client.Object{deployment, withoutFinalizer("acl-6", `{"phase":"Idle","endGrant":{"server":"https://example.com/secret"}}`)},
+			want:    []string{`"unfinished":1`, `"grantFinalizers":0`},
+		},
+		{
+			name: "unreadable state", lists: 1,
+			objects: []client.Object{deployment, withoutFinalizer("acl-6", `{`), withoutFinalizer("acl-7", `{}`)},
+			want:    []string{`"holds":2`},
+		},
+		{
+			name: "hold alone", objects: []client.Object{deployment, held}, lists: 1,
+			want: []string{`"grantFinalizers":0`, `"holds":1`},
+		},
+		{
+			name: "deployment cache read failed", getErr: assert.AnError,
+			want: []string{"couldn't read the Deployment"},
+		},
+		{
+			name: "machine cache read failed", objects: []client.Object{deployment}, lists: 1, listErr: assert.AnError,
+			want: []string{"without checking"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var logs bytes.Buffer
+
+			ctx := log.IntoContext(t.Context(), zap.New(zap.WriteTo(&logs)))
+			lists := 0
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if tt.getErr != nil {
+						return tt.getErr
+					}
+
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists++
+
+					require.IsType(t, &metav1.PartialObjectMetadataList{}, list)
+
+					if tt.listErr != nil {
+						return tt.listErr
+					}
+
+					return c.List(ctx, list, opts...)
+				},
+			}).Build()
+
+			var sites []unboundedv1alpha3.Site
+			if !tt.noSites {
+				sites = append(sites, site("edge", false))
+			}
+
+			env := &component.Env{Client: cl, Namespace: component.DefaultNamespace}
+			plan, result, err := (Component{}).Plan(ctx, env, sites)
+			require.NoError(t, err)
+			assert.Equal(t, cleanupPlan(env.Namespace), plan)
+			assert.Equal(t, component.Disabled("no Site enables centerpivot"), result)
+			assert.Equal(t, tt.lists, lists)
+			assert.NotContains(t, logs.String(), "secret")
+			assert.Equal(t, len(tt.want) > 0, logs.Len() > 0, logs.String())
+
+			for _, want := range tt.want {
+				assert.Contains(t, logs.String(), want)
+			}
+		})
+	}
 }
 
 func TestPlanReportsHolds(t *testing.T) {
@@ -260,7 +400,10 @@ func TestPlanReportsGrantsNotEnded(t *testing.T) {
 			name:       "not ended for a while",
 			state:      ending(now.Add(-15 * time.Minute)),
 			wantReason: ReasonGrantsNotEnded,
-			want:       []string{"Machine acl-1's Nebraska grant on nebraska.example.com since 2026-11-18T09:45:00Z"},
+			want: []string{
+				"Machine acl-1's Nebraska grant on nebraska.example.com since 2026-11-18T09:45:00Z",
+				"may block updates", "correct the duplicate mapping", "can't report the grant or remove the finalizer",
+			},
 		},
 		{
 			name:        "being ended",
