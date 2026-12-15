@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -285,6 +286,66 @@ func TestMachineReconciler_NilSSHSpec_Skipped(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Provisioning flow tests
 // ---------------------------------------------------------------------------
+
+func TestMachineReconciler_Provisioning_NodeNameLength(t *testing.T) {
+	t.Parallel()
+
+	s := newTestScheme(t)
+	sshSecret := newSSHKeySecret(t, "ssh-key-secret")
+	bootstrapSecret := newBootstrapTokenSecret("bootstrap-token-abc123")
+
+	for _, tt := range []struct {
+		name        string
+		machineName string
+		nodeRef     string
+		valid       bool
+	}{
+		{name: "63-character Machine name", machineName: strings.Repeat("a", 63), valid: true},
+		{name: "64-character Machine name", machineName: strings.Repeat("a", 64)},
+		{name: "long Machine with 63-character NodeRef", machineName: strings.Repeat("a", 64), nodeRef: strings.Repeat("b", 63), valid: true},
+		{name: "short Machine with 64-character NodeRef", machineName: "machine", nodeRef: strings.Repeat("b", 64)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			machine := newTestMachine(tt.machineName, "10.0.0.1:22", "testuser", defaultKubernetes())
+			if tt.nodeRef != "" {
+				machine.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: tt.nodeRef}
+			}
+
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(s).
+				WithObjects(machine, sshSecret.DeepCopy(), bootstrapSecret.DeepCopy()).
+				WithStatusSubresource(machine).
+				Build()
+			provisioner := &mockProvisioner{}
+			reconciler := &MachineReconciler{
+				Client:              fakeClient,
+				ReachabilityChecker: &mockReachabilityChecker{},
+				Provisioner:         provisioner,
+			}
+			key := client.ObjectKeyFromObject(machine)
+
+			result, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+
+			var updated unboundedv1alpha3.Machine
+			require.NoError(t, fakeClient.Get(context.Background(), key, &updated))
+
+			if tt.valid {
+				require.True(t, provisioner.called)
+				require.Equal(t, unboundedv1alpha3.MachinePhaseJoining, updated.Status.Phase)
+			} else {
+				require.False(t, provisioner.called, "invalid Node names must not reach SSH provisioning")
+				require.Equal(t, unboundedv1alpha3.MachinePhaseFailed, updated.Status.Phase)
+				require.Equal(t, RequeueAfterFailed, result.RequeueAfter)
+				require.Contains(t, updated.Status.Message, "63")
+				require.Contains(t, updated.Status.Message, "shorter")
+				require.Contains(t, updated.Status.Message, "spec.kubernetes.nodeRef.name")
+			}
+		})
+	}
+}
 
 func TestMachineReconciler_Provisioning_Success(t *testing.T) {
 	t.Parallel()
@@ -1321,6 +1382,34 @@ func TestReconcileNodeJoin_Joining_NodeFound(t *testing.T) {
 	err = fakeClient.Get(context.Background(), req.NamespacedName, &updated)
 	require.NoError(t, err)
 	require.Equal(t, unboundedv1alpha3.MachinePhaseReady, updated.Status.Phase)
+}
+
+func TestReconcileNodeJoin_EmptyNodeRef(t *testing.T) {
+	t.Parallel()
+
+	s := newTestScheme(t)
+	machine := newTestMachine("test-machine", "10.0.0.1:22", "testuser", defaultKubernetes())
+	machine.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{}
+	machine.Status.Phase = unboundedv1alpha3.MachinePhaseJoining
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "test-machine"}}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(s).
+		WithObjects(machine, node).
+		WithStatusSubresource(machine).
+		Build()
+	reconciler := &MachineReconciler{
+		Client:              fakeClient,
+		ReachabilityChecker: &mockReachabilityChecker{},
+	}
+	key := client.ObjectKeyFromObject(machine)
+
+	_, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+
+	var updated unboundedv1alpha3.Machine
+	require.NoError(t, fakeClient.Get(context.Background(), key, &updated))
+	require.Equal(t, unboundedv1alpha3.MachinePhaseReady, updated.Status.Phase)
+	require.Equal(t, "test-machine", updated.Spec.Kubernetes.NodeRef.Name)
 }
 
 func TestReconcileNodeJoin_Ready_NodeStillExists(t *testing.T) {

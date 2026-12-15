@@ -3362,6 +3362,129 @@ def run_agent(node_config: NodeConfig, *, reinstall: bool = False) -> None:
     log("Agent bootstrap completed")
 
 
+def inject_late_bootstrap_failure() -> None:
+    """Block a late daemon asset to exercise incomplete bootstrap recovery."""
+    inject = (
+        "for i in $(seq 1 600); do "
+        "if test -f /var/lib/unbounded/agent/install-state.json; then "
+        f"mkdir -p {DAEMON_BIN_DIR}/unbounded-agent-daemon-recovery.sh; exit 0; fi; "
+        "sleep 1; done; exit 1"
+    )
+    ssh_cmd("sudo systemd-run --unit=p6-bootstrap-injection --collect /bin/bash -c " + shlex.quote(inject))
+
+
+def create_site_bootstrap_token() -> None:
+    """Create a site token that can bootstrap kubelet and the agent daemon."""
+    log("Creating bootstrap token...")
+    token_id = secrets.token_hex(3)
+    token_secret = secrets.token_hex(8)
+    token_expiration = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 24 * 60 * 60))
+    (VM_DIR / "token-id").write_text(token_id)
+    bootstrap_group = "system:bootstrappers:unbounded-agent-daemons"
+
+    token_manifest = json.dumps({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": f"bootstrap-token-{token_id}",
+            "namespace": "kube-system",
+            "labels": {
+                "unbounded-cloud.io/site": E2E_SITE_NAME,
+            },
+        },
+        "type": "bootstrap.kubernetes.io/token",
+        "data": {
+            "token-id": _b64(token_id),
+            "token-secret": _b64(token_secret),
+            "expiration": _b64(token_expiration),
+            "usage-bootstrap-authentication": _b64("true"),
+            "usage-bootstrap-signing": _b64("true"),
+            "auth-extra-groups": _b64(bootstrap_group),
+        },
+    })
+    kubectl(["apply", "-f", "-"], input=token_manifest.encode())
+    log("Bootstrap token created")
+
+
+def assert_ssh_registration(machine_name: str, hostname: str, machine: dict,
+                            nodes: list[dict]) -> str:
+    """Require the persisted binding and both readiness signals, not just existence."""
+    if not hostname or hostname == machine_name:
+        die("SSH registration requires a different, nonempty OS hostname")
+    if machine.get("status", {}).get("phase") != "Ready":
+        die("SSH-registered Machine is not Ready")
+    reference = machine.get("spec", {}).get("kubernetes", {}).get("nodeRef", {}).get("name")
+    if reference != machine_name:
+        die(f"SSH registration stored unexpected NodeRef: {reference!r}")
+    if any(node.get("metadata", {}).get("name") == hostname for node in nodes):
+        die("SSH registration created an unexpected hostname-named Node")
+    matching = [node for node in nodes if node.get("metadata", {}).get("name") == machine_name]
+    if len(matching) != 1:
+        die(f"expected exactly one SSH-registered Node named {machine_name}")
+    node = matching[0]
+    if not any(condition.get("type") == "Ready" and condition.get("status") == "True"
+               for condition in node.get("status", {}).get("conditions", [])):
+        die("SSH-registered Node is not Kubernetes Ready")
+    uid = node.get("metadata", {}).get("uid", "")
+    if not uid:
+        die("SSH-registered Node has no UID")
+    return uid
+
+
+def _run_ssh_registration_inner(agent_url: str) -> None:
+    machine_name = f"{E2E_SITE_NAME}-{AGENT_MACHINE_NAME}"
+    config_name = f"{machine_name}-config"
+    wait_for_cloud_init()
+    hostname = ssh_capture("test ! -e /var/lib/unbounded/agent/install-state.json && hostname").strip()
+    if not hostname or hostname == machine_name:
+        die("SSH registration requires a fresh VM with a mismatched hostname")
+    for resource in ("nodes", "machines"):
+        listing = json.loads(kubectl_capture(["get", resource, "-o", "json"]))
+        existing = listing["items"]
+        if any(obj["metadata"]["name"] in (machine_name, hostname) for obj in existing):
+            die(f"SSH registration requires fresh {resource}")
+
+    create_site_bootstrap_token()
+    kubectl(["apply", "-f", "-"], input=json.dumps({
+        "apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "MachineConfiguration",
+        "metadata": {"name": config_name},
+        "spec": {"machineSelector": {"matchLabels": {"unbounded-cloud.io/site": E2E_SITE_NAME}},
+                 "updateStrategy": {"type": "OnDelete"}, "template": {
+            "kubernetes": {"version": kubernetes_server_version()},
+        }},
+    }).encode())
+
+    run([KUBECTL_UNBOUNDED, "machine", "register",
+         "--site", E2E_SITE_NAME, "--name", AGENT_MACHINE_NAME,
+         "--host", VM_IP, "--ssh-username", VM_SSH_USER,
+         "--ssh-private-key", str(SSH_KEY), "--namespace", UNBOUNDED_NS,
+         "--agent-url", agent_url])
+    kubectl(["wait", f"machine/{machine_name}", "--for=jsonpath={.status.phase}=Ready",
+             "--timeout=1200s"])
+    wait_for_node_ready(machine_name, 600)
+    machine = json.loads(kubectl_capture(["get", "machine", machine_name, "-o", "json"]))
+    nodes = json.loads(kubectl_capture(["get", "nodes", "-o", "json"]))["items"]
+    assert_ssh_registration(machine_name, hostname, machine, nodes)
+    if ssh_capture("hostname").strip() != hostname:
+        die("SSH provisioning changed the OS hostname")
+    log(f"SSH registration bound Machine and Node {machine_name} without changing OS hostname {hostname}")
+
+
+def run_ssh_registration(node_config: NodeConfig) -> None:
+    if HOST_BASE_OS not in ("ubuntu2404", "ubuntu2604") or isolation_mode() != "nspawn":
+        die("ssh-registration requires a conventional Ubuntu host in nspawn mode")
+    if node_config != load_node_config(None) or os.environ.get("AGENT_URL"):
+        die("ssh-registration requires the default node config and branch-built agent")
+    agent_url = prepare_agent_artifacts()
+    httpd = HTTPServer((VM_GATEWAY, SERVE_PORT), _make_handler(str(VM_DIR)))
+    Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        _run_ssh_registration_inner(agent_url)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def run_agent_recovery(node_config: NodeConfig) -> None:
     """Inject a late bootstrap failure, then retry the identical generated input."""
     previous = os.environ.get("E2E_BOOTSTRAP_RECOVERY")
@@ -3939,38 +4062,7 @@ def _run_agent_inner(agent_url: str, node_config: NodeConfig, *, reinstall: bool
     api_server = kind_api_server_url()
     log(f"API server: {api_server}")
 
-    # Create bootstrap token.
-    # Add the daemon-specific bootstrap group so Machina can approve the
-    # daemon controller CSR after kubelet bootstrap completes.
-    log("Creating bootstrap token...")
-    token_id = secrets.token_hex(3)
-    token_secret = secrets.token_hex(8)
-    token_expiration = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 24 * 60 * 60))
-    (VM_DIR / "token-id").write_text(token_id)
-    bootstrap_group = "system:bootstrappers:unbounded-agent-daemons"
-
-    token_manifest = json.dumps({
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": {
-            "name": f"bootstrap-token-{token_id}",
-            "namespace": "kube-system",
-            "labels": {
-                "unbounded-cloud.io/site": E2E_SITE_NAME,
-            },
-        },
-        "type": "bootstrap.kubernetes.io/token",
-        "data": {
-            "token-id": _b64(token_id),
-            "token-secret": _b64(token_secret),
-            "expiration": _b64(token_expiration),
-            "usage-bootstrap-authentication": _b64("true"),
-            "usage-bootstrap-signing": _b64("true"),
-            "auth-extra-groups": _b64(bootstrap_group),
-        },
-    })
-    kubectl(["apply", "-f", "-"], input=token_manifest.encode())
-    log("Bootstrap token created")
+    create_site_bootstrap_token()
 
     # Generate bootstrap script via kubectl-unbounded.
     # manual-bootstrap auto-detects the API server, CA cert, Kubernetes
@@ -4060,13 +4152,7 @@ def _run_agent_inner(agent_url: str, node_config: NodeConfig, *, reinstall: bool
     if os.environ.get("E2E_BOOTSTRAP_RECOVERY") == "1":
         # Make a daemon asset unwritable after ownership admission. The node
         # stage precedes the failing asset write, without a production failpoint.
-        inject = (
-            "for i in $(seq 1 600); do "
-            "if test -f /var/lib/unbounded/agent/install-state.json; then "
-            f"mkdir -p {DAEMON_BIN_DIR}/unbounded-agent-daemon-recovery.sh; exit 0; fi; "
-            "sleep 1; done; exit 1"
-        )
-        ssh_cmd("sudo systemd-run --unit=p6-bootstrap-injection --collect /bin/bash -c " + shlex.quote(inject))
+        inject_late_bootstrap_failure()
         result = subprocess.run([
             "timeout", "1200", "ssh", *SSH_OPTS, SSH_TARGET,
             f"sudo {env_prefix} /tmp/bootstrap.sh",
@@ -7937,6 +8023,7 @@ SUITES: dict[str, list[str]] = {
                   "validate-controllers-healthy", "dump-persisted-agent-config", "validate-kube-proxy", "validate-machine-cr-created",
                   "validate-node-reboot-operation", "validate-workload", "validate-node-repave-upgrade"],
     "configuration": ["validate-node-configs"],
+    "ssh-registration": ["run-ssh-registration"],
     "fresh-bootstrap": ["run-agent", "wait-for-node", "validate-workload"],
     # A host installed before the host root, linked and then moved; see README.
     # Files staged beside the host root before the install must survive each
@@ -8103,6 +8190,7 @@ def _without_node_config(func: Callable[[], None]) -> Command:
 
 
 COMMANDS: dict[str, Command] = {
+    "run-ssh-registration": run_ssh_registration,
     "run-agent-recovery": run_agent_recovery,
     "validate-bootstrap-repair": _without_node_config(validate_bootstrap_repair),
     "configure-kind-kube-proxy": _without_node_config(configure_kind_kube_proxy),

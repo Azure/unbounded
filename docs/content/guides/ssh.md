@@ -119,6 +119,13 @@ The `kubernetes.version` is resolved automatically from the cluster's API
 server version. The `bootstrapTokenRef` references the bootstrap token created
 by `site init` for the site; the controller reads it from `kube-system`.
 
+Machina provisions the Node as `spec.kubernetes.nodeRef.name` when set, or as the
+Machine name otherwise. The name must fit kubelet's `kubernetes.io/hostname`
+label limit of 63 characters, including the `<site>-` prefix added by
+`machine register`. Machina marks an invalid name **Failed** before provisioning;
+use a shorter Machine name or set a valid `spec.kubernetes.nodeRef.name`.
+The OS hostname is unchanged.
+
 See the [CRD Reference](https://unbounded-cloud.io/reference/machina-crd/) for the full list of fields.
 
 ## Bastion Hosts
@@ -182,7 +189,7 @@ Machines move through phases: **Pending** &rarr; **Provisioning** &rarr; **Joini
 |---|---|
 | **Pending** | SSH unreachable; retries every 30 s. |
 | **Provisioning** | SSH session active, install script running on target. |
-| **Joining** | Script succeeded; waiting for the Node to register with label `unbounded-cloud.io/machine=<name>` (polls every 30 s). |
+| **Joining** | Script succeeded; waiting for the Node named by `spec.kubernetes.nodeRef.name`, or the Machine name if unset (polls every 30 s). |
 | **Ready** | Node exists and is tracked (re-checked every 5 min; reverts to Joining if the Node disappears). |
 | **Failed** | SSH or script error; retries every 60 s with no limit. |
 | **Rebooting** | Machine is undergoing a reboot operation (used by the metalman bare-metal controller). |
@@ -213,6 +220,18 @@ missing `sudo` or `curl`.
 hasn't registered. SSH into the target and check `journalctl -u kubelet` for
 join errors. Verify the bootstrap token hasn't expired and that the machine has
 HTTPS connectivity to the API server.
+
+Nodes already registered under the OS hostname are not renamed or migrated.
+To bind one to its Machine, set the reference explicitly:
+
+```bash
+kubectl patch machine <machine> --type=merge \
+  -p '{"spec":{"kubernetes":{"nodeRef":{"name":"<node>"}}}}'
+```
+
+The Machine also needs a matching or explicitly assigned MachineConfiguration.
+Without one, the configuration binding controller resets its phase to
+**Pending** ([#261](https://github.com/Azure/unbounded/issues/261)).
 
 {{< callout type="warning" >}}
 **Security considerations** -- SSH host key verification is currently disabled. SSH keys are stored as Kubernetes Secrets in the `unbounded-system` namespace. The install script runs as root via `sudo -E bash`. Ensure you trust the network path between the machina controller and target machines. All binary downloads use HTTPS. Supported key types: Ed25519, RSA, ECDSA.

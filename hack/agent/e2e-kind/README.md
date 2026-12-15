@@ -1,7 +1,7 @@
 # Agent e2e: local and CI
 
 `e2e.py` defines shared `setup`, `lifecycle`, `configuration`, `fresh-bootstrap`,
-`bootstrap-recovery`, and `migration` suites. Run
+`bootstrap-recovery`, `ssh-registration`, and `migration` suites. Run
 `e2e.py list-suite --suite lifecycle` to inspect the exact sequence.
 The host lifecycle includes existing upgrade/rollback, reset/reinstall, and repave
 operations plus an unassisted host reboot with fresh node identity and workload/DNS.
@@ -34,6 +34,17 @@ bootstrap rendering). A command refuses to run unless the file holds only the
 use as it is instead; it gets the same check. The metalman smokes
 (`hack/smoke-metalman.py`, `hack/smoke-metalman-http.py`) do the same for the
 `kind` cluster with a file in their temporary directory.
+
+## SSH registration regression
+
+Runs `machine register` on a fresh Ubuntu VM whose OS hostname differs from the
+site-prefixed Machine name. Checks Machine and Node readiness, the persisted
+NodeRef, no hostname-named extra Node, and an unchanged OS hostname.
+
+```sh
+HOST_BASE_OS=ubuntu2404 E2E_SUITE=ssh-registration \
+  bash hack/agent/e2e-kind/run-local.sh
+```
 
 ## Azure Container Linux (immutable hosts)
 
