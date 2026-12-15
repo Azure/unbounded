@@ -57,39 +57,6 @@ type Hold struct {
 	Site string
 }
 
-// HoldOf returns the hold in a Machine's annotations, and whether the node is
-// held. As centerpivot does, it counts a state that can't be read as a hold.
-func HoldOf(annotations map[string]string) (Hold, bool) {
-	value, ok := annotations[StateAnnotation]
-	if !ok {
-		return Hold{}, false
-	}
-
-	var state struct {
-		Phase     string          `json:"phase"`
-		Site      string          `json:"site"`
-		Reason    string          `json:"reason"`
-		HeldApp   string          `json:"heldApp"`
-		KeepTaint bool            `json:"keepTaint"`
-		EndGrant  json.RawMessage `json:"endGrant"`
-		Workloads []any           `json:"workloads"`
-	}
-	if err := json.Unmarshal([]byte(value), &state); err != nil || state.Phase == "" {
-		return Hold{Reason: "its state can't be read"}, true
-	}
-
-	hold := Hold{
-		Reason:      state.Reason,
-		App:         state.HeldApp,
-		EndingGrant: len(state.EndGrant) > 0 && string(state.EndGrant) != "null",
-		Recovering:  len(state.Workloads) > 0,
-		Tainted:     state.KeepTaint,
-		Site:        state.Site,
-	}
-
-	return hold, state.Phase == "Held"
-}
-
 // GrantToEnd is a Nebraska grant centerpivot is still trying to end for a node.
 // The node gets no update slot meanwhile, and no node starts an update from
 // its Nebraska server.
@@ -104,26 +71,71 @@ type GrantToEnd struct {
 	Site string
 }
 
-// GrantToEndOf returns the grant a Machine's annotations say centerpivot is
-// still trying to end, if any.
-func GrantToEndOf(annotations map[string]string) (GrantToEnd, bool) {
+// StatusOf reads the hold and grant to end from a Machine's annotations.
+// Either can be absent. An unreadable state counts as a hold.
+func StatusOf(annotations map[string]string) (*Hold, *GrantToEnd) {
 	value, ok := annotations[StateAnnotation]
 	if !ok {
-		return GrantToEnd{}, false
+		return nil, nil
 	}
 
 	var state struct {
-		Site     string `json:"site"`
-		EndGrant *struct {
-			Server string `json:"server"`
-		} `json:"endGrant"`
-		EndingSince time.Time `json:"endingSince"`
-	}
-	if err := json.Unmarshal([]byte(value), &state); err != nil || state.EndGrant == nil {
-		return GrantToEnd{}, false
+		Phase       string           `json:"phase"`
+		Site        any              `json:"site"`
+		Reason      string           `json:"reason"`
+		HeldApp     string           `json:"heldApp"`
+		KeepTaint   bool             `json:"keepTaint"`
+		Workloads   []any            `json:"workloads"`
+		EndGrant    *json.RawMessage `json:"endGrant"`
+		EndingSince json.RawMessage  `json:"endingSince"`
 	}
 
-	return GrantToEnd{Server: state.EndGrant.Server, Since: state.EndingSince, Site: state.Site}, true
+	err := json.Unmarshal([]byte(value), &state)
+
+	// The Site is common to both reports. A bad hold field mustn't hide a
+	// readable grant, or a bad grant timestamp hide a hold that stops an app.
+	site, ok := state.Site.(string)
+	if !ok && state.Site != nil {
+		return &Hold{Reason: "its state can't be read"}, nil
+	}
+
+	grant := grantToEnd(site, state.EndGrant, state.EndingSince)
+	if err != nil || state.Phase == "" {
+		return &Hold{Reason: "its state can't be read"}, grant
+	}
+
+	if state.Phase != "Held" {
+		return nil, grant
+	}
+
+	return &Hold{
+		Reason:      state.Reason,
+		App:         state.HeldApp,
+		EndingGrant: state.EndGrant != nil,
+		Recovering:  len(state.Workloads) > 0,
+		Tainted:     state.KeepTaint,
+		Site:        site,
+	}, grant
+}
+
+func grantToEnd(site string, endGrant *json.RawMessage, endingSince json.RawMessage) *GrantToEnd {
+	if endGrant == nil {
+		return nil
+	}
+
+	var grant struct {
+		Server string `json:"server"`
+	}
+	if err := json.Unmarshal(*endGrant, &grant); err != nil {
+		return nil
+	}
+
+	var since time.Time
+	if endingSince != nil && since.UnmarshalJSON(endingSince) != nil {
+		return nil
+	}
+
+	return &GrantToEnd{Server: grant.Server, Since: since, Site: site}
 }
 
 // Source is a Nebraska update URL and one of the app IDs served from it, which
