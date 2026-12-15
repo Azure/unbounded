@@ -199,7 +199,7 @@ class Nebraska:
         self.log(f"Nebraska {COMMIT[:12]} is up at {self.url}")
 
     def stop(self) -> None:
-        self._podman("pod", "rm", "-f", "--ignore", self.name, check=False)
+        self._podman("pod", "rm", "-f", "--ignore", self.name)
 
     def running(self) -> bool:
         result = self._podman("pod", "inspect", "--format", "{{.State}}", self.name, check=False)

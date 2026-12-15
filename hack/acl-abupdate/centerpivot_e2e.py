@@ -159,6 +159,8 @@ REBUILD_SECONDS = 20 * 60
 # Long enough for the scheduler, every 30s, to give a free slot to a due node.
 SCHEDULE_SECONDS = 90
 SAMPLE_SECONDS = 5
+# Tolerate a missed poll, but never miss a whole 30s scheduler interval.
+MAX_SAMPLE_GAP = 3 * SAMPLE_SECONDS
 
 
 # ---------------------------------------------------------------------------------------------
@@ -433,6 +435,8 @@ def ignition_payload(doc: dict[str, Any], local_api_server: str, api_server: str
     if config_path not in files or not binary:
         raise StepError(f"the Ignition config has no agent config or binary: {sorted(files)}, {binary!r}")
     config = json.loads(files[config_path]["content"])
+    # The Site has no Gantry. The host agent needs its own opt-out.
+    config["Gantry"] = {**(config.get("Gantry") or {}), "Disabled": True}
     kubelet = config["Kubelet"]
     kubelet["ApiServer"] = kubelet["ApiServer"].replace(local_api_server, api_server)
     if kubelet["ApiServer"] != api_server:
@@ -462,9 +466,10 @@ def state_of(machine: dict[str, Any] | None) -> dict[str, Any]:
     return {"phase": "Unreadable", "raw": value}
 
 
-def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None) -> dict[str, Any]:
+def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None, *, busy: bool = False) -> dict[str, Any]:
     """What a sample keeps of a node: its phase, and what centerpivot and the agent wrote."""
     annotations = ((node or {}).get("metadata", {}).get("annotations")) or {}
+    labels = (node or {}).get("metadata", {}).get("labels") or {}
     try:
         info = json.loads(annotations.get(AGENT_INFO, "{}"))
     except json.JSONDecodeError:
@@ -478,14 +483,22 @@ def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None) -> di
         "reason": state.get("reason", ""),
         "targetVersion": state.get("targetVersion", ""),
         "attempts": state.get("attempts", 0),
+        "lastCheck": state.get("lastCheck", ""),
+        "managed": labels.get(MANAGED_LABEL) == "true",
+        "canary": labels.get(CANARY_LABEL) == "true",
+        "paused": labels.get(PAUSED_LABEL) == "true",
         "heldApp": state.get("heldApp", ""),
         "grant": state.get("grant") is not None,
         "confirm": state.get("confirm") is not None,
         "endGrant": state.get("endGrant") is not None,
         "workloads": len(state.get("workloads") or []),
+        "keepTaint": state.get("keepTaint", False),
+        "busy": busy,
+        "deleting": bool((machine or {}).get("metadata", {}).get("deletionTimestamp")),
         "uid": (node or {}).get("metadata", {}).get("uid", ""),
         "exists": node is not None,
         "ready": cluster.condition(node, "Ready").get("status") == "True",
+        "cordoned": bool((node or {}).get("spec", {}).get("unschedulable")),
         "tainted": any(t.get("key") == UPDATING_TAINT for t in taints),
         "version": info.get("currentVersion", ""),
         "machineId": info.get("machineId", ""),
@@ -509,14 +522,17 @@ def unprotected(node: dict[str, Any] | None) -> bool:
 
 
 def sample_of(names: list[str], nodes: dict[str, Any], machines: dict[str, Any],
-              deployment: dict[str, Any] | None) -> dict[str, Any]:
+              deployment: dict[str, Any] | None, operations: dict[str, Any] | None = None) -> dict[str, Any]:
     by_node = {item["metadata"]["name"]: item for item in nodes.get("items", [])}
     by_machine = {item["metadata"]["name"]: item for item in machines.get("items", [])}
+    busy = {op["spec"].get("machineRef") for op in (operations or {}).get("items", [])
+            if not op["spec"].get("suspend") and (op.get("status") or {}).get("phase") not in ("Complete", "Failed")}
     available = None
     if deployment is not None:
         available = int((deployment.get("status") or {}).get("availableReplicas") or 0)
     return {"time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "nodes": {name: node_view(by_node.get(name), by_machine.get(name)) for name in names},
+            "nodes": {name: node_view(by_node.get(name), by_machine.get(name), busy=name in busy)
+                      for name in names},
             "available": available}
 
 
@@ -551,10 +567,25 @@ def blocked_reasons(text: str, site: str) -> set[str]:
     return reasons
 
 
+def blocked_canary(text: str, app_name: str, version: str) -> bool:
+    """The same scheduler reports this rollout's one visible node and a due node blocked
+    by unavailability. The paused Site can report the latter alone, even on an old leader."""
+    if "unavailable" not in blocked_reasons(text, SITE):
+        return False
+    counts = []
+    for line in text.splitlines():
+        if line.startswith("centerpivot_nodes{"):
+            fields, _, count = line.rpartition("} ")
+            labels = dict(re.findall(r'(\w+)="([^"]*)"', fields))
+            if labels.get("site") == SITE and float(count) > 0:
+                counts.append((labels.get("app"), labels.get("version"), float(count)))
+    return counts == [(app_name, version, 1)]
+
+
 def updated(view: dict[str, Any], target: str) -> bool:
     """Whether the node finished an update to target. Its reason doesn't say so for long: the next
     check, a check interval later, writes its own."""
-    return view["phase"] == "Idle" and view["version"] == view["targetVersion"] == target
+    return view["ready"] and view["phase"] == "Idle" and view["version"] == view["targetVersion"] == target
 
 
 def settled_hold(view: dict[str, Any]) -> bool:
@@ -598,6 +629,42 @@ def most_updating(samples: list[dict[str, Any]]) -> int:
                default=0)
 
 
+def unavailable(view: dict[str, Any]) -> bool:
+    """A node uses at most one slot, even if several reasons apply. A stopped update can
+    still have workloads recovering, and a held node may still be drained."""
+    return (view["phase"] in UPDATING_PHASES or view["workloads"] > 0 or view["tainted"]
+            or (view["phase"] == "Held" and view["keepTaint"]) or not view["ready"]
+            or view["cordoned"] or view["deleting"] or view["busy"])
+
+
+def drain_problems(samples: list[dict[str, Any]], name: str) -> list[str]:
+    """Check both protections from drain through recovery, including a stopped update's
+    workloads and any hold. A phase change inside that window grants no new grace."""
+    def protected(view: dict[str, Any]) -> bool:
+        return (view["phase"] in ("Draining", "Finalizing", "Restarting", "Recovering", "Held")
+                or view["workloads"] > 0)
+
+    problems = []
+    observed = False
+    views = [sample["nodes"][name] for sample in samples]
+    for i, view in enumerate(views):
+        if not protected(view):
+            continue
+        entering = i == 0 or not protected(views[i - 1])
+        leaving = i + 1 < len(views) and not protected(views[i + 1])
+        # Separate reads can straddle the Node patch at either edge. Never excuse a
+        # partial patch or missing protection once the Node itself shows the taint.
+        if not view["tainted"] and not view["protections"] and (entering or leaving):
+            continue
+        draining = view["phase"] == "Draining"
+        if draining and view["tainted"]:
+            observed = True
+        if (draining and not entering and not view["tainted"]) or view["protections"] != ALL_PROTECTIONS:
+            problems.append(f"{samples[i]['time']}: {view['phase']}, tainted={view['tainted']}, "
+                            f"protections={view['protections']}")
+    return problems if observed else ["no tainted drain observed"]
+
+
 def phases_seen(samples: list[dict[str, Any]], name: str) -> list[str]:
     """The node's phases, in order, each once per stretch."""
     seen: list[str] = []
@@ -613,7 +680,8 @@ def rebuilt_uid(node: dict[str, Any] | None, name: str) -> str:
     configuration label. Later resets restore the joined snapshot's annotations and taints on it,
     and still refuse a Node replaced any other way."""
     metadata = (node or {}).get("metadata") or {}
-    if (metadata.get("labels") or {}).get(CONFIG_VERSION_LABEL) != "rebuilt" or not metadata.get("uid"):
+    if (metadata.get("name") != name or not metadata.get("uid")
+            or (metadata.get("labels") or {}).get(CONFIG_VERSION_LABEL) != "rebuilt"):
         raise StepError(f"{name}'s new Node hasn't registered with its rebuild's configuration")
     return str(metadata["uid"])
 
@@ -766,6 +834,8 @@ class E2E:
     def __init__(self, spec: cluster.ClusterSpec, record: dict[str, Any]) -> None:
         self.spec = spec
         self.record = record
+        # The second rebuild can start while the first finishes in a worker.
+        self._record_lock = threading.Lock()
         self.cluster = cluster.Cluster(spec, kubeconfig=KUBECONFIG, work_dir=STATE / "cluster",
                                        run=host_run, log=log)
         self.vms = [VM(number, spec) for number in range(1, spec.vms + 1)]
@@ -974,11 +1044,69 @@ class E2E:
                "ctr -n k8s.io images import /var/tmp/centerpivot-image.tar", timeout=600)
         vm.ssh(f"sudo rm -f /var/lib/machines/{machine}/var/tmp/centerpivot-image.tar")
 
+    def rebuild_intent(self, vm: VM) -> dict[str, Any]:
+        record = self.record["nodes"][vm.name]
+        intent = record.get("rebuilding")
+        if not isinstance(intent, dict) or not record["uid"] or intent.get("uid") != record["uid"]:
+            raise StepError(f"{vm.name} is missing or has an unrecognized UID without a matching rebuild intent")
+        return intent
+
+    def record_rebuild(self, vm: VM, node: dict[str, Any] | None) -> None:
+        """Keep the joined snapshot's settings but bind them to the verified replacement."""
+        with self._record_lock:
+            record = self.record["nodes"][vm.name]
+            intent = self.rebuild_intent(vm)
+            if intent.get("restoring"):
+                meta = (node or {}).get("metadata") or {}
+                labels = meta.get("labels") or {}
+                joined = self.record["configuration"]["nodeLabels"]
+                expected = {**joined_labels(self.record), **joined}
+                uid = meta.get("uid")
+                if (meta.get("name") != vm.name or not uid or CONFIG_VERSION_LABEL in labels
+                        or joined.get(MANAGED_LABEL) != "true"
+                        or any(labels.get(k) != v for k, v in expected.items())):
+                    raise StepError(f"{vm.name} hasn't registered with its joined configuration")
+            else:
+                uid = rebuilt_uid(node, vm.name)
+            if uid == record["uid"]:
+                raise StepError(f"{vm.name}'s rebuild didn't replace its Node")
+            record["uid"] = uid
+            del record["rebuilding"]
+            self.save()
+
+    def node_for_reset(self, vm: VM, *, restoring: bool = False) -> dict[str, Any] | None:
+        """A failed scenario may have ended before the replacement registered. Only a deletion
+        we recorded for this VM permits one new UID with the rebuild's configuration."""
+        node = self.cluster.node(vm.name)
+        record = self.record["nodes"][vm.name]
+        meta = (node or {}).get("metadata") or {}
+        if meta.get("uid") and meta["uid"] == record["uid"]:
+            if record.get("rebuilding"):
+                if meta.get("deletionTimestamp"):
+                    raise StepError(f"{vm.name}'s old Node is still being deleted; retry reset")
+                # The delete failed or never ran. Its intent must not authorize a later replacement.
+                with self._record_lock:
+                    del record["rebuilding"]
+                    self.save()
+            return node
+        if node is not None:
+            self.record_rebuild(vm, node)
+            return node
+        intent = self.rebuild_intent(vm)
+        if restoring and not intent.get("restoring"):
+            # Persist before the restored VM can run. A reset interrupted after registration
+            # must still recognize the joined labels on its next attempt.
+            intent["restoring"] = True
+            self.save()
+        return None
+
     def after_rebuild(self, vm: VM, before: str) -> None:
         """Once vm runs only its new machine, give it centerpivot's image, and start its node-info
         pod afresh rather than when its image pull's backoff ends. The repave removes the machine it
-        replaced, before, after its new Node is Ready. The record then names the new Node, so later
-        scenarios' resets find it."""
+        replaced, before, after its new Node is Ready."""
+        # A failed switch, image import, or pod deletion must not strand the next reset.
+        self.record_rebuild(vm, self.cluster.node(vm.name))
+
         def switched() -> bool:
             found = vm.machines()
             return len(found) == 1 and found[0] != before
@@ -988,23 +1116,22 @@ class E2E:
         self.load_centerpivot(vm)
         self.kubectl("-n", NAMESPACE, "delete", "pods", "-l", "app.kubernetes.io/name=centerpivot-node-info",
                      "--field-selector", f"spec.nodeName={vm.name}", "--ignore-not-found")
-        self.record["nodes"][vm.name]["uid"] = rebuilt_uid(self.cluster.node(vm.name), vm.name)
-        self.save()
 
     def ensure_node(self, vm: VM) -> None:
         """Register vm's Node again if it's gone, as after a rebuild that didn't finish: kubelet
         registers only when it starts, and the snapshot's kubelet already had. The record then names
         the new Node."""
-        if self.cluster.node(vm.name) is not None:
-            return
-        log(f"Node {vm.name} is gone; restarting its kubelet to register it")
-        vm.ssh("sudo /opt/unbounded/agent/bin/unbounded-agent exec -- systemctl restart kubelet", timeout=180)
-        if not poll(300, lambda: self.cluster.node(vm.name) is not None, 5):
-            raise StepError(f"Node {vm.name} didn't register again")
-        node = self.cluster.node(vm.name) or {}
-        self.record["nodes"][vm.name]["uid"] = node.get("metadata", {}).get("uid", "")
-        self.save()
-        self.cluster.reset_to(vm.name, self.record["nodes"][vm.name], PREFIX)
+        record = self.record["nodes"][vm.name]
+        before = record["uid"]
+        if self.node_for_reset(vm) is None:
+            if not record["rebuilding"].get("restoring"):
+                raise StepError(f"no snapshot restore recorded for {vm.name}")
+            log(f"Node {vm.name} is gone; restarting its kubelet to register it")
+            vm.ssh("sudo /opt/unbounded/agent/bin/unbounded-agent exec -- systemctl restart kubelet", timeout=180)
+            if not poll(300, lambda: self.node_for_reset(vm) is not None, 5):
+                raise StepError(f"Node {vm.name} didn't register again")
+        if record["uid"] != before:
+            self.cluster.reset_to(vm.name, record, PREFIX)
 
     def metrics(self) -> list[str]:
         """Each centerpivot pod's metrics, in Prometheus's text format: only the leader's change."""
@@ -1149,8 +1276,21 @@ class E2E:
         node = self.cluster.node(vm.name)
         if node is None:
             raise StepError(f"there's no Node {vm.name} to rebuild")
+        record = self.record["nodes"][vm.name]
+        if not record["uid"] or node["metadata"]["uid"] != record["uid"]:
+            raise StepError(f"refusing to rebuild {vm.name} with an unrecognized UID")
         self.assign_configuration(vm, number)
-        self.kubectl("delete", "node", vm.name)
+        with self._record_lock:
+            record["rebuilding"] = {"uid": record["uid"]}
+            self.save()
+        try:
+            self.kubectl("delete", "node", vm.name)
+        except (StepError, OSError):
+            # A timeout is ambiguous. Retire the intent if the old Node is still there;
+            # otherwise the next reset can finish an accepted delete.
+            with contextlib.suppress(StepError, OSError):
+                self.node_for_reset(vm)
+            raise
         log(f"deleted Node {vm.name}, which rebuilds it")
         return node["metadata"]["uid"]
 
@@ -1408,16 +1548,18 @@ def remove_environment() -> None:
         return
     spec = cluster.ClusterSpec.from_dict(json.loads(STATE_FILE.read_text())["cluster"])
     e2e = E2E(spec, {})
-    # Every VM is stopped, and the rest removed, whatever failed before. A VM that didn't stop keeps
-    # the record, so down can be run again; the cluster's leftovers are only reported, as before.
+    # Only a VM that didn't stop needs its state kept for another down.
     vm_failures: list[str] = []
     for vm in e2e.vms:
         if vm.state_dir.is_dir():
             try:
                 vm.abupdate("down", timeout=300)
-            except StepError as error:
+            except (StepError, OSError) as error:
                 vm_failures.append(str(error))
-    e2e.nebraska.stop()
+    try:
+        e2e.nebraska.stop()
+    except (StepError, OSError) as error:
+        log(f"warning: stopping Nebraska: {error}")
     for failure in e2e.cluster.delete():
         log(f"warning: {failure}")
     if vm_failures:
@@ -1462,6 +1604,8 @@ class Monitor:
         self.names = [vm.name for vm in e2e.vms]
         self.samples: list[dict[str, Any]] = []
         self.errors = 0
+        self._last_start = time.monotonic()
+        self._largest_gap = 0.0
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._loop, name="monitor", daemon=True)
@@ -1474,6 +1618,16 @@ class Monitor:
     def __exit__(self, *exc_info: object) -> None:
         self._stop.set()
         self._thread.join(timeout=60)
+        if exc_info[0] is None:
+            with self._lock:
+                self._check_gap()
+
+    def _check_gap(self) -> None:
+        # A slow or failed read can also leave the tail of the timeline unobserved.
+        gap = max(self._largest_gap, time.monotonic() - self._last_start)
+        if gap > MAX_SAMPLE_GAP:
+            raise StepError(f"observation gap of {gap:.1f}s exceeds {MAX_SAMPLE_GAP}s "
+                            f"({self.errors} failed samples)")
 
     def _loop(self) -> None:
         while not self._stop.wait(SAMPLE_SECONDS):
@@ -1484,11 +1638,17 @@ class Monitor:
                 log(f"warning: couldn't sample the cluster: {error}")
 
     def sample(self) -> dict[str, Any]:
+        started = time.monotonic()
         deployment = self.e2e.kubectl("-n", WORKLOAD_NAMESPACE, "get", "deployment", WORKLOAD, "-o", "json",
                                       "--ignore-not-found").stdout
         sample = sample_of(self.names, self.e2e.kubectl_json("get", "nodes"), self.e2e.kubectl_json("get", "machines"),
-                           json.loads(deployment) if deployment.strip() else None)
+                           json.loads(deployment) if deployment.strip() else None,
+                           self.e2e.kubectl_json("get", "machineoperations"))
         with self._lock:
+            # The first read in one sample and the last in the next bound the blind interval.
+            self._largest_gap = max(self._largest_gap, time.monotonic() - self._last_start)
+            self._last_start = started
+            sample["started"] = started
             previous = self.samples[-1] if self.samples else None
             self.samples.append(sample)
         for name, view in sample["nodes"].items():
@@ -1500,6 +1660,8 @@ class Monitor:
 
     def latest(self) -> dict[str, Any]:
         with self._lock:
+            if not self._stop.is_set():
+                self._check_gap()
             return self.samples[-1]
 
     def all(self) -> list[dict[str, Any]]:
@@ -1562,7 +1724,7 @@ class Context:
         labels = json.dumps({"metadata": {"labels": {**joined_labels(e2e.record), CONFIG_VERSION_LABEL: None},
                                           "annotations": {key: None for key in ALL_PROTECTIONS}}})
         for vm in e2e.vms:
-            if e2e.cluster.node(vm.name) is not None:
+            if e2e.node_for_reset(vm, restoring=True) is not None:
                 e2e.cluster.reset_to(vm.name, e2e.record["nodes"][vm.name], PREFIX)
                 e2e.kubectl("patch", "node", vm.name, "--type=merge", "-p", labels)
             e2e.kubectl("annotate", "machine", vm.name, f"{STATE_ANNOTATION}-")
@@ -1582,7 +1744,7 @@ class Context:
         self.e2e.apply(*workload_manifests(replicas))
         self.e2e.kubectl("-n", WORKLOAD_NAMESPACE, "rollout", "status", f"deployment/{WORKLOAD}", "--timeout=300s")
 
-    def enable(self, **settings: Any) -> None:
+    def enable(self, *, observe_rebuild: bool = False, **settings: Any) -> None:
         """A Nebraska app of the scenario's own, which offers the update, and centerpivot on for it."""
         self.app = self.e2e.nebraska.create_app(
             name=self.name, track=TRACK, version=self.target, base_url=self.front.image_url(""),
@@ -1594,8 +1756,14 @@ class Context:
             raise StepError(problem)
         if not self.e2e.operator:
             self.e2e.allow_sources(self.front.update_url, [self.app.id])
-        self.e2e.site(center_pivot(self.front.update_url, self.app.id, values))
-        if self.e2e.operator:
+        spec = center_pivot(self.front.update_url, self.app.id, values)
+        if observe_rebuild:
+            # The scheduler labels its node count with the Site's app name, not the Nebraska ID.
+            spec["apps"][0]["name"] = f"{APP_NAME}-{self.app.id}"
+        self.e2e.site(spec)
+        if observe_rebuild:
+            self.check_missing_slot(time.monotonic())
+        elif self.e2e.operator:
             # The operator renders the Site's app into the node admission policy, which otherwise
             # refuses the first update request.
             self.e2e.wait_for_source(self.front.update_url, self.app.id)
@@ -1622,6 +1790,60 @@ class Context:
         return lambda sample: sample["nodes"][vm.name]["phase"] in phases
 
     # Checking
+
+    def check_missing_slot(self, enabled: float) -> None:
+        """Wait for the other node to return, requiring a fresh blocked pass while it's gone."""
+        assert self.monitor is not None and self.app is not None
+        app_name = f"{APP_NAME}-{self.app.id}"
+        blocked = False
+        admission: concurrent.futures.Future[None] | None = None
+
+        def returned(sample: dict[str, Any]) -> bool:
+            nonlocal blocked
+            if admission is not None and admission.done():
+                admission.result()
+            if sample["started"] < enabled:
+                return False
+            a, b = sample["nodes"][self.a.name], sample["nodes"][self.b.name]
+            due = (a["managed"] and a["canary"] and not a["paused"] and not unavailable(a) and a["phase"] == "Idle"
+                   and not a["lastCheck"] and not a["endGrant"] and a["machineId"] and a["version"] == self.base)
+            if not blocked and not b["exists"] and due:
+                # Bracket the scrape with absence checks. Only the canary can be due.
+                blocked = (any(blocked_canary(text, app_name, self.base) for text in self.e2e.metrics())
+                           and self.e2e.cluster.node(self.b.name) is None)
+            return b["ready"]
+
+        # The scheduler can see the enabled Site and the Node can return before the
+        # operator updates admission. Observe while the bounded source wait runs.
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            if self.e2e.operator:
+                admission = pool.submit(self.e2e.wait_for_source, self.front.update_url, self.app.id)
+            self.wait(f"{self.b.name} to be rebuilt", returned, REBUILD_SECONDS)
+            if admission is not None:
+                admission.result()
+        gone = [s for s in self.monitor.all() if s["started"] >= enabled and not s["nodes"][self.b.name]["exists"]]
+        self.expect(blocked and not any(s["nodes"][self.a.name]["phase"] in UPDATING_PHASES for s in gone),
+                    f"the scheduler blocked {self.a.name} while {self.b.name}'s Machine had no Node",
+                    f"{len(gone)} enabled samples without the Node; {self.a.name}'s phases {phases_seen(gone, self.a.name)}; "
+                    f"unavailable for {app_name}: {blocked}")
+
+    def check_rollout(self, samples: list[dict[str, Any]], drained: list[VM]) -> None:
+        """Check the one-slot rollout and its workload, including failed attempts."""
+        updating = most_updating(samples)
+        self.expect(updating == 1, "one node updated at a time", f"up to {updating} updated at once")
+        over = [s["time"] for s in samples if sum(unavailable(v) for v in s["nodes"].values()) > SETTINGS["maxUnavailable"]]
+        self.expect(not over, "at most one node was unavailable at a time", f"both unavailable at {over[:5]}")
+        outages = [(s["time"], s["available"]) for s in samples if (s["available"] or 0) < 1]
+        self.expect(not outages, "the workload stayed available",
+                    f"available replicas (None means missing Deployment): {outages[:5]}")
+        for vm in drained:
+            problems = drain_problems(samples, vm.name)
+            self.expect(not problems, f"{vm.name} kept both autoscaler protections through drain, holds, and recovery",
+                        "; ".join(problems[:3]))
+            # The pass that makes the node Idle writes its Node after its state.
+            cleared = poll(60, lambda name=vm.name: unprotected(self.e2e.cluster.node(name)))
+            self.expect(cleared, f"{vm.name} carries neither protection once it updated",
+                        "the Node is missing or still has an autoscaler annotation or marker")
 
     def instances(self) -> dict[str, dict[str, Any]]:
         """Nebraska's instances of the app, by ID, with their status histories, oldest first."""
@@ -1673,10 +1895,13 @@ class Context:
 
     def check_one_instance_each(self, vms: list[VM]) -> None:
         """The service's checks and the agent's are the same Nebraska instance for each node."""
-        ids = {self.monitor.latest()["nodes"][vm.name]["machineId"] for vm in vms} if self.monitor else set()
+        assert self.monitor is not None
+        nodes = self.monitor.latest()["nodes"]
+        ids = [nodes[vm.name]["machineId"] for vm in vms]
         found = set(self.instances())
-        self.expect(found == ids, f"Nebraska has one instance for each of {', '.join(vm.name for vm in vms)}, "
-                    "the ID agent-info shows", f"it has {sorted(found)}, agent-info shows {sorted(ids)}")
+        self.expect(all(ids) and len(found) == len(vms) and found == set(ids),
+                    f"Nebraska has one distinct instance for each of {', '.join(vm.name for vm in vms)}, "
+                    "the ID agent-info shows", f"it has {sorted(found)}, agent-info shows {ids}")
 
     def check_ready(self, status: str, reason: str, check: str, *, mentions: str = "", excludes: str = "",
                     timeout: float = 120) -> None:
@@ -1738,8 +1963,8 @@ def rolling(ctx: Context) -> None:
     # The metric counts since centerpivot started, so the scenario's are what it adds.
     counted = ctx.e2e.phase_counts()
     ctx.step("Enable a one-slot rollout. Both nodes are due, but the unavailable metric should rise first.")
-    ctx.enable()
     with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.enable()
         # Both nodes are due at once, so a free slot would be given within this.
         time.sleep(SCHEDULE_SECONDS)
         blocked = ctx.e2e.blocked()
@@ -1761,10 +1986,7 @@ def rolling(ctx: Context) -> None:
                "centerpivot_phase_seconds counted each phase of both updates",
                str({f"{a}->{b}": added.get((a, b), 0) for a, b in UPDATE_PATH}))
     samples = ctx.monitor.all()
-    ctx.expect(most_updating(samples) == 1, "no more than maxUnavailable, 1, node updated at once",
-               f"{most_updating(samples)} did")
-    unavailable = [s["time"] for s in samples if s["available"] is not None and s["available"] < 1]
-    ctx.expect(not unavailable, "the workload stayed available", f"no pod was available at {unavailable[:5]}")
+    ctx.check_rollout(samples, [ctx.a, ctx.b])
     for vm in (ctx.a, ctx.b):
         ctx.check_updated(vm)
         # Finalizing can pass between two samples; its request stays on the Node through the restart.
@@ -1774,17 +1996,6 @@ def rolling(ctx: Context) -> None:
                    and operations == {"stage", "finalize"},
                    f"{vm.name} staged, drained, finalized, restarted, and recovered",
                    f"phases {seen}, requests {sorted(operations)}")
-    for vm in (ctx.a, ctx.b):
-        draining = [s["nodes"][vm.name]["protections"] for s in samples if s["nodes"][vm.name]["phase"] == "Draining"]
-        ctx.expect(ALL_PROTECTIONS in draining,
-                   f"{vm.name} kept Karpenter and the Cluster Autoscaler from removing it while it drained",
-                   f"annotations while it drained: {draining[:3]}")
-        # The pass that makes the node Idle writes its Node after its state.
-        cleared = poll(60, lambda name=vm.name: unprotected(ctx.e2e.cluster.node(name)))
-        node = ctx.e2e.cluster.node(vm.name)
-        ctx.expect(cleared, f"{vm.name} carries neither once it updated",
-                   "no Node" if node is None else str({key: value for key, value in node["metadata"].get("annotations", {}).items()
-                                                       if key in ALL_PROTECTIONS}))
     ctx.check_one_instance_each([ctx.a, ctx.b])
     ctx.check_ready("True", "Reconciled", "CenterPivotReady is True, with no node held", excludes="held")
 
@@ -1796,8 +2007,8 @@ def silent_agent(ctx: Context) -> None:
     # --runtime: gone at the next boot, and the next scenario restores the snapshot anyway.
     ctx.a.stop_agent()
     ctx.step("Enable centerpivot. Watch the canary's stage request time out and its Nebraska grant end.")
-    ctx.enable()
     with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.enable()
         ctx.wait(f"{ctx.a.name} to be held", ctx.phase(ctx.a, "Held"))
         ctx.step("Inspect the node-only hold: the canary keeps no taint. Let node 2 finish using the freed slot.")
         ctx.wait(f"{ctx.b.name} to update", ctx.updated(ctx.b))
@@ -1830,8 +2041,8 @@ def blocked_drain(ctx: Context) -> None:
     ctx.deploy_workload()
     ctx.step("Enable centerpivot, then close the disruption budget as soon as node 1 stages. Watch the drain "
              "miss its deadline, the taint disappear, and Nebraska record a failed attempt.")
-    ctx.enable()
     with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.enable()
         # A PodDisruptionBudget that refuses at the check gets no grant, so it blocks once staging starts.
         ctx.wait(f"{ctx.a.name} to stage", ctx.phase(ctx.a, "Staging"))
         ctx.e2e.drain_budget(block=True)
@@ -1851,10 +2062,14 @@ def blocked_drain(ctx: Context) -> None:
         log("the PodDisruptionBudget lets one pod go again")
         ctx.wait(f"{ctx.a.name} to update", ctx.updated(ctx.a))
     samples = ctx.monitor.all()
-    after = [s for s in samples if s["nodes"][ctx.a.name]["attempts"] >= 1 and s["nodes"][ctx.a.name]["phase"] == "Idle"]
-    ctx.expect(after and not any(s["nodes"][ctx.a.name]["tainted"] for s in after),
-               f"{ctx.a.name}'s taint went with the failed attempt", "")
+    ctx.check_rollout(samples, [ctx.a])
+    after = [s["nodes"][ctx.a.name] for s in samples if s["nodes"][ctx.a.name]["attempts"] >= 1
+             and s["nodes"][ctx.a.name]["phase"] == "Idle"]
+    # The first Idle sample can precede the Node patch that removes the taint.
+    ctx.expect(any(not v["tainted"] for v in after) and not any(v["tainted"] for v in after[1:]),
+               f"{ctx.a.name}'s taint went with the failed attempt", f"Idle taints: {[v['tainted'] for v in after]}")
     ctx.check_updated(ctx.a)
+    ctx.check_one_instance_each([ctx.a])
     seen = phases_seen(samples, ctx.b.name)
     ctx.expect(not set(seen) & UPDATING_PHASES, f"{ctx.b.name}, paused, got no slot", str(seen))
     ctx.check_not_updated(ctx.b)
@@ -1868,8 +2083,8 @@ def finalize_hold(ctx: Context) -> None:
     ctx.deploy_workload()
     ctx.step("Enable the rollout. At Staging, close the budget; at Draining, stop the agent and reopen the budget. "
              "Watch finalize go unanswered. The held canary keeps its taint and the Site's slot.")
-    ctx.enable()
     with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.enable()
         # The budget holds the drain up until the agent is stopped, so the agent can't finalize first.
         ctx.wait(f"{ctx.a.name} to stage", ctx.phase(ctx.a, "Staging"))
         ctx.e2e.drain_budget(block=True)
@@ -1909,10 +2124,7 @@ def finalize_hold(ctx: Context) -> None:
     ctx.expect(not any(s["nodes"][ctx.b.name]["phase"] in UPDATING_PHASES for s in while_held) and "unavailable" in blocked,
                f"{ctx.b.name} got no slot while {ctx.a.name} was held with its taint, which uses the Site's one slot",
                f"{ctx.b.name}'s phases {phases_seen(while_held, ctx.b.name)}; updates blocked by {sorted(blocked)}")
-    unavailable = [s["time"] for s in samples if s["available"] is not None and s["available"] < 1]
-    ctx.expect(not unavailable, "the workload stayed available", f"no pod was available at {unavailable[:5]}")
-    ctx.expect(most_updating(samples) == 1, "no more than maxUnavailable, 1, node updated at once",
-               f"{most_updating(samples)} did")
+    ctx.check_rollout(samples, [ctx.a, ctx.b])
     ctx.check_updated(ctx.a)
     ctx.check_updated(ctx.b)
     ctx.check_one_instance_each([ctx.a, ctx.b])
@@ -1925,10 +2137,10 @@ def boot_failure(ctx: Context) -> None:
     ctx.label(ctx.a, CANARY_LABEL)
     ctx.step("Enable the update and arm fail-next-boot during staging. Watch firmware fall back to the old copy "
              "and the Machine record a hold with an app ID.")
-    ctx.enable()
     failer: subprocess.Popen[str] | None = None
     try:
         with Monitor(ctx.e2e) as ctx.monitor:
+            ctx.enable()
             # Staging downloads the image, so this is well before the restart it fails.
             ctx.wait(f"{ctx.a.name} to stage", ctx.phase(ctx.a, "Staging"))
             failer = ctx.a.popen_abupdate("--json", "fail-next-boot", "--timeout", "1800")
@@ -1943,6 +2155,7 @@ def boot_failure(ctx: Context) -> None:
     finally:
         if failer and failer.poll() is None:
             failer.kill()
+            failer.communicate()
     view = held["nodes"][ctx.a.name]
     # Trident 0.30.0 doesn't see the fallback on ACL, and the agent reports the commit a success
     # (microsoft/trident#956). agent-info then shows the old version at the restart deadline, which
@@ -1979,13 +2192,8 @@ def rebuild(ctx: Context) -> None:
     ctx.step("Assign the new version and delete node 2 before enabling the rollout. Its missing Node consumes a "
              "slot. Once it returns, delete node 1 during staging. Watch the old request end at the UID change.")
     ctx.e2e.rebuild(ctx.b, number)
-    ctx.enable(**REBUILD_SETTINGS)
     with Monitor(ctx.e2e) as ctx.monitor:
-        ctx.wait(f"{ctx.b.name} to be rebuilt", lambda s: s["nodes"][ctx.b.name]["ready"], REBUILD_SECONDS)
-        gone = [s for s in ctx.monitor.all() if not s["nodes"][ctx.b.name]["exists"]]
-        ctx.expect(bool(gone) and not any(s["nodes"][ctx.a.name]["phase"] in UPDATING_PHASES for s in gone),
-                   f"{ctx.a.name} got no slot while {ctx.b.name}'s Machine had no Node",
-                   f"{len(gone)} samples without the Node; {ctx.a.name}'s phases {phases_seen(gone, ctx.a.name)}")
+        ctx.enable(observe_rebuild=True, **REBUILD_SETTINGS)
         # The canary gets the slot once the other Node is Ready, and stages for seconds, so it's
         # watched for while the other node's new machine gets centerpivot's image.
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
@@ -2021,10 +2229,10 @@ def next_grant(ctx: Context) -> None:
     ctx.label(ctx.b, PAUSED_LABEL)
     ctx.step("Enable centerpivot. As node 1 finalizes, pause future checks and move the channel to a later "
              "version of the same COSI. The agent's completion report can take that next grant.")
-    ctx.enable()
-    assert ctx.app is not None
     later = later_version(ctx.target)
     with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.enable()
+        assert ctx.app is not None
         ctx.wait(f"{ctx.a.name} to finalize", ctx.phase(ctx.a, "Finalizing", "Restarting"))
         ctx.label(ctx.a, PAUSED_LABEL)
         package = ctx.e2e.nebraska.add_package(
