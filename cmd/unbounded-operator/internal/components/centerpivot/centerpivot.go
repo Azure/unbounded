@@ -66,9 +66,7 @@ func (Component) ConditionType() string { return "CenterPivotReady" }
 // EnabledFor reports whether the Site enables centerpivot, with the Nebraska
 // URL and apps it needs. It is off unless enabled is true.
 func EnabledFor(site *unboundedv1alpha3.Site) bool {
-	spec := site.Spec.Components.CenterPivot
-
-	return spec != nil && unboundedv1alpha3.ComponentEnabled(&spec.SiteComponentSpec) && spec.NebraskaURL != "" && len(spec.Apps) > 0
+	return site.Spec.CenterPivotEnabled()
 }
 
 // Plan applies the singleton while any Site enables it, and removes every
@@ -277,8 +275,7 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 	)
 
 	for _, machine := range machines.Items {
-		h, held := operatorapi.HoldOf(machine.Annotations)
-		grant, ending := operatorapi.GrantToEndOf(machine.Annotations)
+		h, grant := operatorapi.StatusOf(machine.Annotations)
 
 		// The Site whose slot the node took, as the state records it, even
 		// on a Machine without a site label, or else the Machine's label. A
@@ -287,9 +284,9 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 		site := machine.Labels[unboundedv1alpha3.MachineSiteLabelKey]
 
 		switch {
-		case held && h.Site != "":
+		case h != nil && h.Site != "":
 			site = h.Site
-		case ending && grant.Site != "":
+		case grant != nil && grant.Site != "":
 			site = grant.Site
 		}
 
@@ -297,11 +294,11 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 			continue
 		}
 
-		if held {
-			holds = append(holds, hold{Hold: h, machine: machine.Name})
+		if h != nil {
+			holds = append(holds, hold{Hold: *h, machine: machine.Name})
 		}
 
-		if !ending || grant.Since.IsZero() {
+		if grant == nil || grant.Since.IsZero() {
 			continue
 		}
 
@@ -313,7 +310,7 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 			continue
 		}
 
-		stuck = append(stuck, stuckGrant{GrantToEnd: grant, machine: machine.Name})
+		stuck = append(stuck, stuckGrant{GrantToEnd: *grant, machine: machine.Name})
 	}
 
 	result := heldResult(holds)
@@ -479,11 +476,12 @@ func heldChanged() predicate.Predicate {
 	held := func(obj client.Object) string {
 		var key string
 
-		if h, ok := operatorapi.HoldOf(obj.GetAnnotations()); ok {
+		h, grant := operatorapi.StatusOf(obj.GetAnnotations())
+		if h != nil {
 			key = fmt.Sprintf("held: %s: %t: %t: %t: %s", h.App, h.EndingGrant, h.Recovering, h.Tainted, h.Reason)
 		}
 
-		if grant, ok := operatorapi.GrantToEndOf(obj.GetAnnotations()); ok {
+		if grant != nil {
 			key += "; ending since " + grant.Since.UTC().Format(time.RFC3339)
 		}
 

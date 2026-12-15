@@ -118,6 +118,14 @@ func (s SiteSpec) PodCIDRAssignmentEnabled(assignment unboundednetv1alpha1.PodCi
 	return s.ManageCniPlugin == nil || *s.ManageCniPlugin
 }
 
+// CenterPivotEnabled reports whether the Site enables centerpivot and names
+// the Nebraska URL and apps it needs.
+func (s SiteSpec) CenterPivotEnabled() bool {
+	spec := s.Components.CenterPivot
+
+	return spec != nil && ComponentEnabled(&spec.SiteComponentSpec) && spec.NebraskaURL != "" && len(spec.Apps) > 0
+}
+
 // SiteComponents declares optional components managed by the unbounded operator.
 // Networking (unbounded-net) and machina are required cluster singletons the
 // operator deploys whenever at least one Site exists.

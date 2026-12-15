@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"strings"
 	"time"
 
@@ -27,26 +26,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
-	netv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/identity"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/omaha"
 )
-
-// MachineNodeIndex indexes Machines by the name of their Node.
-const MachineNodeIndex = "centerpivot.nodeName"
-
-// IndexMachineNode is the MachineNodeIndex function.
-func IndexMachineNode(obj client.Object) []string {
-	machine, ok := obj.(*unboundedv1alpha3.Machine)
-	if !ok {
-		return nil
-	}
-
-	return []string{machine.NodeName()}
-}
 
 // Drainer drains nodes; *drain.Drainer is the real one.
 type Drainer interface {
@@ -261,34 +246,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 func (r *Reconciler) now() time.Time {
 	// Whole seconds, without a monotonic reading, as the state stores them.
 	return r.Clock.Now().UTC().Truncate(time.Second)
-}
-
-func (r *Reconciler) machineFor(ctx context.Context, nodeName string) (*unboundedv1alpha3.Machine, error) {
-	var machines unboundedv1alpha3.MachineList
-	if err := r.Client.List(ctx, &machines, client.MatchingFields{MachineNodeIndex: nodeName}); err != nil {
-		return nil, fmt.Errorf("list the Machines of Node %s: %w", nodeName, err)
-	}
-
-	if len(machines.Items) != 1 {
-		return nil, nil
-	}
-
-	return &machines.Items[0], nil
-}
-
-func (r *Reconciler) settingsFor(ctx context.Context, siteName string) (Settings, bool, error) {
-	if siteName == "" {
-		return Settings{}, false, nil
-	}
-
-	var site unboundedv1alpha3.Site
-	if err := r.Client.Get(ctx, client.ObjectKey{Name: siteName}, &site); err != nil {
-		return Settings{}, false, client.IgnoreNotFound(err)
-	}
-
-	settings, ok := SettingsFor(&site)
-
-	return settings, ok, nil
 }
 
 // advance takes the step of the node's phase, and returns its next state, and
@@ -1125,181 +1082,6 @@ func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
 	return err
 }
 
-func (r *Reconciler) reportFailure(ctx context.Context, p *pass, grant *Grant) error {
-	ca, err := r.ca(ctx, p.settings)
-	if err != nil {
-		return err
-	}
-
-	if err := r.Nebraska.ReportFailure(ctx, ca, grant.check()); err != nil {
-		return fmt.Errorf("end the update grant of Machine %s: %w", p.machine.Name, err)
-	}
-
-	return nil
-}
-
-// checkFor returns the update check to send as the node, for its app.
-func (r *Reconciler) checkFor(p *pass) (omaha.Check, error) {
-	info, err := agentInfoOf(p.node)
-	if err != nil {
-		return omaha.Check{}, err
-	}
-
-	app, err := p.settings.AppFor(p.node.Labels)
-	if err != nil {
-		return omaha.Check{}, err
-	}
-
-	track := p.node.Labels[names.TrackLabel]
-	if track == "" {
-		track = app.DefaultTrack
-	}
-
-	if track == "" {
-		return omaha.Check{}, fmt.Errorf("the node has no track, and app %s no default track", app.Name)
-	}
-
-	arch, err := omaha.Arch(p.node.Labels[corev1.LabelArchStable])
-	if err != nil {
-		return omaha.Check{}, err
-	}
-
-	return omaha.Check{
-		Server:    p.settings.Server,
-		AppID:     app.AppID,
-		Track:     track,
-		MachineID: info.MachineID,
-		Version:   info.CurrentVersion,
-		Arch:      arch,
-	}, nil
-}
-
-func (r *Reconciler) updateCheck(ctx context.Context, p *pass, check omaha.Check) (omaha.Result, error) {
-	ca, err := r.ca(ctx, p.settings)
-	if err != nil {
-		return omaha.Result{}, err
-	}
-
-	return r.Nebraska.UpdateCheck(ctx, ca, check)
-}
-
-// ca returns the certificates that sign Nebraska's, from the Site's CA
-// ConfigMap, or none, for the system's. A ConfigMap the Site names must hold
-// them: leaving it out is how a Site asks for the system's.
-func (r *Reconciler) ca(ctx context.Context, settings Settings) (string, error) {
-	if settings.CAConfigMap == "" {
-		return "", nil
-	}
-
-	var configMap corev1.ConfigMap
-	if err := r.Reader.Get(ctx, client.ObjectKey{Namespace: r.Namespace, Name: settings.CAConfigMap}, &configMap); err != nil {
-		return "", fmt.Errorf("get CA ConfigMap %s/%s: %w", r.Namespace, settings.CAConfigMap, err)
-	}
-
-	ca := configMap.Data["ca.crt"]
-	if _, err := certPool(ca); err != nil {
-		return "", fmt.Errorf("CA ConfigMap %s/%s: %w", r.Namespace, settings.CAConfigMap, err)
-	}
-
-	return ca, nil
-}
-
-// syncNode gives the Node the taint and request its state calls for. An Idle
-// or Held node carries no request, so an agent that starts late can't act on
-// an old one, and take a grant nothing ends. Otherwise a request stays until
-// the next: the agent's statuses refer to it. A request goes only to the Node
-// its update started on: a Node rebuilt since may report the update's commit,
-// but must not be asked to carry out a step its predecessor was drained for.
-// A request is written only with writeRequest, once the pass has checked its
-// deadlines. While the node uses a slot or is held, it also carries
-// Karpenter's do-not-disrupt, unless something else set it, which the service
-// then leaves alone.
-func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state State, writeRequest bool) error {
-	if node == nil {
-		return nil
-	}
-
-	patched := node.DeepCopy()
-	setTaint(patched, state.Tainted())
-
-	if patched.Annotations == nil {
-		patched.Annotations = map[string]string{}
-	}
-
-	switch request := state.RequestToWrite(); {
-	case request != nil && state.NodeUID != "" && node.UID != state.NodeUID:
-		// Not this Node's update: leave its annotations alone.
-	case request != nil && !writeRequest:
-		// Not yet: its deadline may have passed.
-	case request != nil:
-		value, err := request.Marshal()
-		if err != nil {
-			return err
-		}
-
-		patched.Annotations[Keys.Request] = value
-	case state.Phase == PhaseIdle || state.Phase == PhaseHeld:
-		delete(patched.Annotations, Keys.Request)
-	}
-
-	for _, protection := range autoscalerProtections {
-		_, set := patched.Annotations[protection.annotation]
-		_, ours := patched.Annotations[protection.marker]
-
-		switch keep := state.DoNotDisrupt(); {
-		case keep && !set:
-			patched.Annotations[protection.annotation] = "true"
-			patched.Annotations[protection.marker] = "true"
-		case !keep && ours:
-			delete(patched.Annotations, protection.annotation)
-			delete(patched.Annotations, protection.marker)
-		}
-	}
-
-	return r.patchNode(ctx, node, patched)
-}
-
-// autoscalerProtection is a Node annotation that keeps an autoscaler from
-// removing the node, and the marker that shows the service set it.
-type autoscalerProtection struct{ annotation, marker string }
-
-// autoscalerProtections keep Karpenter and the Cluster Autoscaler from removing
-// a node that updates or is held. Each is set and removed on its own, so one
-// something else set stays, whichever autoscaler it's for.
-var autoscalerProtections = []autoscalerProtection{
-	{annotation: names.KarpenterDoNotDisrupt, marker: names.DoNotDisruptAnnotation},
-	{annotation: names.ClusterAutoscalerScaleDownDisabled, marker: names.ScaleDownDisabledAnnotation},
-}
-
-// patchNode writes the changes from node to patched, if any. The patch
-// carries the Node's resourceVersion.
-func (r *Reconciler) patchNode(ctx context.Context, node, patched *corev1.Node) error {
-	if maps.Equal(patched.Annotations, node.Annotations) && hasTaint(patched) == hasTaint(node) {
-		return nil
-	}
-
-	if err := r.Client.Patch(ctx, patched, client.MergeFromWithOptions(node, client.MergeFromWithOptimisticLock{})); err != nil {
-		return fmt.Errorf("patch Node %s: %w", node.Name, err)
-	}
-
-	*node = *patched
-
-	return nil
-}
-
-// logNodeWriteFailure logs a Node write that failed. A conflict, a Node that
-// changed since the pass read it, is routine, and the next pass writes the
-// Node, so it's logged only at debug level.
-func logNodeWriteFailure(ctx context.Context, err error, msg string) {
-	if apierrors.IsConflict(err) {
-		log.FromContext(ctx).V(1).Info(msg, "err", err)
-
-		return
-	}
-
-	log.FromContext(ctx).Error(err, msg)
-}
-
 func (r *Reconciler) event(p *pass, eventType, reason, note string) {
 	if r.Recorder == nil {
 		return
@@ -1358,91 +1140,4 @@ func sourceOf(check omaha.Check) contract.Source {
 
 func requestSource(request *contract.Request) contract.Source {
 	return contract.Source{Server: request.Server, AppID: request.AppID, Track: request.Track}
-}
-
-// appName returns the name of the app the node runs, or "" while its Node
-// doesn't exist or names no app of the Site.
-func appName(p *pass) string {
-	if p.node == nil {
-		return ""
-	}
-
-	app, err := p.settings.AppFor(p.node.Labels)
-	if err != nil {
-		return ""
-	}
-
-	return app.Name
-}
-
-// siteOf returns the node's Site: the one whose slot it took, while it still
-// uses the slot, holds or has a grant to end, or is held; otherwise its
-// Node's label, or, while its Node doesn't exist, its Machine's.
-func siteOf(node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) string {
-	if state.Site != "" && (state.UsesSlot() || state.holdsGrant() || state.Phase == PhaseHeld) {
-		return state.Site
-	}
-
-	if node != nil {
-		if site := siteLabel(node.Labels); site != "" {
-			return site
-		}
-	}
-
-	return siteLabel(machine.Labels)
-}
-
-// siteLabel returns the Site labels name, as the host agent reads them: the
-// site label, or else its deprecated unbounded-net key, which a node may still
-// be registered with.
-func siteLabel(labels map[string]string) string {
-	for _, key := range []string{unboundedv1alpha3.MachineSiteLabelKey, netv1alpha1.SiteLabelKey} {
-		if site := strings.TrimSpace(labels[key]); site != "" {
-			return site
-		}
-	}
-
-	return ""
-}
-
-func ready(node *corev1.Node) bool {
-	for _, condition := range node.Status.Conditions {
-		if condition.Type == corev1.NodeReady {
-			return condition.Status == corev1.ConditionTrue
-		}
-	}
-
-	return false
-}
-
-func hasTaint(node *corev1.Node) bool {
-	for _, taint := range node.Spec.Taints {
-		if taint.Key == names.UpdatingTaint {
-			return true
-		}
-	}
-
-	return false
-}
-
-// setTaint adds or removes the updating taint, leaving every other taint.
-func setTaint(node *corev1.Node, tainted bool) {
-	if hasTaint(node) == tainted {
-		return
-	}
-
-	if tainted {
-		node.Spec.Taints = append(node.Spec.Taints, corev1.Taint{Key: names.UpdatingTaint, Effect: corev1.TaintEffectNoSchedule})
-
-		return
-	}
-
-	taints := node.Spec.Taints[:0:0]
-	for _, taint := range node.Spec.Taints {
-		if taint.Key != names.UpdatingTaint {
-			taints = append(taints, taint)
-		}
-	}
-
-	node.Spec.Taints = taints
 }

@@ -268,7 +268,7 @@ func TestPlanReportsHolds(t *testing.T) {
 	t.Parallel()
 
 	// centerpivot writes these states; operatorapi's tests check that
-	// HoldOf reads them as centerpivot does.
+	// StatusOf reads them as centerpivot does.
 	tests := []struct {
 		name      string
 		state     string

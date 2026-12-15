@@ -61,10 +61,11 @@ type Settings struct {
 // SettingsFor returns the Site's settings. It reports false when the Site
 // doesn't enable centerpivot, or doesn't name a Nebraska URL and app ID.
 func SettingsFor(site *unboundedv1alpha3.Site) (Settings, bool) {
-	spec := site.Spec.Components.CenterPivot
-	if spec == nil || !unboundedv1alpha3.ComponentEnabled(&spec.SiteComponentSpec) || spec.NebraskaURL == "" || len(spec.Apps) == 0 {
+	if !site.Spec.CenterPivotEnabled() {
 		return Settings{}, false
 	}
+
+	spec := site.Spec.Components.CenterPivot
 
 	settings := Settings{
 		Server:           spec.NebraskaURL,
