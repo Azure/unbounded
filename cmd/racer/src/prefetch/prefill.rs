@@ -139,7 +139,7 @@ struct Manifest {
     blobs: BTreeMap<String, VersionMetadata>,
     bytes: u64,
     hash: String,
-    ready: bool,
+    ready_for: Option<(u64, u64)>,
 }
 
 impl Manifest {
@@ -159,7 +159,15 @@ impl Manifest {
         Ok(())
     }
 
+    fn begin_pass(&mut self, assignment: (u64, u64)) {
+        if self.ready_for != Some(assignment) {
+            self.ready_for = None;
+        }
+    }
+
     async fn fill(&mut self, job: &Job, desired: &Prefills, local: &Coordinator) {
+        let assignment = (job.sequence, job.capacity);
+        self.begin_pass(assignment);
         if !job.manifest.is_empty() && job.manifest != self.hash {
             desired.update(
                 job,
@@ -195,7 +203,7 @@ impl Manifest {
             .config()
             .concurrent_fills as usize)
             .clamp(1, racer_core::prefetch::MAX_OPERATION_PAGES) as u64;
-        if !self.ready && !desired.update(job, progress.clone()) {
+        if self.ready_for.is_none() && !desired.update(job, progress.clone()) {
             return;
         }
         for (identity, metadata) in &self.blobs {
@@ -223,12 +231,12 @@ impl Manifest {
                         progress.resident_bytes += (metadata.length - key.page * size).min(size);
                     } else {
                         complete = false;
-                        self.ready = false;
+                        self.ready_for = None;
                         progress.reason = "FillFailed";
                     }
                 }
                 start = end;
-                if !self.ready && !desired.update(job, progress.clone()) {
+                if self.ready_for.is_none() && !desired.update(job, progress.clone()) {
                     return;
                 }
                 // Local probes can complete synchronously for every page in a batch.
@@ -236,10 +244,12 @@ impl Manifest {
             }
             progress.resident_blobs += u64::from(complete);
         }
-        self.ready = progress.resident_blobs == progress.total_blobs
-            && progress.resident_bytes == self.bytes;
-        if self.ready {
+        if progress.resident_blobs == progress.total_blobs && progress.resident_bytes == self.bytes
+        {
+            self.ready_for = Some(assignment);
             progress.reason = "Resident";
+        } else {
+            self.ready_for = None;
         }
         desired.update(job, progress);
     }
@@ -452,6 +462,22 @@ mod tests {
         <Properties><Etag>0x42</Etag><Content-Length>9</Content-Length>
         <Content-Type>application/octet-stream</Content-Type><BlobType>BlockBlob</BlobType>
         </Properties></Blob></Blobs><NextMarker>a+b=</NextMarker></EnumerationResults>"#;
+
+    #[test]
+    fn only_unchanged_ready_passes_suppress_progress() {
+        for changed in [(2, 100), (1, 200)] {
+            let mut manifest = Manifest {
+                ready_for: Some((1, 100)),
+                ..Default::default()
+            };
+            manifest.begin_pass((1, 100));
+            assert_eq!(manifest.ready_for, Some((1, 100)));
+            manifest.begin_pass(changed);
+            assert_eq!(manifest.ready_for, None);
+            manifest.begin_pass((1, 100));
+            assert_eq!(manifest.ready_for, None);
+        }
+    }
 
     #[test]
     fn deferred_prefills_run_before_completed_jobs_repeat() {
