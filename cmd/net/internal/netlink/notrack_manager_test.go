@@ -6,8 +6,31 @@ package netlink
 import (
 	"errors"
 	"fmt"
+	"net/netip"
+	"slices"
 	"testing"
 )
+
+type recordingNotrackIPTables struct {
+	*fakeIPTables
+	appended [][]string
+}
+
+func (f *recordingNotrackIPTables) Append(_, chain string, rulespec ...string) error {
+	if chain == notrackChain {
+		f.appended = append(f.appended, append([]string(nil), rulespec...))
+	}
+
+	return nil
+}
+
+func (f *recordingNotrackIPTables) Insert(_, _ string, _ int, _ ...string) error {
+	return nil
+}
+
+func (f *recordingNotrackIPTables) List(_, _ string) ([]string, error) {
+	return nil, nil
+}
 
 type fakeNativeNotrackIPTables struct {
 	*fakeForwardIPTables
@@ -160,6 +183,119 @@ func TestDedupeAndSortEmpty(t *testing.T) {
 	result = dedupeAndSort([]string{})
 	if result != nil {
 		t.Errorf("expected nil for empty slice, got %v", result)
+	}
+}
+
+func TestReconcileCIDRsSubtractsProtectedPrefixes(t *testing.T) {
+	t.Parallel()
+
+	ipv4 := &recordingNotrackIPTables{fakeIPTables: &fakeIPTables{}}
+	manager := &NotrackManager{ipt4: ipv4, ctSupported4: true}
+
+	if err := manager.ReconcileCIDRs(
+		[]string{"10.132.0.0/24"},
+		[]string{"10.128.0.0/16", "10.132.10.0/24"},
+		[]string{"10.128.0.0/16", "10.132.0.0/16"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	var notrackCIDRs []string
+
+	for _, rule := range ipv4.appended {
+		if len(rule) >= 4 && rule[0] == "-d" && rule[len(rule)-2] == "CT" && rule[len(rule)-1] == "--notrack" {
+			notrackCIDRs = append(notrackCIDRs, rule[1])
+		}
+	}
+
+	if slices.Contains(notrackCIDRs, "10.128.0.0/16") {
+		t.Fatalf("protected node CIDR retained a NOTRACK rule: %v", notrackCIDRs)
+	}
+
+	if slices.Contains(notrackCIDRs, "10.132.0.0/16") {
+		t.Fatalf("broad protected supernet was not split: %v", notrackCIDRs)
+	}
+
+	for _, cidr := range []string{"10.132.0.0/24", "10.132.10.0/24"} {
+		for _, candidate := range notrackCIDRs {
+			if netip.MustParsePrefix(candidate).Overlaps(netip.MustParsePrefix(cidr)) {
+				t.Fatalf("protected CIDR %s overlaps NOTRACK remainder %s", cidr, candidate)
+			}
+		}
+	}
+}
+
+func TestSubtractCIDRs(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		candidates []string
+		protected  []string
+		want       []string
+	}{
+		{
+			name:       "exact IPv4 match",
+			candidates: []string{"10.128.0.0/16"},
+			protected:  []string{"10.128.0.0/16"},
+		},
+		{
+			name:       "protected IPv4 superset",
+			candidates: []string{"10.128.1.0/24"},
+			protected:  []string{"10.128.0.0/16"},
+		},
+		{
+			name:       "protected IPv4 subset",
+			candidates: []string{"10.128.0.0/16"},
+			protected:  []string{"10.128.1.0/24"},
+			want: []string{
+				"10.128.0.0/24", "10.128.128.0/17", "10.128.16.0/20", "10.128.2.0/23",
+				"10.128.32.0/19", "10.128.4.0/22", "10.128.64.0/18", "10.128.8.0/21",
+			},
+		},
+		{
+			name:       "protected IPv4 subset and superset",
+			candidates: []string{"10.132.0.0/16"},
+			protected:  []string{"10.132.1.0/24", "10.132.0.0/16"},
+		},
+		{
+			name:       "duplicate candidates",
+			candidates: []string{"10.132.0.0/16", "10.132.0.0/16"},
+			protected:  []string{"10.128.0.0/16"},
+			want:       []string{"10.132.0.0/16"},
+		},
+		{
+			name:       "disjoint IPv4",
+			candidates: []string{"10.132.0.0/16"},
+			protected:  []string{"10.128.0.0/16"},
+			want:       []string{"10.132.0.0/16"},
+		},
+		{
+			name:       "exact IPv6 match",
+			candidates: []string{"fd00:1::/64"},
+			protected:  []string{"fd00:1::/64"},
+		},
+		{
+			name:       "protected IPv6 subset",
+			candidates: []string{"fd00::/120"},
+			protected:  []string{"fd00::80/121"},
+			want:       []string{"fd00::/121"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := subtractCIDRs(tc.candidates, tc.protected)
+			if len(got) != len(tc.want) {
+				t.Fatalf("subtractCIDRs() = %v, want %v", got, tc.want)
+			}
+
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("subtractCIDRs() = %v, want %v", got, tc.want)
+				}
+			}
+		})
 	}
 }
 
