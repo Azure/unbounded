@@ -378,13 +378,15 @@ anyway.
 | `maxUnavailable` | Slots |
 |---|---|
 | unset | 1 |
-| A whole number, such as `2` | That many. A negative number gives none. |
-| A percentage, such as `"25%"` | That share of the Site's managed nodes, rounded down, and at least 1. |
+| A signed 32-bit integer, such as `2` | That many. A negative number gives none. |
+| A whole percentage from `"1%"` to `"100%"`, such as `"25%"` | That share of the Site's managed nodes, rounded down, and at least 1. |
 | `0` or `"0%"` | None. No new update starts; updates under way finish. |
 
-A number written as a string, such as `"2"`, isn't a valid percentage. The API
-server accepts it, but centerpivot gives the Site no slots, and reports
-`invalid_settings`.
+The API server checks `maxUnavailable` even when centerpivot is off. It rejects
+quoted counts such as `"2"`, percentages with signs or leading zeros, and
+integers outside `-2147483648` to `2147483647`. If an older Site has an invalid
+string, centerpivot gives it no slots and reports `invalid_settings`. An
+out-of-range integer can prevent clients from decoding the entire Site list.
 
 ### What counts as unavailable
 
@@ -620,7 +622,7 @@ one app.
 | `apps[].appID` | none | Required, not empty. | The app's Nebraska application ID. |
 | `apps[].defaultTrack` | none | | The Nebraska track of the app's nodes without a `centerpivot.unbounded-cloud.io/track` label. A node with neither isn't updated. |
 | `caConfigMap` | The image's certificates | | A ConfigMap in the namespace Unbounded's components run in, `unbounded-system` by default, whose `ca.crt` key holds the certificates that sign Nebraska's. While the ConfigMap it names, or its `ca.crt`, is missing, no node is checked, so no grant is taken that couldn't be ended. |
-| `maxUnavailable` | `1` | A whole number or a string. centerpivot also checks that a string is a percentage. | How many of the Site's managed nodes may be updating or unavailable at once. See [How many slots](#how-many-slots). |
+| `maxUnavailable` | `1` | A signed 32-bit integer or a whole percentage from `"0%"` to `"100%"` without leading zeros. | How many of the Site's managed nodes may be updating or unavailable at once. See [How many slots](#how-many-slots). |
 | `checkInterval` | `1h` | A positive duration. | How often each node is checked for an update. |
 | `updateTimeout` | `2h` | A positive duration, long enough for the deadlines below. | No longer than the update timeout of the nodes' Nebraska groups. Every update ends its grant at least 10 minutes before it. |
 | `statusDeadline` | `5m` | A positive duration. | How long the node's agent has to answer a request. It has 20 minutes more to finish a stage, and 10 more to finish a finalize. |
@@ -631,10 +633,9 @@ one app.
 | `deleteEmptyDirData` | `false` | | Lets the drain move pods with `emptyDir` volumes, losing their data, like `kubectl drain --delete-emptydir-data`. |
 | `movePodsWithNoController` | `false` | | Lets the drain delete pods no controller recreates, like `kubectl drain --force`. |
 
-The API server checks everything in the Validation column, except that a
-`maxUnavailable` string is a percentage. A Site whose settings centerpivot finds
-invalid gets no slots, and `centerpivot_updates_blocked` reports
-`invalid_settings`.
+The API server checks the settings in the Validation column. A Site whose
+settings centerpivot finds invalid gets no slots, and `centerpivot_updates_blocked`
+reports `invalid_settings`.
 
 ### Fitting the deadlines into updateTimeout
 
