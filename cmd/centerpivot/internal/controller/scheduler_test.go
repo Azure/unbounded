@@ -4,10 +4,12 @@
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -16,11 +18,13 @@ import (
 	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	netv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
+	"github.com/Azure/unbounded/cmd/centerpivot/internal/omaha"
 )
 
 // checking returns the nodes the scheduler gave a slot.
@@ -163,6 +167,30 @@ func TestScheduleCountsUnavailableNodes(t *testing.T) {
 	}
 }
 
+func TestScheduleWaitsForTheUpdatingTaintToGo(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		slots int32
+		want  []string
+	}{
+		"the taint still uses the only slot":      {slots: 1},
+		"the tainted node can't take a free slot": {slots: 2, want: []string{"due"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			node := testNode(t, "a", "edge", running)
+			setTaint(node, true)
+			c := schedule(t, testSite("edge", ptr.To(intstr.FromInt32(tt.slots))),
+				node, testMachine(t, "a", &State{Phase: PhaseIdle}),
+				testNode(t, "due", "edge", running), testMachine(t, "due", nil))
+
+			assert.Equal(t, tt.want, checking(t, c, "a", "due"))
+		})
+	}
+}
+
 // TestAHoldMatchesAppIDsRegardlessOfCase checks that a hold stops its app
 // however a Site spells the app ID, as Nebraska matches app IDs.
 func TestAHoldMatchesAppIDsRegardlessOfCase(t *testing.T) {
@@ -233,6 +261,72 @@ func TestScheduleSkipsANodeTwoMachinesName(t *testing.T) {
 	assert.Equal(t, []string{"due"}, checking(t, c, "shared", "forged", "due"))
 }
 
+func TestScheduleCountsANodeTwoMachinesNameOnce(t *testing.T) {
+	t.Parallel()
+
+	held := &State{Phase: PhaseHeld, KeepTaint: true}
+	recovering := &State{Phase: PhaseIdle, Workloads: []drain.Workload{{Kind: "Deployment", Name: "web"}}}
+	updating := &State{Phase: PhaseRecovering}
+
+	for name, tt := range map[string]struct {
+		first, second *State
+		operation     bool
+	}{
+		"held, then idle":                {first: held},
+		"idle, then held":                {second: held},
+		"workloads recovering":           {second: recovering},
+		"both use a slot":                {first: held, second: recovering},
+		"both updating":                  {first: updating, second: updating},
+		"operation on the other Machine": {operation: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			other := testMachine(t, "other", tt.second)
+			other.Spec.Kubernetes.
+				NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: "a"}
+
+			objects := []client.Object{
+				testSite("edge", ptr.To(intstr.FromInt32(2))),
+				testNode(t, "a", "edge", running), testMachine(t, "a", tt.first), other,
+				testNode(t, "b", "edge", running), testMachine(t, "b", nil),
+				testNode(t, "c", "edge", running), testMachine(t, "c", nil),
+			}
+			if tt.operation {
+				objects = append(objects, machineOperation("other"))
+			}
+
+			c := schedule(t, objects...)
+			assert.Equal(t, []string{"b"}, checking(t, c, "a", "other", "b", "c"))
+		})
+	}
+}
+
+func TestScheduleCountsASharedNodeOnceTowardAPercentage(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		percent string
+		want    []string
+	}{
+		"doesn't inflate the denominator": {percent: "50%", want: []string{"b"}},
+		"doesn't leave the node out":      {percent: "75%", want: []string{"b", "c"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			other := testMachine(t, "other", nil)
+			other.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: "a"}
+			c := schedule(t, testSite("edge", ptr.To(intstr.FromString(tt.percent))),
+				testNode(t, "a", "edge", running), testMachine(t, "a", nil), other,
+				testNode(t, "b", "edge", running), testMachine(t, "b", nil),
+				testNode(t, "c", "edge", running), testMachine(t, "c", nil))
+
+			assert.Equal(t, tt.want, checking(t, c, "a", "other", "b", "c"))
+		})
+	}
+}
+
 // TestScheduleIgnoresMachinesTheirConfigurationDoesntManage checks that a
 // Machine without its Node isn't counted when the labels its
 // MachineConfigurationVersion gives kubelet, which replace the Machine's own,
@@ -248,6 +342,104 @@ func TestScheduleIgnoresMachinesTheirConfigurationDoesntManage(t *testing.T) {
 		testNode(t, "due", "edge", running), testMachine(t, "due", nil))
 
 	assert.Equal(t, []string{"due"}, checking(t, c, "due"))
+}
+
+func TestScheduleIsolatesConfigurationErrors(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		pinned, unlabeled, notFound bool
+		want                        []string
+	}{
+		"latest version": {want: []string{"core-due"}},
+		"pinned version": {pinned: true, want: []string{"core-due"}},
+		"unknown Site even with a previous update":               {unlabeled: true},
+		"not found falls back to the Machine's unmanaged labels": {notFound: true, want: []string{"edge-due", "core-due"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			gone := testMachine(t, "gone", &State{Phase: PhaseIdle, Site: "edge"})
+
+			gone.Spec.Kubernetes = nil
+			gone.Spec.ConfigurationRef = &unboundedv1alpha3.MachineConfigurationRef{Name: "acl-nodes"}
+
+			if tt.pinned {
+				gone.Spec.ConfigurationRef.Version = ptr.To(int32(1))
+			}
+
+			if tt.unlabeled {
+				gone.Labels = nil
+			}
+
+			c := testClientWith(t, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*unboundedv1alpha3.MachineConfigurationVersionList); ok && !tt.notFound {
+						return assert.AnError
+					}
+
+					return c.List(ctx, list, opts...)
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*unboundedv1alpha3.MachineConfigurationVersion); ok {
+						return assert.AnError
+					}
+
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}, gone, testSite("edge", ptr.To(intstr.FromInt32(2))), testSite("core", nil),
+				testNode(t, "edge-due", "edge", running), testMachine(t, "edge-due", nil),
+				testNode(t, "core-due", "core", running), testMachine(t, "core-due", nil))
+
+			scheduler := &Scheduler{Client: c, Clock: clocktesting.NewFakePassiveClock(start)}
+
+			err := scheduler.Schedule(t.Context())
+			if tt.unlabeled {
+				require.ErrorIs(t, err, assert.AnError)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.want, checking(t, c, "edge-due", "core-due"))
+		})
+	}
+}
+
+// This test reads process-wide gauges, so it runs apart from parallel passes.
+func TestSchedulePublishesOnlyCompleteCounts(t *testing.T) {
+	gone := configuredMachine(t, "gone", "acl-nodes")
+	other := testMachine(t, "other", &State{Phase: PhaseRecovering})
+	other.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: "busy"}
+	c := testClientWith(t, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*unboundedv1alpha3.MachineConfigurationVersionList); ok {
+				return assert.AnError
+			}
+
+			return c.List(ctx, list, opts...)
+		},
+	}, gone, testSite("edge", nil), testSite("core", nil),
+		testNode(t, "busy", "edge", running), testMachine(t, "busy", &State{Phase: PhaseRecovering}), other,
+		testNode(t, "due", "edge", running), testMachine(t, "due", nil),
+		testNode(t, "elsewhere", "core", running), testMachine(t, "elsewhere", nil))
+	scheduler := &Scheduler{Client: c, Clock: clocktesting.NewFakePassiveClock(start)}
+	require.NoError(t, scheduler.Schedule(t.Context()))
+
+	checkCounts := func() {
+		t.Helper()
+		assert.Equal(t, 2.0, testutil.ToFloat64(nodesGauge.WithLabelValues("edge", "acl", running)))
+		assert.Equal(t, 1.0, testutil.ToFloat64(nodesGauge.WithLabelValues("core", "acl", running)))
+		assert.Equal(t, 1.0, testutil.ToFloat64(updatingGauge.WithLabelValues("edge", string(PhaseRecovering))))
+		assert.Equal(t, 1.0, testutil.ToFloat64(blockedGauge.WithLabelValues("edge", "configuration_error")))
+	}
+	checkCounts()
+
+	// Without a Site the same error stops the pass. Keep the last counts.
+	gone = machineOf(t, c, "gone")
+	gone.Labels = nil
+	require.NoError(t, c.Update(t.Context(), gone))
+	require.ErrorIs(t, scheduler.Schedule(t.Context()), assert.AnError)
+	checkCounts()
 }
 
 // configuredMachine returns a Machine in Site edge whose labels come from the
@@ -409,6 +601,85 @@ func TestScheduleStartsNothingFromANebraskaWithAGrantToEnd(t *testing.T) {
 		testNode(t, "elsewhere", "core", running), testMachine(t, "elsewhere", nil))
 
 	assert.Equal(t, []string{"elsewhere"}, checking(t, c, "due", "elsewhere"))
+}
+
+func TestScheduleStopsWaitingOnlyForAnAmbiguousGrant(t *testing.T) {
+	t.Parallel()
+
+	const timeout = 3 * time.Hour
+
+	for name, tt := range map[string]struct {
+		age       time.Duration
+		duplicate bool
+		want      []string
+	}{
+		"older than the waiting Site's timeout": {age: DefaultUpdateTimeout + time.Second, duplicate: true},
+		"at the grant Site's timeout":           {age: timeout, duplicate: true},
+		"past the grant Site's timeout":         {age: timeout + time.Second, duplicate: true, want: []string{"due"}},
+		"a unique Machine still needs cleanup":  {age: timeout + time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			edge := testSite("edge", nil)
+			edge.Spec.Components.CenterPivot.UpdateTimeout = &metav1.Duration{Duration: timeout}
+			ending := testMachine(t, "ending", &State{
+				Phase: PhaseIdle, Site: "edge", EndingSince: start,
+				EndGrant: &Grant{Server: edge.Spec.Components.CenterPivot.NebraskaURL, AppID: aclApp, At: start.Add(-tt.age)},
+			})
+			ending.Finalizers = []string{names.GrantFinalizer}
+
+			objects := []client.Object{
+				edge, testSite("core", nil), ending, testNode(t, "ending", "edge", running),
+				testNode(t, "due", "core", running), testMachine(t, "due", nil),
+			}
+			if tt.duplicate {
+				other := testMachine(t, "other", nil)
+				other.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: "ending"}
+				objects = append(objects, other)
+			}
+
+			c := schedule(t, objects...)
+			assert.Equal(t, tt.want, checking(t, c, "ending", "due"))
+			got := machineOf(t, c, "ending")
+			assert.Equal(t, ending.Annotations, got.Annotations)
+			assert.Equal(t, ending.Finalizers, got.Finalizers)
+
+			if tt.duplicate {
+				assert.Empty(t, machineOf(t, c, "other").Annotations)
+			}
+		})
+	}
+}
+
+func TestGrantCleanupResumesAfterCorrectingADuplicate(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.nebraska.result = omaha.Result{Kind: omaha.InProgress}
+	h.recordCheck()
+	before := h.reconcile()
+	require.NotNil(t, before.EndGrant)
+
+	other := testMachine(t, "other", nil)
+	other.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: "acl-1"}
+	require.NoError(t, h.client.Create(t.Context(), other))
+	require.NoError(t, h.client.Create(t.Context(), testNode(t, "due", "edge", running)))
+	require.NoError(t, h.client.Create(t.Context(), testMachine(t, "due", nil)))
+
+	h.wait(DefaultUpdateTimeout + time.Second)
+	scheduler := &Scheduler{Client: h.client, Clock: h.clock, Writes: h.r.Writes}
+	require.NoError(t, scheduler.Schedule(t.Context()))
+	assert.Equal(t, PhaseChecking, stateOf(t, h.client, "due").Phase)
+	assert.Equal(t, before, h.reconcile())
+	assert.Empty(t, h.nebraska.failures)
+	assert.Contains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
+
+	require.NoError(t, h.client.Delete(t.Context(), other))
+	assert.Nil(t, h.reconcile().EndGrant)
+	require.Len(t, h.nebraska.failures, 1)
+	assert.Equal(t, h.nebraska.checks[0], h.nebraska.failures[0])
+	assert.NotContains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
 }
 
 func TestSiteOf(t *testing.T) {
