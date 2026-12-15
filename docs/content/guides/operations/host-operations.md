@@ -10,23 +10,25 @@ machine. They are handled by `azure-machine-ops-controller` for Azure VMs and by
 `HostSoftReboot`, which the `unbounded-agent` daemon on the host executes.
 
 For metalman-managed bare-metal machines, host operations may target a single
-machine with `spec.machineRef` or multiple machines with `spec.machineSelector`.
-Exactly one metalman instance owns each operation, and the other instances
-ignore it without changing its status:
+machine with `spec.machineRef` or a group of machines with
+`spec.machineSelector`, like every other operation kind except `HostAllocate`
+and `HostRelease`. A selector operation is matched against Machine
+labels by machina-controller, which creates one child operation per matched
+Machine and releases them at the pace in `spec.rollout`. The parent's status
+has counts; each child has its machine's result. Agents and provider
+controllers execute only the child operations.
+
+For `machineRef` operations, exactly one metalman instance owns each
+operation, and the other instances ignore it without changing its status:
 
 - A `machineRef` operation is owned by the metalman instance for the target
   Machine's `unbounded-cloud.io/site`. The default unlabeled metalman instance
   owns operations for Machines that have no site label.
-- A `machineSelector` operation is owned by the metalman instance for the site
-  the selector names, either in `matchLabels` or as a single-value `In`
-  expression on `unbounded-cloud.io/site`. The default unlabeled metalman
-  instance does not support selector-based operations.
 - An operation that mounts boot media is owned by the metalman instance for
   the boot media's site.
 
 An operation that no metalman instance can own is marked `Failed`. This covers
-a selector that names no site or more than one site, and a `machineRef` that
-names a Machine that does not exist.
+a `machineRef` that names a Machine that does not exist.
 
 For Azure VMs, run `azure-machine-ops-controller` scoped to the Machine's site and
 provider, for example `--site=remote --provider=AzureVM`. A scoped controller
@@ -271,7 +273,7 @@ address reachable from replaced hosts; the generated agent bootstrap config uses
 that value. A Machine that declares the experimental `spec.isolation: container`
 is replaced only when `azure-machine-ops-controller` runs with
 `--experimental-container-isolation`; see
-[Enabling the container mode]({{< relref "reference/agent/isolation#enabling-the-container-mode" >}}).
+[Enabling the container mode](https://unbounded-cloud.io/reference/agent/isolation/#enabling-the-container-mode).
 
 **Bare metal (PXE)** - metalman sets the PXE or HTTP boot override, force-restarts
 the machine through Redfish, writes the selected host OS image, installs or
@@ -294,10 +296,10 @@ failure without updating for every cloud-init log entry.
 `HostReplace` deletes and recreates the entire host. If you only need to replace
 the nspawn rootfs (for example, to upgrade the Kubernetes version), delete the
 Kubernetes Node object instead and let the agent reconcile. See
-[Node Operations]({{< relref "guides/operations/node-operations" >}}) for
+[Node Operations](https://unbounded-cloud.io/guides/operations/node-operations/) for
 details.
 
 ## See Also
 
-- [Machine Operations Overview]({{< relref "guides/operations" >}})
-- [MachineOperation CRD Reference]({{< relref "reference/machina-crd" >}})
+- [Machine Operations Overview](https://unbounded-cloud.io/guides/operations/)
+- [MachineOperation CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)

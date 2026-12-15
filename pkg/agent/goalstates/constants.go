@@ -131,7 +131,7 @@ func KubeProxyImage(kubernetesVersion string) string {
 }
 
 const (
-	ContainerdVersion = "2.1.8"
+	ContainerdVersion = "2.3.7"
 	RunCVersion       = "1.5.0"
 	CNIPluginVersion  = "1.5.1"
 
@@ -173,6 +173,13 @@ const (
 	// NvidiaDriverDir is the driver-root layout used by NVIDIA tooling and
 	// device plugins inside the nspawn machine.
 	NvidiaDriverDir = "/run/nvidia/driver"
+
+	// HostMachineIDPath is where the host's /etc/machine-id is bound,
+	// read-only, in an Azure Container Linux host's nspawn machines, which
+	// have their own /etc/machine-id. Pods on the node read the host's
+	// identity from it, such as centerpivot's node-info, which works out the
+	// host's Nebraska instance ID.
+	HostMachineIDPath = "/run/unbounded/host/machine-id"
 
 	NvidiaContainerRuntimePath = "/usr/bin/nvidia-container-runtime"
 	NvidiaRuntimeClassName     = "nvidia"

@@ -230,7 +230,7 @@ func TestNewPlanUsesDefaultManifestFromKubernetesVersion(t *testing.T) {
 		SchemaVersion: 1,
 		Versions: bootstrapartifacts.Versions{
 			Kubernetes: "v1.34.2",
-			Containerd: "2.1.8",
+			Containerd: "2.3.7",
 			Runc:       "1.5.0",
 			CNI:        "1.5.1",
 			Crictl:     "1.34.0",

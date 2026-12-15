@@ -12,7 +12,7 @@ central control plane. It adds:
 
 - **CRD-driven lifecycle management** for remote machines (`Machine`).
 - **Two provisioning paths**: SSH-based (machina) and PXE-based (metalman).
-- **Cross-site networking** via WireGuard tunnels ([unbounded-net]({{< relref "concepts/networking" >}})).
+- **Cross-site networking** via WireGuard tunnels ([unbounded-net](https://unbounded-cloud.io/concepts/networking/)).
 
 ![Architecture overview: Control-Plane Cluster with machina and metalman controllers, provisioning Remote Nodes via SSH and Bare-Metal Nodes via PXE, connected through WireGuard Gateway Nodes](../../img/architecture-overview.svg)
 
@@ -44,7 +44,7 @@ service host to a public FQDN.
 but the shipped ConfigMap (rendered from `deploy/machina/03-config.yaml.tmpl`) sets it to 50.
 `provisioningTimeout` defaults to 5 minutes. `experimentalContainerIsolation`
 (default false) enables the experimental `container` isolation mode; see
-[Isolation modes]({{< relref "reference/agent/isolation" >}}).
+[Isolation modes](https://unbounded-cloud.io/reference/agent/isolation/).
 
 ### metalman -- Bare Metal PXE Controller
 
@@ -98,7 +98,7 @@ Inventory is not yet reconciled by `unbounded-operator`, so its manifests under
 ## Custom Resources
 
 API group `unbounded-cloud.io`, version `v1alpha3`. CRD manifests live in
-`deploy/machina/crd/`. See the [CRD Reference]({{< ref "reference/machina-crd" >}}) for
+`deploy/machina/crd/`. See the [CRD Reference](https://unbounded-cloud.io/reference/machina-crd/) for
 full field documentation.
 
 ### Machine (cluster-scoped, short name: `mach`)
@@ -167,7 +167,7 @@ Two install scripts exist in `internal/provision/assets/`:
   containerd install, kubelet/kubeadm install, and `kubeadm join`.
 - `unbounded-agent-install.sh`: installs and runs the unbounded agent.
 
-For a walkthrough, see the [SSH Provisioning Guide]({{< ref "guides/ssh" >}}).
+For a walkthrough, see the [SSH Provisioning Guide](https://unbounded-cloud.io/guides/ssh/).
 
 ### PXE Path (metalman)
 
@@ -188,7 +188,7 @@ For a walkthrough, see the [SSH Provisioning Guide]({{< ref "guides/ssh" >}}).
 8. kubelet TLS-bootstraps into the cluster.
 9. Subsequent reboots: GRUB chainloads the local OS (no PXE).
 
-For a walkthrough, see the [PXE Provisioning Guide]({{< ref "guides/pxe" >}}).
+For a walkthrough, see the [PXE Provisioning Guide](https://unbounded-cloud.io/guides/pxe/).
 
 ## Security Model
 
@@ -213,7 +213,7 @@ or Kustomize) that the operator renders and applies; they are not meant to be
 applied by hand.
 
 To customize the generated Deployments and DaemonSets, use
-[workload overrides]({{< relref "reference/workload-overrides" >}}) rather than
+[workload overrides](https://unbounded-cloud.io/reference/workload-overrides/) rather than
 editing them directly: the operator applies with server-side apply and reclaims
 every field it declares on the next reconcile.
 
@@ -232,18 +232,18 @@ Container images are multi-stage builds on Azure Linux 3.0, built with
 
 ## See Also
 
-- **[Project Overview]({{< relref "concepts/overview" >}})** -- Conceptual
+- **[Project Overview](https://unbounded-cloud.io/concepts/overview/)** -- Conceptual
   introduction to the system components.
-- **[Networking Concepts]({{< relref "concepts/networking" >}})** -- How
+- **[Networking Concepts](https://unbounded-cloud.io/concepts/networking/)** -- How
   unbounded-net provides cross-site pod connectivity.
-- **[Racer Distributed Cache]({{< relref "concepts/racer" >}})** -- Shared
+- **[Racer Distributed Cache](https://unbounded-cloud.io/concepts/racer/)** -- Shared
   object caching on existing nodes, when to use it, origins, and access
   boundaries.
-- **[Networking Reference]({{< relref "reference/networking" >}})** -- Full
+- **[Networking Reference](https://unbounded-cloud.io/reference/networking/)** -- Full
   unbounded-net CRDs, configuration, routing flows, and operations.
-- **[Bare Metal Concepts]({{< relref "concepts/bare-metal" >}})** -- PXE boot,
+- **[Bare Metal Concepts](https://unbounded-cloud.io/concepts/bare-metal/)** -- PXE boot,
   TPM attestation, and metalman internals.
-- **[CLI Reference]({{< relref "reference/cli" >}})** -- `kubectl unbounded`
+- **[CLI Reference](https://unbounded-cloud.io/reference/cli/)** -- `kubectl unbounded`
   command and flag reference.
-- **[CRD Reference]({{< relref "reference/machina-crd" >}})** -- Machine
+- **[CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)** -- Machine
   API specification.

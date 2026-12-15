@@ -284,7 +284,7 @@ notices:
       - Copyright (c) Microsoft Corporation. All rights reserved.
     license:
       - name: MIT License
-        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/storage/azblob/v1.8.3/LICENSE.txt
+        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/storage/azblob/v1.8.4/LICENSE.txt
   - dependency: github.com/DATA-DOG/go-sqlmock
     ecosystem: go
     copyright:
@@ -949,6 +949,13 @@ notices:
     license:
       - name: Apache License, Version 2.0
         link: https://github.com/kubernetes/kube-aggregator/blob/v0.37.3/LICENSE
+  - dependency: k8s.io/kubectl
+    ecosystem: go
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/kubernetes/kubectl/blob/v0.37.3/LICENSE
   - dependency: k8s.io/utils
     ecosystem: go
     copyright:

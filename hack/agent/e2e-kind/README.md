@@ -21,6 +21,10 @@ Focused configuration creates only the bridge rather than a colliding default VM
 Use matching cluster/VM/subnet variables when invoking commands or cleanup on a
 preserved environment. Same-disk reinstall checks host boot identity.
 
+Bridge and TAP setup uses `sudo`, but QEMU runs as the invoking user. Each
+persistent TAP is assigned that user's UID when it is created, including the
+per-scenario TAPs, so QEMU can attach without root or `CAP_NET_ADMIN`.
+
 The harness never uses your default kubeconfig. `run-local.sh` creates the Kind
 cluster into `tmp/e2e-kind/$KIND_CLUSTER_NAME.kubeconfig`, and every `e2e.py`
 command rewrites that file from `kind get kubeconfig` and points `KUBECONFIG` at

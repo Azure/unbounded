@@ -13,7 +13,7 @@ This guide uses Azure VPN Gateway and a Ubiquiti router as a concrete example, b
 {{< /callout >}}
 
 > New to Unbounded? Start with the
-> [Getting Started]({{< relref "guides/getting-started" >}}) guide to create an
+> [Getting Started](https://unbounded-cloud.io/guides/getting-started/) guide to create an
 > AKS cluster from scratch, then come back here to add L3 connectivity.
 
 ## What You'll Do
@@ -362,7 +362,7 @@ kubectl unbounded site init \
 | `--pod-cidr` | Pod CIDR for the remote site (must not overlap cluster CIDRs) |
 
 {{< callout type="info" >}}
-**Clusters with an existing CNI** (e.g. Azure CNI, Cilium, Calico): Add `--manage-cni-plugin=false` so unbounded-net doesn't overwrite the existing CNI configuration. See [manageCniPlugin behavior]({{< relref "reference/networking/custom-resources#managecniplugin-behavior" >}}) for details.
+**Clusters with an existing CNI** (e.g. Azure CNI, Cilium, Calico): Add `--manage-cni-plugin=false` so unbounded-net doesn't overwrite the existing CNI configuration. See [manageCniPlugin behavior](https://unbounded-cloud.io/reference/networking/custom-resources/#managecniplugin-behavior) for details.
 {{< /callout >}}
 
 This command creates:
@@ -414,7 +414,7 @@ EOF
 | `tunnelProtocol` | `None` | No encapsulation overhead. Packets are routed as-is over the VPN. |
 
 {{< callout type="tip" >}}
-Both approaches can coexist in the same cluster. For example, you could have this direct L3 peering for your Ubiquiti site while other remote sites still connect over WireGuard through the public internet. See [Externally Peered Sites]({{< relref "concepts/networking#externally-peered-sites" >}}) for more details.
+Both approaches can coexist in the same cluster. For example, you could have this direct L3 peering for your Ubiquiti site while other remote sites still connect over WireGuard through the public internet. See [Externally Peered Sites](https://unbounded-cloud.io/concepts/networking/#externally-peered-sites) for more details.
 {{< /callout >}}
 
 ### Update the GatewayPool type to Internal
@@ -584,13 +584,13 @@ kubectl delete machines --selector unbounded-cloud.io/site=ubiquiti-site
 
 ## Next Steps
 
-- **[Networking Concepts]({{< relref "concepts/networking" >}})** -- how
+- **[Networking Concepts](https://unbounded-cloud.io/concepts/networking/)** -- how
   unbounded-net routes traffic across sites
-- **[Externally Peered Sites]({{< relref "concepts/networking#externally-peered-sites" >}})** --
+- **[Externally Peered Sites](https://unbounded-cloud.io/concepts/networking/#externally-peered-sites)** --
   deep dive on direct L3 routing with `SitePeering`
-- **[Custom Resources]({{< relref "reference/networking/custom-resources" >}})** --
+- **[Custom Resources](https://unbounded-cloud.io/reference/networking/custom-resources/)** --
   full specification for Site, GatewayPool, and SitePeering
-- **[SSH Guide]({{< relref "guides/ssh" >}})** -- bastion hosts,
+- **[SSH Guide](https://unbounded-cloud.io/guides/ssh/)** -- bastion hosts,
   troubleshooting, and the full provisioning lifecycle
-- **[CLI Reference]({{< relref "reference/cli" >}})** -- all
+- **[CLI Reference](https://unbounded-cloud.io/reference/cli/)** -- all
   `kubectl unbounded` commands and flags

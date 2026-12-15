@@ -6,7 +6,7 @@ description: "Load model weights from a Racer cache straight into GPU memory wit
 
 {{< callout type="warning" >}}
 Racer is pre-release. Its APIs, flags, and on-disk formats may change without a
-migration path. See the [Racer reference]({{< relref "reference/racer" >}}).
+migration path. See the [Racer reference](https://unbounded-cloud.io/reference/racer/).
 {{< /callout >}}
 
 This guide loads vLLM model weights from a Racer cache. The `racer` load format
@@ -21,7 +21,7 @@ pages among themselves instead of each downloading the full model.
 ## Before You Start
 
 - A ClusterCache whose origin holds the model files. The
-  [Azure Blob guide]({{< relref "guides/azure-blob-cache" >}}) shows how to make
+  [Azure Blob guide](https://unbounded-cloud.io/guides/azure-blob-cache/) shows how to make
   one. This guide uses a cache named `models`, a bucket named `llama`, and the
   prefix `Llama-3.1-8B-Instruct`.
 - NVIDIA nodes set up by the unbounded agent.
@@ -53,7 +53,7 @@ reads always go through host memory; there is no GPUDirect Storage path.
 
 The dataplane gets the NVIDIA driver libraries without requesting a GPU. This
 is on by default (`RACER_NVIDIA: env` in `racer-settings`). See
-[GPU reads]({{< relref "reference/racer" >}}#gpu-reads).
+[GPU reads](https://unbounded-cloud.io/reference/racer/#gpu-reads).
 
 ## 2. Deploy vLLM
 
@@ -260,7 +260,7 @@ load lines to wait for. With `{"tensor_device": "cpu"}` in `EXTRA_CONFIG`,
 For `RACER_METRICS_URL`, use the IP of the `racer-*` dataplane pod on the vLLM
 pod's node (`kubectl -n unbounded-system get pods -o wide --field-selector
 spec.nodeName=<node>`). The dataplane serves metrics on port 9090 of its pod
-IP; see [Diagnostics and metrics]({{< relref "reference/racer" >}}#diagnostics-and-metrics).
+IP; see [Diagnostics and metrics](https://unbounded-cloud.io/reference/racer/#diagnostics-and-metrics).
 Leave it unset if a network policy blocks the port.
 
 ### Change Dataplane Settings

@@ -26,7 +26,7 @@ name: unbounded release
 #     -> netboot-image     (PXE boot artifact images)
 #         -> metalman-image (stamped with the matching default netboot image)
 #     -> component-images  (matrix: machina, azure-machine-ops-controller, unbounded-operator,
-#                           token-refresher, orca, gantry, racer,
+#                           token-refresher, centerpivot, orca, gantry, racer,
 #                           racer-object, racer-vllm,
 #                           host-ubuntu2404, host-ubuntu2404-nvidia,
 #                           host-azurelinux3, host-azurelinux3-nvidia,
@@ -245,7 +245,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6.0.0
         with:
           node-version: "24"
           cache: npm
@@ -721,6 +721,10 @@ jobs:
             trivy: true
           - name: token-refresher
             file: images/token-refresher/Containerfile
+            platforms: linux/amd64,linux/arm64
+            trivy: true
+          - name: centerpivot
+            file: images/centerpivot/Containerfile
             platforms: linux/amd64,linux/arm64
             trivy: true
           - name: azure-machine-ops-controller

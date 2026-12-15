@@ -94,11 +94,11 @@ automatically. Adding operation kinds like `NodeReimage`, `NodeUpgrade`, or
 | Kubelet or containerd is stuck | `NodeReboot` | Restarts the nspawn container without replacing the rootfs. |
 | Need a new Kubernetes version | Cordon, drain, then delete the Node | Agent recreates with the desired MachineConfiguration. |
 | Node rootfs is corrupted | Cordon, drain, then delete the Node | Agent replaces the rootfs entirely. |
-| Host kernel or OS needs updating | `HostSoftReboot` or `HostReplace` | Requires host-level action. See [Host Operations]({{< relref "guides/operations/host-operations" >}}). |
+| Host kernel or OS needs updating | `HostSoftReboot` or `HostReplace` | Requires host-level action. See [Host Operations](https://unbounded-cloud.io/guides/operations/host-operations/). |
 | Host is unresponsive | `HostHardReboot` | Out-of-band reboot through provider or BMC. |
 
 ## See Also
 
-- [Machine Operations Overview]({{< relref "guides/operations" >}})
-- [Host Operations]({{< relref "guides/operations/host-operations" >}})
-- [MachineOperation CRD Reference]({{< relref "reference/machina-crd" >}})
+- [Machine Operations Overview](https://unbounded-cloud.io/guides/operations/)
+- [Host Operations](https://unbounded-cloud.io/guides/operations/host-operations/)
+- [MachineOperation CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)

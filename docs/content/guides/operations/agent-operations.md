@@ -198,6 +198,6 @@ sudo reboot
 
 ## See Also
 
-- [Machine Operations Overview]({{< relref "guides/operations" >}})
-- [Node Operations]({{< relref "guides/operations/node-operations" >}})
-- [MachineOperation CRD Reference]({{< relref "reference/machina-crd" >}})
+- [Machine Operations Overview](https://unbounded-cloud.io/guides/operations/)
+- [Node Operations](https://unbounded-cloud.io/guides/operations/node-operations/)
+- [MachineOperation CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)
