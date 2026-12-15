@@ -655,7 +655,8 @@ The hold's reason says why:
 | `the node didn't boot ..., and went back to its old version` | The new version didn't boot on this node. Look at the image before you move on. This stops the app. |
 | `committing ... failed` | The agent couldn't commit the new version after the restart. This stops the app. |
 | `the node didn't come back in time, without ...` | The node didn't come back by `restartDeadline`. The reason lists what was missing: `the Node`, `the commit status`, `agent-info showing` the version, or `Ready`. If it's `agent-info`, the Nebraska package's version may not match the image's `IMAGE_VERSION`, or `centerpivot-node-info` isn't running; with Trident before 0.31.0, a fallback to the old version also looks like this. This stops the app. |
-| `the workloads moved off the node didn't recover in time` | centerpivot couldn't verify that the moved workloads recovered within `recoveryDeadline`. Check the pods and the controller logs for errors reading workload availability. This stops the app. |
+| `the workloads moved off the node didn't recover in time` | The moved workloads still had too few available pods after `recoveryDeadline`. Check the pods. This stops the app. |
+| `couldn't verify workload recovery by the deadline` | centerpivot couldn't read workload availability after `recoveryDeadline`. Check the controller logs for the read error. This stops the app. |
 | `the Node is gone, and didn't come back in time` | The Node was deleted during the update, and no new one registered by `restartDeadline`. |
 | `the Node was rebuilt during finalize` | The replacement Node didn't report a final commit in time. A matching commit `InProgress` shows the host rebooted, so centerpivot also stops the app in that case. Check the host before clearing the hold. centerpivot won't replay the old request on a replacement Node. |
 

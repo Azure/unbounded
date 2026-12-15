@@ -339,10 +339,15 @@ a scale-down. A workload that's been deleted has recovered. Once every workload
 has recovered, centerpivot waits `settleTime` without looking at them again: a
 dip during the settle time isn't the update's doing.
 
-If centerpivot can't read a workload's availability, it retries the read
-without repeating a successful confirmation or delaying the end of a grant.
-If the read still fails past `recoveryDeadline`, centerpivot treats the
-workload as not recovered.
+If centerpivot can't read a workload's availability, it retries the read.
+Once it saves the confirmation result on the Machine, these retries don't
+repeat the check. If the Machine write conflicts, centerpivot may repeat
+the check and take the next grant, which it then ends.
+
+If the read still fails past `recoveryDeadline`, centerpivot takes the same
+action as for a workload that hasn't recovered. The hold reason or
+`WorkloadsNotRecovered` Event says it couldn't verify recovery. The controller
+logs the read error.
 
 For applications, this means:
 
@@ -849,7 +854,7 @@ doesn't exist, from the `centerpivot` controller. A Node's Events are in the
 | `LateUpdateEnded` | Normal | A node held after its `finalize` was requested restarted into the new version anyway, so centerpivot ends any grant the agent's report took. The node stays held. |
 | `DrainBlocked` | Warning | The drain check failed, so the node wasn't checked. The message says which pod, and why. |
 | `DrainDeadline` | Warning | The drain missed its deadline. |
-| `WorkloadsNotRecovered` | Warning | After an update that stopped, the moved workloads didn't recover in time. The message says whether the node gave its slot back, or keeps it while it keeps its taint. |
+| `WorkloadsNotRecovered` | Warning | After an update that stopped, the moved workloads didn't recover in time or centerpivot couldn't verify recovery. The message says whether the node gave its slot back, or keeps it while it keeps its taint. |
 | `NebraskaUnreachable` | Warning | The update check didn't reach Nebraska. |
 | `NebraskaCAUnusable` | Warning | The Site's CA ConfigMap, or its `ca.crt`, is missing or holds no certificate. |
 | `GrantNotEnded` | Warning | A grant couldn't be ended within the Site's `updateTimeout`, so centerpivot let it go. Nebraska counts it as timed out at its own update timeout. |

@@ -56,6 +56,41 @@ func TestARecoveryReadErrorDoesntRepeatAConfirmation(t *testing.T) {
 	}
 }
 
+func TestAConfirmationWriteConflictCanLeaveANextGrantToEnd(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	before := h.runTo(PhaseRecovering)
+	require.NotNil(t, before.Confirm)
+
+	h.nebraska.result = omaha.Result{Kind: omaha.NoUpdate}
+	h.drainer.recoveredErr = assert.AnError
+	h.patchErr = machineConflict
+	require.True(t, apierrors.IsConflict(h.tryReconcile()))
+	machine := machineOf(t, h.client, "acl-1")
+	require.Equal(t, before, StateOf(machine))
+	assert.Contains(t, machine.Finalizers, names.GrantFinalizer)
+
+	// The new leader sees the unsaved confirmation. This time there's an update.
+	h.restart()
+	h.patchErr = nil
+	h.nebraska.result = omaha.Result{Kind: omaha.Granted, Version: "202607.13.0"}
+	require.ErrorIs(t, h.tryReconcile(), assert.AnError)
+	machine = machineOf(t, h.client, "acl-1")
+	assert.Equal(t, before.Confirm, StateOf(machine).EndGrant)
+	assert.Nil(t, StateOf(machine).Confirm)
+	assert.Contains(t, machine.Finalizers, names.GrantFinalizer)
+
+	require.ErrorIs(t, h.tryReconcile(), assert.AnError)
+	machine = machineOf(t, h.client, "acl-1")
+	assert.Nil(t, StateOf(machine).EndGrant)
+	assert.NotContains(t, machine.Finalizers, names.GrantFinalizer)
+
+	check := before.Confirm.check()
+	assert.Equal(t, []omaha.Check{before.Grant.check(), check, check}, h.nebraska.checks)
+	assert.Equal(t, []omaha.Check{check}, h.nebraska.failures)
+}
+
 func TestNextGrantSurvivesRecoveryReadErrorsAndAWriteConflict(t *testing.T) {
 	t.Parallel()
 
@@ -129,14 +164,17 @@ func TestRecoveryReadErrorsDontExtendTheDeadline(t *testing.T) {
 	t.Parallel()
 
 	for name, tt := range map[string]struct {
-		code    contract.Code
-		phase   Phase
-		tainted bool
-		expired bool
+		code     contract.Code
+		phase    Phase
+		tainted  bool
+		expired  bool
+		readable bool
 	}{
-		"recovering":                 {code: contract.CodeAlreadyAtTarget, phase: PhaseRecovering},
-		"idle":                       {code: contract.CodeOperationFailed, phase: PhaseIdle},
-		"held with an expired grant": {code: contract.CodeAgentInternalError, phase: PhaseHeld, tainted: true, expired: true},
+		"recovering":                     {code: contract.CodeAlreadyAtTarget, phase: PhaseRecovering},
+		"idle":                           {code: contract.CodeOperationFailed, phase: PhaseIdle},
+		"held with an expired grant":     {code: contract.CodeAgentInternalError, phase: PhaseHeld, tainted: true, expired: true},
+		"recovering, last read succeeds": {code: contract.CodeAlreadyAtTarget, phase: PhaseRecovering, readable: true},
+		"idle, last read succeeds":       {code: contract.CodeOperationFailed, phase: PhaseIdle, readable: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -154,14 +192,22 @@ func TestRecoveryReadErrorsDontExtendTheDeadline(t *testing.T) {
 			require.Equal(t, tt.phase, want.Phase)
 			require.NotNil(t, want.EndGrant)
 
-			h.drainer.recoveredErr = assert.AnError
+			readErr := errors.New("private workload read details")
+			h.drainer.recoveredErr = readErr
 			h.wait(DefaultRecoveryDeadline)
-			require.ErrorIs(t, h.tryReconcile(), assert.AnError)
+			require.ErrorIs(t, h.tryReconcile(), readErr)
 			machine := machineOf(t, h.client, "acl-1")
 			want.EndGrant, want.EndingSince = nil, time.Time{}
 			assert.Equal(t, want, StateOf(machine))
 			assert.NotContains(t, machine.Finalizers, names.GrantFinalizer)
 			assert.Empty(t, h.r.Wake)
+
+			reason := "couldn't verify workload recovery by the deadline"
+
+			if tt.readable {
+				h.drainer.recoveredErr = nil
+				reason = "the workloads moved off the node didn't recover in time"
+			}
 
 			h.wait(time.Second)
 			state := h.reconcile()
@@ -177,16 +223,19 @@ func TestRecoveryReadErrorsDontExtendTheDeadline(t *testing.T) {
 				assert.Len(t, h.r.Wake, 1)
 			}
 
+			events := h.events()
+			assert.NotContains(t, events, readErr.Error())
+
 			if tt.phase == PhaseRecovering {
 				assert.Equal(t, PhaseHeld, state.Phase)
 				assert.Equal(t, aclApp, state.HeldApp)
 				assert.Nil(t, state.LateReport)
-				assert.Contains(t, state.Reason, "didn't recover in time")
+				assert.Equal(t, reason, state.Reason)
 			} else {
 				assert.Equal(t, tt.phase, state.Phase)
 				assert.Equal(t, want.Reason, state.Reason)
 				assert.Empty(t, state.HeldApp)
-				assert.Contains(t, h.events(), "WorkloadsNotRecovered")
+				assert.Contains(t, events, "WorkloadsNotRecovered "+reason+"; ")
 			}
 		})
 	}

@@ -818,13 +818,14 @@ func (r *Reconciler) recovering(ctx context.Context, p *pass) (State, time.Durat
 		return s, 0, err
 	}
 
-	switch outcome {
-	case notRecovered:
+	if reason := outcome.failureReason(); reason != "" {
 		s.Workloads = nil
 
 		// The node runs the version, so no late report follows.
-		return committed(s.heldApp(p.now, "the workloads moved off the node didn't recover in time")), 0, nil
-	case settling:
+		return committed(s.heldApp(p.now, reason)), 0, nil
+	}
+
+	if outcome == settling {
 		if s.Confirm != nil {
 			wait = min(wait, pollInterval)
 		}
@@ -921,13 +922,13 @@ func (r *Reconciler) afterStop(ctx context.Context, p *pass) (State, time.Durati
 	s.Workloads = nil
 	s.RecoveredAt = time.Time{}
 
-	if outcome == notRecovered {
-		note := "the workloads moved off the node didn't recover in time; giving its update slot back"
+	if reason := outcome.failureReason(); reason != "" {
+		note := "giving its update slot back"
 		if s.UsesSlot() {
-			note = "the workloads moved off the node didn't recover in time; it keeps its update slot while it keeps its taint"
+			note = "it keeps its update slot while it keeps its taint"
 		}
 
-		r.event(p, corev1.EventTypeWarning, "WorkloadsNotRecovered", note)
+		r.event(p, corev1.EventTypeWarning, "WorkloadsNotRecovered", reason+"; "+note)
 	}
 
 	return s, 0, nil
@@ -968,7 +969,22 @@ const (
 	settled
 	// notRecovered means they missed the recovery deadline.
 	notRecovered
+	// recoveryUnverified means the deadline passed and the read failed.
+	recoveryUnverified
 )
+
+// failureReason describes a missed deadline in a hold or Event. Workload
+// read errors belong only in the controller logs.
+func (outcome settleOutcome) failureReason() string {
+	switch outcome {
+	case notRecovered:
+		return "the workloads moved off the node didn't recover in time"
+	case recoveryUnverified:
+		return "couldn't verify workload recovery by the deadline"
+	default:
+		return ""
+	}
+}
 
 // settle waits for the workloads the drain moved to recover, by the recovery
 // deadline, which counts from when the node entered its phase, and then for
@@ -981,6 +997,8 @@ func (r *Reconciler) settle(ctx context.Context, p *pass, s *State) (settleOutco
 		if (err != nil || !recovered) && p.now.Sub(s.Since) > p.settings.RecoveryDeadline {
 			if err != nil {
 				log.FromContext(ctx).Error(err, "Couldn't verify workload recovery by the deadline")
+
+				return recoveryUnverified, 0, nil
 			}
 
 			return notRecovered, 0, nil
