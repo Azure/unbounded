@@ -62,6 +62,7 @@ func TestNextGrantSurvivesRecoveryReadErrorsAndAWriteConflict(t *testing.T) {
 	h := newHarness(t)
 	before := h.runTo(PhaseRecovering)
 	require.NotNil(t, before.Confirm)
+
 	h.nebraska.result = omaha.Result{Kind: omaha.Granted, Version: "202607.13.0"}
 	h.drainer.recoveredErr = assert.AnError
 	h.wait(time.Minute)
@@ -88,11 +89,13 @@ func TestNextGrantSurvivesRecoveryReadErrorsAndAWriteConflict(t *testing.T) {
 	machine = machineOf(t, h.client, "acl-1")
 	assert.Equal(t, "keep", machine.Annotations["other"])
 	assert.NotContains(t, machine.Finalizers, names.GrantFinalizer)
+
 	before.Grant, before.Confirm = nil, nil
 	assert.Equal(t, before, StateOf(machine))
 
 	require.ErrorIs(t, h.tryReconcile(), assert.AnError)
 	assert.Len(t, h.nebraska.checks, 2)
+
 	check := pending.EndGrant.check()
 	assert.Equal(t, []omaha.Check{check, check}, h.nebraska.failures, "only the conflict repeats the report")
 }
