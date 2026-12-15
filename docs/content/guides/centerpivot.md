@@ -397,10 +397,13 @@ acl-3   Idle       -
 
 A node moves through Checking, Staging, Draining, Finalizing, Restarting, and
 Recovering, then back to Idle. `reason` says what its last step found, or why
-it's held. Read one node's whole state:
+it's held. Inspect one node without printing the Nebraska URL, which may
+contain a secret:
 
 ```bash
-kubectl get machine acl-2 -o jsonpath='{.metadata.annotations.centerpivot\.unbounded-cloud\.io/state}' | jq .
+kubectl get machine acl-2 -o jsonpath='{.metadata.annotations.centerpivot\.unbounded-cloud\.io/state}' \
+  | jq '{phase, since, site, lastCheck, targetVersion, attempts, reason, keepTaint, workloads,
+         grantAt: .grant.at, confirmAt: .confirm.at, endGrantAt: .endGrant.at, endingSince}'
 ```
 
 While a node drains and restarts, it carries the taint
@@ -465,6 +468,31 @@ The same replica's log records each phase change:
 kubectl -n unbounded-system logs "$LEADER" | grep 'Node moved to a new phase'
 ```
 
+### Alert on stalled or failing rollouts
+
+Use these example PromQL expressions per cluster. Adjust the thresholds for
+your fleet and maintenance windows:
+
+| Alert when | Expression | Response |
+|---|---|---|
+| Due nodes have no slots for 30 minutes (`for: 30m`) | `max by (site) (centerpivot_updates_blocked{reason="unavailable"}) == 1` | Exclude planned pauses, then [account for the slots](#the-site-has-no-free-slots). |
+| A grant blocks due nodes for 10 minutes (`for: 10m`) | `max by (site) (centerpivot_updates_blocked{reason="ending_grants"}) == 1` | Check [grants and Machine mappings](#grantsnotended) across Sites sharing that Nebraska. |
+| Three or more nodes are held | `max(centerpivot_held_nodes) >= 3` | [Check for a shared failure](#several-nodes-are-held-individually), even with `CenterPivotReady=True`. |
+
+`unavailable` only appears when a node is due and **no** node in the Site is
+updating. `ending_grants` also needs a due node. A missing series doesn't
+prove all is well: check the leader, Machine states and `CenterPivotReady` too.
+The held count includes both kinds of hold. To narrow down a burst by Site,
+app and phase, look at transitions into `Held` over the last hour:
+
+```promql
+sum by (site, app, phase) (increase(centerpivot_phase_seconds_count{next="Held"}[1h]))
+```
+
+This counts transitions, not distinct nodes. A new series may miss its first
+transition between scrapes. Confirm the affected Machines with the
+[hold list](#clear-a-hold).
+
 ### Events
 
 centerpivot records Events on each Node, in the `default` namespace:
@@ -492,7 +520,8 @@ kubectl get machines -o json | jq -r '
   | (.metadata.annotations["centerpivot.unbounded-cloud.io/state"] // "{}"
      | try fromjson catch {phase: "Held", reason: "the state annotation cannot be read"}) as $s
   | select($s.phase == "Held")
-  | [.metadata.name, ($s.heldApp // "this node only"), (if $s.keepTaint then "tainted" else "" end), ($s.reason // "")]
+  | [.metadata.name, $s.site, $s.targetVersion, ($s.heldApp // "this node only"),
+     (if $s.keepTaint then "tainted" else "" end), ($s.reason // "")]
   | @tsv'
 ```
 
@@ -531,7 +560,7 @@ Then:
 
    ```bash
    kubectl get machine acl-2 -o jsonpath='{.metadata.annotations.centerpivot\.unbounded-cloud\.io/state}' \
-     | jq '{phase, reason, heldApp, keepTaint, endGrant, workloads}'
+     | jq '{phase, reason, heldApp, keepTaint, endingGrant: (.endGrant != null), workloads}'
    ```
 
 2. Remove the state annotation:
@@ -566,25 +595,40 @@ turned off, centerpivot leaves its nodes as they are:
    kubectl patch site edge --type merge -p '{"spec":{"components":{"centerPivot":{"maxUnavailable":0}}}}'
    ```
 
-2. Wait until no Machine of the Site is updating, has a grant left to end (its
-   state's `endGrant`), or is waiting for workloads. This prints the Machines
-   still busy:
+2. Check for updates, outstanding grants, grant finalizers, moved workloads,
+   holds and unreadable state. Check **all** Machines before disabling or
+   deleting the last enabled Site, including Machines without a Site label.
+   This prints the Machine, Site, phase and any grant finalizer:
 
    ```bash
-   kubectl get machines -o json | jq -r --arg site edge '
-     .items[]
-     | (.metadata.annotations["centerpivot.unbounded-cloud.io/state"] // "{}" | try fromjson catch {}) as $s
-     | select($s.site == $site)
-     | select(($s.phase | IN("Idle", "Held") | not) or $s.endGrant or ($s.workloads | length > 0))
-     | "\(.metadata.name)\t\($s.phase)"'
+   kubectl get machines -o json | jq -r '
+     .items[].metadata
+     | (.annotations["centerpivot.unbounded-cloud.io/state"] // "{\"phase\":\"Idle\"}"
+        | try (fromjson | if type == "object" then . else {} end) catch {}) as $s
+     | ((.finalizers // []) | index("centerpivot.unbounded-cloud.io/grant") != null) as $finalized
+     | select($finalized or $s.phase != "Idle" or $s.grant or $s.confirm or $s.endGrant or ($s.workloads | length > 0))
+     | [.name, ($s.site // .labels["unbounded-cloud.io/site"] // "?"), ($s.phase // "Unreadable"),
+        (if $finalized then "grant finalizer" else "" end)] | @tsv'
    ```
 
-   If a grant stays, see [GrantsNotEnded](#grantsnotended): centerpivot lets it
-   go once it's older than the Site's `updateTimeout`.
+   Wait for updates and workload recovery to finish. Investigate unreadable
+   state and [stuck grants](#grantsnotended) before proceeding. `Idle` alone
+   doesn't mean the Machine is safe to delete.
 
-3. Clear any holds you want gone, so centerpivot removes their taints and the
-   autoscalers' annotations. A hold you leave keeps them while centerpivot is
-   off.
+3. [Resolve holds](#clear-a-hold) while centerpivot is still running. Repeat
+   the check until the Site is clear. Verify that the affected Nodes no longer
+   have an update request, updating taint or centerpivot's autoscaler markers:
+
+   ```bash
+   kubectl get nodes -o json | jq -r '
+     .items[] | .metadata.annotations as $a
+     | select(any(.spec.taints[]?; .key == "centerpivot.unbounded-cloud.io/updating") or
+              $a["centerpivot.unbounded-cloud.io/update-request"] or
+              $a["centerpivot.unbounded-cloud.io/do-not-disrupt"] or
+              $a["centerpivot.unbounded-cloud.io/scale-down-disabled"])
+     | .metadata.name'
+   ```
+
 4. Turn it off:
 
    ```bash
@@ -597,8 +641,23 @@ DaemonSet, RBAC, and admission policies. To stop the host agent configuring
 MachineConfiguration; the host agent removes its configuration the next time
 each node's machine starts.
 
-If you had to turn it off mid-update, or left a hold, clean up by hand. Nebraska
-counts a stopped update as timed out once the group's update timeout passes.
+When planning to remove the Deployment, the operator logs counts and an
+example Machine if it sees grant finalizers or holds. This warning doesn't
+block removal or clean up Machines. Check the operator logs even if the last
+Site was deleted:
+
+```bash
+kubectl -n unbounded-system logs -l app.kubernetes.io/name=unbounded-operator --since=1h --tail=-1 \
+  | grep 'Disabling centerpivot'
+```
+
+If you stopped mid-update, repeat the checks above. Inspect the host first:
+a finalize already started can still reboot it. When safe, re-enable the
+original Site with `maxUnavailable: 0` to let existing work finish without
+starting new checks. If you must leave it off, see [Machine deletion](#deleting-a-machine-hangs)
+for stranded finalizers. Only after verifying the host and workloads are
+healthy and the agent has stopped acting on the request, remove leftover
+Node settings as needed:
 
 ```bash
 kubectl taint node acl-2 centerpivot.unbounded-cloud.io/updating:NoSchedule-
@@ -634,6 +693,55 @@ nodes' states. Then:
 | State reason `Nebraska refused the update check: ...` | Nebraska's status says why: `error-updatesDisabled`, also outside office hours; `error-maxUpdatesPerPeriodLimitReached`, `error-maxConcurrentUpdatesLimitReached`, or `error-maxTimedOutUpdatesLimitReached`, the group's rollout limits; or another error, as when Nebraska can't find the app, the group for the track, or a package. | Check the app and group in Nebraska. The node is checked again after `checkInterval`. |
 | State reason `Nebraska's answer to the update check offered no update the node can use, though it may have granted one, which is ended: ...` | Nebraska accepted the check but answered with an error in place of an update, as when it can't describe the package it granted. centerpivot ended whatever grant the check may hold. | Check Nebraska's log, and the package. |
 | State reason `the update check failed: ...` | The check may have reached Nebraska, but its answer was an HTTP 5xx, empty, unreadable, or lost. centerpivot ended whatever grant the check may have taken. | Check Nebraska's log, and anything in front of it, such as a load balancer. |
+
+### The Site has no free slots
+
+Check the budget first. An omitted `maxUnavailable` means one slot; `0` or
+`"0%"` intentionally pauses new checks. For a percentage, count managed
+nodes, including ones being rebuilt. `centerpivot_nodes` alone misses nodes
+without a reported version.
+
+```bash
+kubectl get site edge -o json | jq '.spec.components.centerPivot.maxUnavailable // 1'
+kubectl get nodes -l centerpivot.unbounded-cloud.io/managed=true -L unbounded-cloud.io/site
+kubectl get machines -o json | jq -r '
+  .items[] | [.metadata.name, .metadata.labels["unbounded-cloud.io/site"],
+              .spec.kubernetes.nodeRef.name, .metadata.deletionTimestamp] | @tsv'
+kubectl get machineoperations -o json | jq -r '
+  .items[] | select(.spec.machineRef and (.spec.suspend | not))
+  | select(.status.phase != "Complete" and .status.phase != "Failed")
+  | [.spec.machineRef, .metadata.name, .status.phase] | @tsv'
+```
+
+Match Machines to Nodes by `nodeRef.name`, falling back to the Machine name.
+Look for missing, NotReady or cordoned Nodes, deleting Machines, and unfinished
+maintenance on the same Machines. A node counts once even if several apply.
+Check [Machine state](#node-states) for a hold with `keepTaint` or an Idle or
+Held node with `workloads` still recovering. Repair the node, finish the
+maintenance or restore workload availability before increasing the budget.
+Verify that checks resume by watching `lastCheck` advance. If a phase never
+changes, check for [duplicate mappings](#duplicate-machine-mappings) too.
+
+### Several nodes are held individually
+
+A common staging failure can hold one node after another without stopping
+the app. `CenterPivotReady` can stay true and `reason="held"` can be absent.
+Compare the [held Machines](#clear-a-hold) with no `heldApp` by Site, target
+version and reason. If failures repeat, pause new checks in each affected
+Site, recording the old budget first:
+
+```bash
+kubectl get site edge -o json | jq '.spec.components.centerPivot.maxUnavailable'
+kubectl patch site edge --type merge -p '{"spec":{"components":{"centerPivot":{"maxUnavailable":0}}}}'
+```
+
+For failures across clusters, pause the affected Nebraska group too. Work in
+progress can still finish. Compare `journalctl -u trident-acl-agent --since '1 hour ago'`
+on affected and healthy hosts. Check the shared package, download path and
+host trust store for stage failures, or PodDisruptionBudgets and spare capacity
+for repeated drain failures. Fix the cause, [clear a hold](#clear-a-hold)
+and verify the fix on a [canary track](#canaries) before resuming broadly.
+Restore each Site's prior budget (merge patch with `null` if omitted).
 
 ### DrainBlocked
 
@@ -681,14 +789,47 @@ healthy, then clear the hold.
 
 ### GrantsNotEnded
 
-centerpivot couldn't report a stopped update to Nebraska for 10 minutes, and
-starts no update from that Nebraska until it does. Check that Nebraska is up
-and answers at `nebraskaURL`, and that the Site's CA ConfigMap is in place. Once
-the grant is older than the Site's `updateTimeout`, centerpivot lets it go, with
-a `GrantNotEnded` Event. That's centerpivot's own cutoff: Nebraska may count
-the update as in progress until the group's update timeout, and then counts it
-as timed out. Grants left to end in a Site that no longer enables centerpivot
-don't count.
+An `endGrant` in an enabled Site blocks new checks in **every Site using the
+same Nebraska URL**. After 10 minutes from `endingSince`, the condition names
+the oldest stuck grant unless an app hold takes precedence. Find all pending
+reports, including on Idle or Held Machines:
+
+```bash
+kubectl get machines -o json | jq -r '
+  .items[].metadata
+  | (.annotations["centerpivot.unbounded-cloud.io/state"] // "{}" | fromjson?) as $s
+  | select($s.endGrant?)
+  | [.name, $s.site, $s.phase, $s.endGrant.at, $s.endingSince] | @tsv'
+kubectl get events -n default --field-selector reason=GrantNotEnded
+```
+
+Check the [leader's logs](#metrics), connectivity to the original Nebraska
+endpoint and the Site's `caConfigMap`. Don't send an update check as a probe:
+it can take a grant. A successful failure report produces `UpdateEnded`. If
+reporting still fails, centerpivot lets go on a pass after `updateTimeout`
+from **`endGrant.at`**, not `endingSince`, and emits `GrantNotEnded`. Nebraska
+may still count it until the group's own timeout. If the Site is disabled,
+the grant is set aside instead. If retries never happen, check the mapping.
+
+### Duplicate Machine mappings
+
+If two Machines name one Node, centerpivot skips it, including grant retries,
+timeout handling and finalizer removal. This can also stall an update **before**
+there's an `endGrant`, so `GrantsNotEnded` need not appear. Check across Sites,
+including deleting Machines. This prints each ambiguous Node and its Machines:
+
+```bash
+kubectl get machines -o json | jq -r '
+  def node: (.spec.kubernetes.nodeRef.name | select(. != "")) // .metadata.name;
+  .items | group_by(node)[] | select(length > 1)
+  | [(.[0] | node), .[].metadata.name] | @tsv'
+```
+
+Verify the host identity and Machine ownership with the provisioner. Correct
+the stale or incorrect mapping at its source, preserving the genuine Machine
+and its state. Don't delete a Machine just to break the tie. Once exactly one
+Machine names the Node, verify that reconciliation resumes and the grant
+finalizer clears. If the mapping is unexpected, investigate who created it.
 
 ### node-info doesn't start
 
@@ -705,16 +846,21 @@ kubectl -n unbounded-system logs -l app.kubernetes.io/name=centerpivot-node-info
 
 ### Deleting a Machine hangs
 
-The finalizer `centerpivot.unbounded-cloud.io/grant` keeps a Machine whose state
-records an update centerpivot hasn't reported to Nebraska yet. centerpivot
-removes it once the update is reported, or once it's older than the Site's
-`updateTimeout`. It doesn't act on a Machine whose Node another Machine also
-names, so such a Machine keeps its finalizer until you correct the duplicate.
-If centerpivot is off, remove the finalizer yourself:
+Check `.metadata.finalizers` and `.metadata.deletionTimestamp`. For
+`centerpivot.unbounded-cloud.io/grant`, first rule out [duplicate mappings](#duplicate-machine-mappings).
+With the Site enabled, let centerpivot [end the grant](#grantsnotended).
+If another Site still runs centerpivot, it can release a deleting Machine in
+a disabled Site without reporting the grant. With the last Site off, no
+controller remains to release it, even after Nebraska times out.
+
+Only if centerpivot must stay off, the Machine is already being deleted and
+you've confirmed the host is safe to retire, remove just this finalizer.
+This loses the local record when deletion completes; Nebraska can count an
+unreported grant as timed out. Review the Machine again if the write conflicts:
 
 ```bash
 kubectl get machine acl-2 -o json \
-  | jq '.metadata.finalizers -= ["centerpivot.unbounded-cloud.io/grant"]' \
+  | jq 'select(.metadata.deletionTimestamp) | .metadata.finalizers -= ["centerpivot.unbounded-cloud.io/grant"]' \
   | kubectl replace -f -
 ```
 

@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
@@ -37,6 +38,7 @@ const (
 	name                 = "centerpivot"
 	nodeInfoName         = "centerpivot-node-info"
 	configHashAnnotation = "unbounded-cloud.io/centerpivot-config-hash"
+	grantFinalizer       = "centerpivot.unbounded-cloud.io/grant"
 
 	// ReasonUpdatesHeld reports that no update of an app starts while a node
 	// that restarted into a new version of it is held.
@@ -88,6 +90,8 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 	}
 
 	if len(sources) == 0 {
+		warnOnDisable(ctx, env.Client, env.Namespace)
+
 		return cleanupPlan(env.Namespace), component.Disabled("no Site enables centerpivot"), nil
 	}
 
@@ -167,6 +171,70 @@ func (c Component) installPlan(env *component.Env, sources []operatorapi.Source)
 	return plan, nil
 }
 
+func machineMetadata(ctx context.Context, reader client.Reader) ([]metav1.PartialObjectMetadata, error) {
+	machines := &metav1.PartialObjectMetadataList{}
+	machines.SetGroupVersionKind(unboundedv1alpha3.GroupVersion.WithKind("MachineList"))
+
+	if err := reader.List(ctx, machines); err != nil {
+		return nil, fmt.Errorf("list Machines: %w", err)
+	}
+
+	return machines.Items, nil
+}
+
+// warnOnDisable checks for stranded Machines only while the cached Deployment
+// is still present, not on every pass in clusters without centerpivot. Log it
+// even if the last Site was deleted and there's no condition to publish.
+func warnOnDisable(ctx context.Context, reader client.Reader, namespace string) {
+	var deployment appsv1.Deployment
+
+	key := client.ObjectKey{Namespace: namespace, Name: name}
+	if err := reader.Get(ctx, key, &deployment); err != nil || !deployment.DeletionTimestamp.IsZero() {
+		return
+	}
+
+	logger := log.FromContext(ctx)
+
+	machines, err := machineMetadata(ctx, reader)
+	if err != nil {
+		logger.Info("Disabling centerpivot without checking for grant finalizers or holds", "error", err)
+
+		return
+	}
+
+	var (
+		finalizers, holds int
+		first             string
+	)
+
+	for _, machine := range machines {
+		finalized := slices.Contains(machine.Finalizers, grantFinalizer)
+
+		_, held := operatorapi.HoldOf(machine.Annotations)
+		if !finalized && !held {
+			continue
+		}
+
+		if finalized {
+			finalizers++
+		}
+
+		if held {
+			holds++
+		}
+
+		if first == "" || machine.Name < first {
+			first = machine.Name
+		}
+	}
+
+	if first != "" {
+		logger.Info("Disabling centerpivot with grant finalizers or holds left on Machines; "+
+			"deletion may hang and nodes may stay tainted. Inspect Machine state before cleanup",
+			"grantFinalizers", finalizers, "holds", holds, "firstMachine", first)
+	}
+}
+
 // statusResult reports the nodes held, and the grants centerpivot hasn't been
 // able to end for a while, in Sites that enable centerpivot. A hold that stops
 // an app, because a node restarted into a version that may be bad, makes the
@@ -182,11 +250,9 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 		}
 	}
 
-	machines := &metav1.PartialObjectMetadataList{}
-	machines.SetGroupVersionKind(unboundedv1alpha3.GroupVersion.WithKind("MachineList"))
-
-	if err := env.Client.List(ctx, machines); err != nil {
-		return component.Result{}, fmt.Errorf("list Machines: %w", err)
+	machines, err := machineMetadata(ctx, env.Client)
+	if err != nil {
+		return component.Result{}, err
 	}
 
 	now := time.Now()
@@ -200,7 +266,7 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 		recheck time.Duration
 	)
 
-	for _, machine := range machines.Items {
+	for _, machine := range machines {
 		h, held := operatorapi.HoldOf(machine.Annotations)
 		grant, ending := operatorapi.GrantToEndOf(machine.Annotations)
 
@@ -341,8 +407,9 @@ func stuckResult(stuck []stuckGrant) component.Result {
 
 	return component.NotReady(ReasonGrantsNotEnded, fmt.Sprintf(
 		"centerpivot hasn't been able to end Machine %s's Nebraska grant on %s since %s (%d not ended): "+
-			"no update starts from that Nebraska until it's ended, or until centerpivot lets it go once it's "+
-			"older than the Site's updateTimeout. Check that %s answers update requests",
+			"no update starts from that Nebraska until the grant ends or centerpivot lets it go after the Site's updateTimeout. "+
+			"Check that %s answers update requests. If multiple Machines name this Node, correct the duplicate mapping: "+
+			"centerpivot skips the Node, including the timeout check",
 		first.machine, server, first.Since.UTC().Format(time.RFC3339), len(stuck), server))
 }
 
