@@ -22,12 +22,51 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
+// Reserve up to 128 MiB for one listing beside at most 128 MiB of existing
+// manifests. A completed listing gives back its unused reservation before fill.
+const MAX_MANIFEST_CHARGE: usize = 128 << 20;
+
+enum Slot {
+    Listing,
+    Filling(usize),
+    Idle(Manifest),
+}
+
+fn idle_budget(slots: &BTreeMap<String, Slot>) -> Option<usize> {
+    let mut remaining = MAX_MANIFEST_CHARGE;
+    for slot in slots.values() {
+        match slot {
+            Slot::Listing => return None,
+            Slot::Filling(charge) => remaining = remaining.checked_sub(*charge)?,
+            Slot::Idle(_) => (),
+        }
+    }
+    Some(remaining)
+}
+
+fn reserve_listing(slots: &mut BTreeMap<String, Slot>, uid: &str) -> bool {
+    let Some(mut remaining) = idle_budget(slots) else {
+        return false;
+    };
+    slots.retain(|_, slot| {
+        if let Slot::Idle(manifest) = slot {
+            let Some(left) = remaining.checked_sub(manifest.charge) else {
+                return false;
+            };
+            remaining = left;
+        }
+        true
+    });
+    slots.insert(uid.to_owned(), Slot::Listing);
+    true
+}
+
 pub(crate) struct Worker {
     desired: Arc<Prefills>,
     next: Instant,
     deferred: Option<String>,
-    // None while the job is running. Never overlap two passes for a UID.
-    listings: Rc<RefCell<BTreeMap<String, Option<Manifest>>>>,
+    deferred_verification: Option<String>,
+    listings: Rc<RefCell<BTreeMap<String, Slot>>>,
 }
 
 impl Worker {
@@ -36,6 +75,7 @@ impl Worker {
             desired,
             next,
             deferred: None,
+            deferred_verification: None,
             listings: Default::default(),
         }
     }
@@ -62,25 +102,46 @@ impl Worker {
         reactor: &Rc<Reactor>,
     ) {
         let jobs = self.desired.jobs();
-        self.listings
-            .borrow_mut()
-            .retain(|uid, _| jobs.iter().any(|j| j.uid == *uid));
-        sweep(&mut self.deferred, jobs, |job| {
-            if job.sequence != snapshot.sequence.0
-                || matches!(self.listings.borrow().get(&job.uid), Some(None))
-            {
+        // An unassigned job still owns its reservation until its driver exits.
+        self.listings.borrow_mut().retain(|uid, slot| {
+            !matches!(slot, Slot::Idle(_)) || jobs.binary_search_by(|j| j.uid.cmp(uid)).is_ok()
+        });
+        // While a listing spans sweeps, rotate cached verifications without
+        // losing the next uncached job's place in line.
+        let can_list = idle_budget(&self.listings.borrow()).is_some();
+        let cursor = if can_list {
+            &mut self.deferred
+        } else {
+            &mut self.deferred_verification
+        };
+        let mut waiting = None;
+        sweep(cursor, jobs, |job| {
+            if job.sequence != snapshot.sequence.0 {
                 return None;
+            }
+            let mut slots = self.listings.borrow_mut();
+            match slots.get(&job.uid) {
+                Some(Slot::Idle(_)) => (),
+                None if can_list && waiting.is_none() => (),
+                _ => return None,
             }
             let cache = CacheId(job.cache.clone());
             let origin = snapshot.caches.find(&cache)?.origin.clone()?;
             let Ok(permit) = local.drivers().reserve() else {
                 return Some(job.uid);
             };
+            let cached = match slots.remove(&job.uid) {
+                Some(Slot::Idle(manifest)) => {
+                    slots.insert(job.uid.clone(), Slot::Filling(manifest.charge));
+                    Some(manifest)
+                }
+                _ if !reserve_listing(&mut slots, &job.uid) => {
+                    waiting = Some(job.uid);
+                    return None;
+                }
+                _ => None,
+            };
             let listings = self.listings.clone();
-            let cached = listings
-                .borrow_mut()
-                .insert(job.uid.clone(), None)
-                .flatten();
             let desired = self.desired.clone();
             let local = local.clone();
             let azure = azure.clone();
@@ -99,7 +160,12 @@ impl Worker {
                     )
                     .await
                     {
-                        Ok(manifest) => manifest,
+                        Ok(manifest) => {
+                            listings
+                                .borrow_mut()
+                                .insert(job.uid.clone(), Slot::Filling(manifest.charge));
+                            manifest
+                        }
                         Err(_) => {
                             desired.update(
                                 &job,
@@ -114,10 +180,13 @@ impl Worker {
                     },
                 };
                 manifest.fill(&job, &desired, &local).await;
-                listings.borrow_mut().insert(job.uid, Some(manifest));
+                listings.borrow_mut().insert(job.uid, Slot::Idle(manifest));
             }));
             None
         });
+        if waiting.is_some() {
+            *cursor = waiting;
+        }
     }
 }
 
@@ -137,12 +206,21 @@ fn sweep(
 #[derive(Default)]
 struct Manifest {
     blobs: BTreeMap<String, VersionMetadata>,
+    charge: usize,
     bytes: u64,
     hash: String,
     ready_for: Option<(u64, u64)>,
 }
 
 impl Manifest {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.charge += bytes;
+        if self.charge > MAX_MANIFEST_CHARGE {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<()> {
         let mut hash = Sha256::new();
         for metadata in self.blobs.values() {
@@ -302,6 +380,7 @@ fn append(
     prefix: &str,
     xml: &[u8],
 ) -> Result<String> {
+    manifest.charge(xml.len())?;
     let listing: Listing = quick_xml::de::from_reader(xml).map_err(|_| Error::InvalidRequest)?;
     for blob in listing.blobs.items {
         let p = blob.properties;
@@ -309,6 +388,9 @@ fn append(
             return Err(Error::InvalidRequest);
         }
         let (raw, key) = identity::canonical(container, &blob.name.text, "")?;
+        // XML covers the ETag and content type. Also charge the expanded
+        // identity, cache ID and space for partially filled tree nodes.
+        manifest.charge(raw.capacity() + cache.0.len() + 512)?;
         let identity = String::from_utf8(raw).map_err(|_| Error::InvalidRequest)?;
         let quoted = if p.etag.starts_with('"') {
             p.etag
@@ -361,8 +443,11 @@ async fn list(
     let dns = DnsResolver::new(reactor.clone());
     let tokens = AzureTokens::new(azure.tokens.clone(), reactor.clone());
     let credential = &origin.azure.credential;
-    let mut manifest = Manifest::default();
-    // Bound the accumulated manifest as well as each individual response.
+    let mut manifest = Manifest {
+        // Include fixed overhead even for empty listings.
+        charge: 2048,
+        ..Default::default()
+    };
     let mut remaining = 64 * 1024 * 1024usize;
     let mut prefixes = job.prefixes.iter().collect::<Vec<_>>();
     prefixes.sort_unstable();
@@ -462,6 +547,47 @@ mod tests {
         <Properties><Etag>0x42</Etag><Content-Length>9</Content-Length>
         <Content-Type>application/octet-stream</Content-Type><BlobType>BlockBlob</BlobType>
         </Properties></Blob></Blobs><NextMarker>a+b=</NextMarker></EnumerationResults>"#;
+
+    #[test]
+    fn listings_share_space_with_cached_and_running_manifests() {
+        let idle = |charge| {
+            Slot::Idle(Manifest {
+                charge,
+                ..Default::default()
+            })
+        };
+        let mut slots = BTreeMap::from([
+            ("cached".into(), idle(1024)),
+            (
+                "verifying".into(),
+                Slot::Filling(MAX_MANIFEST_CHARGE - 1024),
+            ),
+        ]);
+        assert!(reserve_listing(&mut slots, "first"));
+        assert!(!reserve_listing(&mut slots, "next"));
+        assert!(slots.contains_key("cached"));
+
+        // The first listing has finished but its fill still owns the manifest.
+        slots.insert("first".into(), Slot::Filling(2048));
+        assert!(!reserve_listing(&mut slots, "next"));
+        assert!(slots.contains_key("cached"));
+        assert!(slots.contains_key("verifying"));
+        slots.insert("first".into(), idle(2048));
+        assert!(reserve_listing(&mut slots, "next"));
+        assert!(!slots.contains_key("first"));
+        assert!(slots.contains_key("verifying"));
+    }
+
+    #[test]
+    fn parsed_blobs_must_fit_even_when_the_xml_fits() {
+        let mut manifest = Manifest {
+            charge: MAX_MANIFEST_CHARGE - XML.len(),
+            ..Default::default()
+        };
+        let cache = CacheId("cache".into());
+        assert!(append(&mut manifest, &cache, "data", "v", XML.as_bytes()).is_err());
+        assert!(manifest.blobs.is_empty());
+    }
 
     #[test]
     fn only_unchanged_ready_passes_suppress_progress() {

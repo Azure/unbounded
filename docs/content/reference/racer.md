@@ -744,7 +744,9 @@ disk. The cache must use a native Azure Blob origin with permission to list
 the container and read its block blobs. Prefixes match literal blob names
 relative to the container. Overlapping matches count once. If no blobs match,
 `Ready` stays false with reason `NoMatches`. Listing responses are limited to
-2 MiB per page and 64 MiB in total per prefill.
+2 MiB per page and 64 MiB in total per prefill. Racer budgets up to 128 MiB
+per parsed listing and 256 MiB across listings on a coordinator. It can
+discard idle listings and rebuild them later without releasing the pins.
 
 ```yaml
 apiVersion: racer.unbounded-cloud.io/v1alpha1
