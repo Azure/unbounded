@@ -304,9 +304,10 @@ spec:
       maxUnavailable: "20%"
 ```
 
-A percentage is of the Site's managed nodes, rounded down, and gives at least
-one slot unless it's `"0%"`. Quote percentages, and don't quote numbers: `"2"`
-isn't a valid percentage, and centerpivot gives such a Site no slots.
+Use a whole percentage from `"0%"` to `"100%"` without leading zeros. A positive
+percentage gives that share of the Site's managed nodes, rounded down to at
+least one slot. `"0%"` pauses new updates. For a fixed count, use an unquoted
+integer such as `2`. The API server rejects `"2"` even when centerpivot is off.
 
 `maxUnavailable` counts every managed node that's out of service, not only
 those centerpivot is updating: nodes that aren't Ready, are cordoned, are being
@@ -614,7 +615,7 @@ nodes' states. Then:
 | State reason `Nebraska didn't offer a newer semver version` | centerpivot couldn't verify the grant was an upgrade. | Compare the package version with `agent-info`. Check that both are strict semver and differ before the `+`. |
 | State reason `the recorded check doesn't match ...` or `the recorded stage request isn't an upgrade` | The Node or host changed, or the running version advanced before the request reached the Node. | Check the Node's UID and the `machineId` and `currentVersion` in `agent-info`. The next check starts fresh. |
 | `centerpivot_updates_blocked` reason `unavailable` | Nodes that aren't Ready, are cordoned, are held with their taint, are being rebuilt, or have an unfinished MachineOperation use every slot. | Bring them back, or raise `maxUnavailable`. With `maxUnavailable: 0`, this is expected. |
-| Reason `invalid_settings` | The Site's settings aren't valid, usually a `maxUnavailable` string that isn't a percentage. The active replica logs `No update starts in a Site whose settings aren't valid`. | Fix the setting. |
+| Reason `invalid_settings` | The Site's settings aren't valid. An older Site may have a `maxUnavailable` string such as `"2"` or `"101%"`. The active replica logs `No update starts in a Site whose settings aren't valid`. | Fix the setting. |
 | Reason `ending_grants` | A node in a Site that enables centerpivot has a stopped update centerpivot hasn't reported to this Nebraska yet. | See [GrantsNotEnded](#grantsnotended). |
 | Reason `held` | A hold stops the app. | [Clear the hold](#clear-a-hold). |
 | State reason `the node has no centerpivot.unbounded-cloud.io/app label, and the Site has 2 apps` | The Site has several apps. | Label the node with its app. |

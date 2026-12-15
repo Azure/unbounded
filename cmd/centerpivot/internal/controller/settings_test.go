@@ -4,6 +4,7 @@
 package controller
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -55,12 +56,31 @@ func TestSlots(t *testing.T) {
 		managed, want  int
 	}{
 		{maxUnavailable: intstr.FromInt32(3), managed: 10, want: 3},
+		{maxUnavailable: intstr.FromInt32(math.MaxInt32), managed: 10, want: math.MaxInt32},
+		{maxUnavailable: intstr.FromInt32(math.MinInt32), managed: 10, want: 0},
+		{maxUnavailable: intstr.FromInt32(-1), managed: 10, want: 0},
 		{maxUnavailable: intstr.FromInt32(0), managed: 10, want: 0},
 		{maxUnavailable: intstr.FromString("25%"), managed: 10, want: 2},
 		{maxUnavailable: intstr.FromString("25%"), managed: 2, want: 1},
 		{maxUnavailable: intstr.FromString("0%"), managed: 10, want: 0},
+		{maxUnavailable: intstr.FromString("1%"), managed: 10, want: 1},
+		{maxUnavailable: intstr.FromString("100%"), managed: 10, want: 10},
 	} {
-		assert.Equal(t, tt.want, Settings{MaxUnavailable: tt.maxUnavailable}.Slots(tt.managed), "%s of %d", tt.maxUnavailable.String(), tt.managed)
+		settings, ok := SettingsFor(testSite("edge", &tt.maxUnavailable))
+		require.True(t, ok)
+		assert.NoError(t, settings.Validate(), tt.maxUnavailable.String())
+		assert.Equal(t, tt.want, settings.Slots(tt.managed), "%s of %d", tt.maxUnavailable.String(), tt.managed)
+	}
+}
+
+func TestInvalidMaxUnavailable(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []string{"", "2", "-1%", "+1%", "01%", "1.5%", "101%", "10% ", "999999999999999999999%"} {
+		settings, ok := SettingsFor(testSite("edge", ptr.To(intstr.FromString(value))))
+		require.True(t, ok)
+		assert.ErrorContains(t, settings.Validate(), "maxUnavailable", "value %q", value)
+		assert.Zero(t, settings.Slots(10), "value %q", value)
 	}
 }
 

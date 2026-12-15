@@ -4,8 +4,10 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -112,7 +114,14 @@ func (s Settings) AppFor(labels map[string]string) (App, error) {
 	return App{}, fmt.Errorf("the Site has no app %q, which the node's %s label names", name, names.AppLabel)
 }
 
-// Slots returns how many of managed nodes may be unavailable at once. A
+var maxUnavailablePercent = regexp.MustCompile(`^(0|[1-9][0-9]?|100)%$`)
+
+func (s Settings) validMaxUnavailable() bool {
+	return s.MaxUnavailable.Type == intstr.Int ||
+		(s.MaxUnavailable.Type == intstr.String && maxUnavailablePercent.MatchString(s.MaxUnavailable.StrVal))
+}
+
+// Slots returns how many of the managed nodes may be unavailable at once. A
 // percentage other than 0% gives at least one, so a small Site's nodes still
 // update.
 func (s Settings) Slots(managed int) int {
@@ -120,8 +129,7 @@ func (s Settings) Slots(managed int) int {
 		return max(0, s.MaxUnavailable.IntValue())
 	}
 
-	percent, err := intstr.GetScaledValueFromIntOrPercent(&s.MaxUnavailable, 100, false)
-	if err != nil || percent <= 0 {
+	if !s.validMaxUnavailable() || s.MaxUnavailable.StrVal == "0%" {
 		return 0
 	}
 
@@ -145,18 +153,15 @@ func (s Settings) FinalizeDeadline() time.Duration {
 	return names.AgentFinalizeTimeout + s.StatusDeadline
 }
 
-// Validate checks a Site's settings: an https Nebraska URL with a host, and
-// deadlines that let every update end its grant in time, which the Site's CRD
-// checks too, and a maxUnavailable that parses, which it doesn't. Staging,
-// the drain, finalizing, and the restart, each to its deadline, and
-// grantMargin, must fit in the update timeout.
+// Validate checks the Nebraska URL, maxUnavailable and deadlines even for
+// Sites stored before the API server enforced these checks.
 func (s Settings) Validate() error {
 	if server, err := url.Parse(s.Server); err != nil || server.Scheme != "https" || server.Host == "" {
 		return fmt.Errorf("nebraskaURL %q isn't an https URL with a host", s.Server)
 	}
 
-	if _, err := intstr.GetScaledValueFromIntOrPercent(&s.MaxUnavailable, 100, false); err != nil {
-		return fmt.Errorf("maxUnavailable: %w", err)
+	if !s.validMaxUnavailable() {
+		return errors.New("maxUnavailable must be a signed 32-bit integer or a whole percentage from 0% to 100% without leading zeros")
 	}
 
 	if need := s.StageDeadline() + s.DrainDeadline + s.FinalizeDeadline() + s.RestartDeadline + grantMargin; need > s.UpdateTimeout {

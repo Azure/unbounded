@@ -271,10 +271,12 @@ type CenterPivotComponentSpec struct {
 	CAConfigMap string `json:"caConfigMap,omitempty"`
 
 	// MaxUnavailable is how many of the Site's managed nodes may be updating
-	// or unavailable at once: a number, or a percentage of the managed nodes,
-	// which gives at least one unless it is 0%. 0 and 0% stop updates.
-	// Defaults to 1.
+	// or unavailable at once: a signed 32-bit integer or a whole percentage
+	// from "0%" to "100%" without leading zeros. Positive percentages round
+	// down to at least one node. Nonpositive integers and "0%" stop new
+	// updates. Defaults to 1.
 	// +kubebuilder:validation:XIntOrString
+	// +kubebuilder:validation:XValidation:rule="(type(self) == int && self >= -2147483648 && self <= 2147483647) || (type(self) == string && self.matches('^(0|[1-9][0-9]?|100)%$'))",message="maxUnavailable must be a signed 32-bit integer or a whole percentage from 0% to 100% without leading zeros"
 	// +optional
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 
