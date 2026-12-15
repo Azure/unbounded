@@ -10,13 +10,13 @@ RELEASED multi-namespace version (default v0.1.19) via that release's real
 `kubectl unbounded site init` (CNI-free so it coexists with kindnet), then
 upgrades to the operator model built from the current tree via
 `kubectl unbounded install`, and asserts the operator's reaper migrates
-everything onto the unified `unbounded-system` namespace:
+everything onto the target namespace (`unbounded-system` by default):
 
   * the pre-redesign net-group Sites are translated into machina-group Sites,
   * operator/user Secrets and ConfigMaps are copied over, including the exact
     valid legacy unbounded-net-config Data and BinaryData payload,
   * cluster-scoped secret references (Machine.spec.pxe.redfish.passwordRef) are
-    repointed,
+    repointed, and Machine cloud-init ConfigMaps survive with their references,
   * the new net + machina workloads come up Ready (real datapath, via the
     net-node hostNetwork cutover),
   * both net workload templates carry the exact production ConfigMap payload
@@ -48,12 +48,17 @@ Usage:
   python3 hack/operator-upgrade-e2e/e2e.py [all|setup|build-images|install-old|
                                             upgrade|verify|cleanup]
       [--old-version v0.1.19] [--workers 5] [--registry-port 5001]
+      [--target-namespace unbounded-system]
       [--keep-cluster] [--skip-build] [--verify-timeout 1500]
 
 `all` (the default) runs setup -> build-images -> install-old -> upgrade ->
 verify, tearing the cluster down at the end unless --keep-cluster / E2E_KEEP=1.
 Individual subcommands can be run in sequence against a kept cluster while
-iterating locally.
+iterating locally. Pass the same --target-namespace to every phase. This option
+only changes the destination; the released install keeps its legacy namespaces.
+For example, use --target-namespace unbounded-upgrade-custom to exercise a
+non-default destination. Custom namespaces remain experimental until this
+scenario has passed against a real released-version install.
 
 Requires: docker, kind, kubectl, go, make, curl. Run from anywhere.
 """
@@ -82,7 +87,7 @@ LEGACY_NET_CONFIG_PAYLOAD = WORKDIR / "legacy-unbounded-net-config-payload.json"
 CLUSTER = "operator-upgrade-e2e"
 REGISTRY_CONTAINER = "operator-upgrade-e2e-registry"
 
-TARGET_NS = "unbounded-system"
+DEFAULT_TARGET_NS = "unbounded-system"
 LEGACY_KUBE = "unbounded-kube"
 LEGACY_NET = "unbounded-net"
 LEGACY_SITE_CRD = "sites.net.unbounded-cloud.io"
@@ -545,6 +550,12 @@ def cmd_install_old(args: argparse.Namespace) -> None:
 
     # Stage non-regenerable legacy state the reaper must carry across.
     log("staging legacy Secret / ConfigMap / Machine state")
+    kubectl([
+        "-n", LEGACY_KUBE, "patch", "configmap", "machina-config",
+        "--type=merge", "-p", json.dumps({
+            "data": {NET_CONFIG_DATA_SENTINEL: "machina-legacy-preserved"},
+        }),
+    ])
     kubectl_apply_stdin(
         "apiVersion: v1\n"
         "kind: Secret\n"
@@ -554,6 +565,17 @@ def cmd_install_old(args: argparse.Namespace) -> None:
         "type: Opaque\n"
         "stringData:\n"
         "  password: hunter2\n"
+    )
+    kubectl_apply_stdin(
+        "apiVersion: v1\n"
+        "kind: ConfigMap\n"
+        "metadata:\n"
+        "  name: upgrade-user-data\n"
+        f"  namespace: {LEGACY_KUBE}\n"
+        "data:\n"
+        "  user-data: |\n"
+        "    #cloud-config\n"
+        "    hostname: upgrade-e2e\n"
     )
     kubectl_apply_stdin(
         "apiVersion: unbounded-cloud.io/v1alpha3\n"
@@ -569,6 +591,11 @@ def cmd_install_old(args: argparse.Namespace) -> None:
         "      passwordRef:\n"
         "        name: redfish-password\n"
         f"        namespace: {LEGACY_KUBE}\n"
+        "    cloudInit:\n"
+        "      userDataConfigMapRef:\n"
+        "        name: upgrade-user-data\n"
+        f"        namespace: {LEGACY_KUBE}\n"
+        "        key: user-data\n"
     )
 
     log("waiting for the released net + machina workloads to become Ready")
@@ -590,6 +617,7 @@ def _current_install_command(args: argparse.Namespace) -> list[str]:
     return [
         str(plugin), "install",
         "--kubeconfig", str(KUBECONFIG),
+        "--namespace", args.target_namespace,
         "--image-registry", registry_host(args.registry_port),
         "--operator-image", f"{OPERATOR_IMAGE_NAME}:{IMAGE_TAG}",
         "--wait", "--timeout", "5m",
@@ -612,19 +640,22 @@ def cmd_upgrade(args: argparse.Namespace) -> None:
     log("operator installed; the reaper migrates asynchronously")
 
 
-def _dump_diagnostics() -> None:
+def _dump_diagnostics(target_namespace: str) -> None:
     log("---- diagnostics ----")
     kubectl(["get", "ns"], check=False)
     kubectl(["get", "pods", "-A"], check=False)
     kubectl(["get", "sites.unbounded-cloud.io"], check=False)
     kubectl(["get", "nodes", "-L", "unbounded-cloud.io/site",
              "-L", "net.unbounded-cloud.io/site"], check=False)
-    kubectl(["-n", TARGET_NS, "logs", "deploy/unbounded-operator",
+    kubectl(["-n", target_namespace, "get", "deploy,ds,sa,lease,configmap"], check=False)
+    kubectl(["get", "clusterrolebindings"], check=False)
+    kubectl(["-n", target_namespace, "logs", "deploy/unbounded-operator",
              "--tail=120"], check=False)
 
 
 def _migration_complete(
         expected_net_payload: dict[str, dict[str, str]],
+        target_namespace: str,
 ) -> tuple[bool, str]:
     # 1. Translated machina-group Sites exist.
     for site in (CLUSTER_SITE, REMOTE_SITE):
@@ -642,20 +673,32 @@ def _migration_complete(
         return False, "machina component not yet enabled on cluster Site"
 
     # 3. New net + machina workloads Ready in the target namespace.
-    for kind, name in (("deployment", "unbounded-net-controller"),
+    for kind, name in (("deployment", "unbounded-operator"),
+                       ("deployment", "unbounded-net-controller"),
                        ("daemonset", "unbounded-net-node"),
                        ("deployment", "machina-controller")):
-        if not _workload_ready(kind, name):
-            return False, f"{kind}/{name} not Ready in {TARGET_NS}"
+        if not _workload_ready(kind, name, target_namespace):
+            return False, f"{kind}/{name} not Ready in {target_namespace}"
 
     # 4. Non-regenerable state copied across.
-    if not resource_exists(["-n", TARGET_NS, "secret", "redfish-password"]):
-        return False, "redfish-password not yet copied"
-    if not resource_exists(["-n", TARGET_NS, "configmap", "machina-config"]):
-        return False, "configmap machina-config not yet copied"
+    secret = _resource_json(["-n", target_namespace, "secret", "redfish-password"])
+    if (secret is None or secret.get("type") != "Opaque"
+            or secret.get("data") != {"password": "aHVudGVyMg=="}):
+        return False, "redfish-password payload not yet copied exactly"
+    machina_config = _resource_json(["-n", target_namespace, "configmap", "machina-config"])
+    machina_data = (machina_config or {}).get("data", {})
+    if (not machina_data.get("config.yaml")
+            or machina_data.get(NET_CONFIG_DATA_SENTINEL) != "machina-legacy-preserved"):
+        return False, "configmap machina-config has not preserved legacy user data"
+    user_config = _resource_json(["-n", target_namespace, "configmap", "upgrade-user-data"])
+    if (user_config is None or _configmap_payload(user_config) != {
+            "data": {"user-data": "#cloud-config\nhostname: upgrade-e2e\n"},
+            "binaryData": {},
+    }):
+        return False, "Machine cloud-init ConfigMap payload not yet copied exactly"
 
     net_config = _resource_json([
-        "-n", TARGET_NS, "configmap", "unbounded-net-config",
+        "-n", target_namespace, "configmap", "unbounded-net-config",
     ])
     if net_config is None:
         return False, "configmap unbounded-net-config not yet copied"
@@ -669,7 +712,7 @@ def _migration_complete(
     expected_hash = _configmap_payload_hash(expected_net_payload)
     for kind, name in (("deployment", "unbounded-net-controller"),
                        ("daemonset", "unbounded-net-node")):
-        workload = _resource_json(["-n", TARGET_NS, kind, name])
+        workload = _resource_json(["-n", target_namespace, kind, name])
         if workload is None:
             return False, f"{kind}/{name} not readable for net config hash"
         annotations = (workload.get("spec", {}).get("template", {})
@@ -683,12 +726,17 @@ def _migration_complete(
     out = kubectl_out(["get", "machine.unbounded-cloud.io", "m1", "-o", "json"],
                       check=False)
     try:
-        ns = (json.loads(out).get("spec", {}).get("pxe", {})
-              .get("redfish", {}).get("passwordRef", {}).get("namespace"))
+        pxe = json.loads(out).get("spec", {}).get("pxe", {})
     except json.JSONDecodeError:
-        ns = None
-    if ns != TARGET_NS:
-        return False, f"Machine passwordRef namespace = {ns!r}, want {TARGET_NS}"
+        pxe = {}
+    if pxe.get("redfish", {}).get("passwordRef") != {
+            "name": "redfish-password", "namespace": target_namespace,
+    }:
+        return False, f"Machine passwordRef does not reference {target_namespace}/redfish-password"
+    if pxe.get("cloudInit", {}).get("userDataConfigMapRef") != {
+            "name": "upgrade-user-data", "namespace": target_namespace, "key": "user-data",
+    }:
+        return False, f"Machine cloud-init ref does not reference {target_namespace}/upgrade-user-data"
 
     # 6. Legacy namespaces and the old Site CRD reaped.
     for ns_name in (LEGACY_KUBE, LEGACY_NET):
@@ -717,8 +765,12 @@ def _migration_complete(
         return False, "sites.unbounded-cloud.io not yet owned by the unbounded-operator field manager"
 
     # 9. Operator config is delivered via the ConfigMap install populated.
-    if not resource_exists(["-n", TARGET_NS, "configmap", "unbounded-operator-config"]):
+    if not resource_exists(["-n", target_namespace, "configmap", "unbounded-operator-config"]):
         return False, "unbounded-operator-config ConfigMap not present"
+
+    ok, detail = _namespace_wiring_complete(target_namespace)
+    if not ok:
+        return False, detail
 
     return True, "migration complete"
 
@@ -750,22 +802,88 @@ def _nodes_with_label(key: str, value: str) -> set[str]:
     return set(out.split())
 
 
-def _workload_ready(kind: str, name: str) -> bool:
-    out = kubectl_out(["-n", TARGET_NS, "get", kind, name, "-o", "json"],
+def _workload_ready(kind: str, name: str, target_namespace: str) -> bool:
+    out = kubectl_out(["-n", target_namespace, "get", kind, name, "-o", "json"],
                       check=False)
     try:
-        status = json.loads(out).get("status", {})
+        workload = json.loads(out)
     except json.JSONDecodeError:
         return False
 
-    if kind == "daemonset":
-        desired = status.get("desiredNumberScheduled", 0)
-        ready = status.get("numberReady", 0)
-        return desired > 0 and ready >= desired
+    return _current_rollout_complete(kind, workload)[0]
 
-    desired = status.get("replicas", 0)
-    available = status.get("availableReplicas", 0)
-    return desired > 0 and available >= desired
+
+def _namespace_wiring_complete(target_namespace: str) -> tuple[bool, str]:
+    workloads = (
+        ("deployment", "unbounded-operator", "unbounded-operator-config"),
+        ("deployment", "unbounded-net-controller", "unbounded-net-config"),
+        ("daemonset", "unbounded-net-node", "unbounded-net-config"),
+        ("deployment", "machina-controller", "machina-config"),
+    )
+    for kind, name, config_name in workloads:
+        binding = _resource_json(["clusterrolebinding", name])
+        subjects = (binding or {}).get("subjects", [])
+        accounts = [subject for subject in subjects
+                    if subject.get("kind") == "ServiceAccount"]
+        if (not accounts or any(subject.get("namespace") != target_namespace
+                                for subject in accounts)
+                or not any(subject.get("name") == name for subject in accounts)):
+            return False, f"ClusterRoleBinding/{name} does not bind {target_namespace}/{name}"
+        if not resource_exists(["-n", target_namespace, "serviceaccount", name]):
+            return False, f"ServiceAccount/{name} missing in {target_namespace}"
+
+        workload = _resource_json(["-n", target_namespace, kind, name])
+        pod = ((workload or {}).get("spec", {}).get("template", {}).get("spec", {}))
+        if pod.get("serviceAccountName") != name:
+            return False, f"{kind}/{name} uses the wrong ServiceAccount"
+        containers = pod.get("containers", [])
+        namespace_envs = [env for container in containers
+                          for env in container.get("env", [])
+                          if env.get("name") == "POD_NAMESPACE"]
+        if not namespace_envs or any(
+                env.get("value") != target_namespace
+                and env.get("valueFrom", {}).get("fieldRef", {}).get("fieldPath")
+                != "metadata.namespace" for env in namespace_envs):
+            return False, f"{kind}/{name} does not discover its target POD_NAMESPACE"
+
+        refs = set()
+        for volume in pod.get("volumes", []):
+            if "configMap" in volume and not volume["configMap"].get("optional"):
+                refs.add(("configmap", volume["configMap"].get("name", "")))
+            if "secret" in volume and not volume["secret"].get("optional"):
+                refs.add(("secret", volume["secret"].get("secretName", "")))
+        for container in containers + pod.get("initContainers", []):
+            for source in container.get("envFrom", []):
+                for field, resource in (("configMapRef", "configmap"), ("secretRef", "secret")):
+                    if field in source and not source[field].get("optional"):
+                        refs.add((resource, source[field].get("name", "")))
+            for env in container.get("env", []):
+                for field, resource in (("configMapKeyRef", "configmap"), ("secretKeyRef", "secret")):
+                    source = env.get("valueFrom", {}).get(field)
+                    if source is not None and not source.get("optional"):
+                        refs.add((resource, source.get("name", "")))
+        if ("configmap", config_name) not in refs:
+            return False, f"{kind}/{name} does not reference ConfigMap/{config_name}"
+        for resource, ref_name in sorted(refs):
+            if not ref_name or not resource_exists(["-n", target_namespace, resource, ref_name]):
+                return False, f"{kind}/{name} has missing {resource}/{ref_name} in {target_namespace}"
+
+        args = [arg for container in containers for arg in container.get("args", [])]
+        namespace_flags = {
+            "unbounded-operator": ("--namespace=", "--leader-elect-namespace="),
+            "unbounded-net-controller": ("--leader-elect-resource-namespace=",),
+        }.get(name, ())
+        for flag in namespace_flags:
+            if [arg for arg in args if arg.startswith(flag)] != [flag + target_namespace]:
+                return False, f"{kind}/{name} has incorrect {flag} namespace"
+
+    for name in ("unbounded-operator", "unbounded-net-controller"):
+        lease = _resource_json(["-n", target_namespace, "lease", name])
+        spec = (lease or {}).get("spec", {})
+        if not spec.get("holderIdentity") or not spec.get("renewTime"):
+            return False, f"Lease/{name} not held in {target_namespace}"
+
+    return True, "namespace wiring complete"
 
 
 def cmd_verify(args: argparse.Namespace) -> None:
@@ -775,11 +893,13 @@ def cmd_verify(args: argparse.Namespace) -> None:
     deadline = time.time() + args.verify_timeout
     last = ""
     while time.time() < deadline:
-        ok, msg = _migration_complete(expected_net_payload)
+        ok, msg = _migration_complete(expected_net_payload, args.target_namespace)
         if ok:
             log("PASS: " + msg)
-            _assert_net_config_watch_rollout(expected_net_payload, args.verify_timeout)
-            _assert_net_controller_restarts()
+            _assert_net_config_watch_rollout(
+                expected_net_payload, args.verify_timeout, args.target_namespace,
+            )
+            _assert_net_controller_restarts(args.target_namespace)
             _assert_operator_repairs_crd(args)
             return
         if msg != last:
@@ -787,7 +907,7 @@ def cmd_verify(args: argparse.Namespace) -> None:
             last = msg
         time.sleep(10)
 
-    _dump_diagnostics()
+    _dump_diagnostics(args.target_namespace)
     die(f"migration did not complete within {args.verify_timeout}s (last: {last})")
 
 
@@ -833,6 +953,7 @@ def _current_rollout_complete(kind: str, workload: dict) -> tuple[bool, str]:
 
 def _assert_net_config_watch_rollout(
         migrated_payload: dict[str, dict[str, str]], timeout: int,
+        target_namespace: str,
 ) -> None:
     workload_keys = (
         ("deployment", "unbounded-net-controller"),
@@ -841,7 +962,7 @@ def _assert_net_config_watch_rollout(
     old_hash = _configmap_payload_hash(migrated_payload)
     old_workloads: dict[tuple[str, str], tuple[int, str]] = {}
     for kind, name in workload_keys:
-        workload = _resource_json(["-n", TARGET_NS, kind, name])
+        workload = _resource_json(["-n", target_namespace, kind, name])
         if workload is None:
             die(f"cannot record {kind}/{name} before ConfigMap watch test")
         generation = workload.get("metadata", {}).get("generation")
@@ -866,7 +987,7 @@ def _assert_net_config_watch_rollout(
 
     log("changing only target unbounded-net-config BinaryData to trigger real rollouts")
     kubectl([
-        "-n", TARGET_NS, "patch", "configmap", "unbounded-net-config",
+        "-n", target_namespace, "patch", "configmap", "unbounded-net-config",
         "--type=merge", "-p", json.dumps({
             "binaryData": {
                 NET_CONFIG_BINARY_SENTINEL:
@@ -879,7 +1000,7 @@ def _assert_net_config_watch_rollout(
     last = ""
     while time.time() < deadline:
         config = _resource_json([
-            "-n", TARGET_NS, "configmap", "unbounded-net-config",
+            "-n", target_namespace, "configmap", "unbounded-net-config",
         ])
         if config is None:
             last = "target unbounded-net-config is not readable"
@@ -898,7 +1019,7 @@ def _assert_net_config_watch_rollout(
 
         pending = []
         for kind, name in workload_keys:
-            workload = _resource_json(["-n", TARGET_NS, kind, name])
+            workload = _resource_json(["-n", target_namespace, kind, name])
             if workload is None:
                 pending.append(f"{kind}/{name} is not readable")
                 continue
@@ -926,12 +1047,12 @@ def _assert_net_config_watch_rollout(
             last = current
         time.sleep(5)
 
-    _dump_diagnostics()
+    _dump_diagnostics(target_namespace)
     die(f"net workloads did not complete the BinaryData watch rollout "
         f"within {timeout}s (last: {last})")
 
 
-def _assert_net_controller_restarts() -> None:
+def _assert_net_controller_restarts(target_namespace: str) -> None:
     """Guard the hostNetwork rolling-restart deadlock.
 
     unbounded-net-controller is hostNetwork and binds host port 9999. With the
@@ -940,21 +1061,21 @@ def _assert_net_controller_restarts() -> None:
     old pod is terminated first; a rollout restart must therefore complete.
     """
     log("verifying unbounded-net-controller restarts cleanly (hostNetwork rollout)")
-    kubectl(["-n", TARGET_NS, "rollout", "restart", "deployment/unbounded-net-controller"])
+    kubectl(["-n", target_namespace, "rollout", "restart", "deployment/unbounded-net-controller"])
 
-    rc = kubectl(["-n", TARGET_NS, "rollout", "status", "deployment/unbounded-net-controller",
+    rc = kubectl(["-n", target_namespace, "rollout", "status", "deployment/unbounded-net-controller",
                   "--timeout=180s"], check=False)
     if rc != 0:
-        _dump_diagnostics()
+        _dump_diagnostics(target_namespace)
         die("unbounded-net-controller did not roll out cleanly on restart "
             "(hostNetwork surge deadlock?)")
 
     log("PASS: unbounded-net-controller restarted cleanly")
 
 
-def _operator_state() -> tuple[str, str, str, str]:
+def _operator_state(target_namespace: str) -> tuple[str, str, str, str]:
     deploy = _resource_json([
-        "-n", TARGET_NS, "deployment", "unbounded-operator",
+        "-n", target_namespace, "deployment", "unbounded-operator",
     ])
     if deploy is None:
         die("unbounded-operator Deployment is not readable")
@@ -971,7 +1092,7 @@ def _operator_state() -> tuple[str, str, str, str]:
             f"config-hash={config_hash!r}")
 
     pods = _resource_json([
-        "-n", TARGET_NS, "pods", "-l",
+        "-n", target_namespace, "pods", "-l",
         "app.kubernetes.io/name=unbounded-operator",
     ])
     if pods is None:
@@ -1005,7 +1126,7 @@ def _assert_operator_repairs_crd(args: argparse.Namespace) -> None:
             or not _crd_managed_by(REPAIR_CRD, "unbounded-operator")):
         die(f"repair-test CRD {REPAIR_CRD} lacks a valid established/operator-managed baseline")
 
-    old_image, old_config_hash, old_repair_token, old_pod_uid = _operator_state()
+    old_image, old_config_hash, old_repair_token, old_pod_uid = _operator_state(args.target_namespace)
     log(f"recorded CRD repair baseline: image={old_image} "
         f"config-hash={old_config_hash} repair-token={old_repair_token!r} "
         f"pod-uid={old_pod_uid} crd-uid={old_crd_uid}")
@@ -1022,7 +1143,7 @@ def _assert_operator_repairs_crd(args: argparse.Namespace) -> None:
             break
         time.sleep(2)
     if not new_crd_uid:
-        _dump_diagnostics()
+        _dump_diagnostics(args.target_namespace)
         die(f"the operator did not recreate {REPAIR_CRD} as an established, "
             f"operator-managed CRD within 120s (old uid {old_crd_uid})")
 
@@ -1031,7 +1152,7 @@ def _assert_operator_repairs_crd(args: argparse.Namespace) -> None:
     log("rerunning the identical current install; it must not change the operator")
     _run_current_install(args)
 
-    new_image, new_config_hash, new_repair_token, new_pod_uid = _operator_state()
+    new_image, new_config_hash, new_repair_token, new_pod_uid = _operator_state(args.target_namespace)
     final_crd_uid = _repair_crd_uid()
     failures = []
     if new_image != old_image:
@@ -1046,7 +1167,7 @@ def _assert_operator_repairs_crd(args: argparse.Namespace) -> None:
         failures.append(f"{REPAIR_CRD} uid changed during install: "
                         f"{new_crd_uid} -> {final_crd_uid!r}")
     if failures:
-        _dump_diagnostics()
+        _dump_diagnostics(args.target_namespace)
         die("CRD repair test failed: " + "; ".join(failures))
 
     log("PASS: the identical install left the operator and the repaired CRD unchanged")
@@ -1086,9 +1207,11 @@ class ContinuityMonitor:
     the unbounded dataplane, which is why slice/peer continuity are used instead.
     """
 
-    def __init__(self, interval: float, probe_dataplane: bool) -> None:
+    def __init__(self, interval: float, probe_dataplane: bool,
+                 target_namespace: str) -> None:
         self._interval = max(interval, 0.5)
         self._probe_dataplane = probe_dataplane
+        self._target_namespace = target_namespace
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._loop, name="continuity-monitor", daemon=True)
@@ -1192,14 +1315,14 @@ class ContinuityMonitor:
 
     def _net_node_pods(self) -> list[str]:
         out = kubectl_out(
-            ["-n", TARGET_NS, "get", "pods", "-l", "app=unbounded-net-node",
+            ["-n", self._target_namespace, "get", "pods", "-l", "app=unbounded-net-node",
              "-o", "jsonpath={.items[*].metadata.name}"], check=False)
         return out.split()
 
     def _wg_peer_count(self, pod: str) -> int | None:
         # Best-effort: `wg show all peers` lists one peer per line.
         out = run_out(
-            ["kubectl", "--kubeconfig", str(KUBECONFIG), "-n", TARGET_NS,
+            ["kubectl", "--kubeconfig", str(KUBECONFIG), "-n", self._target_namespace,
              "exec", pod, "--", "wg", "show", "all", "peers"], check=False)
         if not out.strip():
             # Distinguish "no peers" from "wg unavailable" is not reliable here;
@@ -1220,6 +1343,7 @@ def cmd_all(args: argparse.Namespace) -> None:
         monitor = ContinuityMonitor(
             interval=args.continuity_interval,
             probe_dataplane=args.probe_dataplane,
+            target_namespace=args.target_namespace,
         )
         monitor.start()
         try:
@@ -1246,6 +1370,10 @@ def main() -> None:
                         help="phase to run (default: all)")
     parser.add_argument("--old-version", default="v0.1.19",
                         help="released version to install as the legacy state")
+    parser.add_argument("--target-namespace", default=DEFAULT_TARGET_NS,
+                        help="destination for the current operator and migrated "
+                             "components (default: unbounded-system); does not "
+                             "change the released install's legacy namespaces")
     parser.add_argument("--registry-port", type=int, default=5001,
                         help="host port for the local OCI registry")
     parser.add_argument("--workers", type=int, default=5,
