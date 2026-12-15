@@ -57,9 +57,18 @@ wg --version
 The controller provides a real-time web dashboard:
 
 ```bash
-kubectl -n unbounded-system port-forward deploy/unbounded-net-controller 9999:9999
-# Open http://localhost:9999/status
+kubectl unbounded net dashboard
 ```
+
+The controller serves HTTPS on port 9999, and the dashboard and `/status/*`
+endpoints require authentication and RBAC authorization by default
+(`--require-dashboard-auth`). `kubectl unbounded net dashboard` starts a local
+HTTP proxy that verifies the controller certificate, uses your kubeconfig
+credentials to request a short-lived viewer token for each request, and opens
+the status page. Use
+`kubectl unbounded net controller proxy` to start the proxy without opening a
+browser, or `kubectl unbounded net controller status-json` to print the cluster
+status JSON.
 
 Features:
 - Cluster health overview (node counts, site counts, gateway status)
@@ -73,10 +82,10 @@ Features:
 
 | Component | Endpoint | Purpose |
 |-----------|----------|---------|
-| Controller | `:9999/healthz` | Liveness |
-| Controller | `:9999/readyz` | Readiness |
-| Controller | `:9999/status/json` | Cluster status JSON |
-| Controller | `:9999/status/node/<name>` | Per-node status |
+| Controller | `:9999/healthz` | Liveness (HTTPS) |
+| Controller | `:9999/readyz` | Readiness (HTTPS) |
+| Controller | `:9999/status/json` | Cluster status JSON (HTTPS, authenticated) |
+| Controller | `:9999/status/node/<name>` | Per-node status (HTTPS, authenticated) |
 | Node Agent | `:9998/healthz` | Liveness |
 | Node Agent | `:9998/readyz` | Readiness |
 | Node Agent | `:9998/status/json` | Full node status JSON |
@@ -118,8 +127,14 @@ All pods carry `prometheus.io/*` annotations for automatic discovery.
 ### Viewing Tunnel Status
 
 **WireGuard status:**
+
+The node agent image includes `wg` and the pod uses the host network
+namespace, so you can run it there even when the host does not have
+`wireguard-tools` installed:
+
 ```bash
-wg show all
+kubectl unbounded net node exec <node> -- wg show all
+kubectl unbounded net node show <node> peers   # peers, endpoints and health
 ```
 
 **Verify BPF attachment:**
@@ -245,8 +260,8 @@ kubectl -n unbounded-system logs -l app.kubernetes.io/name=unbounded-net-control
 **Check:**
 ```bash
 ip link show wg51820
-wg show wg51820
-kubectl get node <name> -o jsonpath='{.metadata.annotations.net\.unbounded-kube\.io/wg-pubkey}'
+kubectl unbounded net node exec <name> -- wg show wg51820
+kubectl get node <name> -o jsonpath='{.metadata.annotations.net\.unbounded-cloud\.io/wg-pubkey}'
 ```
 
 **Common causes:**
@@ -316,8 +331,8 @@ tc filter show dev unbounded0 egress              # BPF program
 ip route show dev unbounded0                      # Supernet routes
 ip link | grep -E 'unbounded0|geneve0|vxlan0|ipip0'
 
-# Per-node (WireGuard)
-wg show all
+# Per-node (WireGuard, from the node agent pod)
+kubectl unbounded net node exec <node> -- wg show all
 
 # Per-node (common)
 ip route show table main | grep -E 'wg|cbr|unbounded'

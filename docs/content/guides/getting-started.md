@@ -130,6 +130,12 @@ for you in its own resource group and VNet:
 The command reads the node CIDR from the `remote` site created in the previous
 step and provisions an Ubuntu 24.04 LTS VM with SSH access. See
 `./aks-quickstart.sh create-azure-vm --help` for all options.
+
+Each call creates a new resource group and a new VNet that uses the whole site
+node CIDR, and the VNets are not connected. Two VMs created this way get the
+same private IP and cannot reach each other privately, so use the command for
+a single remote node. For more nodes in one site, create the VMs in a shared
+VNet.
 {{< /callout >}}
 
 Generate a bootstrap script and pipe it to your remote machine over SSH:
