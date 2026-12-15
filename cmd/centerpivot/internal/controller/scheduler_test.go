@@ -7,8 +7,10 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	netv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
@@ -283,8 +286,7 @@ func TestScheduleCountsANodeTwoMachinesNameOnce(t *testing.T) {
 			t.Parallel()
 
 			other := testMachine(t, "other", tt.second)
-			other.Spec.Kubernetes.
-				NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: "a"}
+			other.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: "a"}
 
 			objects := []client.Object{
 				testSite("edge", ptr.To(intstr.FromInt32(2))),
@@ -298,6 +300,61 @@ func TestScheduleCountsANodeTwoMachinesNameOnce(t *testing.T) {
 
 			c := schedule(t, objects...)
 			assert.Equal(t, []string{"b"}, checking(t, c, "a", "other", "b", "c"))
+		})
+	}
+}
+
+func TestScheduleCountsUnavailableNodesAcrossSites(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		phase                           Phase
+		disabled, busy, deleting, stale bool
+	}{
+		"staging in the original Site": {phase: PhaseStaging},
+		"staging in a disabled Site":   {phase: PhaseStaging, disabled: true},
+		// A hold without a taint pins the original Site but uses no slot on its own.
+		"busy in a disabled Site":     {phase: PhaseHeld, disabled: true, busy: true},
+		"deleting in a disabled Site": {phase: PhaseHeld, disabled: true, deleting: true},
+		"stale in a disabled Site":    {phase: PhaseHeld, disabled: true, stale: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			edge := testSite("edge", nil)
+			edge.Spec.Components.CenterPivot.Enabled = ptr.To(!tt.disabled)
+			owner := testMachine(t, "owner", &State{Phase: tt.phase, Site: "edge"})
+
+			owner.Spec.Kubernetes.NodeRef = &unboundedv1alpha3.LocalObjectReference{Name: "shared"}
+			if tt.deleting {
+				owner.DeletionTimestamp = &metav1.Time{Time: start}
+				owner.Finalizers = []string{"unbounded-cloud.io/machineallocation"}
+			}
+
+			objects := []client.Object{
+				edge, owner, testNode(t, "edge-due", "edge", running), testMachine(t, "edge-due", nil),
+				testSite("core", ptr.To(intstr.FromString("50%"))),
+				testNode(t, "shared", "core", running), testMachine(t, "shared", nil),
+			}
+			for _, peer := range []string{"a", "b", "c"} {
+				objects = append(objects, testNode(t, peer, "core", running), testMachine(t, peer, nil))
+			}
+
+			if tt.busy {
+				objects = append(objects, machineOperation("owner"))
+			}
+
+			c := testClient(t, objects...)
+
+			writes := &Writes{Now: func() time.Time { return start }}
+			if tt.stale {
+				writes.wrote("owner", machineOf(t, c, "owner").ResourceVersion)
+			}
+
+			scheduler := &Scheduler{Client: c, Clock: clocktesting.NewFakePassiveClock(start), Writes: writes}
+			require.NoError(t, scheduler.Schedule(t.Context()))
+			// The untainted shared Node uses one of core's two slots and edge's only slot.
+			assert.Equal(t, []string{"a"}, checking(t, c, "a", "b", "c", "shared", "owner", "edge-due"))
 		})
 	}
 }
@@ -403,6 +460,51 @@ func TestScheduleIsolatesConfigurationErrors(t *testing.T) {
 			assert.Equal(t, tt.want, checking(t, c, "edge-due", "core-due"))
 		})
 	}
+}
+
+func TestScheduleBoundsConfigurationReadsTogether(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var errors []string
+
+		logger := funcr.New(func(_, message string) {
+			if strings.Contains(message, "Can't count managed nodes") {
+				errors = append(errors, message)
+			}
+		}, funcr.Options{})
+		ctx := log.IntoContext(t.Context(), logger)
+		c := testClientWith(t, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*unboundedv1alpha3.MachineConfigurationVersionList); ok {
+					// An informer that never syncs waits until its caller gives up.
+					_, bounded := ctx.Deadline()
+					require.True(t, bounded)
+					<-ctx.Done()
+
+					return ctx.Err()
+				}
+
+				return c.List(ctx, list, opts...)
+			},
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				require.NoError(t, ctx.Err(), "the lookup deadline must not cancel writes")
+
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}, testSite("edge", nil), testSite("core", nil),
+			configuredMachine(t, "gone-1", "acl-nodes"), configuredMachine(t, "gone-2", "acl-nodes"),
+			testNode(t, "edge-due", "edge", running), testMachine(t, "edge-due", nil),
+			testNode(t, "core-due", "core", running), testMachine(t, "core-due", nil))
+
+		scheduler := &Scheduler{Client: c, Clock: clocktesting.NewFakePassiveClock(start)}
+		before := time.Now()
+
+		require.NoError(t, scheduler.Schedule(ctx))
+		assert.Equal(t, configurationTimeout, time.Since(before), "one budget for both Machines")
+		assert.Len(t, errors, 1, "one read error per Site per pass")
+		assert.Equal(t, []string{"core-due"}, checking(t, c, "edge-due", "core-due"))
+	})
 }
 
 // This test reads process-wide gauges, so it runs apart from parallel passes.

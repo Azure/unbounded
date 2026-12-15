@@ -369,15 +369,17 @@ anyway.
    configuration sets them, and otherwise the Machine's own. A node that uses a
    slot counts until it gives the slot back and loses its updating taint,
    whatever its labels. If the configuration version isn't found, centerpivot
-   uses the Machine's own labels. If another read error leaves management
-   uncertain, the Site gets no new slots. If the missing labels could also
+   uses the Machine's own labels. Configuration reads share a five-second
+   timeout per pass. If a timeout or other error leaves management uncertain,
+   the Site gets no new slots. If the missing labels could also
    name the Site, even the last update's Site is only a fallback: the pass
    stops for all Sites and keeps the last complete scheduler metrics.
 3. **One Machine per Node.** centerpivot doesn't act on a Node that more than
    one Machine names: it starts no update there, takes no further step in one
    under way, and doesn't end a grant one left, until the duplicate is
    corrected. It still counts the managed Node once per Site, including for
-   percentages. If any of those Machines uses a slot, the Node uses one.
+   percentages. If any Machine makes the Node unavailable, even one in a
+   disabled Site, it uses a slot in every Site that counts it.
 
 ### How many slots
 

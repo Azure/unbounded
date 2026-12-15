@@ -444,6 +444,17 @@ curl -s localhost:8080/metrics | grep '^centerpivot_'
 | `centerpivot_updates_blocked{site,reason}` | `1` while a Site's due nodes can't start, and why: `held`, `unavailable`, `ending_grants`, `configuration_error`, or `invalid_settings`. |
 | `centerpivot_phase_seconds{site,app,phase,next}` | How long each phase took. |
 
+When `centerpivot_updates_blocked` is `1`, check its reason:
+
+- `unavailable`: Check for an updating taint even on an Idle node. The node
+  still uses a slot until the taint is gone.
+- `configuration_error`: Check the active replica's log for a Machine whose
+  Node is missing and restore access to its MachineConfigurationVersion. If
+  the read was needed to identify the Site, all Sites wait and the scheduler
+  keeps its last complete metrics instead.
+- `ending_grants`: A duplicate Machine's grant stops blocking other nodes
+  after the owning Site's `updateTimeout`, even though cleanup still waits.
+
 The same replica's log records each phase change:
 
 ```bash
@@ -668,10 +679,6 @@ a `GrantNotEnded` Event. That's centerpivot's own cutoff: Nebraska may count
 the update as in progress until the group's update timeout, and then counts it
 as timed out. Grants left to end in a Site that no longer enables centerpivot
 don't count.
-
-If two Machines name the same Node, correct the duplicate. The grant stops
-blocking other nodes after the same timeout, but centerpivot can't report it
-or remove the Machine's finalizer until only one Machine names the Node.
 
 ### node-info doesn't start
 

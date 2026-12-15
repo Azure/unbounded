@@ -178,8 +178,10 @@ node shutdown (section 4.6) there.
    so toward a percentage, and uses a slot while unavailable, even while it
    can't be checked yet, as before node-info publishes its `agent-info`. An operation a selector rollout holds until its turn doesn't
    count, since it doesn't run until the rollout releases it. When several
-   Machines name one Node, the scheduler counts it once per Site, including
-   any slot still in use, but never gives it a new slot. If a configuration
+   Machines name one Node, the scheduler counts it once per Site but never
+   gives it a new slot. Any of those Machines can make the Node unavailable
+   in all those Sites, even a Machine in a disabled Site. Configuration reads
+   share one five-second timeout per pass. If a configuration
    read fails and leaves management uncertain, the Site gets no new slots.
    If the read was needed to identify the Site, the pass stops before it
    gives out slots or replaces the previous pass's metrics.
