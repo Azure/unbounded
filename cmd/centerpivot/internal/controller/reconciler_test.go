@@ -600,6 +600,63 @@ func TestCheckingGivesTheSlotBack(t *testing.T) {
 	})
 }
 
+func TestOnlyNewerVersionsAreStaged(t *testing.T) {
+	t.Parallel()
+
+	for name, offered := range map[string]string{
+		"rollback":                "202606.9.0",
+		"prerelease":              running + "-rc.1",
+		"build metadata only":     running + "+build.2",
+		"malformed":               "v" + newer,
+		"running version changed": "202607.1.0",
+	} {
+		for _, path := range []string{"first check", "repeat check", "refused stage"} {
+			t.Run(name+"/"+path, func(t *testing.T) {
+				t.Parallel()
+
+				h := newHarness(t)
+				recorded := h.recordCheck()
+				want := PhaseIdle
+
+				switch path {
+				case "repeat check":
+					h.patchErr = machineConflict
+					require.Error(t, h.tryReconcile())
+					h.patchErr = nil
+				case "refused stage":
+					h.runTo(PhaseStaging)
+					h.agentAnswers(Keys.Status, contract.CodeInvalidRequest)
+
+					want = PhaseHeld
+				}
+
+				if name == "running version changed" {
+					h.updateNode(func(node *corev1.Node) {
+						node.Annotations[names.AgentInfoAnnotation] = testNode(t, node.Name, "edge", "202607.2.0").Annotations[names.AgentInfoAnnotation]
+					})
+				}
+
+				h.nebraska.result.Version = offered
+				state := h.reconcile()
+				require.Equal(t, want, state.Phase)
+				assert.NotContains(t, h.node().Annotations, Keys.Request)
+				assert.Equal(t, recorded.Grant, state.EndGrant)
+				assert.Nil(t, h.reconcile().EndGrant)
+				assert.Equal(t, []omaha.Check{recorded.Grant.check()}, h.nebraska.failures)
+			})
+		}
+	}
+
+	t.Run("a newer prerelease keeps its build metadata", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.nebraska.result.Version = newer + "-rc.1+build.2"
+		h.runTo(PhaseStaging)
+		assert.Equal(t, h.nebraska.result.Version, h.request().TargetVersion)
+	})
+}
+
 func TestFailures(t *testing.T) {
 	t.Parallel()
 
@@ -898,6 +955,46 @@ func TestAGrantThatCantBeEndedIsLetGo(t *testing.T) {
 	state := h.reconcile()
 	assert.Nil(t, state.EndGrant)
 	assert.Zero(t, state.EndingSince)
+}
+
+func TestRecordedCheckBelongsToOneNode(t *testing.T) {
+	t.Parallel()
+
+	for _, scenario := range []string{"rebuilt before send", "rebuilt after lost result", "legacy check without UID"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			state := h.recordCheck()
+			assert.Equal(t, h.node().UID, state.NodeUID)
+
+			switch scenario {
+			case "rebuilt before send":
+				h.rebuildNode()
+			case "rebuilt after lost result":
+				h.patchErr = machineConflict
+				require.Error(t, h.tryReconcile())
+				h.patchErr = nil
+				require.Len(t, h.nebraska.checks, 1)
+				h.rebuildNode()
+			case "legacy check without UID":
+				state.NodeUID = ""
+				require.NoError(t, writeState(t.Context(), h.client, nil, machineOf(t, h.client, "acl-1"), state))
+			}
+
+			h.restart()
+			sent := len(h.nebraska.checks)
+			stopped := h.reconcile()
+			require.Equal(t, PhaseIdle, stopped.Phase)
+			assert.Len(t, h.nebraska.checks, sent)
+			assert.NotContains(t, h.node().Annotations, Keys.Request)
+			assert.Equal(t, state.Grant, stopped.EndGrant)
+			assert.Contains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
+			assert.Nil(t, h.reconcile().EndGrant)
+			assert.Equal(t, []omaha.Check{state.Grant.check()}, h.nebraska.failures)
+			assert.NotContains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
+		})
+	}
 }
 
 func TestRebuilds(t *testing.T) {
@@ -1366,6 +1463,83 @@ func TestAutoscalersLeaveANodeAloneWhileItUpdates(t *testing.T) {
 					assert.NotContains(t, annotations, other.marker)
 				}
 			}
+		})
+	}
+}
+
+func TestTimeoutWithoutFinalCommitKeepsTheTaintAndSlot(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		phase                     Phase
+		gone, rebuilt, inProgress bool
+	}{
+		"missing commit":                  {phase: PhaseRestarting},
+		"commit in progress":              {phase: PhaseRestarting, inProgress: true},
+		"gone during restart":             {phase: PhaseRestarting, gone: true},
+		"gone during finalize":            {phase: PhaseFinalizing, gone: true},
+		"rebuilt during finalize":         {phase: PhaseFinalizing, rebuilt: true},
+		"rebuilt with commit in progress": {phase: PhaseFinalizing, rebuilt: true, inProgress: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			before := h.runTo(tt.phase)
+			finalize := h.request()
+
+			deadline := h.settings().RestartDeadline
+			if tt.gone {
+				h.deleteNode()
+			}
+
+			if tt.rebuilt {
+				h.rebuildNode()
+				deadline += h.settings().FinalizeDeadline()
+			}
+
+			h.wait(deadline - time.Second)
+			require.Equal(t, tt.phase, h.reconcile().Phase)
+
+			if tt.rebuilt {
+				assert.NotContains(t, h.node().Annotations, Keys.Request)
+			}
+
+			if tt.inProgress {
+				h.agentAnswersTo(finalize, Keys.CommitStatus, contract.CodeInProgress)
+			}
+
+			h.wait(2 * time.Second)
+			state := h.reconcile()
+			require.Equal(t, PhaseHeld, state.Phase)
+			assert.Equal(t, tt.phase == PhaseRestarting, state.HeldApp == aclApp)
+			assert.True(t, state.KeepTaint)
+			assert.Equal(t, before.Grant, state.EndGrant)
+			require.NotNil(t, state.LateReport)
+
+			h.restart()
+			h.drainer.recovered = true
+			require.Nil(t, h.reconcile().EndGrant)
+
+			if tt.gone {
+				h.rebuildNode()
+			}
+
+			h.wait(h.settings().SettleTime)
+			state = h.reconcile()
+			assert.Empty(t, state.Workloads)
+			assert.True(t, state.UsesSlot())
+			assert.True(t, h.tainted())
+			assert.NotContains(t, h.node().Annotations, Keys.Request)
+
+			h.agentRestartsAfter(finalize, newer, contract.CodeSuccess)
+			require.NotNil(t, h.reconcile().EndGrant)
+			state = h.reconcile()
+			assert.Equal(t, PhaseHeld, state.Phase)
+			assert.True(t, state.UsesSlot())
+			assert.True(t, h.tainted())
+			require.Len(t, h.nebraska.failures, 2)
+			assert.Equal(t, newer, h.nebraska.failures[1].Version)
 		})
 	}
 }

@@ -260,8 +260,8 @@ than reading it once.
    and version from `agent-info`, the node's architecture (`arm64` sent as
    `aarch64`, as the agent does), and the server, the node's app ID, and the
    track the request will name. Since the check may take a grant, the service
-   records it in the node's state, with the time, before sending it; if the
-   result is lost, it sends the same check again, which Nebraska answers with
+   records it with the time and Node UID before sending it. If the result
+   is lost, it sends the same check again, which Nebraska answers with
    the same grant, and keeps the recorded time. It never sends pings or
    progress events; the only events it sends are the one that ends a grant
    (section 4.7), and the end of an update the agent's report missed (step 9).
@@ -282,7 +282,9 @@ than reading it once.
    under the group's rollout policy, which Nebraska applies only to a node
    with no update granted or in progress. Its other refusals, as when it
    fails to look up the node, come before it looks.
-4. **Stage.** With a grant for version V, it writes a `stage` request at once.
+4. **Stage.** It writes a `stage` request only if the granted version V is
+   strict semver and newer than both the version checked and the version in
+   `agent-info` now. Build metadata doesn't count. It ends any other grant.
    The agent's own check gets the same grant, and it downloads V into the
    unused copy while the node keeps running.
 5. **Drain.** It taints the node with `centerpivot.unbounded-cloud.io/updating`
@@ -349,21 +351,21 @@ rebuild it.
 stateDiagram-v2
     [*] --> Idle
     Idle --> Checking: due, and a slot is free
-    Checking --> Idle: can't drain now, no update, refused, or in progress
-    Checking --> Staging: Nebraska grants V
+    Checking --> Idle: can't drain, Node changed, or no usable grant
+    Checking --> Staging: Nebraska grants a newer V
     Staging --> Draining: stage Success
-    Staging --> Staging: refused, and the channel moved
+    Staging --> Staging: refused, then granted a different upgrade
     Staging --> Idle: already at V, stage failed, or Node rebuilt
     Draining --> Finalizing: pods moved, and time left
     Draining --> Idle: drain deadline, no time left, or Node rebuilt
-    Finalizing --> Restarting: finalize Success
+    Finalizing --> Restarting: finalize Success or commit reported
     Finalizing --> Recovering: already at V
-    Finalizing --> Idle: finalize failed, nothing staged, or Node rebuilt
+    Finalizing --> Idle: finalize failed or nothing staged
     Restarting --> Recovering: commit Success, runs V, Ready
     Recovering --> Idle: workloads recovered, settle time passed
     Staging --> Held: no status, too slow, wrong request, 3rd attempt, or Node gone
     Draining --> Held: 3rd attempt, or Node gone
-    Finalizing --> Held: no status, too slow, agent error, 3rd attempt, or Node gone
+    Finalizing --> Held: no status, too slow, agent error, 3rd attempt, or rebuild timeout
     Restarting --> Held: boot failed, wrong version, or deadline (stops the app)
     Recovering --> Held: workloads didn't recover (stops the app)
     Held --> Idle: a person clears the hold
@@ -372,11 +374,11 @@ stateDiagram-v2
 | State | What the service does | Leaves when | Deadline, and what happens at it |
 |---|---|---|---|
 | Idle | Nothing, unless its update stopped after its drain began: then it keeps the slot while the moved workloads recover, as Recovering does. | The node is due and gets a slot. | At the recovery deadline: gives the slot back. |
-| Checking | The drain check, then records the update check, then sends it. | No update, a refusal, or a node it can't drain: back to Idle. A grant: Staging. "Update in progress": ends it, then Idle. | |
-| Staging | Writes `stage`, and waits for its status. | `Success`: Draining. `AlreadyAtTarget`, or a failure: Idle. `InvalidRequest`: checks again, and stages the new version if the channel moved. | No status within the status deadline, or no final one within the stage deadline (section 4.8): holds the node. |
+| Checking | The drain check, then records the update check, then sends it for the same Node UID. | A grant of a newer version: Staging. Otherwise Idle, ending any grant. | |
+| Staging | Writes `stage`, and waits for its status. | `Success`: Draining. `AlreadyAtTarget`, or a failure: Idle. `InvalidRequest`: checks again, and stages a different target only if it's an upgrade. | No status within the status deadline, or no final one within the stage deadline (section 4.8): holds the node. |
 | Draining | Taints the node, and evicts its pods. | All pods moved and time left: Finalizing. | At the drain deadline, or with too little time left: removes the taint, and goes back to Idle. |
 | Finalizing | Writes `finalize`. | `Success`: Restarting. `AlreadyAtTarget`: Recovering. A failure, including `NotStaged`: Idle. | As in Staging, with the finalize deadline; holds the node, keeping the taint. |
-| Restarting | Waits for the commit, the version, and Ready. | All three: Recovering. | At the restart deadline: holds the node, and stops its app. |
+| Restarting | Waits for the commit, the version, and Ready. | All three: Recovering. | At the restart deadline: holds the node and stops its app. Without a final commit status, also keeps the taint and slot. |
 | Recovering | Removes its taint, confirms the update's end with Nebraska (section 4.4), and waits for the moved workloads, then the settle time. | Both: Idle, and the slot frees. | At the recovery deadline: holds the node, and stops its app. |
 | Held | As Idle, and keeps its slot while it keeps its taint. | A person clears the hold. | As Idle. |
 
@@ -454,8 +456,8 @@ The service ends a grant when:
 1. a stage or finalize fails, or a drain misses its deadline;
 2. too little of the grant's time is left to finalize and restart
    (section 4.8);
-3. the agent doesn't answer or finish a request in time, or the Node is
-   rebuilt or gone;
+3. the agent doesn't answer or finish a request in time, or a rebuild stops
+   the update (section 4.10);
 4. it holds the node;
 5. its update check finds "update in progress", from an update interrupted
    earlier, gets an answer that may hold a grant without offering it, or gets
@@ -524,7 +526,7 @@ that happens only if the service itself stopped for a while.
 |---|---|---|
 | `stage` reports `AlreadyAtTarget` | The node already runs V: back to Idle. The service's check took a grant with the older version `agent-info` showed, so it ends that grant. | |
 | `stage` reports `OperationFailed` or `AgentInternalError` | Back to Idle; counts an attempt. | The node, after 3 attempts |
-| `stage` reports `InvalidRequest` | Repeats the grant's own check. If the channel moved, so the grant is now for another version, stages that, keeping the grant's time. Otherwise holds the node: the request is wrong. | The node |
+| `stage` reports `InvalidRequest` | Repeats the grant's own check. Stages a different target only if it's an upgrade, keeping the grant's time. Otherwise holds the node and ends the grant. | The node |
 | `finalize` reports `OperationFailed` | Removes the taint, back to Idle; counts an attempt. | The node, after 3 attempts |
 | `finalize` reports any other failure, such as `AgentInternalError` or `InvalidRequest` | Holds the node and keeps the taint. After `AgentInternalError`, the node may be set to start from the new copy at its next restart. | The node |
 | `finalize` reports `NotStaged` | The agent lost what it staged. Removes the taint, back to Idle; counts an attempt. Staging again within the grant would let pods back onto the drained node and drain it twice, and the grant's time covers one stage and one drain. | The node, after 3 attempts |
@@ -532,10 +534,12 @@ that happens only if the service itself stopped for a while.
 | `finalize` reports `Success`, then a failure, with no commit | The agent reports the finalize a success before it restarts the node, and replaces that when the restart fails. Holds the node and keeps the taint: it may start from the new copy at its next restart, and nothing says the version is bad. | The node |
 | No status within the status deadline | The agent isn't answering: holds the node. | The node |
 | `InProgress` past the stage or finalize deadline | The agent is stuck, or keeps restarting, since it writes `InProgress` again each time it starts: holds the node. | The node |
-| The Node is gone past the restart deadline, before the restart | Holds the node. | The node |
+| The Node is gone past the restart deadline in Staging, Draining or Finalizing | Holds the node. In Finalizing it keeps the taint and slot. | The node |
+| The Node was rebuilt in Finalizing and no final commit arrives by the combined finalize and restart deadline | Holds the node and keeps the taint and slot. | The node |
 | The commit reports `TargetBootFailed` | Holds the node. | The app |
 | The commit reports `Success`, but `agent-info` still shows another version at the restart deadline (microsoft/trident#956) | Holds the node. | The app |
-| The Node isn't Ready, or no commit status arrives, by the restart deadline | Holds the node. | The app |
+| The commit succeeded but the Node isn't Ready by the restart deadline | Holds the node. | The app |
+| Restarting times out without a final commit, including when the Node is gone | Holds the node and keeps the taint and slot. | The app |
 | The moved workloads haven't recovered by the recovery deadline | Holds the node. | The app |
 
 Holding a node means the service stops checking for it, removes its taint
@@ -606,13 +610,15 @@ To make a stop visible:
 2. **Rebuilds.** Deleting a Node rebuilds the node's nspawn machine. The
    Machine's `state` survives, and `trident-acl-agent` waits for the Node to
    return. While the Node is gone, the Machine uses a slot. The service
-   continues the update if the agent reports its commit, and otherwise ends the
-   grant and starts over at a later check. It never writes the update's
-   request to the new Node, which wasn't drained, though it taints it while the
-   host may restart. If the Node isn't back by the restart deadline, the
-   service holds the node. Labels the service reads
-   should be set through the MachineConfiguration's `nodeLabels`, so they
-   survive too.
+   sends a recorded check only for the original Node UID. If it doesn't match
+   or an earlier release recorded no UID, the service ends any grant instead.
+   In Staging or Draining a rebuilt Node starts over at a later check. In
+   Finalizing it gets the taint but never the old request: it wasn't drained.
+   The service waits for a final commit until the finalize and restart deadlines
+   combined, measured from the request. If none arrives, or the Node stays
+   missing past the restart deadline, it holds the node with its taint and slot.
+   Set the labels the service reads through the MachineConfiguration's
+   `nodeLabels`, so they survive too.
 3. **Other maintenance.** Unbounded has no shared way yet for components that
    restart or replace nodes to claim a node. Until it does, the service skips
    nodes whose Machine has an unfinished MachineOperation that isn't held, or
@@ -631,8 +637,8 @@ To make a stop visible:
 4. **Deleted Machines.** The grant an update holds, or has left to end, is
    recorded in the Machine's `state`, so a finalizer,
    `centerpivot.unbounded-cloud.io/grant`, keeps the Machine while the state
-   records one. A Machine being deleted ends its update at once, as a rebuilt
-   Node does, and its finalizer goes when the grant is ended, or once the
+   records one. A Machine being deleted ends its update at once,
+   and its finalizer goes when the grant is ended, or once the
    grant is older than the Site's `updateTimeout` (section 4.7), so a deletion
    is never kept waiting for good. A Machine whose Site no longer enables the
    service isn't kept. The service doesn't act on a Machine whose Node another

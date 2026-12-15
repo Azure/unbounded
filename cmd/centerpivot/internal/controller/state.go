@@ -56,8 +56,8 @@ type State struct {
 	Since time.Time `json:"since,omitzero"`
 	// LastCheck is when the node was last checked for an update.
 	LastCheck time.Time `json:"lastCheck,omitzero"`
-	// NodeUID is the Node the update started on. A Node rebuilt before its
-	// restart ends the update.
+	// NodeUID identifies the Node whose check was recorded. Only that Node
+	// can receive the update's requests.
 	NodeUID types.UID `json:"nodeUid,omitempty"`
 	// TargetVersion is the version granted, or last tried.
 	TargetVersion string `json:"targetVersion,omitempty"`
