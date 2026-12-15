@@ -76,15 +76,27 @@ type candidate struct {
 	name    string
 }
 
+// nodeUsage combines all Machines naming one Node, even across Sites.
+type nodeUsage struct {
+	machines    int
+	unavailable bool
+}
+
+// A configuration informer may never finish its initial sync. Bound the
+// wait for all missing Nodes together, well within the scheduler interval.
+const configurationTimeout = 5 * time.Second
+
 // site is one Site's slots.
 type site struct {
 	settings Settings
 	// invalid says why the Site's settings give no slots.
-	invalid     error
-	managed     int
-	unavailable int
-	updating    int
-	due         []candidate
+	invalid error
+	// uncertain means a missing Node's registration labels couldn't be read.
+	uncertain bool
+	// managed maps a Node to its update phase in this Site, or "" if idle or held.
+	managed map[string]Phase
+	free    int
+	due     []candidate
 	// heldBack is set when a due node waits for a hold on its app.
 	heldBack bool
 }
@@ -114,14 +126,26 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		return err
 	}
 
-	// The reconciler acts only on a Node with one Machine. Another Machine
-	// naming the same Node is a mistake, or a forgery, and gets no slot.
-	machinesOf := map[string]int{}
+	// A Machine in another Site, even one that's turned off, can still put
+	// the Node out of service. Count that against every Site managing it.
+	usage := map[string]nodeUsage{}
+
 	for i := range machines.Items {
-		machinesOf[machines.Items[i].NodeName()]++
+		machine := &machines.Items[i]
+		name := machine.NodeName()
+		node := nodes[name]
+
+		u := usage[name]
+		if u.machines == 0 {
+			// The Machine can already be Idle while the Node still carries the taint.
+			u.unavailable = node == nil || hasTaint(node) || !ready(node) || node.Spec.Unschedulable
+		}
+
+		u.machines++
+		usage[name] = u
 	}
 
-	held := 0
+	held := map[string]bool{}
 	// heldApps is keyed by app ID in lower case: Nebraska compares app IDs
 	// regardless of case, so a hold does too.
 	heldApps := map[string]string{}
@@ -131,104 +155,80 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 
 	for i := range machines.Items {
 		machine := &machines.Items[i]
+		name := machine.NodeName()
 
-		// Only a Site that enables the service has its grants ended and its
-		// holds cleared: one turned off doesn't stop the others.
 		state := StateOf(machine)
-		if sites[siteOf(nodes[machine.NodeName()], machine, state)] == nil {
+		u := usage[name]
+		u.unavailable = u.unavailable || state.UsesSlot() || !machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) || busy[machine.Name]
+		usage[name] = u
+
+		// Unlike availability, grants and holds belong to their original
+		// Site. One turned off doesn't block the others.
+		slots := sites[siteOf(nodes[name], machine, state)]
+		if slots == nil {
 			continue
 		}
 
-		if state.EndGrant != nil {
-			ending[state.EndGrant.Server] = true
+		// With duplicate Machines the reconciler can't even try to end the
+		// grant. Stop waiting at its usual cutoff, leaving the grant and
+		// finalizer for the reconciler once the duplicate is corrected.
+		if grant := state.EndGrant; grant != nil && (u.machines == 1 || now.Sub(grant.At) <= slots.settings.UpdateTimeout) {
+			ending[grant.Server] = true
 		}
 
 		if state.Phase != PhaseHeld {
 			continue
 		}
 
-		held++
+		held[name] = true
 
 		if state.HeldApp != "" {
 			heldApps[strings.ToLower(state.HeldApp)] = machine.Name
 		}
 	}
 
-	heldGauge.Set(float64(held))
-	nodesGauge.Reset()
-	updatingGauge.Reset()
-	blockedGauge.Reset()
+	lookupCtx, cancel := context.WithTimeout(ctx, configurationTimeout)
+	defer cancel()
 
 	for i := range machines.Items {
 		machine := &machines.Items[i]
-		// node is nil while the Machine's Node doesn't exist.
-		node := nodes[machine.NodeName()]
+		name := machine.NodeName()
+		node := nodes[name]
 		state := StateOf(machine)
 
-		siteName, err := s.machineSite(ctx, node, machine, state)
+		slots, err := s.managedSite(lookupCtx, sites, node, machine, state)
 		if err != nil {
 			return err
 		}
 
-		// An update already under way still counts.
-		if machinesOf[machine.NodeName()] > 1 && !state.Phase.Updating() {
-			log.FromContext(ctx).V(1).Info("Not updating a Node that more than one Machine names",
-				"node", machine.NodeName(), "machine", machine.Name)
-
-			continue
-		}
-
-		slots := sites[siteName]
 		if slots == nil {
 			continue
 		}
 
-		managed, err := s.managed(ctx, node, machine, state)
-		if err != nil {
-			return err
+		// Conflicting update phases have no authoritative winner. Pick the
+		// first alphabetically for a stable metric independent of list order.
+		phase := slots.managed[name]
+		if state.Phase.Updating() && (phase == "" || state.Phase < phase) {
+			phase = state.Phase
 		}
 
-		if !managed {
+		slots.managed[name] = phase
+
+		if usage[name].machines > 1 {
+			log.FromContext(ctx).V(1).Info("Not updating a Node that more than one Machine names", "node", name, "machine", machine.Name)
+
 			continue
-		}
-
-		slots.managed++
-
-		if state.Phase.Updating() {
-			slots.updating++
-
-			updatingGauge.WithLabelValues(siteName, string(state.Phase)).Inc()
-		}
-
-		// Each node unavailable for any reason uses one slot, including a
-		// Machine whose Node doesn't exist, or that's being deleted, and one
-		// whose state the cache shows from before this process wrote it,
-		// since it may be updating. A held node does while it keeps its
-		// taint, and otherwise once the workloads it moved have recovered.
-		unavailable := node == nil || !machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) ||
-			state.UsesSlot() || !ready(node) || node.Spec.Unschedulable || busy[machine.Name]
-		if unavailable {
-			slots.unavailable++
-		}
-
-		if node == nil {
-			continue
-		}
-
-		app, appErr := slots.settings.AppFor(node.Labels)
-
-		if info, err := agentInfoOf(node); err == nil {
-			nodesGauge.WithLabelValues(siteName, app.Name, info.CurrentVersion).Inc()
 		}
 
 		// A grant left to end must end before the node's next check.
-		if unavailable || state.Phase != PhaseIdle || state.EndGrant != nil || node.Labels[names.PausedLabel] == "true" || !due(node, state, slots.settings, now) {
+		if node == nil || usage[name].unavailable || state.Phase != PhaseIdle || state.EndGrant != nil ||
+			node.Labels[names.PausedLabel] == "true" || !due(node, state, slots.settings, now) {
 			continue
 		}
 
 		// A node without an app gets its slot, and Checking says why it
 		// can't be checked.
-		if appErr == nil && heldApps[strings.ToLower(app.AppID)] != "" {
+		if app, err := slots.settings.AppFor(node.Labels); err == nil && heldApps[strings.ToLower(app.AppID)] != "" {
 			slots.heldBack = true
 
 			continue
@@ -241,7 +241,15 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		log.FromContext(ctx).Info("No update of an app starts while a node is held", "appID", app, "machine", machine)
 	}
 
+	// Publish a complete inventory after all lookups and before any writes.
+	heldGauge.Set(float64(len(held)))
+	nodesGauge.Reset()
+	updatingGauge.Reset()
+	blockedGauge.Reset()
+
 	for siteName, slots := range sites {
+		unavailable, updating := slots.countNodes(siteName, nodes, usage)
+
 		if slots.heldBack {
 			blockedGauge.WithLabelValues(siteName, "held").Set(1)
 		}
@@ -249,6 +257,12 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		if slots.invalid != nil {
 			blockedGauge.WithLabelValues(siteName, "invalid_settings").Set(1)
 			log.FromContext(ctx).Error(slots.invalid, "No update starts in a Site whose settings aren't valid", "site", siteName)
+
+			continue
+		}
+
+		if slots.uncertain {
+			blockedGauge.WithLabelValues(siteName, "configuration_error").Set(1)
 
 			continue
 		}
@@ -265,13 +279,15 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			continue
 		}
 
-		free := slots.settings.Slots(slots.managed) - slots.unavailable
-		if free <= 0 || len(slots.due) == 0 {
-			// Nodes that aren't updating use every slot, so nothing frees one.
-			if len(slots.due) > 0 && slots.updating == 0 {
-				blockedGauge.WithLabelValues(siteName, "unavailable").Set(1)
-			}
+		slots.free = slots.settings.Slots(len(slots.managed)) - unavailable
+		// Nodes that aren't updating use every slot, so nothing frees one.
+		if slots.free <= 0 && len(slots.due) > 0 && updating == 0 {
+			blockedGauge.WithLabelValues(siteName, "unavailable").Set(1)
+		}
+	}
 
+	for siteName, slots := range sites {
+		if slots.free <= 0 || len(slots.due) == 0 {
 			continue
 		}
 
@@ -287,7 +303,7 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			return cmp.Or(a.state.LastCheck.Compare(b.state.LastCheck), cmp.Compare(a.name, b.name))
 		})
 
-		for _, c := range slots.due[:min(free, len(slots.due))] {
+		for _, c := range slots.due[:min(slots.free, len(slots.due))] {
 			state := c.state
 			state.Phase = PhaseChecking
 			state.Site = siteName
@@ -309,43 +325,77 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 	return nil
 }
 
-// machineSite returns the Site a Machine counts against. One whose Node is
-// gone, without a site label and without an update that took a slot, counts
-// against the Site the labels kubelet will register its Node with name, or,
-// without one, the Site its last update took a slot in, so a node out of
-// service while it's rebuilt still uses a slot there. A Node whose labels, and
-// its Machine's, name no Site is in none.
-func (s *Scheduler) machineSite(ctx context.Context, node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) (string, error) {
-	if site := siteOf(node, machine, state); site != "" || node != nil {
-		return site, nil
-	}
-
-	labels, err := s.nodeLabels(ctx, machine)
-	if err != nil {
-		return "", err
-	}
-
-	return cmp.Or(siteLabel(labels), state.Site), nil
-}
-
-// managed reports whether centerpivot updates the node: as its Node's label
-// says, or, while the Node doesn't exist, as the label kubelet will register
-// it with. A node that uses a slot counts until it gives the slot back.
-func (s *Scheduler) managed(ctx context.Context, node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) (bool, error) {
-	if state.UsesSlot() {
-		return true, nil
+// managedSite returns the Site that counts the node, or nil for an unmanaged
+// node. A node keeps counting until it releases its slot and loses its taint.
+func (s *Scheduler) managedSite(ctx context.Context, sites map[string]*site, node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) (*site, error) {
+	name := siteOf(node, machine, state)
+	if name != "" && (sites[name] == nil || state.UsesSlot()) {
+		return sites[name], nil
 	}
 
 	if node != nil {
-		return node.Labels[names.ManagedLabel] == "true", nil
+		if node.Labels[names.ManagedLabel] == "true" || hasTaint(node) {
+			return sites[name], nil
+		}
+
+		return nil, nil
 	}
 
+	// While the Node is gone, use one read of its registration labels for
+	// both membership and management. They can override its last update's
+	// Site, so without a known Site a failed read puts every Site in doubt.
 	labels, err := s.nodeLabels(ctx, machine)
 	if err != nil {
-		return false, err
+		if name == "" {
+			return nil, fmt.Errorf("can't determine which Site is missing a Node: %w", err)
+		}
+
+		if !sites[name].uncertain {
+			sites[name].uncertain = true
+			log.FromContext(ctx).Error(err, "Can't count managed nodes in the Site", "site", name)
+		}
+
+		return nil, nil
 	}
 
-	return labels[names.ManagedLabel] == "true", nil
+	if state.UsesSlot() || labels[names.ManagedLabel] == "true" {
+		return sites[cmp.Or(name, siteLabel(labels), state.Site)], nil
+	}
+
+	return nil, nil
+}
+
+// countNodes publishes the Site's node counts and returns how many are
+// unavailable and how many are updating.
+func (slots *site) countNodes(siteName string, nodes map[string]*corev1.Node, usage map[string]nodeUsage) (int, int) {
+	unavailable, updating := 0, 0
+	for name, phase := range slots.managed {
+		if usage[name].unavailable {
+			unavailable++
+		}
+
+		if phase != "" {
+			updating++
+
+			updatingGauge.WithLabelValues(siteName, string(phase)).Inc()
+		}
+
+		node := nodes[name]
+		if node == nil {
+			continue
+		}
+
+		if info, err := agentInfoOf(node); err == nil {
+			label := ""
+			if app, err := slots.settings.AppFor(node.Labels); err == nil {
+				label = app.Name
+			}
+
+			nodesGauge.WithLabelValues(siteName, label, info.CurrentVersion).Inc()
+		}
+	}
+
+	return unavailable, updating
 }
 
 // nodeLabels returns the labels kubelet registers the Machine's Node with, as
@@ -389,7 +439,7 @@ func (s *Scheduler) sites(ctx context.Context) (map[string]*site, error) {
 
 	for i := range list.Items {
 		if settings, ok := SettingsFor(&list.Items[i]); ok {
-			sites[list.Items[i].Name] = &site{settings: settings, invalid: settings.Validate()}
+			sites[list.Items[i].Name] = &site{settings: settings, invalid: settings.Validate(), managed: map[string]Phase{}}
 		}
 	}
 

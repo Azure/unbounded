@@ -445,8 +445,19 @@ curl -s localhost:8080/metrics | grep '^centerpivot_'
 | `centerpivot_nodes{site,app,version}` | Managed nodes by the version they run: the rollout's progress. |
 | `centerpivot_updating_nodes{site,phase}` | Nodes updating now, by phase. |
 | `centerpivot_held_nodes` | Held nodes. |
-| `centerpivot_updates_blocked{site,reason}` | `1` while a Site's due nodes can't start, and why: `held`, `unavailable`, `ending_grants`, or `invalid_settings`. |
+| `centerpivot_updates_blocked{site,reason}` | `1` while a Site's due nodes can't start, and why: `held`, `unavailable`, `ending_grants`, `configuration_error`, or `invalid_settings`. |
 | `centerpivot_phase_seconds{site,app,phase,next}` | How long each phase took. |
+
+When `centerpivot_updates_blocked` is `1`, check its reason:
+
+- `unavailable`: Check for an updating taint even on an Idle node. The node
+  still uses a slot until the taint is gone.
+- `configuration_error`: Check the active replica's log for a Machine whose
+  Node is missing and restore access to its MachineConfigurationVersion. If
+  the read was needed to identify the Site, all Sites wait and the scheduler
+  keeps its last complete metrics instead.
+- `ending_grants`: A duplicate Machine's grant stops blocking other nodes
+  after the owning Site's `updateTimeout`, even though cleanup still waits.
 
 The same replica's log records each phase change:
 

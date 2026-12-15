@@ -163,7 +163,8 @@ node shutdown (section 4.6) there.
    recover by the recovery deadline, it gives the slot back anyway, without a
    hold: the update didn't finish, so nothing points at its version.
 2. Nodes already unavailable for other reasons use slots too, each counted
-   once: nodes that are not Ready, nodes someone else cordoned, and nodes whose
+   once: nodes that are not Ready, nodes someone else cordoned, nodes still
+   carrying the updating taint even after they return to Idle, and nodes whose
    Machine has an unfinished MachineOperation, is being deleted, or has no
    Node, as while it's rebuilt. A Machine without its Node counts when the labels kubelet will
    register it with mark it managed: its MachineConfigurationVersion's, or its
@@ -176,7 +177,14 @@ node shutdown (section 4.6) there.
    `net.unbounded-cloud.io/site`. Every node labeled managed counts toward the Site's managed nodes, and
    so toward a percentage, and uses a slot while unavailable, even while it
    can't be checked yet, as before node-info publishes its `agent-info`. An operation a selector rollout holds until its turn doesn't
-   count, since it doesn't run until the rollout releases it.
+   count, since it doesn't run until the rollout releases it. When several
+   Machines name one Node, the scheduler counts it once per Site but never
+   gives it a new slot. Any of those Machines can make the Node unavailable
+   in all those Sites, even a Machine in a disabled Site. Configuration reads
+   share one five-second timeout per pass. If a configuration
+   read fails and leaves management uncertain, the Site gets no new slots.
+   If the read was needed to identify the Site, the pass stops before it
+   gives out slots or replaces the previous pass's metrics.
 3. A node held after it restarted into a new version stops its app: no node of
    that app gets a slot, in any Site, until a person clears the hold. A node
    held for any other reason keeps only itself from updating (section 4.9).
@@ -191,7 +199,9 @@ node shutdown (section 4.6) there.
 4. A node whose last update left a grant to end gets no slot until it's ended
    (section 4.7), and no node gets one to update from the same Nebraska
    meanwhile. Only grants in Sites that enable the service count: a Site
-   turned off doesn't stop the others.
+   turned off doesn't stop the others. If several Machines name the Node,
+   the grant stops blocking other nodes once it's older than its Site's
+   `updateTimeout`. Its Machine keeps the grant and finalizer (section 4.10).
 5. Among the nodes due for a check, nodes labeled canary go first, then the
    node checked longest ago.
 6. Slots are given out as soon as one frees, and every 30 seconds.
@@ -482,8 +492,8 @@ group's update timeout, so Nebraska may count the grant as in progress a while
 longer, until it counts it as timed out at its own. If the node's next check
 reaches the same server first, it finds the update still in progress and ends
 it. So a grant that can't be ended doesn't keep its node, or a deleted Machine
-(section 4.10), waiting for good. While any node has a grant left to end on a
-Nebraska, no node starts an update from it, so an outage doesn't leave a grant
+(section 4.10), waiting for good. While a grant blocks a Nebraska (section
+4.2), no node starts an update from it, so an outage doesn't leave a grant
 to end on every node in turn. The service doesn't wait on a Nebraska that
 didn't answer: it doesn't send it requests for a while, longer each time it
 still doesn't, and reconciles several nodes at once, so one that's slow to
@@ -596,7 +606,8 @@ To make a stop visible:
    held nodes (`centerpivot_held_nodes`), and why a Site's due nodes can't
    start (`centerpivot_updates_blocked`, by Site: `held`; `unavailable`, when
    nodes that aren't updating use every slot; `ending_grants`, while a node
-   has a grant left to end on the Site's Nebraska; or `invalid_settings`). It
+   has a grant blocking the Site's Nebraska; `configuration_error`, when a
+   configuration read leaves membership uncertain; or `invalid_settings`). It
    also exports how long each phase of an update took
    (`centerpivot_phase_seconds`), by the phase that followed, so a drain that
    missed its deadline stands apart from one that finished.

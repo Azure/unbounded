@@ -385,11 +385,19 @@ anyway.
    during a rebuild, a Machine is managed if the labels kubelet will register its
    Node with say so: its MachineConfigurationVersion's `nodeLabels`, when its
    configuration sets them, and otherwise the Machine's own. A node that uses a
-   slot counts until it gives the slot back, whatever its labels.
+   slot counts until it gives the slot back and loses its updating taint,
+   whatever its labels. If the configuration version isn't found, centerpivot
+   uses the Machine's own labels. Configuration reads share a five-second
+   timeout per pass. If a timeout or other error leaves management uncertain,
+   the Site gets no new slots. If the missing labels could also
+   name the Site, even the last update's Site is only a fallback: the pass
+   stops for all Sites and keeps the last complete scheduler metrics.
 3. **One Machine per Node.** centerpivot doesn't act on a Node that more than
    one Machine names: it starts no update there, takes no further step in one
    under way, and doesn't end a grant one left, until the duplicate is
-   corrected.
+   corrected. It still counts the managed Node once per Site, including for
+   percentages. If any Machine makes the Node unavailable, even one in a
+   disabled Site, it uses a slot in every Site that counts it.
 
 ### How many slots
 
@@ -420,7 +428,8 @@ counted once:
 1. its update is under way, from Checking through Recovering;
 2. its update stopped after its drain began, and the workloads it moved haven't
    recovered, or the settle time since hasn't passed;
-3. it's held, and keeps its taint;
+3. it's held with its taint, or its Node still carries the updating taint,
+   even if its Machine is already Idle;
 4. its Node isn't Ready;
 5. its Node is unschedulable, as when someone cordoned it;
 6. its Node doesn't exist, as while it's rebuilt;
@@ -458,7 +467,8 @@ A due node gets no slot while:
 | Situation | `centerpivot_updates_blocked` reason |
 |---|---|
 | A hold stops the node's app, in any Site | `held` |
-| Any node in a Site that enables centerpivot has a grant left to end on the Site's Nebraska URL | `ending_grants` |
+| A [grant left to end](#a-nebraska-that-doesnt-answer) blocks the Site's Nebraska URL | `ending_grants` |
+| A configuration read failed and centerpivot can't tell whether a missing Node is managed | `configuration_error` |
 | The Site's settings aren't valid | `invalid_settings` |
 | Unavailable nodes use every slot | `unavailable`, when none of them is updating |
 
@@ -608,9 +618,13 @@ While any node in a Site that enables centerpivot has a grant left to end on a
 Nebraska URL, no node starts an update from that URL, so an outage doesn't
 leave a grant to end on every node in turn. Grants left to end in a Site that
 no longer enables centerpivot don't count (see
-[Turning centerpivot off](#turning-centerpivot-off)). If centerpivot hasn't been
-able to end a grant for 10 minutes, `CenterPivotReady` turns `False` with reason
-`GrantsNotEnded`, naming the Machine and the Nebraska's host.
+[Turning centerpivot off](#turning-centerpivot-off)). If several Machines name
+the Node, centerpivot can't report the grant. Once it's older than its Site's
+`updateTimeout`, it stops blocking other nodes. The grant and finalizer stay
+on the Machine until the duplicate is corrected and cleanup can resume.
+If centerpivot hasn't been able to end a grant for 10 minutes,
+`CenterPivotReady` turns `False` with reason `GrantsNotEnded`, naming the
+Machine and the Nebraska's host.
 
 centerpivot doesn't wait on a Nebraska that isn't answering. Each request has
 30 seconds, and 5 to connect and set up TLS. A server that didn't answer isn't
@@ -842,7 +856,7 @@ other reports none of them but a `centerpivot_held_nodes` of 0.
 | `centerpivot_nodes` | Gauge | `site`, `app`, `version` | Managed nodes with an `agent-info`, by Site, app name, and the version their `agent-info` shows. `app` is empty for a node whose app can't be told. |
 | `centerpivot_updating_nodes` | Gauge | `site`, `phase` | Nodes with an update under way, by Site and phase. |
 | `centerpivot_held_nodes` | Gauge | | Held nodes, in Sites that enable centerpivot. |
-| `centerpivot_updates_blocked` | Gauge | `site`, `reason` | `1` while a Site's due nodes can't start, by reason: `held`, `unavailable`, `ending_grants`, or `invalid_settings`. See [Who gets a free slot](#who-gets-a-free-slot). |
+| `centerpivot_updates_blocked` | Gauge | `site`, `reason` | `1` while a Site's due nodes can't start, by reason: `held`, `unavailable`, `ending_grants`, `configuration_error`, or `invalid_settings`. See [Who gets a free slot](#who-gets-a-free-slot). |
 | `centerpivot_phase_seconds` | Histogram | `site`, `app`, `phase`, `next` | How long nodes spent in each phase of an update, by the phase they left and the one they went to, so a drain that missed its deadline stands apart from one that finished. Buckets from 5 seconds to about 43 minutes. |
 
 ### Events

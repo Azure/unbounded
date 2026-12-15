@@ -28,7 +28,8 @@ var (
 		Name: "centerpivot_updates_blocked",
 		Help: "1 when a Site's due nodes can't start updating, by Site and reason: held, while a hold stops their app; " +
 			"unavailable, while nodes that aren't updating use every slot; ending_grants, while a node has a grant left " +
-			"to end on the Site's Nebraska; invalid_settings, while the Site's settings aren't valid.",
+			"to end that blocks the Site's Nebraska; invalid_settings, while the Site's settings aren't valid; " +
+			"configuration_error, while a missing Node's registration labels can't be read.",
 	}, []string{"site", "reason"})
 )
 
