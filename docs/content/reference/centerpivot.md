@@ -385,8 +385,14 @@ anyway.
 The API server checks `maxUnavailable` even when centerpivot is off. It rejects
 quoted counts such as `"2"`, percentages with signs or leading zeros, and
 integers outside `-2147483648` to `2147483647`. If an older Site has an invalid
-string, centerpivot gives it no slots and reports `invalid_settings`. An
-out-of-range integer can prevent clients from decoding the entire Site list.
+string, centerpivot gives it no slots and reports `invalid_settings`.
+
+**Before upgrading**, run `kubectl get sites -o json` and check
+`spec.components.centerPivot.maxUnavailable` on every Site. Change `"05%"` or
+`"+5%"` to `"5%"`, choose a valid percentage for values above `"100%"`, and
+replace integers outside the signed 32-bit range. Validation ratcheting can
+leave invalid values in place on unrelated edits. One out-of-range integer
+can prevent typed clients from decoding the entire Site list.
 
 ### What counts as unavailable
 
