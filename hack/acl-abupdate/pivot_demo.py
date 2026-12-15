@@ -169,7 +169,7 @@ def app_for(env: e2e.E2E, spec: dict) -> nebraska.App:
     if not has_demo_app(spec):
         raise StepError("there's no demo app yet: enable a preset, or walk a scenario")
     apps = spec.get("apps") or []
-    if len(apps) != 1 or apps[0]["name"] != e2e.APP_NAME:
+    if len(apps) != 1 or apps[0]["name"] not in (e2e.APP_NAME, f"{e2e.APP_NAME}-{apps[0]['appID']}"):
         raise StepError(f"expected the demo Site's single {e2e.APP_NAME} app; check the Site settings")
     app_id = apps[0]["appID"]
     app = env.nebraska.request("GET", f"/api/apps/{app_id}")
@@ -311,10 +311,7 @@ def walk(env: e2e.E2E, name: str, step: Callable[[str], None], confirm: Callable
     # Check the snapshot's UID guard before reset can leave a VM paused. A Node that's gone, as
     # after a rebuild that didn't finish, is registered again by the reset.
     for vm in env.vms:
-        node = env.node_for_reset(vm)
-        if node and node["metadata"]["uid"] != env.record["nodes"][vm.name]["uid"]:
-            raise StepError(f"{vm.name} has an unrecognized UID; the harness cannot reset it. "
-                            "Check status before starting a new environment with down and up.")
+        env.node_for_reset(vm)
     confirm(f"Restore both VMs to {e2e.SNAPSHOT} for {name}? This discards VM changes, holds and the demo workload.")
     ctx = e2e.Context(env, front, f"{name}-{uuid.uuid4().hex[:8]}", run_directory() / name, step=step, confirm=confirm)
     try:

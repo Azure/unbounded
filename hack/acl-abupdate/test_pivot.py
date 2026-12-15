@@ -344,6 +344,9 @@ class DemoTest(unittest.TestCase):
         reset = self.patch(e2e.Context, "reset")
         self.env.cluster.node.side_effect = lambda name: None if name == self.a else {"metadata": {"uid": f"uid-{name}"}}
         with demo.serving(self.env), mock.patch.dict(e2e.SCENARIOS, {"example": ("fake", lambda ctx: ctx.expect(True, "ok"))}):
+            self.assertEqual(pivot.main(["walk", "example", "--yes"]), 1)
+            reset.assert_not_called()
+            self.env.record["nodes"][self.a]["rebuilding"] = {"uid": f"uid-{self.a}"}
             self.assertEqual(pivot.main(["walk", "example", "--yes"]), 0)
         reset.assert_called_once()
 
@@ -351,19 +354,21 @@ class DemoTest(unittest.TestCase):
         vm = self.env.vms[0]
         self.patch(e2e.VM, "machines", return_value=["kube2"])
         self.patch(self.env, "load_centerpivot")
-        node = {"metadata": {"uid": "replacement", "labels": {e2e.CONFIG_VERSION_LABEL: "rebuilt"}}}
+        node = {"metadata": {"name": self.a, "uid": "replacement", "labels": {e2e.CONFIG_VERSION_LABEL: "rebuilt"}}}
         other = {"metadata": {"uid": f"uid-{self.b}"}}
         self.env.cluster.node.side_effect = lambda n: node if n == self.a else other
         reset = self.patch(e2e.Context, "reset")
         with demo.serving(self.env), mock.patch.dict(e2e.SCENARIOS, {"example": ("fake", lambda ctx: ctx.expect(True, "ok"))}):
             self.assertEqual(pivot.main(["walk", "example", "--yes"]), 1)
             reset.assert_not_called()
+            self.env.record["nodes"][self.a]["rebuilding"] = {"uid": f"uid-{self.a}"}
             self.env.after_rebuild(vm, "kube1")
             stored = json.loads(e2e.STATE_FILE.read_text())["nodes"][self.a]
             self.assertEqual(stored, {"uid": "replacement", "annotations": {"example": "joined"}})
             self.assertEqual(pivot.main(["walk", "example", "--yes"]), 0)
             reset.assert_called_once()
         node["metadata"]["labels"] = {}
+        self.env.record["nodes"][self.a]["rebuilding"] = {"uid": "replacement"}
         with self.assertRaisesRegex(StepError, "hasn't registered with its rebuild"):
             self.env.after_rebuild(vm, "kube1")
 
@@ -404,7 +409,8 @@ class DemoTest(unittest.TestCase):
                 elif name == "rebuild":
                     number = ctx.e2e.publish_rebuild.return_value
                     ctx.e2e.rebuild.assert_has_calls([mock.call(ctx.b, number), mock.call(ctx.a, number)])
-                    ctx.enable.assert_called_once_with(**e2e.REBUILD_SETTINGS)
+                    ctx.enable.assert_called_once_with(identify_pass=True, **e2e.REBUILD_SETTINGS)
+                    ctx.check_missing_slot.assert_called_once_with()
                 elif name == "next-grant":
                     ctx.e2e.nebraska.point_channel.assert_called_once_with(ctx.app, ctx.e2e.nebraska.add_package.return_value)
 

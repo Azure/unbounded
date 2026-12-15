@@ -103,8 +103,8 @@ hack/acl-abupdate/centerpivot_e2e.py down                 # everything but the r
 
 `up` is done once; `run` can then run scenarios again and again, each from the
 same joined VMs. `test --keep` leaves the environment up afterward. If `down`
-can't remove a VM, Nebraska, or the cluster and its network, it reports the
-failures and keeps the environment record so you can retry `down`.
+can't stop a VM, it fails and keeps the environment record for a retry. It
+reports failures cleaning up Nebraska, kind, or the network as warnings.
 
 ### What runs
 
@@ -213,10 +213,13 @@ environment's record keeps which, for `run`.
    `joined`, paused, and returns their Nodes and Machines to how they were then:
    centerpivot's annotations, its taint, its labels, and the Machine's `state`.
    Then it resumes the VMs, and restarts `trident-acl-agent`, whose watch went
-   stale while the snapshot waited. A Node a rebuild left gone is registered
-   again by restarting its kubelet. For each Node the harness deletes for a
-   rebuild, it records the replacement UID after verifying the new configuration
-   label, even if the rest of the rebuild fails. Reset rejects other UID changes.
+   stale while the snapshot waited. Before deleting a Node for a rebuild, the
+   harness records its UID. Only that pending rebuild allows a replacement: it
+   must carry the rebuild label, or, if the Node is still missing when the
+   snapshot is restored, register with the joined labels and no rebuild label.
+   In the latter case, reset restarts the kubelet if needed. It saves the new
+   UID and clears the pending rebuild before continuing. If the delete failed
+   and the original Node remains, reset clears the intent and keeps its UID.
 2. It makes a Nebraska app of the scenario's own, which offers the update COSI
    at its `IMAGE_VERSION`, on track `e2e`. The group's update timeout is 120
    minutes, longer than the Site's `updateTimeout`, and safe mode is off
@@ -238,7 +241,9 @@ environment's record keeps which, for `run`.
    | `settleTime` | 30s |
 
 4. It samples each node's phase every 5 seconds, from its Machine's `state`.
-   A gap longer than 15 seconds fails the scenario. An updated node must be
+   A gap longer than 15 seconds from one successful sample's first read to the
+   next sample's completion or the end of monitoring fails the scenario.
+   An updated node must be
    Ready, Idle, and reporting the target version. Each node checked against
    Nebraska must have its own nonempty instance ID.
 
@@ -248,9 +253,14 @@ updates and for unavailability separately. A missing, unready, or cordoned
 node, a Machine being deleted or running an unfinished operation, a node still
 recovering moved workloads, and a held node with its taint each use a slot.
 Each node counts once. During a drain, the Machine can enter `Draining` just
-before the Node gets its taint. With the taint, both autoscaler protections and
-their ownership markers must be present throughout the observed drain. They
-must be gone after the update.
+before the Node gets its taint. Both autoscaler protections and their ownership
+markers must stay through drain, holds, and recovery, even if the Machine is
+Idle with workloads still recovering. They must be gone after the update.
+
+`rebuild` gives the Site's app a name unique to the enabled rollout. While the
+second Node is absent, the same controller must report the canary under that
+name and a due node blocked by unavailability. This excludes a blocked metric
+left over from the paused Site.
 
 Nebraska starts empty at each `run`.
 
