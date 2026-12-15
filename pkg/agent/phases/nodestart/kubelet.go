@@ -145,6 +145,12 @@ func (c *configureKubelet) ensureKubeletCACert() error {
 func (c *configureKubelet) ensureKubeletConfiguration() error {
 	spec := c.goalState.Kubelet
 	configuration := defaultKubeletConfiguration()
+
+	if len(c.goalState.Gantry.StartupNoFallbackRegistries) > 0 {
+		configuration["serializeImagePulls"] = false
+		configuration["maxParallelImagePulls"] = 5
+	}
+
 	maps.Copy(configuration, spec.Configuration)
 
 	configuration["apiVersion"] = "kubelet.config.k8s.io/v1beta1"

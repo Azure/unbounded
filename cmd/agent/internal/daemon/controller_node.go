@@ -131,6 +131,12 @@ func (r *repaveReconciler) ReconcileRepave(ctx context.Context, _ string) (recon
 		return reconcile.Result{}, fmt.Errorf("update node for repave: %w", err)
 	}
 
+	if r.onRepaved != nil {
+		if newActive, findErr := r.nodeOperator.FindActiveMachine(r.log); findErr == nil && newActive != nil {
+			r.onRepaved(newActive)
+		}
+	}
+
 	if err := markAppliedConfiguration(ctx, r.Client, r.machineName, appliedRef); err != nil {
 		return reconcile.Result{}, fmt.Errorf("mark applied configuration: %w", err)
 	}

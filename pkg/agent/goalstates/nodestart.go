@@ -6,6 +6,7 @@ package goalstates
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/Azure/unbounded/pkg/agent/isolation"
 )
@@ -75,5 +76,7 @@ func (n *NodeStart) HostNative() bool { return n.RootOverride != nil && !n.InCon
 func (n *NodeStart) NSpawnMachine() bool { return n.RootOverride == nil }
 
 type Gantry struct {
-	Disabled bool
+	Disabled                    bool
+	StartupNoFallbackRegistries []string
+	StartupNoFallbackTimeout    time.Duration
 }

@@ -28,7 +28,7 @@ spec:
       hostNetwork: true
       hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
-      priorityClassName: gantry-low
+      priorityClassName: {{ .Values.priorityClassName }}
       nodeSelector:
         {{- toYaml .Values.overlaybdConfig.nodeSelector | nindent 8 }}
       tolerations:

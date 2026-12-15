@@ -19,11 +19,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -190,12 +193,120 @@ type AgentOfflineArtifacts struct {
 	Source string `json:"Source,omitempty"`
 }
 
+// DefaultGantryStartupNoFallbackTimeout is how long upstream registry fallback
+// stays disabled on a new node while waiting for the local Gantry mirror to
+// serve pulls.
+const DefaultGantryStartupNoFallbackTimeout = 5 * time.Minute
+
 // GantryConfig holds optional Gantry integration settings.
 type GantryConfig struct {
 	// Disabled skips writing the default containerd hosts.toml that points at
 	// Gantry. This is a breakglass setting for environments that need to own
 	// containerd registry routing independently.
 	Disabled bool `json:"Disabled,omitempty"`
+
+	// StartupNoFallbackEnabled turns on per-registry startup fallback control
+	// for StartupNoFallbackRegistries. Off by default.
+	StartupNoFallbackEnabled bool `json:"StartupNoFallbackEnabled,omitempty"`
+
+	// StartupNoFallbackRegistries lists registry hostnames (for example
+	// myacr.azurecr.io) whose upstream fallback is disabled in containerd until
+	// the local Gantry mirror serves pulls or StartupNoFallbackTimeout elapses.
+	// Only takes effect when StartupNoFallbackEnabled is true. Do not include
+	// the registry hosting Gantry's own image or CNI images.
+	StartupNoFallbackRegistries []string `json:"StartupNoFallbackRegistries,omitempty"`
+
+	// StartupNoFallbackTimeout bounds how long upstream fallback stays disabled
+	// on a new node while waiting for Gantry to serve. Accepts a positive Go
+	// duration string (for example "5m"). Empty defaults to
+	// DefaultGantryStartupNoFallbackTimeout.
+	StartupNoFallbackTimeout string `json:"StartupNoFallbackTimeout,omitempty"`
+}
+
+// DeepCopy returns a copy of GantryConfig.
+func (g *GantryConfig) DeepCopy() *GantryConfig {
+	if g == nil {
+		return nil
+	}
+
+	out := *g
+	out.StartupNoFallbackRegistries = slices.Clone(g.StartupNoFallbackRegistries)
+
+	return &out
+}
+
+// Validate checks GantryConfig settings.
+func (g *GantryConfig) Validate() error {
+	if g == nil {
+		return nil
+	}
+
+	var errs []error
+
+	if g.Disabled && (g.StartupNoFallbackEnabled || len(g.StartupNoFallbackRegistries) > 0) {
+		errs = append(errs, fmt.Errorf("Gantry.StartupNoFallback* cannot be set when Gantry.Disabled is true"))
+	}
+
+	if g.StartupNoFallbackEnabled && len(g.StartupNoFallbackRegistries) == 0 {
+		errs = append(errs, fmt.Errorf("Gantry.StartupNoFallbackEnabled requires at least one entry in Gantry.StartupNoFallbackRegistries"))
+	}
+
+	for _, raw := range g.StartupNoFallbackRegistries {
+		if err := validateRegistryHost(raw); err != nil {
+			errs = append(errs, fmt.Errorf("Gantry.StartupNoFallbackRegistries %q: %w", raw, err))
+		}
+	}
+
+	if timeout := strings.TrimSpace(g.StartupNoFallbackTimeout); timeout != "" {
+		d, err := time.ParseDuration(timeout)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("Gantry.StartupNoFallbackTimeout %q: %w", g.StartupNoFallbackTimeout, err))
+		} else if d <= 0 {
+			errs = append(errs, fmt.Errorf("Gantry.StartupNoFallbackTimeout must be positive"))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func validateRegistryHost(raw string) error {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return fmt.Errorf("registry host must not be empty")
+	}
+
+	if host != raw {
+		return fmt.Errorf("registry host must not have leading or trailing whitespace")
+	}
+
+	if strings.Contains(host, "://") || strings.ContainsAny(host, "/\\?# ") || host == "." || host == ".." || host == "_default" {
+		return fmt.Errorf("must be a bare registry hostname (with optional :port), not a URL or path")
+	}
+
+	hostname := host
+	if strings.Contains(host, ":") {
+		h, portStr, err := net.SplitHostPort(host)
+		if err != nil {
+			return fmt.Errorf("invalid host:port: %w", err)
+		}
+
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid port %q", portStr)
+		}
+
+		hostname = h
+	}
+
+	if net.ParseIP(hostname) != nil {
+		return nil
+	}
+
+	if msgs := validation.IsDNS1123Subdomain(strings.ToLower(hostname)); len(msgs) > 0 {
+		return fmt.Errorf("invalid hostname %q: %s", hostname, strings.Join(msgs, "; "))
+	}
+
+	return nil
 }
 
 // AdditionalHostMount configures a host path bind mount for the nspawn
@@ -347,7 +458,7 @@ func (a *AgentConfig) DeepCopy() *AgentConfig {
 	}
 
 	if a.Gantry != nil {
-		out.Gantry = &GantryConfig{Disabled: a.Gantry.Disabled}
+		out.Gantry = a.Gantry.DeepCopy()
 	}
 
 	out.NSpawnLifecycle = a.NSpawnLifecycle.DeepCopy()
@@ -422,6 +533,10 @@ func (a *AgentConfig) Validate() error {
 	}
 
 	if err := a.validateLocalDNS(); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := a.Gantry.Validate(); err != nil {
 		errs = append(errs, err)
 	}
 

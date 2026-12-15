@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	dockerconfig "github.com/containerd/containerd/v2/core/remotes/docker/config"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/require"
 
@@ -389,6 +391,96 @@ func TestConfigureContainerdLeavesPerRegistryHostsConfig(t *testing.T) {
 
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
+	require.Equal(t, original, data)
+}
+
+func TestConfigureContainerdGantryStartupNoFallbackHosts(t *testing.T) {
+	t.Parallel()
+
+	machineDir := t.TempDir()
+	certsDir := filepath.Join(machineDir, goalstates.ContainerdCertsDir)
+
+	goalState := &goalstates.NodeStart{
+		MachineDir: machineDir,
+		Containerd: goalstates.ResolveContainerd(goalstates.ContainerdOptions{}),
+		Gantry: goalstates.Gantry{
+			StartupNoFallbackRegistries: []string{"workload.azurecr.io"},
+		},
+	}
+
+	require.NoError(t, ConfigureContainerd(goalState).Do(context.Background()))
+
+	// Verify with containerd's real hosts.toml loader that workload.azurecr.io
+	// routes ONLY to 127.0.0.1:5000 (no upstream fallback), while an unlisted
+	// system ACR still falls back via _default/hosts.toml.
+	hostsFn := dockerconfig.ConfigureHosts(context.Background(), dockerconfig.HostOptions{
+		HostDir: dockerconfig.HostDirFromRoot(certsDir),
+	})
+
+	workloadHosts, err := hostsFn("workload.azurecr.io")
+	require.NoError(t, err)
+	require.Len(t, workloadHosts, 1)
+	require.Equal(t, "127.0.0.1:5000", workloadHosts[0].Host)
+	require.Equal(t, "http", workloadHosts[0].Scheme)
+
+	systemHosts, err := hostsFn("system.azurecr.io")
+	require.NoError(t, err)
+	require.Len(t, systemHosts, 2)
+	require.Equal(t, "127.0.0.1:5000", systemHosts[0].Host)
+	require.Equal(t, "system.azurecr.io", systemHosts[1].Host)
+
+	// Unmanaged files in certs.d are preserved and ignored by modtime/cleanup.
+	unmanagedPath := filepath.Join(certsDir, "custom.azurecr.io", "hosts.toml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(unmanagedPath), 0o755))
+	require.NoError(t, os.WriteFile(unmanagedPath, []byte("server = \"https://custom.azurecr.io\"\n"), 0o644))
+
+	managedPath := filepath.Join(certsDir, "workload.azurecr.io", "hosts.toml")
+	fixedTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, os.Chtimes(managedPath, fixedTime, fixedTime))
+
+	modTime, found, err := ManagedGantryStartupNoFallbackModTime(certsDir)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, fixedTime, modTime.UTC())
+
+	// Removing managed startup files restores fallback to workload.azurecr.io
+	// via _default/hosts.toml and leaves unmanaged files untouched.
+	removed, err := RemoveGantryStartupNoFallbackHosts(certsDir)
+	require.NoError(t, err)
+	require.Equal(t, 1, removed)
+	require.NoDirExists(t, filepath.Join(certsDir, "workload.azurecr.io"))
+	require.FileExists(t, unmanagedPath)
+
+	restoredHosts, err := hostsFn("workload.azurecr.io")
+	require.NoError(t, err)
+	require.Len(t, restoredHosts, 2)
+	require.Equal(t, "127.0.0.1:5000", restoredHosts[0].Host)
+	require.Equal(t, "workload.azurecr.io", restoredHosts[1].Host)
+}
+
+func TestConfigureContainerdRefusesUnmanagedStartupNoFallbackHosts(t *testing.T) {
+	t.Parallel()
+
+	machineDir := t.TempDir()
+	path := filepath.Join(machineDir, goalstates.ContainerdCertsDir, "workload.azurecr.io", "hosts.toml")
+	original := []byte("server = \"https://workload.azurecr.io\"\n")
+
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, original, 0o644))
+
+	goalState := &goalstates.NodeStart{
+		MachineDir: machineDir,
+		Containerd: goalstates.ResolveContainerd(goalstates.ContainerdOptions{}),
+		Gantry: goalstates.Gantry{
+			StartupNoFallbackRegistries: []string{"workload.azurecr.io"},
+		},
+	}
+
+	err := ConfigureContainerd(goalState).Do(context.Background())
+	require.ErrorContains(t, err, "refusing to overwrite unmanaged containerd hosts file")
+
+	data, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
 	require.Equal(t, original, data)
 }
 

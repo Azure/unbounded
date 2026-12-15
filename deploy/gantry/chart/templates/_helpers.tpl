@@ -45,6 +45,9 @@
 {{- if not (hasPrefix "/" .Values.overlaybdConfig.snapshotterRoot) -}}
 {{- fail "overlaybdConfig.snapshotterRoot must be an absolute path" -}}
 {{- end -}}
+{{- if and .Values.nodeConfig.startupNoFallback.enabled (empty .Values.nodeConfig.startupNoFallback.registries) -}}
+{{- fail "nodeConfig.startupNoFallback.enabled requires at least one entry in nodeConfig.startupNoFallback.registries" -}}
+{{- end -}}
 {{- end }}
 
 {{- define "gantry.managerLabel" -}}

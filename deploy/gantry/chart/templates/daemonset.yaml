@@ -28,7 +28,7 @@ spec:
       serviceAccountName: gantry
       hostNetwork: {{ .Values.gantry.artifactStreaming.enabled }}
       dnsPolicy: {{ ternary "ClusterFirstWithHostNet" "ClusterFirst" .Values.gantry.artifactStreaming.enabled }}
-      priorityClassName: gantry-low
+      priorityClassName: {{ .Values.priorityClassName }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
       tolerations:

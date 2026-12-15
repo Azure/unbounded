@@ -168,6 +168,10 @@ func run(ctx context.Context, log *slog.Logger, opts runOptions) error {
 		"applied_version", active.Config.Cluster.Version,
 	)
 
+	// Start before waiting for API credentials so the safety-valve timeout
+	// still restores registry fallback even if the control plane is unreachable.
+	go watchGantryStartupNoFallback(ctx, log, active)
+
 	controllerCfg, stopControllerCreds, err := daemonControllerCredentials(ctx, log, active.Config, runOpts)
 	if err != nil {
 		return fmt.Errorf("build daemon controller credentials: %w", err)
