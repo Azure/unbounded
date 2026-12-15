@@ -231,6 +231,8 @@ impl Manifest {
                 if !self.ready && !desired.update(job, progress.clone()) {
                     return;
                 }
+                // Local probes can complete synchronously for every page in a batch.
+                racer_io::exec::yield_now().await;
             }
             progress.resident_blobs += u64::from(complete);
         }
