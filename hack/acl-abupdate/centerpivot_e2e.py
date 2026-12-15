@@ -1744,7 +1744,7 @@ class Context:
         self.e2e.apply(*workload_manifests(replicas))
         self.e2e.kubectl("-n", WORKLOAD_NAMESPACE, "rollout", "status", f"deployment/{WORKLOAD}", "--timeout=300s")
 
-    def enable(self, *, identify_pass: bool = False, **settings: Any) -> None:
+    def enable(self, *, observe_rebuild: bool = False, **settings: Any) -> None:
         """A Nebraska app of the scenario's own, which offers the update, and centerpivot on for it."""
         self.app = self.e2e.nebraska.create_app(
             name=self.name, track=TRACK, version=self.target, base_url=self.front.image_url(""),
@@ -1757,11 +1757,13 @@ class Context:
         if not self.e2e.operator:
             self.e2e.allow_sources(self.front.update_url, [self.app.id])
         spec = center_pivot(self.front.update_url, self.app.id, values)
-        if identify_pass:
+        if observe_rebuild:
             # The scheduler labels its node count with the Site's app name, not the Nebraska ID.
             spec["apps"][0]["name"] = f"{APP_NAME}-{self.app.id}"
         self.e2e.site(spec)
-        if self.e2e.operator:
+        if observe_rebuild:
+            self.check_missing_slot(time.monotonic())
+        elif self.e2e.operator:
             # The operator renders the Site's app into the node admission policy, which otherwise
             # refuses the first update request.
             self.e2e.wait_for_source(self.front.update_url, self.app.id)
@@ -1789,15 +1791,17 @@ class Context:
 
     # Checking
 
-    def check_missing_slot(self) -> None:
+    def check_missing_slot(self, enabled: float) -> None:
         """Wait for the other node to return, requiring a fresh blocked pass while it's gone."""
         assert self.monitor is not None and self.app is not None
-        enabled = time.monotonic()
         app_name = f"{APP_NAME}-{self.app.id}"
         blocked = False
+        admission: concurrent.futures.Future[None] | None = None
 
         def returned(sample: dict[str, Any]) -> bool:
             nonlocal blocked
+            if admission is not None and admission.done():
+                admission.result()
             if sample["started"] < enabled:
                 return False
             a, b = sample["nodes"][self.a.name], sample["nodes"][self.b.name]
@@ -1809,7 +1813,14 @@ class Context:
                            and self.e2e.cluster.node(self.b.name) is None)
             return b["ready"]
 
-        self.wait(f"{self.b.name} to be rebuilt", returned, REBUILD_SECONDS)
+        # The scheduler can see the enabled Site and the Node can return before the
+        # operator updates admission. Observe while the bounded source wait runs.
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            if self.e2e.operator:
+                admission = pool.submit(self.e2e.wait_for_source, self.front.update_url, self.app.id)
+            self.wait(f"{self.b.name} to be rebuilt", returned, REBUILD_SECONDS)
+            if admission is not None:
+                admission.result()
         gone = [s for s in self.monitor.all() if s["started"] >= enabled and not s["nodes"][self.b.name]["exists"]]
         self.expect(blocked and not any(s["nodes"][self.a.name]["phase"] in UPDATING_PHASES for s in gone),
                     f"the scheduler blocked {self.a.name} while {self.b.name}'s Machine had no Node",
@@ -2182,8 +2193,7 @@ def rebuild(ctx: Context) -> None:
              "slot. Once it returns, delete node 1 during staging. Watch the old request end at the UID change.")
     ctx.e2e.rebuild(ctx.b, number)
     with Monitor(ctx.e2e) as ctx.monitor:
-        ctx.enable(identify_pass=True, **REBUILD_SETTINGS)
-        ctx.check_missing_slot()
+        ctx.enable(observe_rebuild=True, **REBUILD_SETTINGS)
         # The canary gets the slot once the other Node is Ready, and stages for seconds, so it's
         # watched for while the other node's new machine gets centerpivot's image.
         with concurrent.futures.ThreadPoolExecutor(1) as pool:

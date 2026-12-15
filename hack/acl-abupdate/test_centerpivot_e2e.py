@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
 from collections.abc import Callable
@@ -514,10 +515,7 @@ class ObservationTest(unittest.TestCase):
         self.env.nebraska.create_app = unittest.mock.Mock(return_value=unittest.mock.Mock(id="fresh"))
         self.env.allow_sources = unittest.mock.Mock()
         self.env.site = unittest.mock.Mock()
-        self.ctx.enable(identify_pass=True, **e2e.REBUILD_SETTINGS)
-        enabled = self.env.site.call_args.args[0]
-        self.assertEqual(enabled["maxUnavailable"], 1)
-        self.assertEqual(enabled["apps"][0]["name"], "acl-fresh")
+        self.env.wait_for_source = unittest.mock.Mock()
         fresh = 'centerpivot_nodes{app="acl-fresh",site="e2e",version="3.0.1"} 1\n'
         blocked = 'centerpivot_updates_blocked{site="e2e",reason="unavailable"} 1\n'
         canary = node(self.a)
@@ -545,8 +543,55 @@ class ObservationTest(unittest.TestCase):
                 self.ctx.monitor = unittest.mock.Mock()
                 self.ctx.monitor.latest.side_effect = samples
                 self.ctx.monitor.all.return_value = samples
-                self.ctx.check_missing_slot()
+                self.ctx.enable(observe_rebuild=True, **e2e.REBUILD_SETTINGS)
                 self.assertEqual(self.ctx.results[-1]["ok"], ok)
+        enabled = self.env.site.call_args.args[0]
+        self.assertEqual(enabled["maxUnavailable"], 1)
+        self.assertEqual(enabled["apps"][0]["name"], "acl-fresh")
+        self.env.wait_for_source.assert_not_called()
+        self.env.allow_sources.assert_called_with(self.ctx.front.update_url, ["fresh"])
+
+    def test_rebuild_observes_the_missing_node_while_admission_is_pending(self) -> None:
+        self.env.record["install"] = e2e.INSTALL_OPERATOR
+        self.ctx.update.update(filename="update", size=1, sha384=SHA384)
+        self.env.nebraska.create_app = unittest.mock.Mock(return_value=unittest.mock.Mock(id="fresh"))
+        canary = node(self.a)
+        canary["metadata"]["labels"] = {e2e.MANAGED_LABEL: "true", e2e.CANARY_LABEL: "true"}
+        absent = e2e.sample_of([self.a, self.b], {"items": [canary]}, {"items": [machine(None)]}, None)
+        returned = e2e.sample_of([self.a, self.b], {"items": [canary, node(self.b)]}, {}, None)
+        samples = [dict(absent, started=9), dict(absent, started=11), dict(returned, started=16)]
+        timeline = iter(samples)
+        waiting, registered = threading.Event(), threading.Event()
+
+        def admission(server: str, app: str) -> None:
+            waiting.set()
+            self.assertTrue(registered.wait(5), "the Node should return before admission finishes")
+
+        def scrape() -> list[str]:
+            self.assertTrue(waiting.wait(5))
+            self.assertFalse(registered.is_set())
+            return ['centerpivot_nodes{app="acl-fresh",site="e2e",version="3.0.1"} 1\n'
+                    'centerpivot_updates_blocked{site="e2e",reason="unavailable"} 1\n']
+
+        def latest() -> dict:
+            sample = next(timeline)
+            if sample["nodes"][self.b]["exists"]:
+                registered.set()
+            return sample
+
+        self.ctx.monitor = unittest.mock.Mock()
+        self.ctx.monitor.latest.side_effect = latest
+        self.ctx.monitor.all.return_value = samples
+        self.env.site = unittest.mock.Mock()
+        self.env.wait_for_source = unittest.mock.Mock(side_effect=admission)
+        self.env.metrics = unittest.mock.Mock(side_effect=scrape)
+        self.env.cluster.node = unittest.mock.Mock(return_value=None)
+        with unittest.mock.patch.object(e2e.time, "monotonic", return_value=10), unittest.mock.patch.object(e2e.time, "sleep"):
+            self.ctx.enable(observe_rebuild=True, **e2e.REBUILD_SETTINGS)
+        self.assertTrue(self.ctx.results[-1]["ok"], self.ctx.results)
+        self.env.wait_for_source.assert_called_once_with(self.ctx.front.update_url, "fresh")
+        self.env.metrics.assert_called_once()
+        self.env.cluster.node.assert_called_once_with(self.b)
 
     def test_instance_ids_must_be_distinct_and_nonempty_even_when_the_sets_match(self) -> None:
         self.ctx.monitor = unittest.mock.Mock()

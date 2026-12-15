@@ -409,8 +409,7 @@ class DemoTest(unittest.TestCase):
                 elif name == "rebuild":
                     number = ctx.e2e.publish_rebuild.return_value
                     ctx.e2e.rebuild.assert_has_calls([mock.call(ctx.b, number), mock.call(ctx.a, number)])
-                    ctx.enable.assert_called_once_with(identify_pass=True, **e2e.REBUILD_SETTINGS)
-                    ctx.check_missing_slot.assert_called_once_with()
+                    ctx.enable.assert_called_once_with(observe_rebuild=True, **e2e.REBUILD_SETTINGS)
                 elif name == "next-grant":
                     ctx.e2e.nebraska.point_channel.assert_called_once_with(ctx.app, ctx.e2e.nebraska.add_package.return_value)
 
