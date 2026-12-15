@@ -230,8 +230,18 @@ class IgnitionTest(unittest.TestCase):
         payload = e2e.ignition_payload(ignition(), "https://127.0.0.1:40123", "https://192.168.114.2:6443")
         self.assertEqual(payload["binary"], "/opt/unbounded/agent/bin/unbounded-agent")
         self.assertEqual(json.loads(payload["config"])["Kubelet"]["ApiServer"], "https://192.168.114.2:6443")
+        self.assertIs(json.loads(payload["config"])["Gantry"]["Disabled"], True)
         self.assertEqual((payload["config_path"], payload["config_mode"]), ("/etc/unbounded/agent/config.json", 0o600))
         self.assertEqual(payload["unit"], "unbounded-agent-bootstrap.service")
+
+    def test_site_without_gantry_overrides_the_agent_default(self) -> None:
+        doc = ignition()
+        contents = doc["storage"]["files"][1]["contents"]
+        config = json.loads(base64.b64decode(contents["source"].split(",")[1]))
+        config["Gantry"] = {"Disabled": False}
+        contents["source"] = data_url(json.dumps(config))
+        payload = e2e.ignition_payload(doc, config["Kubelet"]["ApiServer"], "https://192.168.114.2:6443")
+        self.assertIs(json.loads(payload["config"])["Gantry"]["Disabled"], True)
 
     def test_payload_needs_the_loopback_server(self) -> None:
         with self.assertRaises(StepError):
@@ -297,6 +307,7 @@ class SampleTest(unittest.TestCase):
         self.assertTrue(e2e.updated(view("Idle", "3.0.2", "updated to 3.0.2"), "3.0.2"))
         # The next check writes its own reason, and the node stays updated.
         self.assertTrue(e2e.updated(view("Idle", "3.0.2"), "3.0.2"))
+        self.assertFalse(e2e.updated({**view("Idle", "3.0.2"), "ready": False}, "3.0.2"))
         self.assertFalse(e2e.updated(view("Recovering", "3.0.2"), "3.0.2"))
         self.assertFalse(e2e.updated(view("Idle", "3.0.1", "staging 3.0.2 failed"), "3.0.2"))
         self.assertFalse(e2e.updated(view("Held", "3.0.1"), "3.0.2"))
@@ -314,6 +325,30 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(e2e.most_updating([*samples, sample("Recovering", "Staging")]), 2)
         self.assertEqual(e2e.phases_seen(samples, "acl-e2e-1"), ["Idle", "Staging", "Idle"])
         self.assertEqual(e2e.most_updating([]), 0)
+
+    def test_unavailable_is_not_just_updating(self) -> None:
+        name = "acl-e2e-1"
+
+        def sampled(n: dict | None, state: dict, *ops: dict) -> dict:
+            return e2e.sample_of([name], {"items": [n] if n else []}, {"items": [machine(state)]}, None,
+                                 {"items": ops})["nodes"][name]
+
+        idle = {"phase": "Idle"}
+        held = {"phase": "Held"}
+        busy = e2e.machine_operation("op", name, "HostPowerOn")
+        for view in [sampled(None, idle), sampled(node(ready=False), idle),
+                     sampled({**node(), "spec": {"unschedulable": True}}, idle),
+                     sampled(node(), idle, busy), sampled(node(tainted=True), held),
+                     sampled(node(), {**held, "keepTaint": True}),
+                     sampled(node(), {**held, "workloads": [{}]}), sampled(node(), {**idle, "workloads": [{}]})]:
+            with self.subTest(view=view):
+                self.assertEqual(e2e.most_updating([{"nodes": {name: view}}]), 0)
+                self.assertTrue(e2e.unavailable(view))
+        self.assertTrue(e2e.unavailable(sampled(node(), {"phase": "Recovering"})))
+        self.assertFalse(e2e.unavailable(sampled(node(), held)), "a settled, untainted hold releases its slot")
+        suspended = e2e.machine_operation("held", name, "NodeReboot", suspend=True)
+        self.assertFalse(e2e.unavailable(sampled(node(), idle, suspended, {**busy, "status": {"phase": "Complete"}},
+                                                {**busy, "status": {"phase": "Failed"}})))
 
     def test_phase_counts(self) -> None:
         text = "\n".join([
@@ -359,6 +394,8 @@ class SampleTest(unittest.TestCase):
         self.assertEqual(e2e.rebuilt_uid(node({e2e.CONFIG_VERSION_LABEL: "rebuilt"}), "acl-e2e-1"), "new-uid")
         for name, replaced in {
             "registered with the first configuration": node({}),
+            "another node": {"metadata": {"name": "acl-e2e-2", "uid": "other",
+                                            "labels": {e2e.CONFIG_VERSION_LABEL: "rebuilt"}}},
             "with another configuration label": node({e2e.CONFIG_VERSION_LABEL: "other"}),
             "without a UID": node({e2e.CONFIG_VERSION_LABEL: "rebuilt"}, uid=""),
             "gone": None,
@@ -403,6 +440,78 @@ class SampleTest(unittest.TestCase):
         requests = [sample(""), sample(json.dumps({"operation": "stage"})), sample("{"),
                     sample(json.dumps({"operation": "finalize"})), sample("")]
         self.assertEqual(e2e.operations_seen(requests, "acl-e2e-1"), {"stage", "finalize"})
+
+
+class ObservationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.env = e2e.E2E(e2e.cluster.ClusterSpec(), {"update": {"version": "3.0.2", "baseVersion": "3.0.1"}})
+        self.env.cluster.node = unittest.mock.Mock(side_effect=node)
+        self.env.kubectl = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        self.env.kubectl_json = unittest.mock.Mock(return_value={"items": []})
+        self.ctx = e2e.Context(self.env, unittest.mock.Mock(omaha=[]), "rolling", Path("unused"))
+        self.a, self.b = self.ctx.a.name, self.ctx.b.name
+
+    def drain(self) -> dict:
+        draining = node(self.a, tainted=True)
+        draining["metadata"]["annotations"].update(dict.fromkeys(e2e.ALL_PROTECTIONS, "true"))
+        return e2e.sample_of([self.a, self.b], {"items": [draining, node(self.b)]},
+                             {"items": [machine({"phase": "Draining"})]}, {"status": {"availableReplicas": 1}})
+
+    def test_drain_allows_the_initial_machine_write_but_not_a_protection_lost_mid_drain(self) -> None:
+        before = self.drain()
+        before["nodes"][self.a].update(tainted=False, protections=[])
+        good = self.drain()
+        self.assertEqual(e2e.drain_problems([before, good, good], self.a), [])
+        for samples in ([], [before], [before, before, good], [good, before, good]):
+            self.assertTrue(e2e.drain_problems(samples, self.a))
+        for key in e2e.ALL_PROTECTIONS:
+            with self.subTest(missing=key):
+                gap = self.drain()
+                gap["nodes"][self.a]["protections"].remove(key)
+                self.assertTrue(e2e.drain_problems([gap, good], self.a))
+                self.assertTrue(e2e.drain_problems([good, gap, good], self.a))
+
+    def test_rollout_checks_both_availability_and_slots(self) -> None:
+        good = self.drain()
+        self.ctx.check_rollout([good], [self.ctx.a])
+        self.assertFalse(self.ctx.failed(), self.ctx.results)
+        for availability in (None, 0):
+            with self.subTest(availability=availability):
+                self.ctx.results.clear()
+                sample = self.drain()
+                sample["available"] = availability
+                sample["nodes"][self.b].update(phase="Held", tainted=True)
+                self.ctx.check_rollout([good, sample, good], [self.ctx.a])
+                self.assertEqual([r["check"] for r in self.ctx.results if not r["ok"]],
+                                 ["at most one node was unavailable at a time", "the workload stayed available"])
+
+    def test_instance_ids_must_be_distinct_and_nonempty_even_when_the_sets_match(self) -> None:
+        self.ctx.monitor = unittest.mock.Mock()
+        sample = self.drain()
+        self.ctx.monitor.latest.return_value = sample
+        for ids, ok in [(("one", "two"), True), (("one", "one"), False), (("one", ""), False)]:
+            with self.subTest(ids=ids):
+                sample["nodes"][self.a]["machineId"], sample["nodes"][self.b]["machineId"] = ids
+                self.ctx.instances = unittest.mock.Mock(return_value=dict.fromkeys(ids))
+                self.ctx.check_one_instance_each(self.env.vms)
+                self.assertEqual(self.ctx.results[-1]["ok"], ok)
+
+    def test_long_gap_fails_even_if_sampling_recovers_or_the_scenario_ends(self) -> None:
+        with unittest.mock.patch.object(e2e.time, "monotonic", return_value=0) as now:
+            with e2e.Monitor(self.env) as monitor:
+                now.return_value += 2 * e2e.SAMPLE_SECONDS
+                monitor.sample()
+                self.assertIsNone(monitor.latest()["available"], "no Deployment is normal outside workload scenarios")
+            for recovered in (True, False):
+                with self.subTest(recovered=recovered), self.assertRaisesRegex(StepError, "observation gap"):
+                    with e2e.Monitor(self.env) as monitor:
+                        now.return_value += e2e.MAX_SAMPLE_GAP + 1
+                        if recovered:
+                            monitor.sample()
+                        with self.assertRaisesRegex(StepError, "observation gap"):
+                            monitor.latest()
+                    self.fail("an unobserved stretch must fail even without another wait")
+                self.assertTrue(monitor.all(), "the timeline is still available for diagnostics")
 
 
 class CommandTest(unittest.TestCase):
@@ -526,6 +635,55 @@ class StateDirTest(unittest.TestCase):
         self.assertEqual(names, ["kubeconfig", "build", "tls", "cluster", "vm1", "vm2", "e2e.json"])
         self.assertNotIn("runs", names)
 
+    def start_rebuild(self) -> tuple[e2e.E2E, e2e.VM, dict]:
+        spec = e2e.cluster.ClusterSpec()
+        env = e2e.E2E(spec, {"cluster": spec.to_dict(), "nodes": {}})
+        vm = env.vms[0]
+        joined = node(vm.name)
+        env.record["nodes"][vm.name] = e2e.cluster.node_record(joined, e2e.PREFIX)
+        env.cluster.node = unittest.mock.Mock(return_value=joined)
+        env.kubectl = unittest.mock.Mock()
+        env.assign_configuration = unittest.mock.Mock()
+        env.rebuild(vm, 2)
+        replacement = node(vm.name)
+        replacement["metadata"].update(uid="replacement", labels={e2e.CONFIG_VERSION_LABEL: "rebuilt"}, annotations={})
+        env.cluster.node.return_value = replacement
+        return env, vm, replacement
+
+    def test_failed_rebuild_keeps_the_new_uid_and_joined_annotations(self) -> None:
+        for failure in ("switch", "load", "delete"):
+            with self.subTest(failure=failure):
+                env, vm, replacement = self.start_rebuild()
+                env.load_centerpivot = unittest.mock.Mock(side_effect=StepError("load failed") if failure == "load" else None)
+                env.kubectl.side_effect = StepError("delete failed")
+                with unittest.mock.patch.object(e2e, "poll", return_value=failure != "switch"), \
+                        unittest.mock.patch.object(e2e.VM, "machines", return_value=["kube1"]), \
+                        self.assertRaisesRegex(StepError, {"switch": "didn't switch", "load": "load failed",
+                                                          "delete": "delete failed"}[failure]):
+                    env.after_rebuild(vm, "kube1")
+                saved = e2e.E2E.load().record["nodes"][vm.name]
+                patch = e2e.cluster.reset_patch(replacement, saved, e2e.PREFIX)
+                self.assertIn(e2e.AGENT_INFO, patch["metadata"]["annotations"])
+
+    def test_reset_can_finish_only_the_recorded_rebuild_once(self) -> None:
+        _, vm, replacement = self.start_rebuild()
+        env = e2e.E2E.load()  # the scenario ended before after_rebuild
+        env.cluster.node = unittest.mock.Mock(return_value=node(vm.name))
+        with self.assertRaisesRegex(StepError, "hasn't registered"):
+            env.node_for_reset(vm)
+        env.cluster.node.return_value = replacement
+        self.assertEqual(env.node_for_reset(vm), replacement)
+        saved = e2e.E2E.load().record["nodes"][vm.name]
+        self.assertEqual(saved["uid"], "replacement")
+        replacement["metadata"]["uid"] = "another"
+        with self.assertRaisesRegex(StepError, "was recreated"):
+            e2e.cluster.reset_patch(env.node_for_reset(vm), env.record["nodes"][vm.name], e2e.PREFIX)
+        with self.assertRaisesRegex(StepError, "unrecognized UID"):
+            env.rebuild(vm, 2)
+        with self.assertRaisesRegex(StepError, "unrecognized UID"):
+            env.ensure_node(vm)
+        self.assertEqual(e2e.E2E.load().record["nodes"][vm.name], saved)
+
     def test_down_leaves_a_directory_without_an_environment(self) -> None:
         (self.state / "notes.txt").write_text("mine\n")
         (self.state / "build").mkdir()
@@ -545,6 +703,28 @@ class StateDirTest(unittest.TestCase):
         with unittest.mock.patch.object(e2e, "E2E", return_value=environment):
             e2e.cmd_down(argparse.Namespace())
         self.assertEqual(sorted(path.name for path in self.state.iterdir()), ["notes.txt", "runs"])
+
+    def test_down_attempts_every_cleanup_and_keeps_the_record_for_retry(self) -> None:
+        env = e2e.E2E(e2e.cluster.ClusterSpec(), {})
+        env.record["cluster"] = env.spec.to_dict()
+        env.save()
+        for vm in env.vms:
+            vm.state_dir.mkdir()
+        env.nebraska.run = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "pod failed"))
+        env.cluster.delete = unittest.mock.Mock(return_value=["bridge failed"])
+        with unittest.mock.patch.object(e2e, "E2E", return_value=env), \
+                unittest.mock.patch.object(e2e.VM, "abupdate", side_effect=[StepError("vm failed"), None]) as down:
+            with self.assertRaises(StepError) as failed:
+                e2e.cmd_down(argparse.Namespace())
+            self.assertEqual(down.call_count, 2)
+            for failure in ("vm failed", "pod failed", "bridge failed"):
+                self.assertIn(failure, str(failed.exception))
+            self.assertTrue(e2e.STATE_FILE.exists())
+            down.side_effect = None
+            env.nebraska.run.return_value.returncode = 0
+            env.cluster.delete.return_value = []
+            e2e.cmd_down(argparse.Namespace())
+            self.assertFalse(e2e.STATE_FILE.exists())
 
     def test_test_leaves_an_environment_it_didnt_make(self) -> None:
         (self.state / "e2e.json").write_text("{}\n")
@@ -804,7 +984,8 @@ class ResetTest(unittest.TestCase):
 class TimelineHelpersTest(unittest.TestCase):
     def test_caught_staging(self) -> None:
         def sample(phase: str, request: str = "", version: str = "3.0.1") -> dict:
-            return {"nodes": {"a": {"phase": phase, "request": request, "version": version, "targetVersion": "3.0.2"}}}
+            return {"nodes": {"a": {"phase": phase, "ready": True, "request": request, "version": version,
+                                    "targetVersion": "3.0.2"}}}
 
         self.assertFalse(e2e.caught_staging("a", sample("Idle"), "3.0.2"), "not yet")
         self.assertFalse(e2e.caught_staging("a", sample("Checking"), "3.0.2"))

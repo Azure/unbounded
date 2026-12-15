@@ -102,7 +102,9 @@ hack/acl-abupdate/centerpivot_e2e.py down                 # everything but the r
 ```
 
 `up` is done once; `run` can then run scenarios again and again, each from the
-same joined VMs. `test --keep` leaves the environment up afterward.
+same joined VMs. `test --keep` leaves the environment up afterward. If `down`
+can't remove a VM, Nebraska, or the cluster and its network, it reports the
+failures and keeps the environment record so you can retry `down`.
 
 ### What runs
 
@@ -183,8 +185,10 @@ environment's record keeps which, for `run`.
 6. It joins both VMs as Unbounded's ACL path does:
    `kubectl-unbounded machine manual-bootstrap --variant ignition` renders the
    agent's config, binary, and bootstrap unit, with the label
-   `centerpivot.unbounded-cloud.io/managed=true`. They go over SSH, since the
-   VMs are provisioned already, and the bootstrap unit joins the node.
+   `centerpivot.unbounded-cloud.io/managed=true`. The harness sets
+   `Gantry.Disabled` to `true` in the agent config to match the Site. The files
+   go over SSH, since the VMs are provisioned already, and the bootstrap unit
+   joins the node.
 7. It gives the nodes' labels a MachineConfiguration, `centerpivot-e2e`, as the
    design asks: its first version has the labels the nodes joined with, so
    assigning it repaves nothing, and it's marked deployed, so later versions are
@@ -210,7 +214,9 @@ environment's record keeps which, for `run`.
    centerpivot's annotations, its taint, its labels, and the Machine's `state`.
    Then it resumes the VMs, and restarts `trident-acl-agent`, whose watch went
    stale while the snapshot waited. A Node a rebuild left gone is registered
-   again by restarting its kubelet.
+   again by restarting its kubelet. For each Node the harness deletes for a
+   rebuild, it records the replacement UID after verifying the new configuration
+   label, even if the rest of the rebuild fails. Reset rejects other UID changes.
 2. It makes a Nebraska app of the scenario's own, which offers the update COSI
    at its `IMAGE_VERSION`, on track `e2e`. The group's update timeout is 120
    minutes, longer than the Site's `updateTimeout`, and safe mode is off
@@ -231,9 +237,20 @@ environment's record keeps which, for `run`.
    | `recoveryDeadline` | 5m |
    | `settleTime` | 30s |
 
-4. It samples each node's phase every 5 seconds, from its Machine's `state`,
-   until the scenario's end, then checks the timeline, the nodes, the VMs, and
-   Nebraska's instances.
+4. It samples each node's phase every 5 seconds, from its Machine's `state`.
+   A gap longer than 15 seconds fails the scenario. An updated node must be
+   Ready, Idle, and reporting the target version. Each node checked against
+   Nebraska must have its own nonempty instance ID.
+
+`rolling`, `blocked-drain`, and `finalize-hold` check that the Deployment stays
+present with at least one available replica. They check the one-node limit for
+updates and for unavailability separately. A missing, unready, or cordoned
+node, a Machine being deleted or running an unfinished operation, a node still
+recovering moved workloads, and a held node with its taint each use a slot.
+Each node counts once. During a drain, the Machine can enter `Draining` just
+before the Node gets its taint. With the taint, both autoscaler protections and
+their ownership markers must be present throughout the observed drain. They
+must be gone after the update.
 
 Nebraska starts empty at each `run`.
 

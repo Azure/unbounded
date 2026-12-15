@@ -311,7 +311,7 @@ def walk(env: e2e.E2E, name: str, step: Callable[[str], None], confirm: Callable
     # Check the snapshot's UID guard before reset can leave a VM paused. A Node that's gone, as
     # after a rebuild that didn't finish, is registered again by the reset.
     for vm in env.vms:
-        node = env.cluster.node(vm.name)
+        node = env.node_for_reset(vm)
         if node and node["metadata"]["uid"] != env.record["nodes"][vm.name]["uid"]:
             raise StepError(f"{vm.name} has an unrecognized UID; the harness cannot reset it. "
                             "Check status before starting a new environment with down and up.")
