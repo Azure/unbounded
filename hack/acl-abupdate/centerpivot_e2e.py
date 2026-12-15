@@ -1408,19 +1408,20 @@ def remove_environment() -> None:
         return
     spec = cluster.ClusterSpec.from_dict(json.loads(STATE_FILE.read_text())["cluster"])
     e2e = E2E(spec, {})
-    # Each part is tried, whatever failed before it; if any failed, the record stays, so down can
-    # be run again.
-    failures: list[str] = []
+    # Every VM is stopped, and the rest removed, whatever failed before. A VM that didn't stop keeps
+    # the record, so down can be run again; the cluster's leftovers are only reported, as before.
+    vm_failures: list[str] = []
     for vm in e2e.vms:
         if vm.state_dir.is_dir():
             try:
                 vm.abupdate("down", timeout=300)
             except StepError as error:
-                failures.append(str(error))
+                vm_failures.append(str(error))
     e2e.nebraska.stop()
-    failures.extend(e2e.cluster.delete())
-    if failures:
-        raise StepError("down didn't remove everything; fix what's below, then run down again:\n" + "\n".join(failures))
+    for failure in e2e.cluster.delete():
+        log(f"warning: {failure}")
+    if vm_failures:
+        raise StepError("couldn't stop every VM; run down again:\n" + "\n".join(vm_failures))
     for path in made_by_up(STATE, spec.vms):
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
