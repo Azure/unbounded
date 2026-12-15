@@ -192,7 +192,12 @@ fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
             pages: vec![0, 1],
         };
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        let mut future = Box::pin(dispatch(&local, batch, Some(uid)));
+        let pin = crate::peer::protocol::PrefillPin {
+            uid: uid.into(),
+            sequence,
+            resident_only: false,
+        };
+        let mut future = Box::pin(dispatch(&local, batch, Some(pin)));
         if sequence == 1 {
             // Advance the publication while the disk fill is in flight. Its
             // acknowledgment still belongs to the route that started it.
@@ -249,6 +254,115 @@ fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
 }
 
 #[test]
+fn prefill_handoff_frees_a_full_owner_before_global_ready() {
+    use crate::peer::forwarding::Forwarding;
+    use crate::peer::protocol::PrefetchAction;
+    use crate::prefetch::prefill::handoff_page;
+    use crate::store::page_table::{IndexedPage, RecordLocation};
+    use page_alloc::{Extent, Generation, SegmentId};
+
+    const UID: &str = "11111111-1111-4111-8111-111111111111";
+    let env = racer_io::Env::host();
+    let signers = network(&env, 3);
+    let mut f = fixture_with(&env, 64 * PAGE_BYTES, None);
+    let old = pooled_membership(&mut f, &signers, &[0, 1]);
+    let new = pooled_membership(&mut f, &signers, &[1, 2]);
+    let moved = |from: usize, to: usize| {
+        let number = (0..64)
+            .map(PageNumber)
+            .find(|&n| {
+                let owner =
+                    |pool| Placement::new(64).rank(pool, &f.context.object, n).ordered[0].clone();
+                &owner(old.clone()) == signers[from].node()
+                    && &owner(new.clone()) == signers[to].node()
+            })
+            .unwrap();
+        PageId {
+            number,
+            version: f.page.version.clone(),
+        }
+    };
+    let x = moved(0, 1);
+    let y = moved(1, 2);
+    let resident = Rc::new(Cell::new(false));
+    let state = Rc::new((
+        Forwarding::new(signers[1].clone()),
+        Forwarding::new(signers[2].clone()),
+        y.clone(),
+        resident.clone(),
+    ));
+    let peers = Requester::scripted(
+        env.ctx.clock.clone(),
+        state,
+        |(b, c, y, resident), request, _, _| {
+            Box::pin(async move {
+                let PeerOperation::Prefetch {
+                    version,
+                    action:
+                        PrefetchAction::Fill {
+                            pin: Some(pin),
+                            pages,
+                            ..
+                        },
+                } = &request.operation
+                else {
+                    panic!("expected a pinned fill")
+                };
+                assert_eq!(version, &y.version);
+                assert_eq!(pages, &[y.number.0]);
+                assert_eq!((pin.uid.as_str(), pin.sequence), (UID, 1));
+                assert!(pin.resident_only);
+                if !resident.get() {
+                    return Err(Error::Unavailable);
+                }
+                let (signed, binding) = b.authenticate_request(request)?;
+                let verified = c.verify_request(signed)?;
+                let response =
+                    PeerResponse::Prefetch(vec![racer_core::prefetch::PageResult::Resident]);
+                b.verify_response(
+                    c.authenticate_response(verified.binding(), response)?,
+                    &binding,
+                )
+            })
+        },
+    );
+    let (local, mut endpoint, _publication) = coordinator(&env, &f, &signers[1], &new, peers);
+    let index = f.fill.dependencies.writer.index();
+    index.set_page_capacity(1).unwrap();
+    let entry = IndexedPage {
+        location: RecordLocation {
+            segment: SegmentId(0),
+            generation: Generation(1),
+            extent: Extent::new(0, 512).unwrap(),
+        },
+        page_size: local.page_size().unwrap(),
+        metadata: f.origin.metadata.immutable(),
+        key_id: crate::model::key_id_from_generation(1, 1).unwrap(),
+        pins: vec![],
+    };
+    index.publish(y.clone(), entry.clone()).unwrap();
+    assert!(index.pin(&y, UID, 0, None).unwrap());
+    index.retain_pins(|_| Some(0));
+    assert_eq!(index.preflight_capacity(&x), Err(Error::Overloaded));
+    let probe = |still_assigned| {
+        let (uid, page) = index.stale_pins(1).pop().unwrap();
+        let first = Cell::new(true);
+        futures::executor::block_on(handoff_page(&local, index, &page, &uid, 1, || {
+            first.replace(false) || still_assigned
+        }));
+        index.can_evict(entry.location.segment)
+    };
+    assert!(!probe(true), "C is unavailable");
+    resident.set(true);
+    assert!(!probe(false), "assignment changed while waiting for C");
+    assert!(probe(true), "C pinned y, so B can make room for x");
+    index.remove_if_matches(&y, &entry.location);
+    index.publish(x.clone(), entry).unwrap();
+    assert!(index.pin(&x, UID, 1, None).unwrap());
+    endpoint.uninstall().unwrap();
+}
+
+#[test]
 fn prefill_validates_restored_pages_once_and_refills_stale_records() {
     use crate::peer::protocol::PrefillPin;
     use crate::prefetch::service::serve_fill;
@@ -269,6 +383,7 @@ fn prefill_validates_restored_pages_once_and_refills_stale_records() {
     let pin = PrefillPin {
         uid: "job".into(),
         sequence: 1,
+        resident_only: false,
     };
     let mut prefill = |pages: &[u64]| {
         let mut future = Box::pin(serve_fill(

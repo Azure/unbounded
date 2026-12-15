@@ -311,6 +311,7 @@ pub struct Slots {
     // Sweep by prefill, but checkpoint and unlink only the owners of a slot.
     // Both indexes share the UID and record its latest sequence per slot.
     pins: BTreeMap<Rc<str>, PrefillPins>,
+    handoff_cursor: Option<(Rc<str>, u32)>,
     owners: HashMap<u32, BTreeMap<Rc<str>, u64>>,
     pin_count: usize,
     entries: Vec<Entry>,
@@ -342,6 +343,7 @@ impl Slots {
         }
         Ok(Self {
             pins: Default::default(),
+            handoff_cursor: None,
             owners: Default::default(),
             pin_count: 0,
             entries: vec![Entry::EMPTY; slots as usize],
@@ -518,9 +520,56 @@ impl Slots {
         Ok(true)
     }
 
+    /// Resume by key so removals and failed probes cannot starve later holds.
+    pub(super) fn stale_pins(&mut self, sequence: u64) -> Vec<(Rc<str>, PageSlot)> {
+        let mut batch = Vec::new();
+        let (start, slot) = self.handoff_cursor.take().unwrap_or_default();
+        let mut scanned = 0;
+        for (uid, pins) in self.pins.range(start.clone()..) {
+            let first = if *uid == start { slot } else { 0 };
+            for (&slot, &held) in pins.slots.range(first..) {
+                if scanned == 1024 || batch.len() == 8 {
+                    self.handoff_cursor = Some((uid.clone(), slot));
+                    return batch;
+                }
+                scanned += 1;
+                if held < sequence {
+                    batch.push((uid.clone(), PageSlot(slot)));
+                }
+            }
+        }
+        batch
+    }
+
+    pub(super) fn release_stale_pin(&mut self, slot: PageSlot, uid: &str, sequence: u64) -> bool {
+        let Some(pins) = self.pins.get_mut(uid) else {
+            return false;
+        };
+        if pins.slots.get(&slot.0).is_none_or(|&held| held >= sequence) {
+            return false;
+        }
+        pins.slots.remove(&slot.0);
+        if pins.slots.is_empty() {
+            self.pins.remove(uid);
+        }
+        self.unlink_pin(slot.0, uid);
+        true
+    }
+
+    fn unlink_pin(&mut self, slot: u32, uid: &str) {
+        let owners = self.owners.get_mut(&slot).expect("pinned slot");
+        owners.remove(uid);
+        if owners.is_empty() {
+            self.owners.remove(&slot);
+        }
+        self.segments[self.entries[slot as usize].segment as usize].pins -= 1;
+        self.pin_count -= 1;
+    }
+
     pub fn retain_pins(&mut self, mut floor: impl FnMut(&str) -> Option<u64>) -> bool {
         let mut changed = false;
-        self.pins.retain(|uid, pins| {
+        let mut prefills = std::mem::take(&mut self.pins);
+        prefills.retain(|uid, pins| {
             let minimum = floor(uid);
             if minimum.is_some_and(|seq| seq <= pins.floor) {
                 return !pins.slots.is_empty();
@@ -529,19 +578,14 @@ impl Slots {
                 if minimum.is_some_and(|seq| *sequence >= seq) {
                     return true;
                 }
-                let owners = self.owners.get_mut(&slot).expect("pinned slot");
-                owners.remove(uid);
-                if owners.is_empty() {
-                    self.owners.remove(&slot);
-                }
-                self.segments[self.entries[slot as usize].segment as usize].pins -= 1;
-                self.pin_count -= 1;
+                self.unlink_pin(slot, uid);
                 changed = true;
                 false
             });
             pins.floor = minimum.unwrap_or_default();
             !pins.slots.is_empty()
         });
+        self.pins = prefills;
         changed
     }
 
@@ -1239,6 +1283,33 @@ mod tests {
             .unwrap();
         assert_eq!(index.pins(a).next(), None);
         assert_eq!(index.pin_counts().next(), None);
+    }
+
+    #[test]
+    fn prefill_handoff_rotates_past_failures_and_preserves_renewed_and_shared_holds() {
+        let mut index = Slots::new(9, 9, 9).unwrap();
+        let segments = segments(9);
+        let cache = index.add_cache(CacheIdx(0)).unwrap();
+        for slot in 0..9 {
+            write(&mut index, &segments, slot, cache, SEGMENT as usize).unwrap();
+            index.pin(PageSlot(slot), "a", 1).unwrap();
+        }
+        let last = PageSlot(8);
+        index.pin(last, "b", 1).unwrap();
+        assert_eq!(index.stale_pins(2).len(), 8);
+        // None of the first batch acknowledged. The next sweep still reaches both UIDs.
+        assert_eq!(
+            index.stale_pins(2),
+            [(Rc::from("a"), last), (Rc::from("b"), last)]
+        );
+        let segment = index.get(last).unwrap().location.segment;
+        assert!(index.release_stale_pin(last, "a", 2));
+        index.pin(last, "b", 2).unwrap();
+        assert!(!index.release_stale_pin(last, "b", 2));
+        assert!(!index.can_evict(segment));
+        assert_eq!(index.pins(last).collect::<Vec<_>>(), [("b", 2)]);
+        assert_eq!(index.stale_pins(2).len(), 8);
+        index.check_invariants();
     }
 
     #[test]

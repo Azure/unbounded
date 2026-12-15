@@ -123,6 +123,8 @@ pub enum Operation {
 pub struct PrefillPin {
     pub uid: String,
     pub sequence: u64,
+    /// A former owner may confirm a handoff but lacks the origin metadata to fill.
+    pub resident_only: bool,
 }
 
 /// One `prefetch` peer action. Pages are ascending, unique, 1..=256 entries.
@@ -147,6 +149,7 @@ pub enum PrefetchAction {
 impl PrefetchAction {
     fn name(&self) -> &'static str {
         match self {
+            Self::Fill { pin: Some(p), .. } if p.resident_only => "handoff",
             Self::Fill { pin: Some(_), .. } => "pin",
             Self::Fill { .. } => "fill",
             Self::Probe { .. } => "probe",
@@ -161,7 +164,7 @@ impl PrefetchAction {
     }
 
     pub fn is_probe(&self) -> bool {
-        matches!(self, Self::Probe { .. })
+        matches!(self.name(), "probe" | "handoff")
     }
 }
 
@@ -422,7 +425,7 @@ fn prefetch_action(head: &MessageHead) -> Result<PrefetchAction> {
     let pages = racer_core::prefetch::decode_pages(&bytes(head, "racer-prefetch-pages")?)
         .ok_or(Error::InvalidRequest)?;
     Ok(match field(head, "racer-prefetch-action")?.as_str() {
-        action @ ("fill" | "pin") => {
+        action @ ("fill" | "pin" | "handoff") => {
             let length = number(head, "racer-object-length")?;
             let page_size =
                 racer_wire::object::PageSize::from_wire(number(head, "racer-page-size")?)
@@ -431,12 +434,13 @@ fn prefetch_action(head: &MessageHead) -> Result<PrefetchAction> {
                 return Err(Error::InvalidRequest);
             }
             PrefetchAction::Fill {
-                pin: if action == "pin" {
+                pin: if action != "fill" {
                     let uid = field(head, "racer-prefill-uid")?;
                     uuid(&uid)?;
                     Some(PrefillPin {
                         uid,
                         sequence: number(head, "racer-prefill-sequence")?,
+                        resident_only: action == "handoff",
                     })
                 } else {
                     None

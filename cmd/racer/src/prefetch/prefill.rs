@@ -6,16 +6,20 @@ use super::registry::{Batch, Resolution, UnitContext, UnitOutcome};
 use super::service::{Prefetch, dispatch, resolve};
 use crate::control::Snapshot;
 use crate::error::{Error, Result};
-use crate::model::{CacheKey, ContentType, ObjectId, ObjectVersion, StrongEtag, VersionMetadata};
+use crate::model::{
+    CacheKey, ContentType, ObjectId, ObjectVersion, PageId, StrongEtag, VersionMetadata,
+};
 use crate::origin::azure::{AzureNode, AzureTokenSource, identity, request, tokens::AzureTokens};
+use crate::peer::protocol::PrefillPin;
 use crate::read::Coordinator;
 use crate::remote::{DnsResolver, RemoteEndpoint, SmallRequest, exchange_small};
 use crate::runtime::Reactor;
+use crate::store::page_table::PageTable;
 use racer_authority::prefill::{Job, PrefillKey, Prefills, Progress};
 use racer_wire::control::{CacheId, OriginDefinition};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -67,6 +71,7 @@ pub(crate) struct Worker {
     deferred: Option<String>,
     deferred_verification: Option<String>,
     listings: Rc<RefCell<BTreeMap<String, Slot>>>,
+    handing_off: Rc<Cell<bool>>,
 }
 
 impl Worker {
@@ -77,6 +82,7 @@ impl Worker {
             deferred: None,
             deferred_verification: None,
             listings: Default::default(),
+            handing_off: Default::default(),
         }
     }
 
@@ -92,6 +98,34 @@ impl Worker {
         self.desired
             .pin_floor(uid, sequence)
             .map(|(cache, floor)| (CacheId(cache), floor))
+    }
+
+    /// A full worker may need to evict a moved page before the whole prefill can be Ready.
+    pub fn handoff(&self, sequence: u64, index: &Rc<PageTable>, local: &Rc<Coordinator>) {
+        if self.handing_off.get() {
+            return;
+        }
+        let Ok(permit) = local.drivers().reserve() else {
+            return;
+        };
+        let pins = index.stale_pins(sequence);
+        if pins.is_empty() {
+            return;
+        }
+        let running = self.handing_off.clone();
+        running.set(true);
+        let desired = self.desired.clone();
+        let index = index.clone();
+        let local = local.clone();
+        permit.submit_detached(Box::pin(async move {
+            futures::future::join_all(pins.iter().map(|(uid, page)| {
+                handoff_page(&local, &index, page, uid, sequence, || {
+                    desired.assigned(uid, &page.version.object.cache.0, sequence)
+                })
+            }))
+            .await;
+            running.set(false);
+        }));
     }
 
     pub fn run(
@@ -186,6 +220,53 @@ impl Worker {
         if waiting.is_some() {
             *cursor = waiting;
         }
+    }
+}
+
+pub(crate) async fn handoff_page(
+    local: &Coordinator,
+    index: &PageTable,
+    page: &PageId,
+    uid: &str,
+    sequence: u64,
+    assigned: impl Fn() -> bool,
+) {
+    let cache = &page.version.object.cache;
+    let current = || {
+        local
+            .cache_membership(cache)
+            .is_ok_and(|(_, seq)| seq == sequence)
+            && assigned()
+    };
+    if !current() {
+        return;
+    }
+    let Ok(Some(entry)) = index.lookup(page) else {
+        return;
+    };
+    // Only the coordinator has the origin context. A resident peer can renew
+    // the pin without it; a failed fill leaves this hold for the next sweep.
+    let batch = Batch {
+        dispatcher: (cache.clone(), uid.into()),
+        priority: Priority::Normal,
+        metadata: entry.metadata,
+        context: Arc::new(UnitContext {
+            metadata: None,
+            authorization: None,
+        }),
+        pages: vec![page.number.0],
+    };
+    let pin = PrefillPin {
+        uid: uid.into(),
+        sequence,
+        resident_only: true,
+    };
+    if let [(_, UnitOutcome::Resident, Some(owner))] =
+        dispatch(local, batch, Some(pin)).await.as_slice()
+        && *owner != local.local_node()
+        && current()
+    {
+        index.release_stale_pin(page, uid, sequence);
     }
 }
 
@@ -334,7 +415,12 @@ impl Manifest {
                     context: context.clone(),
                     pages: (start..end).collect(),
                 };
-                for (key, result, _) in dispatch(local, batch, Some(&job.uid)).await {
+                let pin = PrefillPin {
+                    uid: job.uid.clone(),
+                    sequence: job.sequence,
+                    resident_only: false,
+                };
+                for (key, result, _) in dispatch(local, batch, Some(pin)).await {
                     let bytes = (metadata.length - key.page * size).min(size);
                     complete &= record_page(&mut self.ready_for, &mut progress, result, bytes);
                 }

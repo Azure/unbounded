@@ -498,6 +498,29 @@ impl PageTable {
         Ok(true)
     }
 
+    pub(crate) fn stale_pins(&self, sequence: u64) -> Vec<(Rc<str>, PageId)> {
+        let mut state = self.state_cursor();
+        let Some(arena) = state.arena.as_mut() else {
+            return Vec::new();
+        };
+        arena
+            .disk
+            .stale_pins(sequence)
+            .into_iter()
+            .map(|(uid, slot)| (uid, arena.slots.key(slot).expect("pinned page").clone()))
+            .collect()
+    }
+
+    /// Re-resolve the page after peer I/O: its slot may have been reused or its pin renewed.
+    pub(crate) fn release_stale_pin(&self, page: &PageId, uid: &str, sequence: u64) {
+        if let Some(arena) = self.state.borrow_mut().arena.as_mut()
+            && let Some(slot) = arena.slots.get(page)
+            && arena.disk.release_stale_pin(slot, uid, sequence)
+        {
+            self.mark_changed();
+        }
+    }
+
     /// Keep holds at or above each prefill's ready sequence, or none for a removed UID.
     pub(crate) fn retain_pins(&self, floor: impl FnMut(&str) -> Option<u64>) {
         if let Some(arena) = self.state.borrow_mut().arena.as_mut()

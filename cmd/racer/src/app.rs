@@ -2054,6 +2054,11 @@ impl WorkerApplication {
                         &self.runtime.reactor,
                     );
                 }
+                prefills.handoff(
+                    snapshot.sequence.0,
+                    self.store.writer.index(),
+                    &self.coordinator,
+                );
             }
             self.observe_memory(now);
             self.sample_ciphertext_holders(now);

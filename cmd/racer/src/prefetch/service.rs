@@ -448,6 +448,9 @@ pub(crate) async fn serve_fill(
         async move {
             match directory.probe_page(page.clone(), pin, scope).await {
                 Ok(true) => return PageResult::Resident,
+                _ if pin.is_some_and(|p| p.resident_only) => {
+                    return PageResult::Failed(FailCode::NotResident);
+                }
                 Ok(false) => {}
                 Err(error) => return PageResult::Failed(fail_code(error)),
             }
@@ -572,7 +575,7 @@ pub(crate) async fn serve(
 pub(crate) async fn dispatch(
     local: &Coordinator,
     batch: Batch,
-    pin: Option<&str>,
+    pin: Option<PrefillPin>,
 ) -> Vec<(UnitKey, UnitOutcome, Option<NodeId>)> {
     let version = batch.metadata.version.clone();
     let unit = |page| UnitKey {
@@ -596,16 +599,14 @@ pub(crate) async fn dispatch(
     };
     // Capture the publication before ranking or yielding. An old pass cannot
     // count work on a different publication toward its readiness.
-    if let Some(uid) = pin
-        && let Some(prefills) = prefetch.prefills.get()
-        && !prefills.assigned(uid, &version.object.cache.0, sequence)
+    if let Some(p) = &pin
+        && (p.sequence != sequence
+            || prefetch.prefills.get().is_some_and(|prefills| {
+                !prefills.assigned(&p.uid, &version.object.cache.0, sequence)
+            }))
     {
         return all(UnitOutcome::Retry(RetryKind::Unavailable, None));
     }
-    let pin = pin.map(|uid| PrefillPin {
-        uid: uid.into(),
-        sequence,
-    });
     let context = match origin_context(&version.object, &batch.context) {
         Ok(context) => context,
         Err(_) => return all(UnitOutcome::Failed(RefError::OriginError)),
