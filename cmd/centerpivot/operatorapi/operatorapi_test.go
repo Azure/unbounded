@@ -150,10 +150,15 @@ func TestStatusOfReportsHoldsAndGrantsIndependently(t *testing.T) {
 			hold:  &Hold{App: "acl", Site: "edge", EndingGrant: true},
 		},
 		{
-			name:  "unreadable hold does not hide a grant",
-			state: `{"reason":false,"site":"edge","endGrant":{"server":"test"}}`,
-			hold:  &Hold{Reason: "its state can't be read"},
-			grant: &GrantToEnd{Site: "edge", Server: "test"},
+			name: "unreadable hold does not hide a grant",
+			state: `{"phase":"Held","reason":false,"site":"edge",` +
+				`"endGrant":{"server":"https://nebraska.example.com/v1/update"},"endingSince":"2026-11-18T10:00:00Z"}`,
+			hold: &Hold{Reason: "its state can't be read"},
+			grant: &GrantToEnd{
+				Site:   "edge",
+				Server: "https://nebraska.example.com/v1/update",
+				Since:  time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC),
+			},
 		},
 		{
 			name:  "unreadable site affects both reports",

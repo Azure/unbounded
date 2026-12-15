@@ -71,6 +71,13 @@ type GrantToEnd struct {
 	Site string
 }
 
+// Keep the grant details raw so a malformed grant can't hide an app hold.
+type grantFields struct {
+	Site        string           `json:"site"`
+	EndGrant    *json.RawMessage `json:"endGrant"`
+	EndingSince json.RawMessage  `json:"endingSince"`
+}
+
 // StatusOf reads the hold and grant to end from a Machine's annotations.
 // Either can be absent. An unreadable state counts as a hold.
 func StatusOf(annotations map[string]string) (*Hold, *GrantToEnd) {
@@ -80,27 +87,30 @@ func StatusOf(annotations map[string]string) (*Hold, *GrantToEnd) {
 	}
 
 	var state struct {
-		Phase       string           `json:"phase"`
-		Site        any              `json:"site"`
-		Reason      string           `json:"reason"`
-		HeldApp     string           `json:"heldApp"`
-		KeepTaint   bool             `json:"keepTaint"`
-		Workloads   []any            `json:"workloads"`
-		EndGrant    *json.RawMessage `json:"endGrant"`
-		EndingSince json.RawMessage  `json:"endingSince"`
+		grantFields
+		Phase     string `json:"phase"`
+		Reason    string `json:"reason"`
+		HeldApp   string `json:"heldApp"`
+		KeepTaint bool   `json:"keepTaint"`
+		Workloads []any  `json:"workloads"`
 	}
 
-	err := json.Unmarshal([]byte(value), &state)
+	data := []byte(value)
+	if err := json.Unmarshal(data, &state); err != nil {
+		// A bad hold field can leave the grant readable. Decode it afresh
+		// rather than relying on a partially decoded state.
+		hold := &Hold{Reason: "its state can't be read"}
 
-	// The Site is common to both reports. A bad hold field mustn't hide a
-	// readable grant, or a bad grant timestamp hide a hold that stops an app.
-	site, ok := state.Site.(string)
-	if !ok && state.Site != nil {
-		return &Hold{Reason: "its state can't be read"}, nil
+		var fields grantFields
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return hold, nil
+		}
+
+		return hold, fields.grantToEnd()
 	}
 
-	grant := grantToEnd(site, state.EndGrant, state.EndingSince)
-	if err != nil || state.Phase == "" {
+	grant := state.grantToEnd()
+	if state.Phase == "" {
 		return &Hold{Reason: "its state can't be read"}, grant
 	}
 
@@ -114,28 +124,28 @@ func StatusOf(annotations map[string]string) (*Hold, *GrantToEnd) {
 		EndingGrant: state.EndGrant != nil,
 		Recovering:  len(state.Workloads) > 0,
 		Tainted:     state.KeepTaint,
-		Site:        site,
+		Site:        state.Site,
 	}, grant
 }
 
-func grantToEnd(site string, endGrant *json.RawMessage, endingSince json.RawMessage) *GrantToEnd {
-	if endGrant == nil {
+func (g grantFields) grantToEnd() *GrantToEnd {
+	if g.EndGrant == nil {
 		return nil
 	}
 
 	var grant struct {
 		Server string `json:"server"`
 	}
-	if err := json.Unmarshal(*endGrant, &grant); err != nil {
+	if err := json.Unmarshal(*g.EndGrant, &grant); err != nil {
 		return nil
 	}
 
 	var since time.Time
-	if endingSince != nil && since.UnmarshalJSON(endingSince) != nil {
+	if g.EndingSince != nil && since.UnmarshalJSON(g.EndingSince) != nil {
 		return nil
 	}
 
-	return &GrantToEnd{Server: grant.Server, Since: since, Site: site}
+	return &GrantToEnd{Server: grant.Server, Since: since, Site: g.Site}
 }
 
 // Source is a Nebraska update URL and one of the app IDs served from it, which
