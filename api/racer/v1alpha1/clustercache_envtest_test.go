@@ -70,6 +70,15 @@ func TestEnvtestClusterCachePrefill(t *testing.T) {
 	stored := &ClusterCachePrefill{}
 	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(prefill), stored))
 	require.Equal(t, prefill.Status, stored.Status)
+
+	custom := &ClusterCachePrefill{ObjectMeta: metav1.ObjectMeta{Name: "static"}, Spec: ClusterCachePrefillSpec{CacheName: "custom"}}
+	require.True(t, apierrors.IsInvalid(c.Create(t.Context(), custom)))
+	custom.Spec.Keys = []PrefillKey{{Key: "bad"}}
+	require.True(t, apierrors.IsInvalid(c.Create(t.Context(), custom)))
+	custom.Spec.Keys = []PrefillKey{{Key: strings.Repeat("a", 64)}, {Key: strings.Repeat("b", 64), Metadata: "v1/shard"}}
+	require.NoError(t, c.Create(t.Context(), custom))
+	custom.Spec.Keys[1].Metadata = "v2/shard"
+	require.True(t, apierrors.IsInvalid(c.Update(t.Context(), custom)))
 }
 
 func TestEnvtestClusterCacheOriginValidation(t *testing.T) {

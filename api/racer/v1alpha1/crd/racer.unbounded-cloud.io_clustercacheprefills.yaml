@@ -36,9 +36,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          ClusterCachePrefill pins one distributed copy of a stable set of Azure block
-          blobs on disk. Delete it to release its pins. Use a new path and prefill for
-          a new dataset version.
+          ClusterCachePrefill pins one distributed copy of a stable set of objects
+          on disk. Delete it to release its pins. Use a new prefill for a new version.
         properties:
           apiVersion:
             description: |-
@@ -60,15 +59,39 @@ spec:
           spec:
             properties:
               cacheName:
-                description: CacheName references a ClusterCache with a native Azure
-                  Blob origin.
+                description: CacheName references a ClusterCache.
                 maxLength: 82
                 minLength: 1
                 type: string
+              keys:
+                description: |-
+                  Keys identify exact objects on any origin, using the same keys and
+                  optional metadata as normal Racer reads.
+                items:
+                  properties:
+                    key:
+                      description: Key is a Racer object key, in lowercase hexadecimal.
+                      pattern: ^[0-9a-f]{64}$
+                      type: string
+                    metadata:
+                      description: Metadata is the Racer-Metadata header passed to
+                        the origin for this key.
+                      maxLength: 8192
+                      minLength: 1
+                      type: string
+                  required:
+                  - key
+                  type: object
+                maxItems: 1024
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - key
+                x-kubernetes-list-type: map
               prefixes:
                 description: |-
-                  Prefixes are literal blob name prefixes relative to the container.
-                  Overlapping matches count once.
+                  Prefixes are literal blob name prefixes relative to a native Azure Blob
+                  container. Objects selected more than once count once.
                 items:
                   maxLength: 1024
                   minLength: 1
@@ -78,11 +101,12 @@ spec:
                 type: array
             required:
             - cacheName
-            - prefixes
             type: object
             x-kubernetes-validations:
-            - message: create a new prefill to change the cache or prefixes
+            - message: create a new prefill to change the cache, keys or prefixes
               rule: self == oldSelf
+            - message: specify keys or prefixes
+              rule: has(self.keys) || has(self.prefixes)
           status:
             properties:
               cacheCapacityBytes:

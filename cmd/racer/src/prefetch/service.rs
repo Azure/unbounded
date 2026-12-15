@@ -779,19 +779,18 @@ async fn run_pump(prefetch: Arc<Prefetch>, local: Rc<Coordinator>) {
     }
 }
 
-/// Resolve each distinct ref version with the ticket's credentials.
-async fn resolve(
+/// Resolve each distinct ref version through the cache's configured origin.
+pub(super) async fn resolve(
     local: &Coordinator,
     cache: &CacheId,
     membership: &Arc<Membership>,
-    spec: &api::Spec,
+    refs: &[api::Ref],
     authorization: Option<&Arc<Zeroizing<Vec<u8>>>>,
 ) -> Vec<Resolution> {
     type Distinct = (crate::model::CacheKey, Option<String>, Option<String>);
     let mut distinct: Vec<Distinct> = Vec::new();
     let mut index: HashMap<Distinct, usize> = HashMap::new();
-    let positions: Vec<usize> = spec
-        .refs
+    let positions: Vec<usize> = refs
         .iter()
         .map(|r| {
             let key = (
@@ -947,7 +946,14 @@ async fn handle_inner(
             {
                 return Ok(json(200, &*status));
             }
-            let resolved = resolve(local, cache, &membership, &spec, authorization.as_ref()).await;
+            let resolved = resolve(
+                local,
+                cache,
+                &membership,
+                &spec.refs,
+                authorization.as_ref(),
+            )
+            .await;
             scope.check().map_err(|_| unavailable("request expired"))?;
             // The cluster adopts one page size and never changes it.
             let page_size = local

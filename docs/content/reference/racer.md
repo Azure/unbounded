@@ -739,10 +739,29 @@ Racer-Destination-Length: <length>
 
 ### Prefill
 
-Create a cluster-scoped `ClusterCachePrefill` to keep a versioned dataset on
-disk. The cache must use a native Azure Blob origin with permission to list
-the container and read its block blobs. Prefixes match literal blob names
-relative to the container. Overlapping matches count once. If no blobs match,
+Create a cluster-scoped `ClusterCachePrefill` to keep a stable set of objects
+on disk. For **any origin**, specify up to 1,024 exact Racer keys. Use the
+same 64 lowercase hex characters and optional `Racer-Metadata` value as an
+ordinary read. Racer resolves each object's version and size through the
+cache's origin. The origin must be able to serve these requests without a
+client `Authorization` header.
+
+```yaml
+apiVersion: racer.unbounded-cloud.io/v1alpha1
+kind: ClusterCachePrefill
+metadata:
+  name: weights
+spec:
+  cacheName: custom
+  keys:
+    - key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      metadata: "model/v1/weights.bin"
+```
+
+With a native **Azure Blob** origin you can also specify `prefixes`, alone
+or alongside `keys`. Only prefix expansion needs permission to list the
+container. Prefixes match literal blob names relative to the container.
+Overlapping matches count once. If no objects match,
 `Ready` stays false with reason `NoMatches`. Listing responses are limited to
 2 MiB per page and 64 MiB in total per prefill. Racer budgets up to 128 MiB
 per parsed listing and 256 MiB across listings on a coordinator. It can
@@ -767,10 +786,10 @@ progress against `totalBlobs` and `totalBytes`. `cacheCapacityBytes` is the
 pool's shared disk capacity, not free space. Placement and segment boundaries
 can prevent a fill even when the dataset is smaller than the pool.
 
-Use stable prefixes. Racer lists them at startup of the prefill and checks
-the listing against its original digest if it has to rebuild it. Use a new
-prefix and resource for a new dataset version. Pins prevent eviction under
-pressure. If an owner is lost, Racer clears readiness and retries the fill.
+Racer checks the set of keys, versions, and sizes against its original digest
+if it has to rebuild it. Use a new resource for a new dataset version.
+Pins prevent eviction under pressure. If an owner is lost, Racer clears
+readiness and retries the fill.
 Deleting the prefill releases its pins. Pages become eligible for eviction
 when no other prefill holds them.
 

@@ -140,6 +140,7 @@ fn put_fills_every_page_through_the_owner_and_reports_success() {
 fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
     use crate::prefetch::{
         Priority,
+        prefill::resolve_keys,
         registry::{Batch, UnitContext, UnitOutcome},
         service::dispatch,
     };
@@ -151,13 +152,41 @@ fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
     let (local, mut endpoint, publication) =
         coordinator(&env, &f, &signers[0], &membership, NoPeer::requester(&env));
     let index = f.fill.dependencies.writer.index().clone();
+    // Resolve a static key on a custom origin without a native origin definition.
+    f.origin.serve_metadata.set(true);
+    let cache = f.context.object.cache.clone();
+    let mut keys = [racer_authority::prefill::PrefillKey {
+        key: f.context.object.key.to_hex(),
+        metadata: Some("v1/weights".into()),
+    }];
+    let mut resolve = |keys: &[racer_authority::prefill::PrefillKey]| {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut future = Box::pin(resolve_keys(&local, &cache, keys));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+                return result;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "key resolution timed out"
+            );
+            pump_worker(&mut endpoint, &mut f.engine, &f.crypto, &f.reactor);
+        }
+    };
+    let (identity, metadata) = resolve(&keys).unwrap().pop().unwrap();
+    assert_eq!(identity, keys[0].metadata);
+    assert_eq!(metadata, f.origin.metadata.immutable());
+    keys[0].metadata = Some("invalid\nheader".into());
+    assert!(resolve(&keys).is_err());
+    f.origin.serve_metadata.set(false);
     for (uid, sequence) in [("first", 1), ("second", 2)] {
         let batch = Batch {
             dispatcher: (f.context.object.cache.clone(), uid.into()),
             priority: Priority::Normal,
-            metadata: f.origin.metadata.immutable(),
+            metadata: metadata.clone(),
             context: std::sync::Arc::new(UnitContext {
-                metadata: None,
+                metadata: identity.clone(),
                 authorization: None,
             }),
             pages: vec![0, 1],

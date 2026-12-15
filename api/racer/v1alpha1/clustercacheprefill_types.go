@@ -5,9 +5,8 @@ package v1alpha1
 
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-// ClusterCachePrefill pins one distributed copy of a stable set of Azure block
-// blobs on disk. Delete it to release its pins. Use a new path and prefill for
-// a new dataset version.
+// ClusterCachePrefill pins one distributed copy of a stable set of objects
+// on disk. Delete it to release its pins. Use a new prefill for a new version.
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:subresource:status
@@ -24,19 +23,40 @@ type ClusterCachePrefill struct {
 	Status ClusterCachePrefillStatus `json:"status,omitempty,omitzero"`
 }
 
-// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="create a new prefill to change the cache or prefixes"
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="create a new prefill to change the cache, keys or prefixes"
+// +kubebuilder:validation:XValidation:rule="has(self.keys) || has(self.prefixes)",message="specify keys or prefixes"
 type ClusterCachePrefillSpec struct {
-	// CacheName references a ClusterCache with a native Azure Blob origin.
+	// CacheName references a ClusterCache.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=82
 	CacheName string `json:"cacheName"`
-	// Prefixes are literal blob name prefixes relative to the container.
-	// Overlapping matches count once.
+	// Keys identify exact objects on any origin, using the same keys and
+	// optional metadata as normal Racer reads.
+	// +optional
+	// +listType=map
+	// +listMapKey=key
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=1024
+	Keys []PrefillKey `json:"keys,omitempty"`
+	// Prefixes are literal blob name prefixes relative to a native Azure Blob
+	// container. Objects selected more than once count once.
+	// +optional
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=1024
-	Prefixes []string `json:"prefixes"`
+	Prefixes []string `json:"prefixes,omitempty"`
+}
+
+type PrefillKey struct {
+	// Key is a Racer object key, in lowercase hexadecimal.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	Key string `json:"key"`
+	// Metadata is the Racer-Metadata header passed to the origin for this key.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=8192
+	Metadata string `json:"metadata,omitempty"`
 }
 
 type ClusterCachePrefillStatus struct {

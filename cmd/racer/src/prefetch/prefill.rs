@@ -1,17 +1,17 @@
-//! Reconcile stable Azure prefixes through the ordinary page owners. The
+//! Reconcile exact Racer keys and Azure prefixes through the ordinary page owners. The
 //! coordinator keeps the listing locally; only its digest goes to Kubernetes.
 
 use super::Priority;
-use super::registry::{Batch, UnitContext, UnitOutcome};
-use super::service::{Prefetch, dispatch};
+use super::registry::{Batch, Resolution, UnitContext, UnitOutcome};
+use super::service::{Prefetch, dispatch, resolve};
 use crate::control::Snapshot;
 use crate::error::{Error, Result};
-use crate::model::{ContentType, ObjectId, ObjectVersion, StrongEtag, VersionMetadata};
+use crate::model::{CacheKey, ContentType, ObjectId, ObjectVersion, StrongEtag, VersionMetadata};
 use crate::origin::azure::{AzureNode, AzureTokenSource, identity, request, tokens::AzureTokens};
 use crate::read::Coordinator;
 use crate::remote::{DnsResolver, RemoteEndpoint, SmallRequest, exchange_small};
 use crate::runtime::Reactor;
-use racer_authority::prefill::{Job, Prefills, Progress};
+use racer_authority::prefill::{Job, PrefillKey, Prefills, Progress};
 use racer_wire::control::{CacheId, OriginDefinition};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -126,7 +126,7 @@ impl Worker {
                 _ => return None,
             }
             let cache = CacheId(job.cache.clone());
-            let origin = snapshot.caches.find(&cache)?.origin.clone()?;
+            let origin = snapshot.caches.find(&cache)?.origin.clone();
             let Ok(permit) = local.drivers().reserve() else {
                 return Some(job.uid);
             };
@@ -147,16 +147,15 @@ impl Worker {
             let azure = azure.clone();
             let reactor = reactor.clone();
             permit.submit_detached(Box::pin(async move {
-                let prefetch = &local.prefetch_directory().prefetch;
                 let mut manifest = match cached {
                     Some(manifest) => manifest,
-                    None => match list(
+                    None => match build_manifest(
                         &job,
-                        || desired.current(&job),
-                        &origin,
+                        &desired,
+                        &local,
+                        origin.as_ref(),
                         &azure,
                         &reactor,
-                        prefetch,
                     )
                     .await
                     {
@@ -166,11 +165,11 @@ impl Worker {
                                 .insert(job.uid.clone(), Slot::Filling(manifest.charge));
                             manifest
                         }
-                        Err(_) => {
+                        Err(reason) => {
                             desired.update(
                                 &job,
                                 Progress {
-                                    reason: "ListingFailed",
+                                    reason,
                                     ..Default::default()
                                 },
                             );
@@ -205,7 +204,7 @@ fn sweep(
 
 #[derive(Default)]
 struct Manifest {
-    blobs: BTreeMap<String, VersionMetadata>,
+    blobs: BTreeMap<CacheKey, (Option<String>, VersionMetadata)>,
     charge: usize,
     bytes: u64,
     hash: String,
@@ -232,6 +231,18 @@ fn record_page(
 }
 
 impl Manifest {
+    fn insert(&mut self, identity: Option<String>, metadata: VersionMetadata) -> Result<()> {
+        use std::collections::btree_map::Entry;
+        match self.blobs.entry(metadata.version.object.key) {
+            Entry::Vacant(slot) => {
+                slot.insert((identity, metadata));
+            }
+            Entry::Occupied(slot) if slot.get().1 != metadata => return Err(Error::InvalidRequest),
+            Entry::Occupied(_) => (),
+        }
+        Ok(())
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<()> {
         self.charge += bytes;
         if self.charge > MAX_MANIFEST_CHARGE {
@@ -242,7 +253,7 @@ impl Manifest {
 
     fn finish(&mut self) -> Result<()> {
         let mut hash = Sha256::new();
-        for metadata in self.blobs.values() {
+        for (_, metadata) in self.blobs.values() {
             hash.update(metadata.version.object.key.0);
             hash.update(metadata.version.etag.as_bytes());
             hash.update(metadata.length.to_be_bytes());
@@ -269,7 +280,7 @@ impl Manifest {
             desired.update(
                 job,
                 Progress {
-                    reason: "PrefixChanged",
+                    reason: "ManifestChanged",
                     ..Default::default()
                 },
             );
@@ -303,10 +314,10 @@ impl Manifest {
         if self.ready_for.is_none() && !desired.update(job, progress.clone()) {
             return;
         }
-        for (identity, metadata) in &self.blobs {
+        for (identity, metadata) in self.blobs.values() {
             let pages = metadata.length.div_ceil(size);
             let context = Arc::new(UnitContext {
-                metadata: Some(identity.clone()),
+                metadata: identity.clone(),
                 authorization: None,
             });
             let mut complete = true;
@@ -345,6 +356,80 @@ impl Manifest {
         }
         desired.update(job, progress);
     }
+}
+
+pub(crate) async fn resolve_keys(
+    local: &Coordinator,
+    cache: &CacheId,
+    keys: &[PrefillKey],
+) -> Result<Vec<(Option<String>, VersionMetadata)>> {
+    let (membership, _) = local.cache_membership(cache)?;
+    let refs = keys
+        .iter()
+        .map(|k| {
+            Ok(super::api::Ref {
+                key: CacheKey::parse_hex(k.key.as_bytes())?,
+                metadata: k.metadata.clone(),
+                etag: None,
+                offset: 0,
+                length: None,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let resolved = resolve(local, cache, &membership, &refs, None).await;
+    refs.into_iter()
+        .zip(resolved)
+        .map(|(r, result)| match result {
+            Resolution::Version(version) => Ok((r.metadata, version)),
+            Resolution::Failed(_) => Err(Error::Unavailable),
+        })
+        .collect()
+}
+
+async fn build_manifest(
+    job: &Job,
+    desired: &Prefills,
+    local: &Coordinator,
+    origin: Option<&OriginDefinition>,
+    azure: &AzureNode,
+    reactor: &Rc<Reactor>,
+) -> std::result::Result<Manifest, &'static str> {
+    let mut manifest = if job.prefixes.is_empty() {
+        Manifest::default()
+    } else {
+        list(
+            job,
+            || desired.current(job),
+            origin.ok_or("UnsupportedPrefixes")?,
+            azure,
+            reactor,
+            &local.prefetch_directory().prefetch,
+        )
+        .await
+        .map_err(|_| "ListingFailed")?
+    };
+    if !job.keys.is_empty() {
+        let cache = CacheId(job.cache.clone());
+        let keys = resolve_keys(local, &cache, &job.keys)
+            .await
+            .map_err(|_| "KeyResolutionFailed")?;
+        for (identity, metadata) in keys {
+            let bytes = identity.as_ref().map_or(0, String::capacity)
+                + cache.0.len()
+                + 512
+                + metadata.version.etag.as_bytes().len()
+                + metadata
+                    .content_type
+                    .as_ref()
+                    .map_or(0, |t| t.as_bytes().len());
+            manifest.charge(bytes).map_err(|_| "ManifestTooLarge")?;
+            manifest
+                .insert(identity, metadata)
+                .map_err(|_| "ManifestChanged")?;
+        }
+    }
+    manifest.finish().map_err(|_| "ManifestTooLarge")?;
+    Ok(manifest)
 }
 
 #[derive(Deserialize)]
@@ -428,13 +513,7 @@ fn append(
             length: p.length,
             content_type,
         };
-        if manifest
-            .blobs
-            .insert(identity, metadata.clone())
-            .is_some_and(|previous| previous != metadata)
-        {
-            return Err(Error::InvalidRequest);
-        }
+        manifest.insert(Some(identity), metadata)?;
     }
     Ok(listing.next_marker)
 }
@@ -549,7 +628,6 @@ async fn list(
             marker = next;
         }
     }
-    manifest.finish()?;
     Ok(manifest)
 }
 
@@ -647,6 +725,7 @@ mod tests {
                 cache: "cache".into(),
                 sequence: 1,
                 prefixes: vec![],
+                keys: Default::default(),
                 manifest: "hash".into(),
                 capacity: 100,
             });
@@ -678,13 +757,17 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let (raw, key) = identity::canonical("data", "v1/a & b", "").unwrap();
+        let (identity, metadata) = &manifest.blobs[&key];
+        assert_eq!(identity.as_ref().unwrap().as_bytes(), raw);
+        assert_eq!(metadata.version.etag.as_bytes(), b"\"0x42\"");
+        // An explicit key can also select a blob under a listed prefix.
+        manifest
+            .insert(Some(String::from_utf8(raw).unwrap()), metadata.clone())
+            .unwrap();
         manifest.finish().unwrap();
         assert_eq!(manifest.bytes, 9);
         assert_eq!(manifest.blobs.len(), 1);
-        let (raw, key) = identity::canonical("data", "v1/a & b", "").unwrap();
-        let version = &manifest.blobs[std::str::from_utf8(&raw).unwrap()].version;
-        assert_eq!(version.object.key, key);
-        assert_eq!(version.etag.as_bytes(), b"\"0x42\"");
     }
 
     #[test]
@@ -715,17 +798,19 @@ mod tests {
             cache: "cache".into(),
             sequence: 1,
             prefixes: vec!["v1/a".into(), "v1/".into()],
+            keys: Default::default(),
             manifest: String::new(),
             capacity: 100,
         };
         let azure = AzureNode::unconfigured();
         let prefetch = Prefetch::new(racer_io::WorkerCtx::host());
-        let manifest = drive(
+        let mut manifest = drive(
             &reactor,
             Box::pin(list(&job, || true, &origin, &azure, &reactor, &prefetch)),
         )
         .unwrap();
         server.join().unwrap();
+        manifest.finish().unwrap();
         assert_eq!(manifest.blobs.len(), 2);
         assert_eq!(manifest.bytes, 18);
     }

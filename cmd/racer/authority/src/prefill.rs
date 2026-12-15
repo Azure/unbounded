@@ -18,18 +18,25 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     rc::Rc,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
 const PATH: &str = "/apis/racer.unbounded-cloud.io/v1alpha1/clustercacheprefills";
 
-#[derive(Clone, Debug)]
+#[derive(serde::Deserialize)]
+pub struct PrefillKey {
+    pub key: String,
+    pub metadata: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct Job {
     pub uid: String,
     pub cache: String,
     pub sequence: u64,
     pub prefixes: Vec<String>,
+    pub keys: Arc<[PrefillKey]>,
     pub manifest: String,
     pub capacity: u64,
 }
@@ -196,8 +203,8 @@ fn assignment(
             }
             if c.mode != CacheMode::Cached {
                 "Passthrough"
-            } else if c.origin.is_none() {
-                "UnsupportedOrigin"
+            } else if c.origin.is_none() && object["spec"]["prefixes"].is_array() {
+                "UnsupportedPrefixes"
             } else if coordinator.is_empty() {
                 "NoOwners"
             } else {
@@ -263,6 +270,9 @@ fn observe(entries: &mut BTreeMap<String, Entry>, pod: &str, object: Value, dele
         cache: str_at(status, &["cacheUID"]).into(),
         sequence: status["sequence"].as_u64().unwrap_or_default(),
         prefixes: serde_json::from_value(object["spec"]["prefixes"].clone()).unwrap_or_default(),
+        keys: serde_json::from_value::<Vec<PrefillKey>>(object["spec"]["keys"].clone())
+            .unwrap_or_default()
+            .into(),
         manifest: str_at(status, &["manifestHash"]).into(),
         capacity: status["cacheCapacityBytes"].as_u64().unwrap_or_default(),
     });
@@ -345,6 +355,31 @@ mod tests {
         prefills.relist("pod", vec![]);
         assert!(prefills.listed());
         assert_eq!(prefills.pin_floor("deleted", 1), None);
+    }
+
+    #[test]
+    fn self_deployed_origins_accept_keys_but_cannot_expand_prefixes() {
+        let (inv, ownership, image) = crate::rules::primary::tests::prefill_pool();
+        let mut publication = (*image.publication).clone();
+        publication.caches[0].origin = None;
+        let prefills = Prefills::default();
+        let pod = &inv.pods["1"].uid;
+        let mut object = json!({"metadata":{"uid":"id", "generation":1},
+            "spec":{"cacheName":"c1", "keys":[{"key":"a".repeat(64), "metadata":"weights"}]}});
+        prefills.relist(pod, vec![object.clone()]);
+        prefills.assign(&publication, &inv, &ownership);
+        object["status"] = prefills.0.lock().unwrap()["id"].assignment.clone().unwrap();
+        assert_eq!(object["status"]["coordinatorPodUID"], *pod);
+        prefills.relist(pod, vec![object.clone()]);
+        let job = prefills.jobs().pop().unwrap();
+        assert!(job.prefixes.is_empty());
+        assert_eq!(job.keys[0].metadata.as_deref(), Some("weights"));
+        object["spec"]["prefixes"] = json!(["v1/"]);
+        prefills.relist(pod, vec![object]);
+        prefills.assign(&publication, &inv, &ownership);
+        let status = prefills.0.lock().unwrap()["id"].assignment.clone().unwrap();
+        assert_eq!(status["coordinatorPodUID"], "");
+        assert_eq!(status["conditions"][0]["reason"], "UnsupportedPrefixes");
     }
 
     #[test]
