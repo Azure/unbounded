@@ -155,13 +155,14 @@ func (m *Manager) AddScopedPeer(peerID, remoteHostname string, overlayIP net.IP,
 	defer m.mu.Unlock()
 
 	s := newSession(sessionConfig{
-		peerHostname:  peerHostname,
-		overlayIP:     overlayIP,
-		port:          m.port,
-		localHostname: m.localHostname,
-		settings:      settings,
-		onChange:      m.onStateChange,
-		conn:          m.conn,
+		peerHostname:   peerHostname,
+		overlayIP:      overlayIP,
+		port:           m.port,
+		localHostname:  m.localHostname,
+		settings:       settings,
+		onChange:       m.onStateChange,
+		onStateUpdated: m.refreshPeerGauges,
+		conn:           m.conn,
 	})
 
 	s.remoteHostname = remoteHostname
@@ -288,4 +289,10 @@ func (m *Manager) handleReply(pkt *pb.HealthCheckPacket, from net.Addr) {
 	}
 
 	s.receiveReply(pkt)
+}
+
+func (m *Manager) refreshPeerGauges() {
+	m.mu.Lock()
+	updatePeerGauges(m.sessions)
+	m.mu.Unlock()
 }
