@@ -2043,9 +2043,8 @@ impl WorkerApplication {
                 && let Ok(snapshot) = self.snapshots.current()
             {
                 self.store.writer.index().retain_pins(|uid| {
-                    prefills
-                        .cache(uid)
-                        .is_some_and(|cache| prefetch_keeps(&snapshot, &self.local, &cache))
+                    let (cache, floor) = prefills.pin_floor(uid, snapshot.sequence.0)?;
+                    prefetch_keeps(&snapshot, &self.local, &cache).then_some(floor)
                 });
                 if self.worker == self.node.control_worker {
                     prefills.run(

@@ -427,7 +427,7 @@ impl PageTable {
             .map(PageView::into_entry))
     }
     /// Pin only a readable record, before the clock commits to its eviction.
-    pub(crate) fn pin(&self, page: &PageId, uid: &str) -> Result<bool> {
+    pub(crate) fn pin(&self, page: &PageId, uid: &str, sequence: u64) -> Result<bool> {
         let Some(entry) = self.lookup(page)? else {
             return Ok(false);
         };
@@ -438,13 +438,14 @@ impl PageTable {
         }
         let mut state = self.state.borrow_mut();
         let (_, slot, _) = state.slot(page).ok_or(Error::Unavailable)?;
-        state.arena_mut()?.disk.pin(slot, uid);
+        state.arena_mut()?.disk.pin(slot, uid, sequence);
         Ok(true)
     }
 
-    pub(crate) fn retain_pins(&self, live: impl FnMut(&str) -> bool) {
+    /// Keep holds at or above each prefill's ready sequence, or none for a removed UID.
+    pub(crate) fn retain_pins(&self, floor: impl FnMut(&str) -> Option<u64>) {
         if let Some(arena) = self.state.borrow_mut().arena.as_mut() {
-            arena.disk.retain_pins(live);
+            arena.disk.retain_pins(floor);
         }
     }
 

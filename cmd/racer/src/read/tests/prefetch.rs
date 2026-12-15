@@ -148,10 +148,10 @@ fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
     let mut f = fixture_with(&env, PAGE_BYTES + 7, None);
     f.reactor.init().unwrap();
     let membership = local_membership(&signers[0]);
-    let (local, mut endpoint, _publication) =
+    let (local, mut endpoint, publication) =
         coordinator(&env, &f, &signers[0], &membership, NoPeer::requester(&env));
     let index = f.fill.dependencies.writer.index().clone();
-    for uid in ["first", "second"] {
+    for (uid, sequence) in [("first", 1), ("second", 2)] {
         let batch = Batch {
             dispatcher: (f.context.object.cache.clone(), uid.into()),
             priority: Priority::Normal,
@@ -164,6 +164,28 @@ fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
         };
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let mut future = Box::pin(dispatch(&local, batch, Some(uid)));
+        if sequence == 1 {
+            // Advance the publication while the disk fill is in flight. Its
+            // acknowledgment still belongs to the route that started it.
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            let rerouted = crate::topology::Membership::validate(
+                racer_wire::control::MembershipVersion(membership.version.0 + 10),
+                membership.members().to_vec(),
+            )
+            .unwrap();
+            let mut next =
+                crate::control::Snapshot::membership_fixture(std::sync::Arc::new(rerouted));
+            next.caches = publication.current().unwrap().unwrap().caches.clone();
+            next.sequence.0 = 2;
+            publication
+                .publish(
+                    std::sync::Arc::new(next),
+                    env.ctx.clock.now(),
+                    |_, _| Ok::<_, Error>(()),
+                    || (),
+                )
+                .unwrap();
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let results = loop {
             if let Poll::Ready(results) = future.as_mut().poll(&mut cx) {
@@ -173,7 +195,7 @@ fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
             pump_worker(&mut endpoint, &mut f.engine, &f.crypto, &f.reactor);
         };
         assert_eq!(results.len(), 2);
-        index.retain_pins(|id| id == uid);
+        index.retain_pins(|id| (id == uid).then_some(sequence));
         for (key, outcome, _) in results {
             assert_eq!(
                 outcome,
@@ -190,6 +212,9 @@ fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
             let segment = index.lookup(&page).unwrap().unwrap().location.segment;
             assert!(!index.can_evict(segment));
         }
+        index.retain_pins(|_| Some(2));
+        let segment = index.lookup(&f.page).unwrap().unwrap().location.segment;
+        assert_eq!(index.can_evict(segment), sequence == 1);
     }
     endpoint.uninstall().unwrap();
 }

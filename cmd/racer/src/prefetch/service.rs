@@ -12,7 +12,7 @@ use crate::model::{
     MetadataSelector, ObjectId, ObjectVersion, PageId, PageNumber, PageSize, RequestId,
     VersionMetadata,
 };
-use crate::peer::protocol::{Operation as PeerOperation, PeerResponse, PrefetchAction};
+use crate::peer::protocol::{Operation as PeerOperation, PeerResponse, PrefetchAction, PrefillPin};
 use crate::read::Coordinator;
 use crate::runtime::RequestScope;
 use crate::security::{Authorization, OpaqueMetadata, OriginContext};
@@ -421,7 +421,7 @@ fn page_length(length: u64, page: u64, size: PageSize) -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_fill(
     local: &Coordinator,
-    pin: Option<&str>,
+    pin: Option<&PrefillPin>,
     version: &ObjectVersion,
     pages: &[u64],
     metadata: &VersionMetadata,
@@ -532,16 +532,14 @@ pub(crate) async fn serve(
             page_size,
         } => {
             // A peer's request can race the watch on this owner, or arrive
-            // after deletion. Only acknowledge holds for a known cache UID.
-            if let Some(uid) = &pin
-                && local
+            // after deletion. Never relabel a retained route with a newer assignment.
+            if let Some(pin) = &pin
+                && !local
                     .prefetch_directory()
                     .prefetch
                     .prefills
                     .get()
-                    .and_then(|p| p.cache(uid))
-                    .as_ref()
-                    != Some(&version.object.cache.0)
+                    .is_some_and(|p| p.assigned(&pin.uid, &version.object.cache.0, pin.sequence))
             {
                 return Ok(PeerResponse::Unavailable);
             }
@@ -556,7 +554,7 @@ pub(crate) async fn serve(
             };
             serve_fill(
                 local,
-                pin.as_deref(),
+                pin.as_ref(),
                 &version,
                 &pages,
                 &metadata,
@@ -592,10 +590,22 @@ pub(crate) async fn dispatch(
     let Ok(scope) = prefetch.scope(prefetch.now() + DISPATCH_TIMEOUT) else {
         return all(UnitOutcome::Retry(RetryKind::Unavailable, None));
     };
-    let membership = match local.cache_membership(&version.object.cache) {
-        Ok(membership) => membership,
+    let (membership, sequence) = match local.cache_membership(&version.object.cache) {
+        Ok(route) => route,
         Err(error) => return all(classify(error)),
     };
+    // Capture the publication before ranking or yielding. An old pass cannot
+    // count work on a different publication toward its readiness.
+    if let Some(uid) = pin
+        && let Some(prefills) = prefetch.prefills.get()
+        && !prefills.assigned(uid, &version.object.cache.0, sequence)
+    {
+        return all(UnitOutcome::Retry(RetryKind::Unavailable, None));
+    }
+    let pin = pin.map(|uid| PrefillPin {
+        uid: uid.into(),
+        sequence,
+    });
     let context = match origin_context(&version.object, &batch.context) {
         Ok(context) => context,
         Err(_) => return all(UnitOutcome::Failed(RefError::OriginError)),
@@ -624,6 +634,7 @@ pub(crate) async fn dispatch(
     }
     let groups = groups.into_iter().map(|(owner, pages)| {
         let membership = membership.clone();
+        let pin = pin.as_ref();
         let context = &context;
         let scope = &scope;
         let me = &me;
@@ -650,7 +661,7 @@ pub(crate) async fn dispatch(
                 let operation = PeerOperation::Prefetch {
                     version: batch.metadata.version.clone(),
                     action: PrefetchAction::Fill {
-                        pin: pin.map(str::to_owned),
+                        pin: pin.cloned(),
                         pages: pages.clone(),
                         length: batch.metadata.length,
                         content_type: batch.metadata.content_type.clone(),
@@ -919,7 +930,7 @@ async fn handle_inner(
         PrefetchRequest::Put {
             id, authorization, ..
         } => {
-            let membership = local
+            let (membership, _) = local
                 .cache_membership(cache)
                 .map_err(|_| unavailable("cache is not ready"))?;
             if local.cache_passthrough(cache) {

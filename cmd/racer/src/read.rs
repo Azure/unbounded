@@ -362,12 +362,12 @@ impl Coordinator {
             .map(|snapshot| snapshot.membership.clone())
     }
 
-    /// The membership for work on `cache`, or `Unavailable` when the cache is
+    /// The routing publication for work on `cache`, or `Unavailable` when the cache is
     /// not published or not ready.
     pub(crate) fn cache_membership(
         &self,
         cache: &racer_wire::control::CacheId,
-    ) -> Result<std::sync::Arc<crate::topology::Membership>> {
+    ) -> Result<(std::sync::Arc<crate::topology::Membership>, u64)> {
         let snapshot = self.snapshots.current()?.ok_or(Error::Unavailable)?;
         // Only the cache's pool members place, fill and track its pages.
         if !snapshot.caches.contains(cache)
@@ -376,7 +376,7 @@ impl Coordinator {
         {
             return Err(Error::Unavailable);
         }
-        Ok(snapshot.membership.clone())
+        Ok((snapshot.membership.clone(), snapshot.sequence.0))
     }
 
     /// The page size the cluster publication fixed; unavailable before one is adopted.

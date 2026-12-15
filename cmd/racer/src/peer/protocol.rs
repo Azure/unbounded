@@ -118,6 +118,13 @@ pub enum Operation {
     },
 }
 
+/// The prefill and the routing publication that selected the page owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefillPin {
+    pub uid: String,
+    pub sequence: u64,
+}
+
 /// One `prefetch` peer action. Pages are ascending, unique, 1..=256 entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrefetchAction {
@@ -125,7 +132,7 @@ pub enum PrefetchAction {
     /// are the requester's admitted immutable metadata; the owner refuses a
     /// copy that disagrees.
     Fill {
-        pin: Option<String>,
+        pin: Option<PrefillPin>,
         pages: Vec<u64>,
         length: u64,
         content_type: Option<crate::model::ContentType>,
@@ -342,9 +349,10 @@ pub fn request_head(clock: &racer_io::Clock, request: &PeerRequest) -> Result<Me
                 page_size,
             } = action
             {
-                if let Some(uid) = pin {
-                    uuid(uid)?;
-                    push(&mut head, "racer-prefill-uid", uid);
+                if let Some(pin) = pin {
+                    uuid(&pin.uid)?;
+                    push(&mut head, "racer-prefill-uid", &pin.uid);
+                    push(&mut head, "racer-prefill-sequence", pin.sequence);
                 }
                 if !prefetch_fill_in_range(pages, *length, *page_size) {
                     return Err(Error::InvalidRequest);
@@ -426,7 +434,10 @@ fn prefetch_action(head: &MessageHead) -> Result<PrefetchAction> {
                 pin: if action == "pin" {
                     let uid = field(head, "racer-prefill-uid")?;
                     uuid(&uid)?;
-                    Some(uid)
+                    Some(PrefillPin {
+                        uid,
+                        sequence: number(head, "racer-prefill-sequence")?,
+                    })
                 } else {
                     None
                 },

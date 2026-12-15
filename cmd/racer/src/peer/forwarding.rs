@@ -943,7 +943,10 @@ mod tests {
             &env,
             31,
             crate::peer::protocol::PrefetchAction::Fill {
-                pin: Some("11111111-1111-4111-8111-111111111111".into()),
+                pin: Some(crate::peer::protocol::PrefillPin {
+                    uid: "11111111-1111-4111-8111-111111111111".into(),
+                    sequence: u64::MAX,
+                }),
                 page_size: crate::model::PageSize::DEFAULT,
                 pages: (0..racer_core::prefetch::MAX_OPERATION_PAGES as u64).collect(),
                 length: racer_core::prefetch::MAX_OPERATION_PAGES as u64 * PAGE_BYTES,
@@ -1017,7 +1020,10 @@ mod tests {
         ];
         let mut pinned = prefetch_fill(vec![3]);
         if let PrefetchAction::Fill { pin, .. } = &mut pinned {
-            *pin = Some("00000000-1111-4000-8000-000000000000".into());
+            *pin = Some(crate::peer::protocol::PrefillPin {
+                uid: "00000000-1111-4000-8000-000000000000".into(),
+                sequence: 42,
+            });
         }
         for (id, action, good, wrong) in [
             (

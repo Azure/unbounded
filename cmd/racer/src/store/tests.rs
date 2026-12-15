@@ -71,18 +71,18 @@ mod index_pressure {
         let index = f.store.writer.index();
         let first = persist(&env, &f, 1);
         for uid in ["a", "a", "b"] {
-            assert!(index.pin(&first, uid).unwrap());
+            assert!(index.pin(&first, uid, 1).unwrap());
         }
-        index.retain_pins(|uid| uid == "b");
+        index.retain_pins(|uid| (uid == "b").then_some(1));
         let segment = index.lookup(&first).unwrap().unwrap().location.segment;
         assert!(!index.can_evict(segment));
         let clock = SegmentClock::new(index.clone(), f.segments.clone(), 1);
         let _ = clock.reclaim_entries();
         assert!(index.lookup(&first).unwrap().is_some());
-        index.retain_pins(|_| false);
+        index.retain_pins(|_| None);
         assert!(index.can_evict(segment));
         persist(&env, &f, 2);
-        assert!(!index.pin(&first, "b").unwrap());
+        assert!(!index.pin(&first, "b", 1).unwrap());
     }
 
     #[test]

@@ -288,12 +288,20 @@ enum List {
     Cache,
 }
 
+#[derive(Debug, Default)]
+struct PrefillPins {
+    // Last routing publication to acknowledge each slot on this owner.
+    slots: std::collections::HashMap<u32, u64>,
+    // Skip full scans between handoffs. A late arrival can lower this bound.
+    floor: u64,
+}
+
 /// See the module docs.
 #[derive(Debug)]
 pub struct Slots {
     // A segment is the unit of eviction. Track individual slots so a
     // replacement moves its holds and slot reuse cannot inherit them.
-    pins: std::collections::BTreeMap<String, std::collections::HashSet<u32>>,
+    pins: std::collections::BTreeMap<String, PrefillPins>,
     entries: Vec<Entry>,
 
     capacity: usize,
@@ -436,22 +444,32 @@ impl Slots {
         });
     }
 
-    pub fn pin(&mut self, slot: PageSlot, uid: &str) {
+    pub fn pin(&mut self, slot: PageSlot, uid: &str, sequence: u64) {
         let pins = self.pins.entry(uid.to_owned()).or_default();
-        if pins.insert(slot.0) {
+        if let Some(previous) = pins.slots.get_mut(&slot.0) {
+            *previous = (*previous).max(sequence);
+        } else {
+            pins.floor = pins.floor.min(sequence);
+            pins.slots.insert(slot.0, sequence);
             self.segments[self.entries[slot.0 as usize].segment as usize].pins += 1;
         }
     }
 
-    pub fn retain_pins(&mut self, mut live: impl FnMut(&str) -> bool) {
-        self.pins.retain(|uid, slots| {
-            if live(uid) {
-                return true;
+    pub fn retain_pins(&mut self, mut floor: impl FnMut(&str) -> Option<u64>) {
+        self.pins.retain(|uid, pins| {
+            let minimum = floor(uid);
+            if minimum.is_some_and(|seq| seq <= pins.floor) {
+                return !pins.slots.is_empty();
             }
-            for &slot in slots.iter() {
+            pins.slots.retain(|&slot, sequence| {
+                if minimum.is_some_and(|seq| *sequence >= seq) {
+                    return true;
+                }
                 self.segments[self.entries[slot as usize].segment as usize].pins -= 1;
-            }
-            false
+                false
+            });
+            pins.floor = minimum.unwrap_or_default();
+            !pins.slots.is_empty()
         });
     }
 
@@ -481,12 +499,12 @@ impl Slots {
             let length = u64::from(entry.length);
             if this.segments[entry.segment as usize].pins != 0 {
                 for pins in this.pins.values_mut() {
-                    if pins.contains(&slot.0) {
+                    if pins.slots.contains_key(&slot.0) {
                         this.segments[entry.segment as usize].pins -= 1;
                         if let Some(id) = next {
                             this.segments[id.0 as usize].pins += 1;
                         } else {
-                            pins.remove(&slot.0);
+                            pins.slots.remove(&slot.0);
                         }
                     }
                 }
@@ -1106,6 +1124,44 @@ mod tests {
             index.age_seek(cursor, PageSlot(last)).unwrap();
         }
         slots
+    }
+
+    #[test]
+    fn prefill_handoff_releases_only_moved_pages_after_each_uid_is_ready() {
+        let mut index = Slots::new(3, 3, 3).unwrap();
+        let cache = index.add_cache(CacheIdx(0)).unwrap();
+        for slot in 0..3 {
+            index
+                .place(
+                    PageSlot(slot),
+                    cache,
+                    SegmentId(u64::from(slot)),
+                    Generation(1),
+                    Extent::new(0, 512).unwrap(),
+                )
+                .unwrap();
+            index.pin(PageSlot(slot), "a", 1);
+        }
+        index.pin(PageSlot(1), "b", 1);
+
+        // Only page 2 still ranks here. A late request must not undo its renewal.
+        index.pin(PageSlot(2), "a", 2);
+        index.pin(PageSlot(2), "a", 1);
+        index.retain_pins(|_| Some(0));
+        assert!(!index.can_evict(SegmentId(0)));
+        index.retain_pins(|uid| Some(if uid == "a" { 2 } else { 0 }));
+        assert!(index.can_evict(SegmentId(0)));
+        assert!(!index.can_evict(SegmentId(1)));
+        assert!(!index.can_evict(SegmentId(2)));
+
+        // An old fill finishing after the sweep is obsolete on the next pass.
+        index.pin(PageSlot(0), "a", 1);
+        index.retain_pins(|_| Some(2));
+        assert!(index.can_evict(SegmentId(0)));
+        assert!(index.can_evict(SegmentId(1)));
+        assert!(!index.can_evict(SegmentId(2)));
+        index.retain_pins(|_| None);
+        assert!(index.can_evict(SegmentId(2)));
     }
 
     #[test]

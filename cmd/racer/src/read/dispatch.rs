@@ -18,6 +18,7 @@ use crate::model::VersionMetadata;
 use crate::model::WorkerId;
 use crate::peer::forwarding::VerifiedRequest;
 use crate::peer::protocol::PeerResponse;
+use crate::peer::protocol::PrefillPin;
 use crate::peer::server::LocalPageService;
 use crate::runtime::Cancellation;
 use crate::runtime::RequestScope;
@@ -134,7 +135,7 @@ enum Work {
         ChargedOriginContext,
     ),
     /// Whether this worker's disk index holds the page.
-    Probe(PageId, Option<String>),
+    Probe(PageId, Option<PrefillPin>),
     Cached(PageId),
     Resolve(
         MetadataSelector,
@@ -421,7 +422,7 @@ impl WorkerDirectory {
     pub(crate) async fn probe_page(
         &self,
         page: PageId,
-        pin: Option<&str>,
+        pin: Option<&PrefillPin>,
         scope: &RequestScope,
     ) -> Result<bool> {
         let owner = self.page_owner(&page)?;
@@ -430,7 +431,7 @@ impl WorkerDirectory {
             owner,
             scope,
             None,
-            || Ok(Work::Probe(page, pin.map(str::to_owned))),
+            || Ok(Work::Probe(page, pin.cloned())),
             move |local, _| Box::pin(async move { probe(&local, &local_page, pin) }),
             |value| match value {
                 Value::Resident(resident) => Ok(resident),
@@ -832,10 +833,10 @@ impl mailbox::executor::Handler<Work, Value, AcquisitionBudget, RequestScope> fo
 }
 
 /// Whether this worker's disk index holds `page`.
-fn probe(local: &Coordinator, page: &PageId, pin: Option<&str>) -> Result<bool> {
+fn probe(local: &Coordinator, page: &PageId, pin: Option<&PrefillPin>) -> Result<bool> {
     let index = local.fill.dependencies.writer.index();
     match pin {
-        Some(uid) => index.pin(page, uid),
+        Some(pin) => index.pin(page, &pin.uid, pin.sequence),
         None => Ok(index.lookup(page)?.is_some()),
     }
 }
@@ -854,7 +855,7 @@ async fn execute(
             )))
         }
         Work::WarmLocal(page) => local.fill.warm_local(&page, scope).await.map(Value::Page),
-        Work::Probe(page, pin) => probe(local, &page, pin.as_deref()).map(Value::Resident),
+        Work::Probe(page, pin) => probe(local, &page, pin.as_ref()).map(Value::Resident),
         Work::PrefetchFill(page, metadata, membership, envelope) => {
             if probe(local, &page, None)? {
                 return Ok(Value::Prefetched(

@@ -60,10 +60,25 @@ impl Prefills {
             .collect()
     }
 
-    pub fn cache(&self, uid: &str) -> Option<String> {
+    /// Keep old holds until status confirms every new owner has acknowledged.
+    pub fn pin_floor(&self, uid: &str, sequence: u64) -> Option<(String, u64)> {
         let entries = self.0.lock().unwrap();
         let status = &entries.get(uid)?.object["status"];
-        status["cacheUID"].as_str().map(str::to_owned)
+        let cache = status["cacheUID"].as_str()?;
+        let ready = status["sequence"] == sequence
+            && status["conditions"].as_array().is_some_and(|conditions| {
+                conditions
+                    .iter()
+                    .any(|c| c["type"] == "Ready" && c["status"] == "True")
+            });
+        Some((cache.to_owned(), if ready { sequence } else { 0 }))
+    }
+
+    pub fn assigned(&self, uid: &str, cache: &str, sequence: u64) -> bool {
+        self.0.lock().unwrap().get(uid).is_some_and(|entry| {
+            let status = &entry.object["status"];
+            status["cacheUID"] == cache && status["sequence"] == sequence
+        })
     }
 
     pub fn current(&self, job: &Job) -> bool {
@@ -335,9 +350,16 @@ mod tests {
             resident_blobs: 1,
         };
         assert!(prefills.update(&job, done.clone()));
+        assert!(prefills.assigned("id", &job.cache, job.sequence));
+        assert_eq!(prefills.pin_floor("id", job.sequence).unwrap().1, 0);
         object["status"] = with_progress(&object, object["status"].clone(), &done);
         assert_eq!(object["status"]["conditions"][0]["status"], "True");
         observe(&mut prefills.0.lock().unwrap(), pod, object.clone(), false);
+        assert_eq!(
+            prefills.pin_floor("id", job.sequence),
+            Some((job.cache.clone(), job.sequence))
+        );
+        assert_eq!(prefills.pin_floor("id", job.sequence + 1).unwrap().1, 0);
         prefills.assign(&image.publication, &inv, &ownership);
         assert!(prefills.0.lock().unwrap()["id"].assignment.is_none());
         let mut changed = (*image.publication).clone();
@@ -347,8 +369,10 @@ mod tests {
         assert_eq!(object["status"]["conditions"][0]["status"], "False");
         assert_eq!(object["status"]["manifestHash"], "hash");
         observe(&mut prefills.0.lock().unwrap(), pod, object.clone(), false);
+        assert!(!prefills.assigned("id", &job.cache, job.sequence));
+        assert_eq!(prefills.pin_floor("id", changed.sequence.0).unwrap().1, 0);
         assert!(!prefills.update(&job, done));
         observe(&mut prefills.0.lock().unwrap(), pod, object, true);
-        assert!(prefills.cache("id").is_none());
+        assert!(prefills.pin_floor("id", job.sequence).is_none());
     }
 }

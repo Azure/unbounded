@@ -48,8 +48,10 @@ impl Worker {
         true
     }
 
-    pub fn cache(&self, uid: &str) -> Option<CacheId> {
-        self.desired.cache(uid).map(CacheId)
+    pub fn pin_floor(&self, uid: &str, sequence: u64) -> Option<(CacheId, u64)> {
+        self.desired
+            .pin_floor(uid, sequence)
+            .map(|(cache, floor)| (CacheId(cache), floor))
     }
 
     pub fn run(
