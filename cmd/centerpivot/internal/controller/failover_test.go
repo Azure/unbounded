@@ -16,11 +16,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
@@ -87,21 +89,35 @@ func (h *harness) checkSlot(phase Phase, grant *Grant) State {
 
 // A timeout after the API server applied the patch leaves the old leader
 // unsure whether the request reached the Machine or the Node.
-type lostPatchReply struct {
+type lostPatchReply[T client.Object] struct {
 	client.Client
-	onNode bool
 }
 
-func (c lostPatchReply) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-	if err := c.Client.Patch(ctx, obj, patch, opts...); err != nil {
+func (c lostPatchReply[T]) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if _, target := obj.(T); !target || obj.GetName() != "acl-1" {
+		return c.Client.Patch(ctx, obj, patch, opts...)
+	}
+
+	// The caller never receives the new resourceVersion.
+	if err := c.Client.Patch(ctx, obj.DeepCopyObject().(client.Object), patch, opts...); err != nil {
 		return err
 	}
 
-	if _, node := obj.(*corev1.Node); node == c.onNode {
-		return context.DeadlineExceeded
-	}
+	return context.DeadlineExceeded
+}
 
-	return nil
+func (h *harness) checkFinalize(stage contract.Request) contract.Request {
+	h.t.Helper()
+
+	finalize := h.request()
+	require.NoError(h.t, finalize.Validate())
+	require.NotEqual(h.t, stage.OperationID, finalize.OperationID)
+
+	want := stage
+	want.Operation, want.OperationID = contract.OperationFinalize, finalize.OperationID
+	require.Equal(h.t, want, finalize)
+
+	return finalize
 }
 
 func TestLeaderChangeAfterRecordingCheck(t *testing.T) {
@@ -117,7 +133,7 @@ func TestLeaderChangeAfterRecordingCheck(t *testing.T) {
 	// The new leader must send the recorded check, even though a fresh
 	// check would now name a different track. Its staging write lands, but
 	// it loses the reply before it can publish the request to the Node.
-	h.r.Client = lostPatchReply{Client: h.client}
+	h.r.Client = lostPatchReply[*unboundedv1alpha3.Machine]{Client: h.client}
 	require.ErrorIs(t, h.tryReconcile(), context.DeadlineExceeded)
 	require.Equal(t, []omaha.Check{grant.check()}, h.nebraska.checks)
 	require.NotContains(t, h.node().Annotations, Keys.Request)
@@ -135,7 +151,7 @@ func TestLeaderChangeAfterRecordingCheck(t *testing.T) {
 	require.Len(t, h.nebraska.checks, 1)
 
 	h.runTo(PhaseFinalizing)
-	require.Equal(t, staging.Request.NodeUpdateID, h.request().NodeUpdateID)
+	h.checkFinalize(*staging.Request)
 	h.finishAfterFailover(grant, func() { h.drainer.recovered = true })
 }
 
@@ -150,9 +166,10 @@ func TestLeaderChangeDuringDrain(t *testing.T) {
 	}
 	pod := func(name string) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: set.Namespace, OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(set, appsv1.SchemeGroupVersion.WithKind("StatefulSet")),
-			}},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: set.Namespace, UID: types.UID(name + "-uid"),
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(set, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+			},
 			Spec: corev1.PodSpec{NodeName: "acl-1"},
 		}
 	}
@@ -163,9 +180,19 @@ func TestLeaderChangeDuringDrain(t *testing.T) {
 
 	var evicted []string
 
+	pods := corev1.SchemeGroupVersion.WithResource("pods")
+
 	kube.PrependReactor("create", "pods/eviction", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		eviction := action.(k8stesting.CreateAction).GetObject().(*policyv1.Eviction)
-		if len(eviction.DeleteOptions.DryRun) > 0 {
+
+		opts := ptr.Deref(eviction.DeleteOptions, metav1.DeleteOptions{})
+		if pre := opts.Preconditions; pre != nil && pre.UID != nil {
+			stored, err := kube.Tracker().Get(pods, eviction.Namespace, eviction.Name)
+			require.NoError(t, err)
+			require.Equal(t, stored.(*corev1.Pod).UID, *pre.UID, eviction.Name)
+		}
+
+		if len(opts.DryRun) > 0 {
 			return true, nil, nil
 		}
 
@@ -179,7 +206,7 @@ func TestLeaderChangeDuringDrain(t *testing.T) {
 
 		evicted = append(evicted, eviction.Name)
 
-		return true, nil, kube.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), eviction.Namespace, eviction.Name)
+		return true, nil, kube.Tracker().Delete(pods, eviction.Namespace, eviction.Name)
 	})
 
 	availability := func(n int32) {
@@ -223,13 +250,9 @@ func TestLeaderChangeDuringDrain(t *testing.T) {
 	require.Equal(t, stage, h.request())
 
 	// The Node got the finalize, but the leader never saw the reply.
-	h.r.Client = lostPatchReply{Client: h.client, onNode: true}
+	h.r.Client = lostPatchReply[*corev1.Node]{Client: h.client}
 	require.ErrorIs(t, h.tryReconcile(), context.DeadlineExceeded)
-	finalize := h.request()
-	require.NoError(t, finalize.Validate())
-	require.Equal(t, contract.OperationFinalize, finalize.Operation)
-	require.Equal(t, stage.NodeUpdateID, finalize.NodeUpdateID)
-	require.NotEqual(t, stage.OperationID, finalize.OperationID)
+	finalize := h.checkFinalize(stage)
 
 	rv := h.node().ResourceVersion
 	h.r.Client = h.client
