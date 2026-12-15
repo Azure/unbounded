@@ -25,6 +25,7 @@ use zeroize::Zeroizing;
 pub(crate) struct Worker {
     desired: Arc<Prefills>,
     next: Instant,
+    deferred: Option<String>,
     // None while the job is running. Never overlap two passes for a UID.
     listings: Rc<RefCell<BTreeMap<String, Option<Manifest>>>>,
 }
@@ -34,6 +35,7 @@ impl Worker {
         Self {
             desired,
             next,
+            deferred: None,
             listings: Default::default(),
         }
     }
@@ -51,7 +53,7 @@ impl Worker {
     }
 
     pub fn run(
-        &self,
+        &mut self,
         snapshot: &Snapshot,
         local: &Rc<Coordinator>,
         azure: &AzureNode,
@@ -61,18 +63,16 @@ impl Worker {
         self.listings
             .borrow_mut()
             .retain(|uid, _| jobs.iter().any(|j| j.uid == *uid));
-        for job in jobs {
+        sweep(&mut self.deferred, jobs, |job| {
             if job.sequence != snapshot.sequence.0
                 || matches!(self.listings.borrow().get(&job.uid), Some(None))
             {
-                continue;
+                return None;
             }
             let cache = CacheId(job.cache.clone());
-            let Some(origin) = snapshot.caches.find(&cache).and_then(|c| c.origin.clone()) else {
-                continue;
-            };
+            let origin = snapshot.caches.find(&cache)?.origin.clone()?;
             let Ok(permit) = local.drivers().reserve() else {
-                break;
+                return Some(job.uid);
             };
             let listings = self.listings.clone();
             let cached = listings
@@ -114,8 +114,22 @@ impl Worker {
                 manifest.fill(&job, &desired, &local).await;
                 listings.borrow_mut().insert(job.uid, Some(manifest));
             }));
-        }
+            None
+        });
     }
+}
+
+fn sweep(
+    deferred: &mut Option<String>,
+    mut jobs: Vec<Job>,
+    visit: impl FnMut(Job) -> Option<String>,
+) {
+    // Jobs arrive in UID order. Resume at the first deferred UID or its successor if deleted.
+    if let Some(uid) = deferred.as_ref() {
+        let start = jobs.partition_point(|job| job.uid < *uid);
+        jobs.rotate_left(start);
+    }
+    *deferred = jobs.into_iter().find_map(visit);
 }
 
 #[derive(Default)]
@@ -434,6 +448,30 @@ mod tests {
         <Properties><Etag>0x42</Etag><Content-Length>9</Content-Length>
         <Content-Type>application/octet-stream</Content-Type><BlobType>BlockBlob</BlobType>
         </Properties></Blob></Blobs><NextMarker>a+b=</NextMarker></EnumerationResults>"#;
+
+    #[test]
+    fn deferred_prefills_run_before_completed_jobs_repeat() {
+        let mut deferred = None;
+        for expected in [["a", "b"], ["c", "a"], ["b", "c"]] {
+            let jobs = ["a", "b", "c"].map(|uid| Job {
+                uid: uid.into(),
+                cache: "cache".into(),
+                sequence: 1,
+                prefixes: vec![],
+                manifest: "hash".into(),
+                capacity: 100,
+            });
+            let mut admitted = Vec::new();
+            sweep(&mut deferred, jobs.into(), |job| {
+                if admitted.len() == 2 {
+                    return Some(job.uid);
+                }
+                admitted.push(job.uid);
+                None
+            });
+            assert_eq!(admitted, expected);
+        }
+    }
 
     #[test]
     fn overlapping_listings_use_the_read_identity_and_count_once() {
