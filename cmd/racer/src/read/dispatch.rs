@@ -432,7 +432,7 @@ impl WorkerDirectory {
             scope,
             None,
             || Ok(Work::Probe(page, pin.cloned())),
-            move |local, _| Box::pin(async move { probe(&local, &local_page, pin) }),
+            move |local, _| Box::pin(async move { probe(&local, &local_page, pin, scope).await }),
             |value| match value {
                 Value::Resident(resident) => Ok(resident),
                 _ => Err(Error::StaleFlight),
@@ -833,12 +833,30 @@ impl mailbox::executor::Handler<Work, Value, AcquisitionBudget, RequestScope> fo
 }
 
 /// Whether this worker's disk index holds `page`.
-fn probe(local: &Coordinator, page: &PageId, pin: Option<&PrefillPin>) -> Result<bool> {
+async fn probe(
+    local: &Coordinator,
+    page: &PageId,
+    pin: Option<&PrefillPin>,
+    scope: &RequestScope,
+) -> Result<bool> {
     let index = local.fill.dependencies.writer.index();
-    match pin {
-        Some(pin) => index.pin(page, &pin.uid, pin.sequence),
-        None => Ok(index.lookup(page)?.is_some()),
-    }
+    let Some(pin) = pin else {
+        return Ok(index.lookup(page)?.is_some());
+    };
+    let validated = if index.needs_pin_validation(page) {
+        let Some(token) = local
+            .fill
+            .verified_disk_copy(page, scope)
+            .await?
+            .and_then(|copy| copy.disk_token)
+        else {
+            return Ok(false);
+        };
+        Some(token)
+    } else {
+        None
+    };
+    index.pin(page, &pin.uid, pin.sequence, validated.as_ref())
 }
 
 async fn execute(
@@ -855,9 +873,11 @@ async fn execute(
             )))
         }
         Work::WarmLocal(page) => local.fill.warm_local(&page, scope).await.map(Value::Page),
-        Work::Probe(page, pin) => probe(local, &page, pin.as_ref()).map(Value::Resident),
+        Work::Probe(page, pin) => probe(local, &page, pin.as_ref(), scope)
+            .await
+            .map(Value::Resident),
         Work::PrefetchFill(page, metadata, membership, envelope) => {
-            if probe(local, &page, None)? {
+            if probe(local, &page, None, scope).await? {
                 return Ok(Value::Prefetched(
                     racer_core::prefetch::PageResult::Resident,
                 ));

@@ -1586,11 +1586,16 @@ mod budget_tests {
         let checkpoint = Rc::new(Checkpointer::new(PathBuf::new(), index.clone(), segments));
         checkpoint.configure_geometry(geometry).unwrap();
         let generation = checkpoint.generation();
-        assert!(index.pin(&page, "b", 2).unwrap());
+        assert!(!index.pin(&page, "b", 2, None).unwrap());
+        let token = crate::store::ReadToken {
+            page: page.clone(),
+            location: index.lookup(&page).unwrap().unwrap().location,
+        };
+        assert!(index.pin(&page, "b", 2, Some(&token)).unwrap());
         assert_ne!(checkpoint.generation(), generation);
-        assert!(index.pin(&page, "a", 1).unwrap());
+        assert!(index.pin(&page, "a", 1, None).unwrap());
         let generation = checkpoint.generation();
-        assert!(index.pin(&page, "b", 1).unwrap());
+        assert!(index.pin(&page, "b", 1, None).unwrap());
         index.retain_pins(|_| Some(0));
         assert_eq!(checkpoint.generation(), generation);
 

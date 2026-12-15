@@ -188,6 +188,9 @@ struct Arena {
     slots: Interner,
     caches: CacheTable<CacheId>,
     keys: Vec<KeyId>,
+    /// A checkpoint can outlive the record at its location. Check it on the
+    /// first prefill pin, even if the checkpoint already contains that pin.
+    needs_validation: Vec<bool>,
     /// Indexed payload charge of each stored page, released when the
     /// page leaves the table.
     charges: Vec<Option<Payload>>,
@@ -199,6 +202,7 @@ impl Arena {
             slots: Interner::with_hasher(slots, hash_key),
             caches: CacheTable::default(),
             keys: vec![KeyId([0; 16]); slots as usize],
+            needs_validation: vec![false; slots as usize],
             charges: (0..slots).map(|_| None).collect(),
         })
     }
@@ -454,11 +458,28 @@ impl PageTable {
             .filter(|e| self.availability.page(&page.version.object.cache, e.key_id))
             .map(PageView::into_entry))
     }
-    /// Pin only a readable record, before the clock commits to its eviction.
-    pub(crate) fn pin(&self, page: &PageId, uid: &str, sequence: u64) -> Result<bool> {
+    pub(crate) fn needs_pin_validation(&self, page: &PageId) -> bool {
+        self.state
+            .borrow()
+            .slot(page)
+            .is_some_and(|(arena, slot, _)| arena.needs_validation[slot.0 as usize])
+    }
+
+    /// Pin only the validated mapping. The read and tag check can yield to
+    /// eviction or replacement, even by a fresh write of the same page.
+    pub(crate) fn pin(
+        &self,
+        page: &PageId,
+        uid: &str,
+        sequence: u64,
+        validated: Option<&super::ReadToken>,
+    ) -> Result<bool> {
         let Some(entry) = self.lookup(page)? else {
             return Ok(false);
         };
+        if validated.is_some_and(|token| token.page != *page || token.location != entry.location) {
+            return Ok(false);
+        }
         if let Some(segments) = self.segments.borrow().as_ref()
             && segments.state(entry.location.segment)? == page_alloc::SegmentState::Evicting
         {
@@ -466,7 +487,12 @@ impl PageTable {
         }
         let mut state = self.state.borrow_mut();
         let (_, slot, _) = state.slot(page).ok_or(Error::Unavailable)?;
-        if state.arena_mut()?.disk.pin(slot, uid, sequence) {
+        let arena = state.arena_mut()?;
+        if arena.needs_validation[slot.0 as usize] && validated.is_none() {
+            return Ok(false);
+        }
+        arena.needs_validation[slot.0 as usize] = false;
+        if arena.disk.pin(slot, uid, sequence) {
             self.mark_changed();
         }
         Ok(true)
@@ -576,7 +602,7 @@ impl PageTable {
         if inserted != Ok(true) {
             return inserted.map(drop);
         }
-        state.charge(&page, payload);
+        state.attach(&page, payload, false);
         Ok(())
     }
     /// Look in both the standalone catalog and retained page entries for this exact
@@ -876,6 +902,9 @@ impl PageTable {
             replacement.publish_version(m)?;
         }
         let mut restored = replacement.state.into_inner();
+        if let Some(arena) = restored.arena.as_mut() {
+            arena.needs_validation.fill(true);
+        }
         let mut state = self.state_mut();
         // Reservations of the replaced arena must not match the new one.
         restored.epoch = state.epoch.wrapping_add(1);
@@ -1166,18 +1195,17 @@ impl State {
         self.arena = None;
         self.epoch = self.epoch.wrapping_add(1);
         self.stored = 0;
-        for (page, entry, charge) in entries {
+        for (page, entry, charge, needs_validation) in entries {
             self.insert(page.clone(), entry)?;
             if let Some(charge) = charge {
-                self.charge(&page, charge);
+                self.attach(&page, charge, needs_validation);
             }
         }
         Ok(())
     }
 
-    /// Attach the indexed payload charge of stored `page`, replacing any
-    /// previous charge. Ignored when `page` is not stored.
-    fn charge(&mut self, page: &PageId, charge: Payload) {
+    /// Attach the payload charge and validation state to this mapping.
+    fn attach(&mut self, page: &PageId, charge: Payload, needs_validation: bool) {
         let Some(arena) = self.arena.as_mut() else {
             return;
         };
@@ -1186,10 +1214,11 @@ impl State {
         };
         if arena.disk.get(slot).is_some() {
             arena.charges[slot.0 as usize] = Some(charge);
+            arena.needs_validation[slot.0 as usize] = needs_validation;
         }
     }
 
-    fn drain_all(&mut self) -> Vec<(PageId, IndexedPage, Option<Payload>)> {
+    fn drain_all(&mut self) -> Vec<(PageId, IndexedPage, Option<Payload>, bool)> {
         let Some(arena) = self.arena.as_mut() else {
             return Vec::new();
         };
@@ -1198,6 +1227,7 @@ impl State {
             disk,
             slots,
             keys,
+            needs_validation,
             charges,
             ..
         } = arena;
@@ -1218,6 +1248,7 @@ impl State {
                             .collect(),
                     },
                     charges[slot.0 as usize].take(),
+                    needs_validation[slot.0 as usize],
                 )
             })
             .collect();

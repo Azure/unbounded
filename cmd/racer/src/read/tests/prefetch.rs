@@ -220,6 +220,70 @@ fn prefill_acknowledges_only_pinned_pages_including_existing_hits() {
 }
 
 #[test]
+fn prefill_validates_restored_pages_once_and_refills_stale_records() {
+    use crate::peer::protocol::PrefillPin;
+    use crate::prefetch::service::serve_fill;
+    use racer_core::prefetch::{
+        PageResult::{Admitted, Resident},
+        Priority,
+    };
+
+    let env = racer_io::Env::host();
+    let signers = network(&env, 1);
+    let mut f = fixture_with(&env, 3 * PAGE_BYTES, None);
+    f.reactor.init().unwrap();
+    let membership = local_membership(&signers[0]);
+    let (local, mut endpoint, _publication) =
+        coordinator(&env, &f, &signers[0], &membership, NoPeer::requester(&env));
+    let index = f.fill.dependencies.writer.index().clone();
+    let metadata = f.origin.metadata.immutable();
+    let pin = PrefillPin {
+        uid: "job".into(),
+        sequence: 1,
+    };
+    let mut prefill = |pages: &[u64]| {
+        let mut future = Box::pin(serve_fill(
+            &local,
+            Some(&pin),
+            &f.page.version,
+            pages,
+            &metadata,
+            Priority::Normal,
+            membership.clone(),
+            &f.context,
+            &f.scope,
+        ));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        loop {
+            if let Poll::Ready(results) = future.as_mut().poll(&mut cx) {
+                break results;
+            }
+            f.scope.check().unwrap();
+            pump_worker(&mut endpoint, &mut f.engine, &f.crypto, &f.reactor);
+        }
+    };
+    assert_eq!(prefill(&[0, 1]), [Admitted, Admitted]);
+    // The checkpoint still pins both records, but page 2's extent holds page 0.
+    let mut image = index.snapshot().unwrap();
+    let stale = image
+        .entries
+        .iter_mut()
+        .find(|(page, _)| page.number.0 == 0)
+        .unwrap();
+    stale.0.number = PageNumber(2);
+    index.restore(image).unwrap();
+    f.fill.dependencies.memory.evict_idle(usize::MAX).unwrap();
+    assert_eq!(prefill(&[1, 2]), [Resident, Admitted]);
+    assert_eq!(prefill(&[1, 2]), [Resident, Resident]);
+    assert_eq!(local.fill.metrics.count(Event::DiskHit), 1);
+    assert_eq!(f.origin.calls.get(), 3);
+    for (_, entry) in index.snapshot().unwrap().entries {
+        assert_eq!(entry.pins, [(pin.uid.clone(), pin.sequence)]);
+    }
+    endpoint.uninstall().unwrap();
+}
+
+#[test]
 fn put_to_a_passthrough_cache_is_409_passthrough() {
     let env = racer_io::Env::host();
     for mode in [CacheMode::PassthroughPeers, CacheMode::PassthroughLocal] {

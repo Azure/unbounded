@@ -71,7 +71,7 @@ mod index_pressure {
         let index = f.store.writer.index();
         let first = persist(&env, &f, 1);
         for uid in ["a", "a", "b"] {
-            assert!(index.pin(&first, uid, 1).unwrap());
+            assert!(index.pin(&first, uid, 1, None).unwrap());
         }
         index.retain_pins(|uid| (uid == "b").then_some(1));
         let segment = index.lookup(&first).unwrap().unwrap().location.segment;
@@ -82,7 +82,7 @@ mod index_pressure {
         index.retain_pins(|_| None);
         assert!(index.can_evict(segment));
         persist(&env, &f, 2);
-        assert!(!index.pin(&first, "b", 1).unwrap());
+        assert!(!index.pin(&first, "b", 1, None).unwrap());
     }
 
     #[test]
@@ -156,6 +156,7 @@ mod index_pressure {
         persist(&env, &f, 1);
         let replacement = index.lookup(&first).unwrap().unwrap().location;
         assert_ne!(old, replacement);
+        assert!(!index.pin(&first, "job", 1, Some(&token)).unwrap());
         f.store.reader.invalidate(&token).unwrap();
         assert_eq!(index.lookup(&first).unwrap().unwrap().location, replacement);
         assert_eq!(index.lookup(&second).unwrap().unwrap().location, neighbor);
