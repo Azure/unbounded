@@ -27,6 +27,8 @@
 use page_alloc::{
     Error, Extent, Generation, Result, SegmentId, SegmentLease, SegmentState, Segments,
 };
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 /// Maximum caches a disk index tracks at once: the bound on live [`CacheIdx`] values.
 pub const MAX_CACHES: usize = 4096;
@@ -291,7 +293,7 @@ enum List {
 #[derive(Debug, Default)]
 struct PrefillPins {
     // Last routing publication to acknowledge each slot on this owner.
-    slots: std::collections::HashMap<u32, u64>,
+    slots: HashMap<u32, u64>,
     // Skip full scans between handoffs. A late arrival can lower this bound.
     floor: u64,
 }
@@ -299,9 +301,10 @@ struct PrefillPins {
 /// See the module docs.
 #[derive(Debug)]
 pub struct Slots {
-    // A segment is the unit of eviction. Track individual slots so a
-    // replacement moves its holds and slot reuse cannot inherit them.
-    pins: std::collections::BTreeMap<String, PrefillPins>,
+    // Sweep by prefill, but checkpoint and unlink only the owners of a slot.
+    // Both indexes share the UID and record its latest sequence per slot.
+    pins: BTreeMap<Rc<str>, PrefillPins>,
+    owners: HashMap<u32, BTreeMap<Rc<str>, u64>>,
     entries: Vec<Entry>,
 
     capacity: usize,
@@ -331,6 +334,7 @@ impl Slots {
         }
         Ok(Self {
             pins: Default::default(),
+            owners: Default::default(),
             entries: vec![Entry::EMPTY; slots as usize],
             capacity,
             occupied: 0,
@@ -448,21 +452,23 @@ impl Slots {
     pub fn pin_counts(&self) -> impl Iterator<Item = (&str, usize)> {
         self.pins
             .iter()
-            .map(|(uid, pins)| (uid.as_str(), pins.slots.len()))
+            .map(|(uid, pins)| (uid.as_ref(), pins.slots.len()))
     }
 
     /// Checkpoint owners in UID order, independent of slot allocation order.
     pub fn pins(&self, slot: PageSlot) -> impl Iterator<Item = (&str, u64)> {
-        let segment = self.entries[slot.0 as usize].segment;
-        self.pins
-            .iter()
-            .filter_map(move |(uid, pins)| pins.slots.get(&slot.0).map(|&seq| (uid.as_str(), seq)))
-            .take(self.segments[segment as usize].pins)
+        self.owners
+            .get(&slot.0)
+            .into_iter()
+            .flatten()
+            .map(|(uid, &seq)| (uid.as_ref(), seq))
     }
 
     /// Return whether the checkpointed ownership changed.
     pub fn pin(&mut self, slot: PageSlot, uid: &str, sequence: u64) -> bool {
-        let pins = self.pins.entry(uid.to_owned()).or_default();
+        let entry = self.pins.entry(Rc::from(uid));
+        let owner = Rc::clone(entry.key());
+        let pins = entry.or_default();
         if let Some(previous) = pins.slots.get_mut(&slot.0) {
             if *previous >= sequence {
                 return false;
@@ -473,6 +479,10 @@ impl Slots {
             pins.slots.insert(slot.0, sequence);
             self.segments[self.entries[slot.0 as usize].segment as usize].pins += 1;
         }
+        self.owners
+            .entry(slot.0)
+            .or_default()
+            .insert(owner, sequence);
         true
     }
 
@@ -486,6 +496,11 @@ impl Slots {
             pins.slots.retain(|&slot, sequence| {
                 if minimum.is_some_and(|seq| *sequence >= seq) {
                     return true;
+                }
+                let owners = self.owners.get_mut(&slot).expect("pinned slot");
+                owners.remove(uid);
+                if owners.is_empty() {
+                    self.owners.remove(&slot);
                 }
                 self.segments[self.entries[slot as usize].segment as usize].pins -= 1;
                 changed = true;
@@ -521,16 +536,21 @@ impl Slots {
             };
             entry.flags &= !STORED;
             let length = u64::from(entry.length);
-            if this.segments[entry.segment as usize].pins != 0 {
-                for pins in this.pins.values_mut() {
-                    if pins.slots.contains_key(&slot.0) {
-                        this.segments[entry.segment as usize].pins -= 1;
-                        if let Some(id) = next {
-                            this.segments[id.0 as usize].pins += 1;
-                        } else {
-                            pins.slots.remove(&slot.0);
+            if this.segments[entry.segment as usize].pins != 0
+                && let Some(owners) = this.owners.get(&slot.0)
+            {
+                this.segments[entry.segment as usize].pins -= owners.len();
+                if let Some(id) = next {
+                    this.segments[id.0 as usize].pins += owners.len();
+                } else {
+                    for uid in owners.keys() {
+                        let pins = this.pins.get_mut(uid).expect("pinned prefill");
+                        pins.slots.remove(&slot.0);
+                        if pins.slots.is_empty() {
+                            this.pins.remove(uid);
                         }
                     }
+                    this.owners.remove(&slot.0);
                 }
             }
             let segment = &mut this.segments[entry.segment as usize];
@@ -1102,7 +1122,7 @@ impl Slots {
 mod tests {
     use super::*;
     use page_alloc::Alignment;
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::BTreeSet;
 
     const SEGMENT: u64 = 4096;
 
@@ -1148,6 +1168,43 @@ mod tests {
             index.age_seek(cursor, PageSlot(last)).unwrap();
         }
         slots
+    }
+
+    #[test]
+    fn checkpoint_pins_follow_each_slot_through_replacement_sweep_and_reuse() {
+        let segments = segments(2);
+        let mut index = Slots::new(3, 3, 2).unwrap();
+        let cache = index.add_cache(CacheIdx(0)).unwrap();
+        for slot in 0..3 {
+            write(&mut index, &segments, slot, cache, 512).unwrap();
+        }
+        let (a, b, c) = (PageSlot(0), PageSlot(1), PageSlot(2));
+        index.pin(a, "z", 1);
+        index.pin(b, "b", 2);
+        index.pin(a, "a", 1);
+        assert!(index.pin(a, "z", 3));
+        assert!(!index.pin(a, "z", 2));
+        assert_eq!(index.pins(a).collect::<Vec<_>>(), [("a", 1), ("z", 3)]);
+        assert_eq!(index.pins(b).collect::<Vec<_>>(), [("b", 2)]);
+        assert_eq!(index.pins(c).next(), None);
+
+        let old = index.get(a).unwrap().location.segment;
+        write(&mut index, &segments, a.0, cache, SEGMENT as usize).unwrap();
+        let new = index.get(a).unwrap().location.segment;
+        assert_ne!(old, new);
+        assert!(index.retain_pins(|_| Some(3)));
+        assert!(index.can_evict(old));
+        assert!(!index.can_evict(new));
+        assert_eq!(index.pins(a).collect::<Vec<_>>(), [("z", 3)]);
+        assert_eq!(index.pins(b).next(), None);
+
+        let location = index.remove(a).unwrap().location;
+        assert!(index.can_evict(new));
+        index
+            .place(a, cache, new, location.generation, location.extent)
+            .unwrap();
+        assert_eq!(index.pins(a).next(), None);
+        assert_eq!(index.pin_counts().next(), None);
     }
 
     #[test]
