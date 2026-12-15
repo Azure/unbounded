@@ -370,6 +370,10 @@ pub(super) fn snapshot_entry_bytes(metadata: &VersionMetadata) -> usize {
     PAGE_ENTRY_BYTES + descriptor_string_bytes(metadata)
 }
 
+pub(super) fn snapshot_pin_bytes(uid: &str) -> usize {
+    PIN_BYTES + uid.len()
+}
+
 pub(super) fn snapshot_metadata_bytes(metadata: &VersionMetadata) -> usize {
     DESCRIPTOR_BYTES + descriptor_string_bytes(metadata)
 }
@@ -402,14 +406,20 @@ fn snapshot_image_bytes(shards: &[ShardImage]) -> Result<usize> {
             .checked_mul(SEGMENT_BYTES)
             .and_then(|n| n.checked_add(total))
             .ok_or(Error::Overloaded)?;
-        for bytes in shard
-            .index
-            .entries
-            .iter()
-            .map(|(_, entry)| snapshot_entry_bytes(&entry.metadata))
-            .chain(shard.index.metadata.iter().map(snapshot_metadata_bytes))
-        {
-            total = total.checked_add(bytes).ok_or(Error::Overloaded)?;
+        for (_, entry) in &shard.index.entries {
+            total = total
+                .checked_add(snapshot_entry_bytes(&entry.metadata))
+                .ok_or(Error::Overloaded)?;
+            for (uid, _) in &entry.pins {
+                total = total
+                    .checked_add(snapshot_pin_bytes(uid))
+                    .ok_or(Error::Overloaded)?;
+            }
+        }
+        for metadata in &shard.index.metadata {
+            total = total
+                .checked_add(snapshot_metadata_bytes(metadata))
+                .ok_or(Error::Overloaded)?;
         }
     }
     Ok(total)
@@ -635,8 +645,11 @@ pub(crate) fn read_candidates_with_budget(
 // state:u8, used_bytes:u64, and a counted legacy hold-deadline list that must
 // be empty. A page entry is its descriptor,
 // page:u64, key_id[16], segment:u64, generation:u64, offset:u64,
-// disk_length:u64. Encoder ordering is canonical by worker, segment, and full
-// version/page identity. No freshness or payload bytes are serialized.
+// disk_length:u32, pin_count:u32, then (UID string, sequence:u64) in UID order.
+// Extent lengths are capped at 1 GiB, so the upper word of the old u64 length
+// is always zero: old images decode as unpinned and unpinned bytes are unchanged.
+// Encoder ordering is canonical by worker, segment, and full version/page
+// identity. No freshness or payload bytes are serialized.
 // cluster is the canonical lowercase cluster UUID. Cache IDs survive a cluster
 // change, and key IDs only add a random 32-bit suffix to a generation that
 // restarts at 1, so they can repeat across clusters. Recovery skips a cut
@@ -664,7 +677,8 @@ const SEGMENT_BYTES: usize = 25; // id + generation + state + used.
 pub(super) const HELD_RECORD_BYTES: usize = 12;
 const DESCRIPTOR_BYTES: usize = 52; // key + length + three u32 string lengths.
 const PAGE_ENTRY_BYTES: usize = DESCRIPTOR_BYTES + PAGE_FIELD_BYTES;
-const PAGE_FIELD_BYTES: usize = 56; // page + key ID + segment + generation + offset + length.
+const PAGE_FIELD_BYTES: usize = 56; // page + key ID + segment + generation + offset + length + pin count.
+const PIN_BYTES: usize = 12; // UID length + sequence.
 
 /// Persist allocation geometry so a valid checksum cannot hide incompatible slabs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -836,6 +850,15 @@ impl ShardImage {
         }
         for (page, entry) in &self.index.entries {
             validate_descriptor(&entry.metadata)?;
+            if entry.pins.len() > MAX_ITEMS
+                || entry
+                    .pins
+                    .iter()
+                    .any(|(uid, _)| uid.is_empty() || uid.len() > MAX_STRING_BYTES)
+                || entry.pins.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            {
+                return Err(Error::CorruptRecord);
+            }
             if !pages.insert(page) {
                 return Err(Error::CorruptRecord);
             }
@@ -950,7 +973,14 @@ pub async fn encode_incremental(image: &CheckpointImage) -> Result<Vec<u8>> {
             out.u64(entry.location.segment.0)?;
             out.u64(entry.location.generation.0)?;
             out.u64(entry.location.extent.offset())?;
-            out.u64(entry.location.extent.length() as u64)?;
+            out.u32(
+                u32::try_from(entry.location.extent.length()).map_err(|_| Error::CorruptRecord)?,
+            )?;
+            out.count(entry.pins.len())?;
+            for (uid, sequence) in &entry.pins {
+                out.string(uid.as_bytes())?;
+                out.u64(*sequence)?;
+            }
         }
         out.count(shard.index.metadata.len())?;
         let mut metadata: Vec<_> = shard.index.metadata.iter().collect();
@@ -1055,11 +1085,18 @@ pub fn decode_with_budget(bytes: &[u8], budget: usize) -> Result<CheckpointImage
             let segment = SegmentId(input.u64()?);
             let generation = Generation(input.u64()?);
             let offset = input.u64()?;
-            let length = usize::try_from(input.u64()?).map_err(|_| Error::CorruptRecord)?;
+            let length = input.u32()? as usize;
             let extent = Extent::new(offset, length)?;
+            let count = input.count(MAX_ITEMS, PIN_BYTES)?;
+            let mut pins = Vec::with_capacity(count);
+            for _ in 0..count {
+                let uid = std::str::from_utf8(input.string()?).map_err(|_| Error::CorruptRecord)?;
+                pins.push((uid.to_owned(), input.u64()?));
+            }
             entries.push((
                 page,
                 IndexedPage {
+                    pins,
                     page_size,
                     metadata,
                     key_id,
@@ -1110,8 +1147,9 @@ fn publishable(bytes: &[u8], budget: usize) -> Result<()> {
 
 /// Budget that lets periodic cuts of `workers` shards, each with `segments`
 /// segment records, `pages` disk page entries and `metadata` catalog entries
-/// whose descriptor strings total `strings` bytes, be both written and
-/// recovered. Mirrors the writer limits (`budget / (4 * workers)` per shard and
+/// whose descriptor strings total `strings` bytes, be both written and recovered.
+/// Plan for one prefill UUID per page; charge actual overlaps on each cut.
+/// Mirrors the writer limits (`budget / (4 * workers)` per shard and
 /// `budget / 2` per image) and the [`recovery_memory`] charges, so a cut that
 /// fits this budget is never skipped on restart.
 pub(crate) fn checkpoint_budget(
@@ -1123,16 +1161,22 @@ pub(crate) fn checkpoint_budget(
 ) -> usize {
     let shard_encoded = SHARD_BYTES
         .saturating_add(segments.saturating_mul(SEGMENT_BYTES))
-        .saturating_add(pages.saturating_mul(PAGE_ENTRY_BYTES + strings))
+        .saturating_add(
+            pages.saturating_mul(PAGE_ENTRY_BYTES + strings + PIN_BYTES + CLUSTER_BYTES),
+        )
         .saturating_add(metadata.saturating_mul(DESCRIPTOR_BYTES + strings));
     let encoded = shard_encoded
         .saturating_mul(workers)
         .saturating_add(HEADER_BYTES + CLUSTER_BYTES + 4 + DIGEST_BYTES);
     let shard_decoded = (std::mem::size_of::<ShardImage>() + 512)
         .saturating_add(segments.saturating_mul(std::mem::size_of::<SegmentSnapshot>() + 512))
-        .saturating_add(
-            pages.saturating_mul(std::mem::size_of::<(PageId, IndexedPage)>() + 512 + 4 * strings),
-        )
+        .saturating_add(pages.saturating_mul(
+            std::mem::size_of::<(PageId, IndexedPage)>()
+                + 512
+                + 4 * strings
+                + std::mem::size_of::<(String, u64)>()
+                + CLUSTER_BYTES,
+        ))
         .saturating_add(
             metadata.saturating_mul(std::mem::size_of::<VersionMetadata>() + 512 + 4 * strings),
         );
@@ -1186,7 +1230,13 @@ pub(super) fn recovery_memory(bytes: &[u8], budget: usize) -> Result<usize> {
         charge(pages, std::mem::size_of::<(PageId, IndexedPage)>() + 512)?;
         for _ in 0..pages {
             charge(input.descriptor_bytes()?, 4)?;
-            input.take(PAGE_FIELD_BYTES)?;
+            input.take(PAGE_FIELD_BYTES - 4)?;
+            let pins = input.count(MAX_ITEMS, PIN_BYTES)?;
+            charge(pins, std::mem::size_of::<(String, u64)>())?;
+            for _ in 0..pins {
+                charge(input.string()?.len(), 1)?;
+                input.take(8)?;
+            }
         }
         let metadata = input.count(MAX_ITEMS, DESCRIPTOR_BYTES)?;
         charge(metadata, std::mem::size_of::<VersionMetadata>() + 512)?;
@@ -1477,6 +1527,7 @@ mod budget_tests {
                     number: PageNumber(0),
                 },
                 IndexedPage {
+                    pins: vec![],
                     page_size: racer_wire::object::PageSize::DEFAULT,
                     metadata: descriptor,
                     key_id: crate::model::key_id_from_generation(1, 1).unwrap(),
@@ -1504,6 +1555,76 @@ mod budget_tests {
                 segments: store.snapshot(),
             }],
         }
+    }
+
+    #[test]
+    fn checkpoint_restores_overlapping_prefill_pins_before_eviction() {
+        use super::super::page_table::SegmentClock;
+        use futures::executor::block_on;
+
+        let env = racer_io::Env::host();
+        let mut image = full_image(1, 1);
+        let shard = image.shards.pop().unwrap();
+        let geometry = shard.geometry;
+        let page = shard.index.entries[0].0.clone();
+        let worker = || {
+            let index = Rc::new(PageTable::new(
+                WorkerId(0),
+                1,
+                crate::test_support::availability(&env),
+                env.ctx.clock.clone(),
+            ));
+            index.set_page_capacity(1).unwrap();
+            let segments =
+                Rc::new(Segments::from_geometry(geometry.allocation_geometry().unwrap()).unwrap());
+            let recovery = Recovery::new(PathBuf::new(), index.clone(), segments.clone());
+            recovery.configure_geometry(geometry).unwrap();
+            (index, segments, recovery)
+        };
+        let (index, segments, recovery) = worker();
+        block_on(recovery.install_shard(Some(shard))).unwrap();
+        let checkpoint = Rc::new(Checkpointer::new(PathBuf::new(), index.clone(), segments));
+        checkpoint.configure_geometry(geometry).unwrap();
+        let generation = checkpoint.generation();
+        assert!(index.pin(&page, "b", 2).unwrap());
+        assert_ne!(checkpoint.generation(), generation);
+        assert!(index.pin(&page, "a", 1).unwrap());
+        let generation = checkpoint.generation();
+        assert!(index.pin(&page, "b", 1).unwrap());
+        index.retain_pins(|_| Some(0));
+        assert_eq!(checkpoint.generation(), generation);
+
+        let budget = snapshot_base_bytes(1).unwrap()
+            + snapshot_entry_bytes(&metadata())
+            + snapshot_metadata_bytes(&metadata())
+            + 2 * snapshot_pin_bytes("a");
+        assert!(matches!(
+            block_on(checkpoint.snapshot_incremental(budget - 1)),
+            Err(Error::Overloaded)
+        ));
+        image
+            .shards
+            .push(block_on(checkpoint.snapshot_incremental(budget)).unwrap());
+        let bytes = encode(&image).unwrap();
+        assert_eq!(snapshot_image_bytes(&image.shards).unwrap(), bytes.len());
+        let needed = recovery_memory(&bytes, usize::MAX).unwrap();
+        assert!(matches!(
+            decode_with_budget(&bytes, needed - 1),
+            Err(Error::Overloaded)
+        ));
+        let mut restored = decode_with_budget(&bytes, needed).unwrap();
+        let (index, segments, recovery) = worker();
+        block_on(recovery.install_shard(restored.shards.pop())).unwrap();
+        let clock = SegmentClock::new(index.clone(), segments, 1);
+        assert_eq!(clock.reclaim_now(), Err(Error::Overloaded));
+        let generation = index.generation();
+        index.retain_pins(|_| Some(2));
+        assert_ne!(index.generation(), generation);
+        assert_eq!(clock.reclaim_now(), Err(Error::Overloaded));
+        assert!(index.lookup(&page).unwrap().is_some());
+        index.retain_pins(|uid| (uid == "a").then_some(0));
+        clock.reclaim_now().unwrap();
+        assert!(index.lookup(&page).unwrap().is_none());
     }
 
     /// Entries an image's segment table does not cover are dropped, so an
@@ -1549,7 +1670,12 @@ mod budget_tests {
     fn planned_budget_writes_and_recovers_a_full_cut() {
         let strings = descriptor_string_bytes(&metadata());
         for (segments, per_segment) in [(1, 0), (1, 4), (64, 4), (512, 2)] {
-            let image = full_image(segments, per_segment);
+            let mut image = full_image(segments, per_segment);
+            for (_, entry) in &mut image.shards[0].index.entries {
+                entry
+                    .pins
+                    .push(("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(), 1));
+            }
             let bytes = encode(&image).unwrap();
             let pages = segments as usize * per_segment;
             let budget = checkpoint_budget(1, segments as usize, pages, 1, strings);
@@ -1647,6 +1773,7 @@ mod budget_tests {
                             number: PageNumber(0),
                         },
                         IndexedPage {
+                            pins: vec![],
                             page_size: racer_wire::object::PageSize::DEFAULT,
                             metadata: descriptor,
                             key_id: crate::model::key_id_from_generation(1, 1).unwrap(),

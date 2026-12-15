@@ -1257,6 +1257,7 @@ impl StoreWriter {
             index_ticket.publish(
                 id.clone(),
                 IndexedPage {
+                    pins: Vec::new(),
                     page_size: page.ciphertext.envelope().page_size,
                     location,
                     metadata: page.metadata.immutable(),

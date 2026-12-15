@@ -15,7 +15,12 @@ use crate::{
 };
 use racer_wire::control::{CacheMode, Publication};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, rc::Rc, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    rc::Rc,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
 
 const PATH: &str = "/apis/racer.unbounded-cloud.io/v1alpha1/clustercacheprefills";
 
@@ -48,9 +53,28 @@ struct Entry {
 }
 
 #[derive(Default)]
-pub struct Prefills(Mutex<BTreeMap<String, Entry>>);
+pub struct Prefills(Mutex<BTreeMap<String, Entry>>, OnceLock<()>);
 
 impl Prefills {
+    /// Only a completed list can distinguish a deleted prefill from one we
+    /// have not observed yet after restart.
+    pub fn listed(&self) -> bool {
+        self.1.get().is_some()
+    }
+
+    fn relist(&self, pod: &str, items: Vec<Value>) {
+        let mut entries = self.0.lock().unwrap();
+        let mut next = BTreeMap::new();
+        for item in items {
+            if let Some((uid, entry)) = entries.remove_entry(str_at(&item, &["metadata", "uid"])) {
+                next.insert(uid, entry);
+            }
+            observe(&mut next, pod, item, false);
+        }
+        *entries = next;
+        let _ = self.1.set(());
+    }
+
     pub fn jobs(&self) -> Vec<Job> {
         self.0
             .lock()
@@ -255,19 +279,7 @@ pub(crate) async fn watch(shared: Rc<Shared>) {
     let pod = &shared.config.pod_uid;
     loop {
         if let Ok((items, rv)) = shared.api.list(PATH, "").await {
-            {
-                let mut entries = shared.prefills.0.lock().unwrap();
-                let mut next = BTreeMap::new();
-                for item in items {
-                    if let Some((uid, entry)) =
-                        entries.remove_entry(str_at(&item, &["metadata", "uid"]))
-                    {
-                        next.insert(uid, entry);
-                    }
-                    observe(&mut next, pod, item, false);
-                }
-                *entries = next;
-            }
+            shared.prefills.relist(pod, items);
             if let Ok(mut watch) = shared.api.watch(PATH, "", &rv).await {
                 while let Ok(Some(event)) = watch.next().await {
                     if event.kind != "BOOKMARK" {
@@ -327,12 +339,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_list_authorizes_sweeping_restored_pins_only_after_startup() {
+        let prefills = Prefills::default();
+        assert!(!prefills.listed());
+        prefills.relist("pod", vec![]);
+        assert!(prefills.listed());
+        assert_eq!(prefills.pin_floor("deleted", 1), None);
+    }
+
+    #[test]
     fn assign_only_pool_capacity_and_fence_old_progress() {
         let (inv, ownership, image) = crate::rules::primary::tests::prefill_pool();
         let prefills = Prefills::default();
         let pod = &inv.pods["1"].uid;
         let mut object = json!({"metadata":{"uid":"id", "generation":1}, "spec":{"cacheName":"c1", "prefixes":["v1/"]}});
-        observe(&mut prefills.0.lock().unwrap(), pod, object.clone(), false);
+        prefills.relist(pod, vec![object.clone()]);
+        assert!(prefills.listed());
         prefills.assign(&image.publication, &inv, &ownership);
         let status = prefills.0.lock().unwrap()["id"].assignment.clone().unwrap();
         assert_eq!(status["coordinatorPodUID"], *pod);

@@ -1773,6 +1773,7 @@ fn allocator_integration_validates_reader_charges_before_submission() {
         .publish(
             id.clone(),
             page_table::IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 location: page_table::RecordLocation {
                     segment: lease.id(),
@@ -1879,6 +1880,7 @@ fn index_capacity_rejection_preserves_segments_and_releases_all_charges_without_
         .publish(
             retained_id.clone(),
             page_table::IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 location,
                 metadata: retained.metadata.immutable(),
@@ -4175,6 +4177,7 @@ mod checkpoint {
             .publish(
                 page,
                 IndexedPage {
+                    pins: vec![],
                     page_size: racer_wire::object::PageSize::DEFAULT,
                     location: RecordLocation {
                         segment: allocation.id,
@@ -4735,6 +4738,9 @@ mod checkpoint {
         let mut bad = image(&env, 1);
         let duplicate = bad.shards[0].index.entries[0].clone();
         bad.shards[0].index.entries.push(duplicate);
+        assert!(checkpoint_format::encode(&bad).is_err());
+        let mut bad = image(&env, 1);
+        bad.shards[0].index.entries[0].1.pins = vec![("uid".into(), 1), ("uid".into(), 2)];
         assert!(checkpoint_format::encode(&bad).is_err());
         let mut bad = image(&env, 1);
         bad.shards[0].index.metadata.push(descriptor("v1", 18));

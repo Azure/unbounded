@@ -444,18 +444,40 @@ impl Slots {
         });
     }
 
-    pub fn pin(&mut self, slot: PageSlot, uid: &str, sequence: u64) {
+    /// Preflight the whole checkpoint without probing every UID for each page.
+    pub fn pin_counts(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.pins
+            .iter()
+            .map(|(uid, pins)| (uid.as_str(), pins.slots.len()))
+    }
+
+    /// Checkpoint owners in UID order, independent of slot allocation order.
+    pub fn pins(&self, slot: PageSlot) -> impl Iterator<Item = (&str, u64)> {
+        let segment = self.entries[slot.0 as usize].segment;
+        self.pins
+            .iter()
+            .filter_map(move |(uid, pins)| pins.slots.get(&slot.0).map(|&seq| (uid.as_str(), seq)))
+            .take(self.segments[segment as usize].pins)
+    }
+
+    /// Return whether the checkpointed ownership changed.
+    pub fn pin(&mut self, slot: PageSlot, uid: &str, sequence: u64) -> bool {
         let pins = self.pins.entry(uid.to_owned()).or_default();
         if let Some(previous) = pins.slots.get_mut(&slot.0) {
-            *previous = (*previous).max(sequence);
+            if *previous >= sequence {
+                return false;
+            }
+            *previous = sequence;
         } else {
             pins.floor = pins.floor.min(sequence);
             pins.slots.insert(slot.0, sequence);
             self.segments[self.entries[slot.0 as usize].segment as usize].pins += 1;
         }
+        true
     }
 
-    pub fn retain_pins(&mut self, mut floor: impl FnMut(&str) -> Option<u64>) {
+    pub fn retain_pins(&mut self, mut floor: impl FnMut(&str) -> Option<u64>) -> bool {
+        let mut changed = false;
         self.pins.retain(|uid, pins| {
             let minimum = floor(uid);
             if minimum.is_some_and(|seq| seq <= pins.floor) {
@@ -466,11 +488,13 @@ impl Slots {
                     return true;
                 }
                 self.segments[self.entries[slot as usize].segment as usize].pins -= 1;
+                changed = true;
                 false
             });
             pins.floor = minimum.unwrap_or_default();
             !pins.slots.is_empty()
         });
+        changed
     }
 
     fn replace(&mut self, slot: PageSlot, next: SegmentId) -> Option<Removed> {

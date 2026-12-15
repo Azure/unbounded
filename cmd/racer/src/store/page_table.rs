@@ -138,6 +138,8 @@ impl Walk {
 /// A stored page borrowed from the table.
 #[derive(Clone)]
 struct PageView<'a> {
+    disk: &'a Slots,
+    slot: PageSlot,
     page: &'a PageId,
     page_size: racer_wire::object::PageSize,
     location: RecordLocation,
@@ -152,11 +154,30 @@ impl PageView<'_> {
             location: self.location,
             metadata: self.metadata.clone(),
             key_id: self.key_id,
+            pins: Vec::new(),
         }
     }
 
     fn into_owned(self) -> (PageId, IndexedPage) {
         (self.page.clone(), self.into_entry())
+    }
+
+    fn checkpoint_bytes(&self) -> usize {
+        self.disk.pins(self.slot).fold(
+            super::checkpoint::snapshot_entry_bytes(self.metadata),
+            |bytes, (uid, _)| bytes.saturating_add(super::checkpoint::snapshot_pin_bytes(uid)),
+        )
+    }
+
+    fn into_checkpoint(self) -> (PageId, IndexedPage) {
+        let pins = self
+            .disk
+            .pins(self.slot)
+            .map(|(uid, seq)| (uid.to_owned(), seq))
+            .collect();
+        let (page, mut entry) = self.into_owned();
+        entry.pins = pins;
+        (page, entry)
     }
 }
 
@@ -291,6 +312,9 @@ pub struct IndexedPage {
     pub page_size: racer_wire::object::PageSize,
     pub metadata: VersionMetadata,
     pub key_id: KeyId,
+    /// Prefill UID and last acknowledged routing sequence in UID order.
+    /// Only checkpoint and rebuild walks copy these, never ordinary reads.
+    pub pins: Vec<(String, u64)>,
 }
 #[derive(Clone)]
 pub struct IndexSnapshot {
@@ -352,8 +376,12 @@ impl PageTable {
     /// Mutable page state. Every caller counts as a mutation of checkpoint
     /// content, so a periodic checkpoint cannot skip a changed index.
     fn state_mut(&self) -> std::cell::RefMut<'_, State> {
-        self.generation.set(self.generation.get().wrapping_add(1));
+        self.mark_changed();
         self.state.borrow_mut()
+    }
+
+    fn mark_changed(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
     }
 
     /// Mutable page state for updates that never change checkpoint content:
@@ -438,14 +466,18 @@ impl PageTable {
         }
         let mut state = self.state.borrow_mut();
         let (_, slot, _) = state.slot(page).ok_or(Error::Unavailable)?;
-        state.arena_mut()?.disk.pin(slot, uid, sequence);
+        if state.arena_mut()?.disk.pin(slot, uid, sequence) {
+            self.mark_changed();
+        }
         Ok(true)
     }
 
     /// Keep holds at or above each prefill's ready sequence, or none for a removed UID.
     pub(crate) fn retain_pins(&self, floor: impl FnMut(&str) -> Option<u64>) {
-        if let Some(arena) = self.state.borrow_mut().arena.as_mut() {
-            arena.disk.retain_pins(floor);
+        if let Some(arena) = self.state.borrow_mut().arena.as_mut()
+            && arena.disk.retain_pins(floor)
+        {
+            self.mark_changed();
         }
     }
 
@@ -738,7 +770,7 @@ impl PageTable {
     pub fn snapshot(&self) -> Result<IndexSnapshot> {
         let s = self.state.borrow();
         Ok(IndexSnapshot {
-            entries: s.iter().map(|view| view.into_owned()).collect(),
+            entries: s.iter().map(PageView::into_checkpoint).collect(),
             metadata: s.metadata.values().cloned().collect(),
         })
     }
@@ -758,6 +790,14 @@ impl PageTable {
     /// Reject an already oversized cut without pausing writes or cloning state.
     pub(super) fn preflight_snapshot(&self, remaining: &mut usize) -> Result<()> {
         let state = self.state.borrow();
+        if let Some(arena) = &state.arena {
+            for (uid, count) in arena.disk.pin_counts() {
+                let bytes = super::checkpoint::snapshot_pin_bytes(uid)
+                    .checked_mul(count)
+                    .ok_or(Error::Overloaded)?;
+                *remaining = remaining.checked_sub(bytes).ok_or(Error::Overloaded)?;
+            }
+        }
         for bytes in state
             .iter()
             .map(|view| super::checkpoint::snapshot_entry_bytes(view.metadata))
@@ -799,12 +839,10 @@ impl PageTable {
         let result =
             self.state_cursor()
                 .walk(Walk::Checkpoint, after, limit, |view| {
-                    match remaining
-                        .checked_sub(super::checkpoint::snapshot_entry_bytes(view.metadata))
-                    {
+                    match remaining.checked_sub(view.checkpoint_bytes()) {
                         Some(left) => {
                             *remaining = left;
-                            Some(view.into_owned())
+                            Some(view.into_checkpoint())
                         }
                         None => {
                             over = true;
@@ -1174,6 +1212,10 @@ impl State {
                         location: view.location,
                         metadata: self.versions[&page.version].0.clone(),
                         key_id: keys[slot.0 as usize],
+                        pins: disk
+                            .pins(slot)
+                            .map(|(uid, seq)| (uid.to_owned(), seq))
+                            .collect(),
                     },
                     charges[slot.0 as usize].take(),
                 )
@@ -1200,6 +1242,8 @@ impl State {
     fn view<'a>(&'a self, arena: &'a Arena, slot: PageSlot, view: &EntryView) -> PageView<'a> {
         let page = arena.slots.key(slot).expect("interned page");
         PageView {
+            disk: &arena.disk,
+            slot,
             page,
             page_size: self.page_size,
             location: view.location,
@@ -1327,6 +1371,7 @@ impl State {
             location,
             metadata,
             key_id,
+            ..
         } = entry;
         if !self.accepts(page_size) {
             self.release(reservation);
@@ -1382,6 +1427,7 @@ impl State {
             location,
             metadata,
             key_id,
+            pins,
         } = entry;
         if !self.accepts(page_size) {
             return Err(Error::InvalidRequest);
@@ -1402,6 +1448,9 @@ impl State {
                 return Err(error.into());
             }
         };
+        for (uid, sequence) in pins {
+            arena.disk.pin(slot, &uid, sequence);
+        }
         arena.keys[slot.0 as usize] = key_id;
         self.page_size = page_size;
         if replaced.is_none() {
@@ -1707,6 +1756,7 @@ mod tests {
                 number: crate::model::PageNumber(0),
             },
             IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 metadata,
                 key_id: crate::model::key_id_from_generation(1, 1).unwrap(),
@@ -2250,6 +2300,7 @@ mod accounting_tests {
                 number: crate::model::PageNumber(0),
             },
             IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 metadata,
                 key_id: crate::model::key_id_from_generation(1, 1).unwrap(),
@@ -2375,6 +2426,7 @@ mod state_tests {
 
     fn entry(page: &PageId, segment: u64) -> IndexedPage {
         IndexedPage {
+            pins: vec![],
             page_size: racer_wire::object::PageSize::DEFAULT,
             location: RecordLocation {
                 segment: SegmentId(segment),

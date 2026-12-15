@@ -41,7 +41,7 @@ impl Worker {
     }
 
     pub fn due(&mut self, now: Instant) -> bool {
-        if now < self.next {
+        if now < self.next || !self.desired.listed() {
             return false;
         }
         self.next = now + Duration::from_secs(5);
