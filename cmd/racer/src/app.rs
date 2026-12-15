@@ -2044,7 +2044,7 @@ impl WorkerApplication {
             {
                 self.store.writer.index().retain_pins(|uid| {
                     let (cache, floor) = prefills.pin_floor(uid, snapshot.sequence.0)?;
-                    prefetch_keeps(&snapshot, &self.local, &cache).then_some(floor)
+                    prefill_pin_floor(&snapshot, &cache, floor)
                 });
                 if self.worker == self.node.control_worker {
                     prefills.run(
@@ -2749,6 +2749,16 @@ fn prefetch_keeps(
     cache: &racer_wire::control::CacheId,
 ) -> bool {
     snapshot.caches.contains(cache) && snapshot.membership.serves(cache, local)
+}
+
+/// A selector change can leave the only resident copy outside the pool.
+/// Keep its pins until the replacement owners advance the ready sequence.
+fn prefill_pin_floor(
+    snapshot: &Snapshot,
+    cache: &racer_wire::control::CacheId,
+    floor: u64,
+) -> Option<u64> {
+    snapshot.caches.contains(cache).then_some(floor)
 }
 
 impl WorkerApplication {
