@@ -358,6 +358,29 @@ func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duratio
 	return s, 0, nil
 }
 
+// checkedHost verifies both identities before using the recorded check. A
+// Node can be rebuilt, and the host can change without a new Node UID.
+func (p *pass) checkedHost() (identity.AgentInfo, error) {
+	if p.node == nil {
+		return identity.AgentInfo{}, errors.New("the Node doesn't exist")
+	}
+
+	if p.state.NodeUID == "" || p.state.NodeUID != p.node.UID {
+		return identity.AgentInfo{}, errors.New("the recorded check doesn't match this Node's UID")
+	}
+
+	info, err := agentInfoOf(p.node)
+	if err != nil {
+		return identity.AgentInfo{}, err
+	}
+
+	if p.state.Grant == nil || info.MachineID != p.state.Grant.MachineID {
+		return identity.AgentInfo{}, errors.New("the recorded check doesn't match this host's machineId")
+	}
+
+	return info, nil
+}
+
 // sendCheck sends the check the first pass of checking recorded. The check's
 // first send can trust its answer: one that took no grant leaves none to end.
 // When the check may have been sent before, as by a pass whose result wasn't
@@ -365,30 +388,26 @@ func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duratio
 // answer shows it has none open for the node. An answer that may hold a grant
 // without offering it leaves the grant to end either way.
 func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, time.Duration, error) {
-	if p.node == nil {
-		return s.idle(p.now, "the Node doesn't exist"), 0, nil
-	}
-
-	// An earlier leader may already have sent the check. End any grant it
-	// took, even for checks recorded before the Node UID was saved.
-	if s.NodeUID == "" || s.NodeUID != p.node.UID {
-		return s.idle(p.now, "the recorded check doesn't match this Node's UID"), 0, nil
-	}
-
-	check := s.Grant.check()
-
-	ca, err := r.ca(ctx, p.settings)
-	if err != nil {
-		if r.unsent.sending(p.machine.Name, s.Grant.At) {
+	first := r.unsent.sending(p.machine.Name, s.Grant.At)
+	notSent := func(reason string) (State, time.Duration, error) {
+		if first {
 			s.Grant = nil
 		}
 
-		return s.idle(p.now, "Nebraska can't be reached: "+err.Error()), 0, nil
+		return s.idle(p.now, reason), 0, nil
 	}
 
-	first := r.unsent.sending(p.machine.Name, s.Grant.At)
+	info, err := p.checkedHost()
+	if err != nil {
+		return notSent(err.Error())
+	}
 
-	result, err := r.Nebraska.UpdateCheck(ctx, ca, check)
+	ca, err := r.ca(ctx, p.settings)
+	if err != nil {
+		return notSent("Nebraska can't be reached: " + err.Error())
+	}
+
+	result, err := r.Nebraska.UpdateCheck(ctx, ca, s.Grant.check())
 	if err != nil {
 		if omaha.NoGrant(err) {
 			// The check never reached Nebraska's Omaha endpoint, as when
@@ -396,11 +415,7 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 			reason := "the update check didn't reach Nebraska: " + err.Error()
 			r.event(p, corev1.EventTypeWarning, "NebraskaUnreachable", reason)
 
-			if first {
-				s.Grant = nil
-			}
-
-			return s.idle(p.now, reason), 0, nil
+			return notSent(reason)
 		}
 
 		// The check may have reached Nebraska and taken a grant, though its
@@ -410,6 +425,10 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 
 	switch result.Kind {
 	case omaha.Granted:
+		if !isUpgrade(s.Grant.Version, info.CurrentVersion, result.Version) {
+			return s.idle(p.now, "Nebraska didn't offer a newer semver version"), 0, nil
+		}
+
 		return r.grant(p, s, result.Version), 0, nil
 	case omaha.InProgress:
 		// An update that was interrupted, or that started before a hold
@@ -433,18 +452,13 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 
 // isUpgrade checks both the version sent to Nebraska and the one the node
 // reports now: agent-info may have changed since the check was recorded.
-func isUpgrade(node *corev1.Node, checked, offered string) bool {
+func isUpgrade(checked, running, offered string) bool {
 	target, err := semver.StrictNewVersion(offered)
 	if err != nil {
 		return false
 	}
 
-	info, err := agentInfoOf(node)
-	if err != nil {
-		return false
-	}
-
-	for _, version := range []string{checked, info.CurrentVersion} {
+	for _, version := range []string{checked, running} {
 		current, err := semver.StrictNewVersion(version)
 		if err != nil || !target.GreaterThan(current) {
 			return false
@@ -457,15 +471,6 @@ func isUpgrade(node *corev1.Node, checked, offered string) bool {
 // grant asks the agent to stage an upgrade. A repeat check can change the
 // target, but never the grant's identity or start time.
 func (r *Reconciler) grant(p *pass, s State, version string) State {
-	if !isUpgrade(p.node, s.Grant.Version, version) {
-		reason := "Nebraska didn't offer a newer semver version"
-		if s.Phase == PhaseStaging {
-			return s.held(p.now, "the agent refused the stage request: "+reason, false)
-		}
-
-		return s.idle(p.now, reason)
-	}
-
 	if version != s.TargetVersion {
 		s.Attempts = 0
 	}
@@ -482,6 +487,31 @@ func (r *Reconciler) grant(p *pass, s State, version string) State {
 		contract.NewRequest(contract.OperationStage, "", version, sourceOf(s.Grant.check())))
 }
 
+// checkStageWrite revalidates a stage that may not have reached the Node,
+// as after a patch conflict. A matching request is already in the agent's hands.
+func (p *pass) checkStageWrite() error {
+	s := p.state
+	if s.Request == nil {
+		return errors.New("the stage request is missing")
+	}
+
+	value, err := s.Request.Marshal()
+	if err != nil || p.node.Annotations[Keys.Request] == value {
+		return err
+	}
+
+	info, err := p.checkedHost()
+	if err != nil {
+		return err
+	}
+
+	if !isUpgrade(s.Grant.Version, info.CurrentVersion, s.Request.TargetVersion) {
+		return errors.New("the recorded stage request isn't an upgrade")
+	}
+
+	return nil
+}
+
 // staging waits for the agent to stage the version, then starts the drain.
 func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration, error) {
 	s := p.state
@@ -491,6 +521,12 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 	}
 
 	status := answer(p.node, Keys.Status, s.Request)
+	if status == nil {
+		if err := p.checkStageWrite(); err != nil {
+			return s.idle(p.now, err.Error()), 0, nil
+		}
+	}
+
 	if status == nil || !status.Code.Final() {
 		return waitForStatus(p, status, p.settings.StageDeadline(), false), pollInterval, nil
 	}
@@ -520,13 +556,12 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		// Nebraska's channel may have moved on since the grant. Only the
 		// grant's own check repeats it: a check built from today's settings
 		// or labels could take a second grant.
-		if s.Grant == nil {
-			return s.held(p.now, "the agent refused the stage request: "+status.Message, false), 0, nil
-		}
-
-		result, err := r.updateCheck(ctx, p, s.Grant.check())
-		if err == nil && result.Kind == omaha.Granted && result.Version != s.TargetVersion {
-			return r.grant(p, s, result.Version), 0, nil
+		if info, err := p.checkedHost(); err == nil {
+			result, err := r.updateCheck(ctx, p, s.Grant.check())
+			if err == nil && result.Kind == omaha.Granted && result.Version != s.TargetVersion &&
+				isUpgrade(s.Grant.Version, info.CurrentVersion, result.Version) {
+				return r.grant(p, s, result.Version), 0, nil
+			}
 		}
 
 		return s.held(p.now, "the agent refused the stage request: "+status.Message, false), 0, nil
@@ -617,7 +652,13 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 			return s, pollInterval, nil
 		}
 
-		return s.held(p.now, "the Node was rebuilt during finalize and didn't report a final commit in time", true), 0, nil
+		reason := "the Node was rebuilt during finalize and didn't report a final commit in time"
+		if commit != nil {
+			// The agent reports commit InProgress only after reboot.
+			return s.restartTimeout(p.now, reason, commit), 0, nil
+		}
+
+		return s.held(p.now, reason, true), 0, nil
 	}
 
 	// The node may restart before its finalize status is seen.
@@ -724,18 +765,23 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	}
 
 	if p.now.Sub(s.Since) > p.settings.RestartDeadline {
-		held := s.heldApp(p.now, "the node didn't come back in time, without "+strings.Join(missing, ", "))
-		if commit != nil && commit.Code.Final() {
-			held = committed(held)
-		} else {
-			// The agent can still finish the restart after the deadline.
-			held.KeepTaint = true
-		}
-
-		return held, 0, nil
+		return s.restartTimeout(p.now, "the node didn't come back in time, without "+strings.Join(missing, ", "), commit), 0, nil
 	}
 
 	return s, pollInterval, nil
+}
+
+// restartTimeout stops the app and keeps the taint while the agent may
+// still finish the restart.
+func (s State) restartTimeout(now time.Time, reason string, commit *contract.Status) State {
+	held := s.heldApp(now, reason)
+	if commit != nil && commit.Code.Final() {
+		return committed(held)
+	}
+
+	held.KeepTaint = true
+
+	return held
 }
 
 // committed returns a node held once its commit status is final, or once it

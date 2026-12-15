@@ -612,6 +612,7 @@ nodes' states. Then:
 | A node's `agent-info` is missing | `centerpivot-node-info` isn't running on it. | See [node-info doesn't start](#node-info-doesnt-start). |
 | A node's `agent-info` has no `currentVersion` | The host's os-release has no `IMAGE_VERSION`, or it isn't strict semver. | Move the node to an image that sets it. |
 | State reason `Nebraska didn't offer a newer semver version` | centerpivot couldn't verify the grant was an upgrade. | Compare the package version with `agent-info`. Check that both are strict semver and differ before the `+`. |
+| State reason `the recorded check doesn't match ...` or `the recorded stage request isn't an upgrade` | The Node or host changed, or the running version advanced before the request reached the Node. | Check the Node's UID and the `machineId` and `currentVersion` in `agent-info`. The next check starts fresh. |
 | `centerpivot_updates_blocked` reason `unavailable` | Nodes that aren't Ready, are cordoned, are held with their taint, are being rebuilt, or have an unfinished MachineOperation use every slot. | Bring them back, or raise `maxUnavailable`. With `maxUnavailable: 0`, this is expected. |
 | Reason `invalid_settings` | The Site's settings aren't valid, usually a `maxUnavailable` string that isn't a percentage. The active replica logs `No update starts in a Site whose settings aren't valid`. | Fix the setting. |
 | Reason `ending_grants` | A node in a Site that enables centerpivot has a stopped update centerpivot hasn't reported to this Nebraska yet. | See [GrantsNotEnded](#grantsnotended). |
@@ -656,7 +657,7 @@ The hold's reason says why:
 | `the node didn't come back in time, without ...` | The node didn't come back by `restartDeadline`. The reason lists what was missing: `the Node`, `the commit status`, `agent-info showing` the version, or `Ready`. If it's `agent-info`, the Nebraska package's version may not match the image's `IMAGE_VERSION`, or `centerpivot-node-info` isn't running; with Trident before 0.31.0, a fallback to the old version also looks like this. This stops the app. |
 | `the workloads moved off the node didn't recover in time` | Pods moved off the node couldn't start elsewhere within `recoveryDeadline`. Check them. This stops the app. |
 | `the Node is gone, and didn't come back in time` | The Node was deleted during the update, and no new one registered by `restartDeadline`. |
-| `the Node was rebuilt during finalize` | The replacement Node didn't report a final commit in time. Check the host before clearing the hold. centerpivot won't replay the old request on a replacement Node. |
+| `the Node was rebuilt during finalize` | The replacement Node didn't report a final commit in time. A matching commit `InProgress` shows the host rebooted, so centerpivot also stops the app in that case. Check the host before clearing the hold. centerpivot won't replay the old request on a replacement Node. |
 
 Then [clear the hold](#clear-a-hold).
 

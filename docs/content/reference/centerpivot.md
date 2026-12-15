@@ -242,7 +242,7 @@ metadata after `+` doesn't count. When the check is sent for the first time:
 |---|---|---|
 | Nebraska has no update | Nothing to end. | empty |
 | Nebraska refused the check, for any reason | Nothing to end: Nebraska refuses only before it grants anything. | `Nebraska refused the update check: ...`, with Nebraska's status |
-| Nebraska grants an older, equal, or invalid version, or the running version can't be verified | Ends the grant. | `Nebraska didn't offer a newer semver version` |
+| Nebraska grants an older, equal, or invalid version | Ends the grant. | `Nebraska didn't offer a newer semver version` |
 | Nebraska has an update in progress for the node, from an update interrupted earlier | Ends it. | `Nebraska had an update in progress for the node, which is ended` |
 | Nebraska accepts the check without offering an update the node can use | Ends whatever grant the check may hold. | `Nebraska's answer to the update check offered no update the node can use, though it may have granted one, which is ended: ...` |
 | The node can't be checked | Nothing to end; no check is recorded. | Why, such as `the node has no centerpivot.unbounded-cloud.io/app label, and the Site has 2 apps` |
@@ -253,10 +253,15 @@ metadata after `+` doesn't count. When the check is sent for the first time:
 
 Whatever the outcome, the node is next due `checkInterval` after this check.
 
-centerpivot records the check and the Node UID in the state before it sends
-the check. It never sends a recorded check for a different Node UID. If the pass
-that sent it can't write the result, or a new leader takes over in between, the
-check is sent again. Nebraska answers a repeat with the same grant, and
+centerpivot records the check and the Node UID before sending it. Before each
+send it verifies the Node UID and the host's `machineId` in `agent-info`.
+If either can't be verified, it returns to Idle. A check known to be unsent
+leaves no grant to end. Otherwise it ends any possible grant using the
+original identity.
+
+If the pass that sent the check can't write the result, or a new leader takes
+over in between, the check is sent again for the same Node and host.
+Nebraska answers a repeat with the same grant, and
 centerpivot keeps the recorded time, which is no later than Nebraska's. But the
 earlier send may have taken a grant whatever the repeat's answer, so a check
 that may have been sent before trusts only an answer that shows Nebraska has no
@@ -468,7 +473,8 @@ too. Give rollouts that should fail independently their own app IDs.
 | The agent replaces a successful `finalize` status with a failure, with no commit: the restart failed | Node | Kept |
 | The third failed [attempt](#attempts) at one version | Node | Removed |
 | The Node is gone past `restartDeadline` in Staging or Draining | Node | Removed |
-| The Node is gone or rebuilt in Finalizing and the [rebuild deadline](#rebuilds) passes without a final commit | Node | Kept |
+| The Node is gone or rebuilt in Finalizing and the [rebuild deadline](#rebuilds) passes without a matching commit status | Node | Kept |
+| The rebuilt Node reports commit `InProgress` at that deadline | App | Kept |
 | The state annotation can't be read | Node | Removed |
 | The commit status is `TargetBootFailed`: the node fell back to its old copy | App | Removed |
 | The commit status is any other failure | App | Removed |
@@ -911,9 +917,9 @@ Deleting a Node rebuilds the node's nspawn machine. The Machine's state
 survives, and `trident-acl-agent` waits for the new Node.
 
 1. While the Node is gone, the Machine uses a slot.
-2. In Checking, if the Node is gone, its UID changed, or an older controller
-   recorded a check without a UID, centerpivot goes back to Idle and ends any
-   grant the check may have taken. The next check starts fresh.
+2. In Checking, if the Node is gone, its UID or `machineId` changed, or an
+   older controller recorded a check without a UID, centerpivot goes back to
+   Idle and ends any grant the check may have taken. The next check starts fresh.
 3. A Node rebuilt in Staging or Draining ends the update: the node goes back to
    Idle, its grant is ended, and it starts over at a later check. No attempt is
    counted. centerpivot never writes the old update's request to the new Node,
@@ -922,6 +928,8 @@ survives, and `trident-acl-agent` waits for the new Node.
    taint, but no `finalize` request. centerpivot waits for a final commit status
    until the combined finalize and restart deadlines after the request. Without
    one it holds the node, keeping its taint and slot until the hold is cleared.
+   A matching commit `InProgress` means the host rebooted, so it also stops the
+   app at that deadline. `InProgress` doesn't extend the wait.
 5. If the Node stays missing past `restartDeadline` in Staging, Draining or
    Finalizing, centerpivot holds the node on its own. In Restarting it also
    stops the app. In both Finalizing and Restarting the hold keeps the slot,
@@ -957,9 +965,12 @@ All of centerpivot's state is on Nodes and Machines, written with each object's
 `resourceVersion`, so a new leader continues where the old one stopped, and two
 overlapping leaders can't both write a request. A request recorded by a pass
 whose Node write failed is written later only if it's still within its
-deadlines. An update check an earlier leader recorded may already have been
-sent, so when the new leader sends it, it ends the grant the earlier send may
-have taken unless Nebraska's answer shows none is open (see
+deadlines. Before retrying a `stage` write, centerpivot verifies the host
+identity and checks that the target is still an upgrade. A matching request
+or status, including `InProgress`, means the stage was already issued, so
+centerpivot follows its status instead. An earlier leader may already have sent
+a recorded check. The new leader ends any grant the earlier send may have
+taken unless Nebraska's answer shows none is open (see
 [Checking's outcomes](#checkings-outcomes)).
 
 ### Turning centerpivot off
