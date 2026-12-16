@@ -327,6 +327,15 @@ func TestResolveOCIImage_DefaultForHostDistro(t *testing.T) {
 	}
 }
 
+func TestHostMachineIDMountsBindTheMachineIDOnAzureContainerLinux(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, []config.AdditionalHostMount{{
+		Source: "/etc/machine-id", Target: "/run/unbounded/host/machine-id", ReadOnly: true,
+	}}, hostMachineIDMounts(true))
+	assert.Empty(t, hostMachineIDMounts(false))
+}
+
 func TestHostDistroFromOSReleaseData(t *testing.T) {
 	tests := []struct {
 		name      string

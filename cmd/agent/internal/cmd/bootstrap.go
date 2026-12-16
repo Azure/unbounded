@@ -15,6 +15,7 @@ import (
 	"github.com/Azure/unbounded/cmd/agent/internal/bootstrap"
 	"github.com/Azure/unbounded/cmd/agent/internal/daemon"
 	"github.com/Azure/unbounded/cmd/agent/internal/installstate"
+	"github.com/Azure/unbounded/cmd/agent/internal/nspawnops"
 	"github.com/Azure/unbounded/internal/fsutil"
 	"github.com/Azure/unbounded/internal/hostroot"
 	"github.com/Azure/unbounded/internal/provision"
@@ -189,7 +190,7 @@ func (s *agentStages) recordAttestation(ctx context.Context) error {
 // visible and lets the daemon resolve it.
 func (s *agentStages) nodeStartTask(nodeAlreadyBuilt bool) phases.Task {
 	tasks := []phases.Task{
-		nodestart.StartNode(s.log, s.gs.NodeStart),
+		nspawnops.StartNode(s.log, s.gs.NodeStart),
 		nodestart.WaitForKubeletBootstrap(s.log, s.gs.NodeStart.MachineName),
 	}
 

@@ -174,6 +174,13 @@ const (
 	// device plugins inside the nspawn machine.
 	NvidiaDriverDir = "/run/nvidia/driver"
 
+	// HostMachineIDPath is where the host's /etc/machine-id is bound,
+	// read-only, in an Azure Container Linux host's nspawn machines, which
+	// have their own /etc/machine-id. Pods on the node read the host's
+	// identity from it, such as centerpivot's node-info, which works out the
+	// host's Nebraska instance ID.
+	HostMachineIDPath = "/run/unbounded/host/machine-id"
+
 	NvidiaContainerRuntimePath = "/usr/bin/nvidia-container-runtime"
 	NvidiaRuntimeClassName     = "nvidia"
 	NvidiaCTKPath              = "/usr/bin/nvidia-ctk"
