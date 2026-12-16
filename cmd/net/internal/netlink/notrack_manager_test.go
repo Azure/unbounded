@@ -6,7 +6,6 @@ package netlink
 import (
 	"errors"
 	"fmt"
-	"net/netip"
 	"slices"
 	"testing"
 )
@@ -186,7 +185,7 @@ func TestDedupeAndSortEmpty(t *testing.T) {
 	}
 }
 
-func TestReconcileCIDRsSubtractsProtectedPrefixes(t *testing.T) {
+func TestReconcileCIDRsExcludesCoveredPrefixes(t *testing.T) {
 	t.Parallel()
 
 	ipv4 := &recordingNotrackIPTables{fakeIPTables: &fakeIPTables{}}
@@ -212,20 +211,12 @@ func TestReconcileCIDRsSubtractsProtectedPrefixes(t *testing.T) {
 		t.Fatalf("protected node CIDR retained a NOTRACK rule: %v", notrackCIDRs)
 	}
 
-	if slices.Contains(notrackCIDRs, "10.132.0.0/16") {
-		t.Fatalf("broad protected supernet was not split: %v", notrackCIDRs)
-	}
-
-	for _, cidr := range []string{"10.132.0.0/24", "10.132.10.0/24"} {
-		for _, candidate := range notrackCIDRs {
-			if netip.MustParsePrefix(candidate).Overlaps(netip.MustParsePrefix(cidr)) {
-				t.Fatalf("protected CIDR %s overlaps NOTRACK remainder %s", cidr, candidate)
-			}
-		}
+	if !slices.Equal(notrackCIDRs, []string{"10.132.0.0/16"}) {
+		t.Fatalf("partially covered NOTRACK supernet was not retained whole: %v", notrackCIDRs)
 	}
 }
 
-func TestSubtractCIDRs(t *testing.T) {
+func TestExcludeCoveredCIDRs(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
@@ -248,10 +239,7 @@ func TestSubtractCIDRs(t *testing.T) {
 			name:       "protected IPv4 subset",
 			candidates: []string{"10.128.0.0/16"},
 			protected:  []string{"10.128.1.0/24"},
-			want: []string{
-				"10.128.0.0/24", "10.128.128.0/17", "10.128.16.0/20", "10.128.2.0/23",
-				"10.128.32.0/19", "10.128.4.0/22", "10.128.64.0/18", "10.128.8.0/21",
-			},
+			want:       []string{"10.128.0.0/16"},
 		},
 		{
 			name:       "protected IPv4 subset and superset",
@@ -279,20 +267,20 @@ func TestSubtractCIDRs(t *testing.T) {
 			name:       "protected IPv6 subset",
 			candidates: []string{"fd00::/120"},
 			protected:  []string{"fd00::80/121"},
-			want:       []string{"fd00::/121"},
+			want:       []string{"fd00::/120"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := subtractCIDRs(tc.candidates, tc.protected)
+			got := excludeCoveredCIDRs(tc.candidates, tc.protected)
 			if len(got) != len(tc.want) {
-				t.Fatalf("subtractCIDRs() = %v, want %v", got, tc.want)
+				t.Fatalf("excludeCoveredCIDRs() = %v, want %v", got, tc.want)
 			}
 
 			for i := range tc.want {
 				if got[i] != tc.want[i] {
-					t.Fatalf("subtractCIDRs() = %v, want %v", got, tc.want)
+					t.Fatalf("excludeCoveredCIDRs() = %v, want %v", got, tc.want)
 				}
 			}
 		})

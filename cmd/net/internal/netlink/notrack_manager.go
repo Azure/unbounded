@@ -337,11 +337,11 @@ func (m *NotrackManager) reconcileFamily(ipt forwardIPTables, family string, ctS
 		}
 	}
 
-	// CT --notrack for each supernet remainder. Protected pod and return CIDRs
-	// take precedence, including when they are narrower than a supernet.
+	// CT --notrack for each supernet not fully covered by a protected pod or
+	// return CIDR. Partial coverage is handled by the earlier RETURN rules.
 	protectedCIDRs := append(append([]string(nil), podCIDRs...), returnCIDRs...)
 
-	notrackCIDRs := subtractCIDRs(supernets, protectedCIDRs)
+	notrackCIDRs := excludeCoveredCIDRs(supernets, protectedCIDRs)
 	for _, cidr := range notrackCIDRs {
 		rule := []string{
 			"-d", cidr,
@@ -456,10 +456,10 @@ func splitByFamily(cidrs []string) (v4, v6 []string) {
 	return v4, v6
 }
 
-// subtractCIDRs removes protected prefixes from candidates and returns the
-// resulting, disjoint prefixes. A protected subset splits a broader candidate;
-// a protected superset removes the candidate entirely.
-func subtractCIDRs(candidates, protected []string) []string {
+// excludeCoveredCIDRs removes candidates fully covered by a protected prefix.
+// Partial coverage is retained because the earlier RETURN rule handles the
+// protected subset before the broad NOTRACK rule is evaluated.
+func excludeCoveredCIDRs(candidates, protected []string) []string {
 	protectedPrefixes := make([]netip.Prefix, 0, len(protected))
 	for _, cidr := range protected {
 		prefix, err := netip.ParsePrefix(cidr)
@@ -476,58 +476,23 @@ func subtractCIDRs(candidates, protected []string) []string {
 			continue
 		}
 
-		remainders := []netip.Prefix{candidate.Masked()}
+		candidate = candidate.Masked()
+		covered := false
 
-		for _, excluded := range protectedPrefixes {
-			var next []netip.Prefix
-			for _, remainder := range remainders {
-				next = append(next, subtractCIDRPrefix(remainder, excluded)...)
-			}
-
-			remainders = next
-			if len(remainders) == 0 {
+		for _, prefix := range protectedPrefixes {
+			if prefix.Addr().BitLen() == candidate.Addr().BitLen() &&
+				prefix.Bits() <= candidate.Bits() && prefix.Contains(candidate.Addr()) {
+				covered = true
 				break
 			}
 		}
 
-		for _, remainder := range remainders {
-			result = append(result, remainder.String())
+		if !covered {
+			result = append(result, candidate.String())
 		}
 	}
 
 	return dedupeAndSort(result)
-}
-
-func subtractCIDRPrefix(candidate, protected netip.Prefix) []netip.Prefix {
-	if candidate.Addr().BitLen() != protected.Addr().BitLen() || !candidate.Overlaps(protected) {
-		return []netip.Prefix{candidate}
-	}
-
-	if protected.Bits() <= candidate.Bits() {
-		return nil
-	}
-
-	childBits := candidate.Bits() + 1
-	left := netip.PrefixFrom(candidate.Addr(), childBits).Masked()
-	rightAddr := prefixChildAddr(candidate)
-	right := netip.PrefixFrom(rightAddr, childBits).Masked()
-
-	return append(subtractCIDRPrefix(left, protected), subtractCIDRPrefix(right, protected)...)
-}
-
-func prefixChildAddr(prefix netip.Prefix) netip.Addr {
-	bit := prefix.Bits()
-	if prefix.Addr().Is4() {
-		addr := prefix.Addr().As4()
-		addr[bit/8] |= 1 << (7 - uint(bit%8))
-
-		return netip.AddrFrom4(addr)
-	}
-
-	addr := prefix.Addr().As16()
-	addr[bit/8] |= 1 << (7 - uint(bit%8))
-
-	return netip.AddrFrom16(addr)
 }
 
 // dedupeAndSort returns a sorted, deduplicated copy of the input slice.
