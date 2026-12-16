@@ -16,6 +16,7 @@ import (
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
+	"github.com/Azure/unbounded/pkg/agent/aclupdate"
 )
 
 // The defaults of the Site's centerPivot settings.
@@ -145,13 +146,13 @@ func (s Settings) Slots(managed int) int {
 // StageDeadline is how long the agent has to stage a version: its own timeout
 // for the download, and the status deadline for the rest.
 func (s Settings) StageDeadline() time.Duration {
-	return names.AgentStageTimeout + s.StatusDeadline
+	return aclupdate.StageTimeout + s.StatusDeadline
 }
 
 // FinalizeDeadline is how long the agent has to finalize: its own timeout,
 // and the status deadline for the rest.
 func (s Settings) FinalizeDeadline() time.Duration {
-	return names.AgentFinalizeTimeout + s.StatusDeadline
+	return aclupdate.FinalizeTimeout + s.StatusDeadline
 }
 
 // Validate checks the Nebraska URL, maxUnavailable and deadlines even for

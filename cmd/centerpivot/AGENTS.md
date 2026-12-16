@@ -18,9 +18,10 @@ Everything else is under `internal/`, which Go lets only `cmd/centerpivot`
 import. When code outside needs something new, add it to one of these two
 packages, as narrowly as you can, rather than exporting another package.
 
-`hostagent` is linked into the agent binary, so keep it small. It imports only
-the agent's own packages, `internal/names`, two small helpers from the repo's
-`internal/`, and client-go's kubeconfig types.
+`hostagent` is linked into the agent binary, so keep it small. It decides
+enrollment and delegates Trident configuration and cleanup to the shared agent
+library. Only the three Trident protocol keys follow the configured annotation
+prefix. Keep the controller and the Node admission policy in agreement.
 
 The other components own what they write. The operator's centerpivot component
 installs centerpivot and reports holds. The host agent binds the host's
