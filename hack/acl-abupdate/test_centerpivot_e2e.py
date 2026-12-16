@@ -260,6 +260,16 @@ class IgnitionTest(unittest.TestCase):
 
 
 class SampleTest(unittest.TestCase):
+    def test_external_protocol_keeps_identity_and_detects_default_writes(self) -> None:
+        worker = node()
+        worker["metadata"]["annotations"].update({e2e.REQUEST_ANNOTATION: "wrong",
+                                                 f"{e2e.EXTERNAL_PREFIX}/update-request": '{"operation":"stage"}'})
+        name = worker["metadata"]["name"]
+        sample = e2e.sample_of([name], {"items": [worker]}, {}, None, trident_prefix=e2e.EXTERNAL_PREFIX)
+        self.assertEqual(e2e.operations_seen([sample], name), {"stage"})
+        self.assertEqual(sample["nodes"][name]["defaultProtocolKeys"], ["update-request"])
+        self.assertEqual(sample["nodes"][name]["version"], "3.0.1")
+
     def test_node_view(self) -> None:
         state = {"phase": "Draining", "reason": "1 pods left to move", "attempts": 1, "grant": {"version": "3.0.2"},
                  "targetVersion": "3.0.2"}

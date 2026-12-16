@@ -90,7 +90,15 @@ boot only: a harness with another seed never replaces a base a VM runs on.
 
 ```bash
 hack/acl-abupdate/centerpivot_e2e.py test                 # up, every scenario, then down
+hack/acl-abupdate/centerpivot_e2e.py test --external-trident  # rolling with a host-selected prefix
 ```
+
+`--external-trident` installs directly from rendered manifests. Before the
+workers join, the hosts select `updates.example.com` in a systemd drop-in.
+The controller and admission policy use the same prefix. The rolling test
+checks that neither side uses the default protocol keys, the hosts keep the
+drop-in across reboot, and only the statuses remain when the update finishes.
+Enrollment, worker credentials, Machine state and node-info work as usual.
 
 Or a step at a time:
 
