@@ -250,13 +250,17 @@ func TestInvalidPrefixLeavesRunningAgentAlone(t *testing.T) {
 	systemctl := &fakeSystemctl{installed: true}
 	configure, host := aclHost(t, systemctl)
 	require.NoError(t, configure(managedNode("kube1")))
+
 	before, err := os.ReadFile(host.dropIn)
 	require.NoError(t, err)
+
 	systemctl.calls = nil
+
 	for _, prefix := range []string{"", "a/b", "invalid\nvalue", "updates..example.com"} {
 		err = host.reconcile(t.Context(), managedNode("kube2"), Config{Enabled: true, AnnotationPrefix: prefix})
 		require.Error(t, err)
 	}
+
 	after, err := os.ReadFile(host.dropIn)
 	require.NoError(t, err)
 	assert.Equal(t, before, after)
@@ -275,7 +279,9 @@ func TestRetryAfterSystemdFailure(t *testing.T) {
 	settings, err := os.ReadFile(host.dropIn)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(host.dropIn, append([]byte("# Old header\n"), settings...), 0o644))
+
 	systemctl.calls = nil
+
 	require.NoError(t, configure(worker))
 	assert.NotContains(t, systemctl.calls, "restart "+unit)
 
@@ -283,15 +289,21 @@ func TestRetryAfterSystemdFailure(t *testing.T) {
 	// is still watching the old prefix until the retry restarts it.
 	cfg := Config{Enabled: true, AnnotationPrefix: "next.example.com"}
 	systemctl.fail = "daemon-reload"
+
 	require.ErrorContains(t, host.reconcile(t.Context(), worker, cfg), "systemd unavailable")
+
 	systemctl.calls, systemctl.fail = nil, ""
+
 	require.NoError(t, host.reconcile(t.Context(), worker, cfg))
 	assert.Contains(t, systemctl.calls, "restart "+unit)
 	assert.NoFileExists(t, host.pending())
 
 	systemctl.fail = "disable"
+
 	require.ErrorContains(t, host.remove(t.Context()), "systemd unavailable")
+
 	systemctl.calls, systemctl.fail = nil, ""
+
 	require.NoError(t, host.remove(t.Context()))
 	assert.Equal(t, []string{"daemon-reload", "disable --now " + unit}, systemctl.calls)
 	assert.NoFileExists(t, host.pending())

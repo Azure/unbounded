@@ -187,6 +187,7 @@ func TestTridentPrefixInControllerAndPolicy(t *testing.T) {
 	t.Parallel()
 
 	const prefix = "updates.example.com"
+
 	dir := t.TempDir()
 	require.NoError(t, render.Render(filepath.Join("..", "..", "..", "deploy", "centerpivot"), dir,
 		map[string]string{"TridentAnnotationPrefix": prefix}))
@@ -196,6 +197,7 @@ func TestTridentPrefixInControllerAndPolicy(t *testing.T) {
 
 	var cm corev1.ConfigMap
 	require.NoError(t, yaml.Unmarshal(data, &cm))
+
 	var config map[string]any
 	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &config))
 	require.Equal(t, prefix, config["tridentAnnotationPrefix"])
@@ -209,6 +211,7 @@ func TestTridentPrefixInControllerAndPolicy(t *testing.T) {
 	assert.True(t, admits(t, policy, serviceUser, "acl-1", requested, empty))
 	assert.False(t, admits(t, policy, serviceUser, "acl-1", empty,
 		node(map[string]any{keys.Request: request(t, otherServer, appID)})))
+
 	for _, forbidden := range []string{contract.KeysFor(names.Prefix).Request, keys.Status, keys.CommitStatus} {
 		other := node(map[string]any{forbidden: valid})
 		assert.False(t, admits(t, policy, serviceUser, "acl-1", empty, other), forbidden)

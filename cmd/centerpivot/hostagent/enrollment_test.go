@@ -21,6 +21,7 @@ func TestEnrollmentAtWorkerStart(t *testing.T) {
 	cfg := tridentConfig(gs)
 	assert.True(t, cfg.Enabled, "pausing new checks must not interrupt an update")
 	assert.Equal(t, "centerpivot.unbounded-cloud.io", cfg.AnnotationPrefix)
+
 	gs.Kubelet.NodeLabels[names.ManagedLabel] = "false"
 	assert.False(t, tridentConfig(gs).Enabled)
 }

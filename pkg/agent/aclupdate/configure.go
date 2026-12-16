@@ -194,7 +194,9 @@ func (h tridentACLAgentHost) configure(ctx context.Context, gs *goalstates.NodeS
 
 	current, err := os.ReadFile(h.kubeconfig())
 	sameKubeconfig := err == nil && bytes.Equal(current, kubeconfig)
+
 	current, err = os.ReadFile(h.dropIn)
+
 	sameDropIn := err == nil && bytes.Equal(serviceSettings(current), serviceSettings([]byte(dropIn)))
 	if _, err := os.Stat(h.pending()); errors.Is(err, os.ErrNotExist) && sameKubeconfig && sameDropIn {
 		return h.run(ctx, "enable", "--now", unit)
@@ -203,11 +205,13 @@ func (h tridentACLAgentHost) configure(ctx context.Context, gs *goalstates.NodeS
 	if err := fsutil.WriteFileAtomic(h.pending(), nil, 0o600); err != nil {
 		return fmt.Errorf("record pending Trident reload: %w", err)
 	}
+
 	if !sameKubeconfig {
 		if err := fsutil.WriteFileAtomic(h.kubeconfig(), kubeconfig, 0o600); err != nil {
 			return fmt.Errorf("write trident-acl-agent kubeconfig: %w", err)
 		}
 	}
+
 	if !sameDropIn {
 		if err := fsutil.WriteFileAtomic(h.dropIn, []byte(dropIn), 0o644); err != nil {
 			return fmt.Errorf("write trident-acl-agent drop-in: %w", err)
@@ -263,6 +267,7 @@ func (h tridentACLAgentHost) remove(ctx context.Context) error {
 			return err
 		}
 	}
+
 	h.log.Info("Removed trident-acl-agent's configuration", "disabled", enabledByAgent)
 
 	return os.Remove(h.pending())
@@ -280,6 +285,7 @@ func serviceSettings(data []byte) []byte {
 	for len(data) > 0 && data[0] == '#' {
 		_, data, _ = bytes.Cut(data, []byte("\n"))
 	}
+
 	return data
 }
 

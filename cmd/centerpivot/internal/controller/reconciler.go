@@ -218,6 +218,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// Ending a grant doesn't retract a request. Keep the existing finalizer
 	// if a prefix change or a failed cleanup patch leaves that request live.
 	finalized := controllerutil.ContainsFinalizer(machine, names.GrantFinalizer)
+
 	keep := next.holdsGrant()
 	if finalized && !keep && (mismatch || !machine.DeletionTimestamp.IsZero()) && p.node != nil {
 		keep = before.ownsRequest(p.node.Annotations[key])

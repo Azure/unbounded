@@ -220,8 +220,10 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			continue
 		}
 
-		// A grant left to end must end before the node's next check.
+		// Only the reconciler may release the finalizer. Even after a grant
+		// ends it can still protect a request left under a previous prefix.
 		if node == nil || usage[name].unavailable || state.Phase != PhaseIdle || state.EndGrant != nil ||
+			slices.Contains(machine.Finalizers, names.GrantFinalizer) ||
 			node.Labels[names.PausedLabel] == "true" || !due(node, state, slots.settings, now) {
 			continue
 		}

@@ -323,6 +323,7 @@ func TestUpdateUsesOnlyTheConfiguredTridentAnnotations(t *testing.T) {
 	stage := h.request()
 	h.agentAnswers(Keys.Status, contract.CodeSuccess)
 	require.Equal(t, PhaseStaging, h.reconcile().Phase)
+
 	stale := stage
 	stale.NodeUpdateID = "550e8400-e29b-41d4-a716-446655440000"
 	h.agentAnswersTo(stale, h.r.Keys.Status, contract.CodeSuccess)
@@ -375,6 +376,7 @@ func TestChangingPrefixCannotMoveAnOutstandingRequest(t *testing.T) {
 	t.Parallel()
 
 	other := contract.KeysFor("updates.example.com")
+
 	for _, legacy := range []bool{true, false} {
 		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
 			t.Parallel()
@@ -386,6 +388,7 @@ func TestChangingPrefixCannotMoveAnOutstandingRequest(t *testing.T) {
 
 			h := newHarness(t)
 			h.r.Keys = original
+
 			state := h.runTo(PhaseFinalizing)
 			if legacy {
 				state.RequestKey = ""
@@ -424,9 +427,17 @@ func TestCleanupAfterLabelAndPrefixChange(t *testing.T) {
 	assert.Nil(t, stateOf(t, h.client, "acl-1").EndGrant, "the prefix doesn't affect Nebraska cleanup")
 	assert.Len(t, h.nebraska.failures, 1)
 	assert.Contains(t, h.node().Annotations, other.Request)
+	h.updateNode(func(n *corev1.Node) { n.Labels[names.ManagedLabel] = "true" })
+	h.wait(24 * time.Hour)
+	scheduler := &Scheduler{Client: h.client, Clock: h.clock}
+	require.NoError(t, scheduler.Schedule(t.Context()))
+	assert.Equal(t, PhaseIdle, stateOf(t, h.client, "acl-1").Phase)
+	assert.Contains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
+	h.updateNode(func(n *corev1.Node) { delete(n.Labels, names.ManagedLabel) })
 	h.r.Keys = other
 	h.reconcile()
 	assert.NotContains(t, h.node().Annotations, other.Request)
+	assert.NotContains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
 
 	// A subsequent request under the same key belongs to the new owner.
 	foreign := contract.NewRequest(contract.OperationStage, "", newer, contract.Source{Server: "https://example.com", AppID: "app", Track: "stable"})

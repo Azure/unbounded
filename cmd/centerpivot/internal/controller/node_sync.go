@@ -28,6 +28,7 @@ func (s State) ownsRequest(value string) bool {
 	}
 
 	var request contract.Request
+
 	return id != "" && value != "" && json.Unmarshal([]byte(value), &request) == nil && request.NodeUpdateID == id
 }
 
