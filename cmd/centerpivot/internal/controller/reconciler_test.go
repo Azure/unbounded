@@ -1527,6 +1527,9 @@ func TestAMachineDeletedDuringItsUpdate(t *testing.T) {
 		site.Spec.Components.CenterPivot.Enabled = ptr.To(false)
 		require.NoError(t, h.client.Update(t.Context(), &site))
 
+		// Even a prefix change must not strand the finalizer on a disabled Site.
+		h.restart()
+		h.r.Keys = contract.KeysFor("updates.example.com")
 		require.NoError(t, h.tryReconcile())
 		assert.True(t, deleted(t, h))
 	})

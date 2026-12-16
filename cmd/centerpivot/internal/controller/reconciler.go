@@ -147,14 +147,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	before := StateOf(machine)
-	// A controller restarted with a different prefix must never publish a
-	// recorded request a second time or mistake a missing status for failure.
-	// Idle can still owe the Node a cleanup patch under the old key.
-	key := cmp.Or(before.RequestKey, contract.KeysFor(names.Prefix).Request)
-	if key != r.Keys.Request && (before.Request != nil || (node != nil && before.ownsRequest(node.Annotations[key]))) {
-		return reconcile.Result{}, fmt.Errorf("unfinished Trident request under %s: restore the previous annotation prefix before continuing", key)
-	}
-
 	site := siteOf(node, machine, before)
 
 	settings, ok, err := r.settingsFor(ctx, site)
@@ -166,6 +158,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		// Nothing ends the grant of a Machine whose Site doesn't enable
 		// centerpivot, so it isn't kept from being deleted for it.
 		return reconcile.Result{}, r.releaseDeleted(ctx, machine)
+	}
+
+	// A controller restarted with a different prefix must never publish a
+	// recorded request a second time or mistake a missing status for failure.
+	// Idle can still owe the Node a cleanup patch under the old key.
+	key := cmp.Or(before.RequestKey, contract.KeysFor(names.Prefix).Request)
+	if key != r.Keys.Request && (before.Request != nil || (node != nil && before.ownsRequest(node.Annotations[key]))) {
+		return reconcile.Result{}, fmt.Errorf("unfinished Trident request under %s: restore the previous annotation prefix before continuing", key)
 	}
 
 	p := &pass{node: node, machine: machine, state: before, settings: settings, now: r.now()}
