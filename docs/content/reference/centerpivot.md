@@ -710,8 +710,8 @@ stopped for a while, or a stage started over after the channel moved.
 
 ## Labels, taints, annotations, and finalizers
 
-All of centerpivot's keys start with `centerpivot.unbounded-cloud.io/`, except
-Karpenter's and the Cluster Autoscaler's.
+The table shows the defaults. Only the three [Trident annotations](#using-another-trident-annotation-prefix)
+can use a different prefix.
 
 | Key | On | Written by | Meaning |
 |---|---|---|---|
@@ -791,6 +791,8 @@ An example, for a node that's restarting into a new version:
 | `endGrant` | A grant centerpivot still has to end, in the same form. |
 | `endingSince` | When centerpivot began trying to end `endGrant`. |
 | `request` | The request the node's agent is carrying out. |
+| `requestKey` | The Node annotation used for this update. Earlier states without a key used the default prefix. |
+| `cleanupId` | The last update ID, so centerpivot can recognize a request left on the Node after going Idle. |
 | `requestedAt` | When `request` was written. The agent's deadlines count from then. |
 | `workloads` | The workloads whose pods the drain moved, with how many of each's pods were available before. |
 | `recoveredAt` | When the moved workloads recovered. The settle time counts from then. |
@@ -822,6 +824,60 @@ left over from an earlier request doesn't answer a new one. Their codes are
 
 centerpivot writes a request only to the Node its update started on, and
 removes it when the node goes back to Idle or is held.
+
+### Using another Trident annotation prefix
+
+If the hosts already watch a different prefix, set `CENTERPIVOT_IMAGE` to the
+controller image and render the controller and Node admission policy together:
+
+```sh
+go run ./hack/cmd/render-manifests --templates-dir deploy/centerpivot \
+  --output-dir bin/centerpivot-direct --set TridentAnnotationPrefix=updates.example.com \
+  --set Image="$CENTERPIVOT_IMAGE"
+```
+
+This sets `tridentAnnotationPrefix: "updates.example.com"` in the controller's
+configuration. The prefix must be a DNS subdomain. The controller reads it at
+startup and uses it for every Site. It writes `updates.example.com/update-request`
+and reads `updates.example.com/update-status` and `updates.example.com/update-commit-status`.
+It never writes requests or accepts results under other prefixes.
+The `managed` label, `agent-info`, Machine state and scheduling protections keep
+their usual keys.
+
+Use this setting with directly deployed manifests. The operator and Unbounded's
+host agent use `centerpivot.unbounded-cloud.io` by default. A direct installation
+still needs Machines, Sites, the MachineOperation and MachineConfigurationVersion
+CRDs, node-info and the [admission policies](#permissions-and-admission-policies).
+In the rendered `centerpivot-node-restriction` policy, set the `allowedSources` variable before
+applying the manifests. Its empty default refuses every new request. Use one
+pair of compact JSON fragments per allowed Nebraska URL and app ID, for example:
+
+```yaml
+variables:
+  - name: allowedSources
+    expression: >-
+      [['"server":"https://nebraska.example.com/v1/update"', '"appId":"11111111-2222-3333-4444-555555555555"']]
+```
+
+Keep the pairs in sync with the enabled Sites. The policy checks for the
+quoted field names and values together, so do not use bare URLs or IDs.
+
+The controller does not configure the hosts. Check the effective
+`TRIDENT_ACL_AGENT_KUBERNETES_ANNOTATION_PREFIX` on every managed host, including
+any systemd drop-ins applied at worker startup. If a request appears on the
+Node but the agent never answers, compare the prefix it watches with the actual
+request key. Also check the [host prerequisites](#requirements), especially the
+kubelet identity, `IMAGE_VERSION` and the agent's timeouts.
+
+Use one writer per Node. To change prefixes, first pause new updates with
+`maxUnavailable: 0` on every enabled Site. Keep the old controller running until
+all hosts are accounted for, all updates and grant cleanup have finished, and
+all holds are resolved. Check that no Node carries an outstanding request under
+either prefix. Stop the old controller before switching the hosts, configuration
+and admission policy together. Verify the effective settings before restoring
+the budgets. If centerpivot reports an unfinished request under another key,
+restore the previous prefix and let it finish. It will not replay the recorded
+request under a new key.
 
 ## Status, metrics, and Events
 
