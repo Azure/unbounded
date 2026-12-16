@@ -323,6 +323,10 @@ func TestUpdateUsesOnlyTheConfiguredTridentAnnotations(t *testing.T) {
 	stage := h.request()
 	h.agentAnswers(Keys.Status, contract.CodeSuccess)
 	require.Equal(t, PhaseStaging, h.reconcile().Phase)
+	stale := stage
+	stale.NodeUpdateID = "550e8400-e29b-41d4-a716-446655440000"
+	h.agentAnswersTo(stale, h.r.Keys.Status, contract.CodeSuccess)
+	require.Equal(t, PhaseStaging, h.reconcile().Phase, "a reused operation ID cannot answer another update")
 	assert.False(t, h.tainted())
 	h.restart()
 	assert.Equal(t, PhaseStaging, h.reconcile().Phase)
@@ -337,6 +341,8 @@ func TestUpdateUsesOnlyTheConfiguredTridentAnnotations(t *testing.T) {
 	require.Equal(t, PhaseFinalizing, h.reconcile().Phase)
 	h.runTo(PhaseRestarting)
 	h.setVersion(newer)
+	h.agentAnswersTo(stage, h.r.Keys.CommitStatus, contract.CodeSuccess)
+	require.Equal(t, PhaseRestarting, h.reconcile().Phase, "a commit must refer to the finalize operation")
 	h.agentAnswers(Keys.CommitStatus, contract.CodeSuccess)
 	require.Equal(t, PhaseRestarting, h.reconcile().Phase)
 	h.runTo(PhaseRecovering)
@@ -348,6 +354,84 @@ func TestUpdateUsesOnlyTheConfiguredTridentAnnotations(t *testing.T) {
 	assert.NotContains(t, annotations, h.r.Keys.Request)
 	assert.Equal(t, "unrelated", annotations[Keys.Request])
 	assert.Contains(t, annotations, names.AgentInfoAnnotation)
+}
+
+func TestUnrecognizedFinalizeResultKeepsTheNodeDrained(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.r.Keys = contract.KeysFor("updates.example.com")
+	h.runTo(PhaseFinalizing)
+	h.agentAnswers(h.r.Keys.Status, contract.Code("UnknownResult"))
+	state := h.reconcile()
+	require.Equal(t, PhaseHeld, state.Phase)
+	assert.True(t, state.UsesSlot())
+	assert.True(t, h.tainted())
+	assert.NotContains(t, h.node().Annotations, h.r.Keys.Request)
+	assert.NotNil(t, state.EndGrant)
+}
+
+func TestChangingPrefixCannotMoveAnOutstandingRequest(t *testing.T) {
+	t.Parallel()
+
+	other := contract.KeysFor("updates.example.com")
+	for _, legacy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			t.Parallel()
+
+			original, replacement := other, Keys
+			if legacy {
+				original, replacement = Keys, other
+			}
+
+			h := newHarness(t)
+			h.r.Keys = original
+			state := h.runTo(PhaseFinalizing)
+			if legacy {
+				state.RequestKey = ""
+				require.NoError(t, writeState(t.Context(), h.client, h.r.Writes, machineOf(t, h.client, "acl-1"), state))
+			}
+
+			h.restart()
+			h.r.Keys = replacement
+			require.ErrorContains(t, h.tryReconcile(), original.Request)
+			assert.NotContains(t, h.node().Annotations, replacement.Request)
+			assert.True(t, h.tainted())
+			assert.Equal(t, state, stateOf(t, h.client, "acl-1"))
+			h.r.Keys = original
+			assert.Equal(t, *state.Request, h.request())
+			h.runTo(PhaseRecovering)
+		})
+	}
+}
+
+func TestCleanupAfterLabelAndPrefixChange(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	other := contract.KeysFor("updates.example.com")
+	h.r.Keys = other
+	h.runTo(PhaseStaging)
+	h.agentAnswers(other.Status, contract.CodeOperationFailed)
+	h.patchErr = nodeConflict
+	require.Equal(t, PhaseIdle, h.reconcile().Phase)
+	require.Contains(t, h.node().Annotations, other.Request)
+	h.patchErr = nil
+	h.updateNode(func(n *corev1.Node) { delete(n.Labels, names.ManagedLabel) })
+	h.restart()
+	h.r.Keys = Keys
+	require.ErrorContains(t, h.tryReconcile(), other.Request)
+	h.r.Keys = other
+	h.reconcile()
+	assert.NotContains(t, h.node().Annotations, other.Request)
+
+	// A subsequent request under the same key belongs to the new owner.
+	foreign := contract.NewRequest(contract.OperationStage, "", newer, contract.Source{Server: "https://example.com", AppID: "app", Track: "stable"})
+	value, err := foreign.Marshal()
+	require.NoError(t, err)
+	h.updateNode(func(n *corev1.Node) { n.Annotations[other.Request] = value })
+	h.reconcile()
+	assert.Equal(t, value, h.node().Annotations[other.Request])
 }
 
 func TestAnUpdateFromCheckToIdle(t *testing.T) {

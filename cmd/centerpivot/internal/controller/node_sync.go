@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 
@@ -13,8 +14,22 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 )
+
+// ownsRequest recognizes a stage or finalize still on the Node when a Machine
+// write succeeded but the following Node patch did not. The two operations
+// share an update ID, so a stage still there during finalize belongs to us too.
+func (s State) ownsRequest(value string) bool {
+	id := s.CleanupID
+	if s.Request != nil {
+		id = s.Request.NodeUpdateID
+	}
+
+	var request contract.Request
+	return id != "" && value != "" && json.Unmarshal([]byte(value), &request) == nil && request.NodeUpdateID == id
+}
 
 // syncNode gives the Node the taint and request its state calls for. An Idle
 // or Held node carries no request, so an agent that starts late can't act on
@@ -51,7 +66,9 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 
 		patched.Annotations[r.Keys.Request] = value
 	case state.Phase == PhaseIdle || state.Phase == PhaseHeld:
-		delete(patched.Annotations, r.Keys.Request)
+		if node.Labels[names.ManagedLabel] == "true" || state.ownsRequest(node.Annotations[r.Keys.Request]) {
+			delete(patched.Annotations, r.Keys.Request)
+		}
 	}
 
 	for _, protection := range autoscalerProtections {

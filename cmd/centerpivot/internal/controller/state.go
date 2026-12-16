@@ -81,6 +81,11 @@ type State struct {
 	EndingSince time.Time `json:"endingSince,omitzero"`
 	// Request is the request the node's agent is asked to carry out.
 	Request *contract.Request `json:"request,omitempty"`
+	// RequestKey binds a recorded request to its original annotation. Older
+	// states used the default key. CleanupID identifies the last update after
+	// going Idle, in case the Node patch removing its request failed.
+	RequestKey string `json:"requestKey,omitempty"`
+	CleanupID  string `json:"cleanupId,omitempty"`
 	// RequestedAt is when Request was written, for the status deadlines.
 	RequestedAt time.Time `json:"requestedAt,omitzero"`
 	// Workloads are the workloads whose pods the drain moved. An Idle or
@@ -226,8 +231,15 @@ func (s State) RequestToWrite() *contract.Request {
 // still holds is left to end, and workloads its drain moved are left to
 // recover before the slot is given back.
 func (s State) idle(now time.Time, reason string) State {
+	cleanupID := s.CleanupID
+	if s.Request != nil {
+		cleanupID = s.Request.NodeUpdateID
+	}
+
 	return State{
 		Phase:         PhaseIdle,
+		RequestKey:    s.RequestKey,
+		CleanupID:     cleanupID,
 		Site:          s.Site,
 		Since:         now,
 		LastCheck:     s.LastCheck,

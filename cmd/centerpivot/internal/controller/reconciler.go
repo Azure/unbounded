@@ -7,6 +7,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -146,6 +147,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	before := StateOf(machine)
+	// A controller restarted with a different prefix must never publish a
+	// recorded request a second time or mistake a missing status for failure.
+	// Idle can still owe the Node a cleanup patch under the old key.
+	key := cmp.Or(before.RequestKey, contract.KeysFor(names.Prefix).Request)
+	if key != r.Keys.Request && (before.Request != nil || (node != nil && before.ownsRequest(node.Annotations[key]))) {
+		return reconcile.Result{}, fmt.Errorf("unfinished Trident request under %s: restore the previous annotation prefix before continuing", key)
+	}
+
 	site := siteOf(node, machine, before)
 
 	settings, ok, err := r.settingsFor(ctx, site)
@@ -442,6 +451,8 @@ func (r *Reconciler) grant(p *pass, s State, version string) State {
 	}
 
 	s.TargetVersion = version
+	s.RequestKey = r.Keys.Request
+	s.CleanupID = ""
 	s.Workloads = nil
 	s.RecoveredAt = time.Time{}
 	s.KeepTaint = false
