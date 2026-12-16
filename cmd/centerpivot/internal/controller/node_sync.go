@@ -31,8 +31,8 @@ func (s State) ownsRequest(value string) bool {
 	return id != "" && value != "" && json.Unmarshal([]byte(value), &request) == nil && request.NodeUpdateID == id
 }
 
-// syncNode gives the Node the taint and request its state calls for. An Idle
-// or Held node carries no request, so an agent that starts late can't act on
+// syncNode gives the Node the taint and request its state calls for. It clears
+// our request on Idle or Held, so an agent that starts late can't act on
 // an old one, and take a grant nothing ends. Otherwise a request stays until
 // the next: the agent's statuses refer to it. A request goes only to the Node
 // its update started on: a Node rebuilt since may report the update's commit,
@@ -66,7 +66,11 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 
 		patched.Annotations[r.Keys.Request] = value
 	case state.Phase == PhaseIdle || state.Phase == PhaseHeld:
-		if node.Labels[names.ManagedLabel] == "true" || state.ownsRequest(node.Annotations[r.Keys.Request]) {
+		// The default key is reserved for centerpivot, even after a hold
+		// is cleared by removing state. An external key on an unenrolled
+		// Node may instead belong to another orchestrator.
+		if r.Keys.Request == contract.KeysFor(names.Prefix).Request || node.Labels[names.ManagedLabel] == "true" ||
+			state.ownsRequest(node.Annotations[r.Keys.Request]) {
 			delete(patched.Annotations, r.Keys.Request)
 		}
 	}

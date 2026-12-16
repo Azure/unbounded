@@ -164,9 +164,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// recorded request a second time or mistake a missing status for failure.
 	// Idle can still owe the Node a cleanup patch under the old key.
 	key := cmp.Or(before.RequestKey, contract.KeysFor(names.Prefix).Request)
-	if key != r.Keys.Request && (before.Request != nil || (node != nil && before.ownsRequest(node.Annotations[key]))) {
-		return reconcile.Result{}, fmt.Errorf("unfinished Trident request under %s: restore the previous annotation prefix before continuing", key)
-	}
+	mismatch := key != r.Keys.Request && (before.Request != nil || (node != nil && before.ownsRequest(node.Annotations[key])))
 
 	p := &pass{node: node, machine: machine, state: before, settings: settings, now: r.now()}
 
@@ -175,8 +173,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// apply: a request the Node refuses is then held like one the agent never
 	// answered. The end of the pass tries again. A request isn't written yet,
 	// in case its deadline has passed since the pass that recorded it.
-	if err := r.syncNode(ctx, p.node, p.state, false); err != nil {
-		logNodeWriteFailure(ctx, err, "Bringing the Node up to date failed; trying again after this pass")
+	if !mismatch {
+		if err := r.syncNode(ctx, p.node, p.state, false); err != nil {
+			logNodeWriteFailure(ctx, err, "Bringing the Node up to date failed; trying again after this pass")
+		}
 	}
 
 	// A grant left to end is ended first, and again at each pass until
@@ -189,10 +189,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		advanceErr error
 	)
 
-	if machine.DeletionTimestamp.IsZero() {
-		next, after, advanceErr = r.advance(ctx, p)
-	} else {
+	switch {
+	case !machine.DeletionTimestamp.IsZero():
 		next = r.deleting(p)
+	case mismatch:
+		// Save any grant cleanup, without advancing the operation.
+		next = p.state
+	default:
+		next, after, advanceErr = r.advance(ctx, p)
+	}
+
+	if mismatch {
+		advanceErr = fmt.Errorf("unfinished Trident request under %s: restore the previous annotation prefix before continuing", key)
 	}
 
 	next.endingSince(before, p.now)
@@ -207,10 +215,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, err
 	}
 
-	// A Machine never given a slot keeps having no state. writeState also
-	// keeps the Machine's finalizer in step, when the state is unchanged.
-	if changed || before.holdsGrant() != controllerutil.ContainsFinalizer(machine, names.GrantFinalizer) {
-		if err := writeState(ctx, r.Client, r.Writes, machine, next); err != nil {
+	// Ending a grant doesn't retract a request. Keep the existing finalizer
+	// if a prefix change or a failed cleanup patch leaves that request live.
+	finalized := controllerutil.ContainsFinalizer(machine, names.GrantFinalizer)
+	keep := next.holdsGrant()
+	if finalized && !keep && (mismatch || !machine.DeletionTimestamp.IsZero()) && p.node != nil {
+		keep = before.ownsRequest(p.node.Annotations[key])
+	}
+
+	// A Machine never given a slot keeps having no state.
+	if changed || keep != finalized {
+		if err := patchState(ctx, r.Client, r.Writes, machine, next, keep); err != nil {
 			return reconcile.Result{}, err
 		}
 

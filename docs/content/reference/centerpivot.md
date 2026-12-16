@@ -730,7 +730,7 @@ can use a different prefix.
 | `cluster-autoscaler.kubernetes.io/scale-down-disabled` | Node annotation | centerpivot, while the node uses a slot or is held | Keeps the Cluster Autoscaler from scaling the node down. |
 | `centerpivot.unbounded-cloud.io/scale-down-disabled` | Node annotation | centerpivot | Marks a `cluster-autoscaler.kubernetes.io/scale-down-disabled` centerpivot set, so it removes only its own, when the node gives its slot back and isn't held. |
 | `centerpivot.unbounded-cloud.io/state` | Machine annotation | centerpivot | The node's state. |
-| `centerpivot.unbounded-cloud.io/grant` | Machine finalizer | centerpivot | The state records a Nebraska grant, which goes with the Machine. |
+| `centerpivot.unbounded-cloud.io/grant` | Machine finalizer | centerpivot | Keeps the Machine for Nebraska grant cleanup and outstanding requests during deletion or a prefix change. |
 
 centerpivot reads the managed, app, track, canary, and paused labels from the
 Node. Set all but paused through a MachineConfiguration's `nodeLabels`, so they
@@ -823,7 +823,9 @@ left over from an earlier request doesn't answer a new one. Their codes are
 `InProgress` are final.
 
 centerpivot writes a request only to the Node its update started on, and
-removes it when the node goes back to Idle or is held.
+removes it when the node goes back to Idle or is held. The default request
+key is reserved for centerpivot. On an unenrolled Node with a custom prefix,
+centerpivot removes a request only when it recognizes the update ID.
 
 ### Using another Trident annotation prefix
 
@@ -845,7 +847,7 @@ The `managed` label, `agent-info`, Machine state and scheduling protections keep
 their usual keys.
 
 Use this setting with directly deployed manifests. The operator and Unbounded's
-host agent use `centerpivot.unbounded-cloud.io` by default. A direct installation
+host agent always specify `centerpivot.unbounded-cloud.io`. A direct installation
 still needs Machines, Sites, the MachineOperation and MachineConfigurationVersion
 CRDs, node-info and the [admission policies](#permissions-and-admission-policies).
 In the rendered `centerpivot-node-restriction` policy, set the `allowedSources` variable before
@@ -864,7 +866,9 @@ quoted field names and values together, so do not use bare URLs or IDs.
 
 The controller does not configure the hosts. Check the effective
 `TRIDENT_ACL_AGENT_KUBERNETES_ANNOTATION_PREFIX` on every managed host, including
-any systemd drop-ins applied at worker startup. If a request appears on the
+any systemd drop-ins applied at worker startup. With Unbounded's host agent,
+the host's prefix override must sort after `zz-unbounded-centerpivot.conf`,
+for example `zzz-external.conf`. If a request appears on the
 Node but the agent never answers, compare the prefix it watches with the actual
 request key. Also check the [host prerequisites](#requirements), especially the
 kubelet identity, `IMAGE_VERSION` and the agent's timeouts.
@@ -1040,7 +1044,10 @@ The grant an update holds, or has left to end, is recorded in the Machine's
 state, so the `centerpivot.unbounded-cloud.io/grant` finalizer keeps the Machine
 while the state records one. Deleting a Machine ends its update at once,
 and the finalizer goes when the grant is ended, or once the grant
-is older than the Site's `updateTimeout`. A Machine whose Site no longer enables
+is older than the Site's `updateTimeout`. If a prefix change or failed Node
+patch leaves the Machine's request on its Node during deletion, the finalizer
+stays until the request or Node is gone. Restore the original prefix to let
+centerpivot retract the request. A Machine whose Site no longer enables
 centerpivot isn't kept. One deleted while no Site enables centerpivot keeps its
 finalizer until a person removes it. So does a Machine whose Node another
 Machine also names, since centerpivot doesn't act on it, until the duplicate is

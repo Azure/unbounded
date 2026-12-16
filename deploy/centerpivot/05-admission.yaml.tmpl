@@ -109,8 +109,7 @@ spec:
   validationActions: ["Deny"]
 ---
 # centerpivot may change only its state annotation on Machines, and its
-# finalizer, which keeps a Machine whose state records a Nebraska grant until
-# the grant is ended.
+# finalizer, which protects grant and request cleanup.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

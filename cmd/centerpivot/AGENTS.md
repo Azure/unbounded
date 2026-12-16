@@ -42,7 +42,7 @@ reads it at the agent's `goalstates.HostMachineIDPath`.
 | `internal/contract` | trident-acl-agent's annotation contract: requests and statuses. |
 | `internal/names` | The labels, taints, and annotations the parts agree on. |
 | `operatorapi` | What the operator reads from centerpivot, and the tests of the rendered manifests against centerpivot's code: the admission policies against the requests centerpivot writes, and node-info's version key against the host agent's. |
-| `hostagent` | The host agent's part: trident-acl-agent's configuration. |
+| `hostagent` | Enrollment on worker start and cleanup on reset. |
 
 Outside `cmd/centerpivot` are the parts that aren't Go code, or that aren't
 centerpivot's alone:
@@ -95,6 +95,8 @@ that need many nodes or apps belong in the controller's unit tests.
    can't both act. While the state records a Nebraska grant, the Machine keeps
    the `centerpivot.unbounded-cloud.io/grant` finalizer, written in the same
    patch, so deleting the Machine doesn't lose the grant before it's ended.
+   During deletion or a prefix mismatch, retain an existing finalizer while
+   the Node still carries the update's request, even when the grant has ended.
 3. Requests carry exactly the contract's fields, because trident-acl-agent
    refuses unknown ones. They're written as compact JSON, and the admission
    policy matches `"server":"..."` and `"appId":"..."` in that text, so change

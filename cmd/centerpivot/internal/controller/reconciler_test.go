@@ -421,6 +421,9 @@ func TestCleanupAfterLabelAndPrefixChange(t *testing.T) {
 	h.restart()
 	h.r.Keys = Keys
 	require.ErrorContains(t, h.tryReconcile(), other.Request)
+	assert.Nil(t, stateOf(t, h.client, "acl-1").EndGrant, "the prefix doesn't affect Nebraska cleanup")
+	assert.Len(t, h.nebraska.failures, 1)
+	assert.Contains(t, h.node().Annotations, other.Request)
 	h.r.Keys = other
 	h.reconcile()
 	assert.NotContains(t, h.node().Annotations, other.Request)
@@ -432,6 +435,26 @@ func TestCleanupAfterLabelAndPrefixChange(t *testing.T) {
 	h.updateNode(func(n *corev1.Node) { n.Annotations[other.Request] = value })
 	h.reconcile()
 	assert.Equal(t, value, h.node().Annotations[other.Request])
+}
+
+func TestUnenrolledNodeWithoutState(t *testing.T) {
+	t.Parallel()
+
+	for _, keys := range []contract.Keys{Keys, contract.KeysFor("updates.example.com")} {
+		t.Run(keys.Request, func(t *testing.T) {
+			t.Parallel()
+
+			node := testNode(t, "acl-1", "edge", running)
+			delete(node.Labels, names.ManagedLabel)
+			node.Annotations[keys.Request] = "outstanding"
+			c := testClient(t, testSite("edge", nil), node, testMachine(t, "acl-1", nil))
+			r := &Reconciler{Client: c, Reader: c, Keys: keys, Clock: clocktesting.NewFakePassiveClock(start)}
+			_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: node.Name}})
+			require.NoError(t, err)
+			_, remains := nodeOf(t, c, node.Name).Annotations[keys.Request]
+			assert.Equal(t, keys != Keys, remains, "only the default request key belongs exclusively to centerpivot")
+		})
+	}
 }
 
 func TestAnUpdateFromCheckToIdle(t *testing.T) {
@@ -1496,6 +1519,29 @@ func TestAMachineDeletedDuringItsUpdate(t *testing.T) {
 		require.NoError(t, h.tryReconcile())
 		assert.Len(t, h.nebraska.failures, 1)
 		assert.True(t, deleted(t, h))
+	})
+
+	t.Run("deletion during a prefix change waits for the live request, not just Nebraska", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		h.runTo(PhaseFinalizing)
+		require.NoError(t, h.client.Delete(t.Context(), machineOf(t, h.client, "acl-1")))
+		h.restart()
+		h.r.Keys = contract.KeysFor("updates.example.com")
+		require.ErrorContains(t, h.tryReconcile(), Keys.Request)
+		require.ErrorContains(t, h.tryReconcile(), Keys.Request)
+		require.Len(t, h.nebraska.failures, 1)
+		require.False(t, deleted(t, h))
+		assert.Nil(t, stateOf(t, h.client, "acl-1").EndGrant)
+		assert.Contains(t, h.node().Annotations, Keys.Request)
+		assert.NotContains(t, h.node().Annotations, h.r.Keys.Request)
+
+		h.r.Keys = Keys
+		require.NoError(t, h.tryReconcile())
+		assert.NotContains(t, h.node().Annotations, Keys.Request)
+		assert.True(t, deleted(t, h))
+		assert.Len(t, h.nebraska.failures, 1)
 	})
 
 	t.Run("a grant that can't be ended lets it go once Nebraska has timed it out", func(t *testing.T) {

@@ -381,12 +381,16 @@ func (s State) holdsGrant() bool {
 // being deleted can't be given the finalizer, but keeps one it has. writes
 // remembers the write until the cache has seen it.
 func writeState(ctx context.Context, c client.Client, writes *Writes, machine *unboundedv1alpha3.Machine, state State) error {
+	return patchState(ctx, c, writes, machine, state, state.holdsGrant())
+}
+
+// patchState writes state and the finalizer decision in one conditional patch.
+func patchState(ctx context.Context, c client.Client, writes *Writes, machine *unboundedv1alpha3.Machine, state State, keep bool) error {
 	value, err := state.Marshal()
 	if err != nil {
 		return err
 	}
 
-	keep := state.holdsGrant()
 	finalized := controllerutil.ContainsFinalizer(machine, names.GrantFinalizer)
 
 	if machine.Annotations[names.StateAnnotation] == value && (keep == finalized || (keep && !machine.DeletionTimestamp.IsZero())) {

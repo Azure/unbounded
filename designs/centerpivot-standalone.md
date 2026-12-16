@@ -117,6 +117,9 @@ in-flight operation between orchestrators.
    outage, and a lost response immediately after Nebraska grants an update.
 3. How will the inventory owner declare a host unavailable for maintenance?
    Verify that overlapping maintenance cannot spend the same slot twice.
+4. Can the policy owner render the Node admission policy's `allowedSources`
+   from the same rollout configuration? Test adding and retiring an app while
+   a previous grant still needs its original source.
 
 Run the same update and failure scenarios in both modes. In independent mode
 use a cluster without Machine or Site CRDs. Delete the first of two Nodes

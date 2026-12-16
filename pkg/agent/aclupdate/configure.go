@@ -86,7 +86,8 @@ func (h tridentACLAgentHost) enabledMarker() string {
 }
 
 // Matching files alone don't mean the running service picked up the new
-// worker or prefix. Keep this marker until systemd confirms the restart.
+// worker or prefix. Configuration and removal share a marker: after a failure
+// the next pass applies the current goal, even if it changed in the meantime.
 func (h tridentACLAgentHost) pending() string { return filepath.Join(h.dir, "reload-pending") }
 
 // Config selects whether the worker participates and which Node annotation
