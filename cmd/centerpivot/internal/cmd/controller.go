@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -14,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/clock"
@@ -43,6 +45,8 @@ type Config struct {
 	EnableLeaderElection bool   `yaml:"enableLeaderElection"`
 	// Workers is how many nodes are reconciled at once.
 	Workers int `yaml:"workers"`
+	// TridentAnnotationPrefix must match trident-acl-agent on every managed host.
+	TridentAnnotationPrefix string `yaml:"tridentAnnotationPrefix"`
 }
 
 // defaultWorkers is how many nodes are reconciled at once by default.
@@ -50,7 +54,7 @@ const defaultWorkers = 4
 
 // LoadConfig reads the configuration file at path, over the defaults.
 func LoadConfig(path string) (Config, error) {
-	cfg := Config{MetricsAddr: ":8080", ProbeAddr: ":8081", Workers: defaultWorkers}
+	cfg := Config{MetricsAddr: ":8080", ProbeAddr: ":8081", Workers: defaultWorkers, TridentAnnotationPrefix: names.Prefix}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -59,6 +63,10 @@ func LoadConfig(path string) (Config, error) {
 
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse config file: %w", err)
+	}
+
+	if problems := validation.IsDNS1123Subdomain(cfg.TridentAnnotationPrefix); len(problems) > 0 {
+		return cfg, fmt.Errorf("invalid tridentAnnotationPrefix: %s", strings.Join(problems, "; "))
 	}
 
 	return cfg, nil
@@ -128,7 +136,7 @@ func runController(ctx context.Context, cfg Config) error {
 
 	if err := (&controller.Reconciler{
 		Client:    mgr.GetClient(),
-		Keys:      contract.KeysFor(names.Prefix),
+		Keys:      contract.KeysFor(cfg.TridentAnnotationPrefix),
 		Reader:    mgr.GetAPIReader(),
 		Namespace: systemns.Name(),
 		Nebraska:  &controller.HTTPNebraska{},

@@ -1,3 +1,4 @@
+{{- $request := printf "%s/update-request" (default "centerpivot.unbounded-cloud.io" .TridentAnnotationPrefix) | quote -}}
 # What centerpivot's two service accounts may change, beyond what RBAC can
 # say. The CEL expressions compare whole maps and lists, so fields added in
 # later Kubernetes versions are protected too.
@@ -48,11 +49,11 @@ spec:
         object.spec.?taints.orValue([]).filter(t, t.key == 'centerpivot.unbounded-cloud.io/updating').size() <= 1
       message: "centerpivot may only add or remove its updating taint"
     - expression: >-
-        object.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/update-request' ||
+        object.metadata.?annotations.orValue({}).all(k, k == {{ $request }} ||
           k == 'karpenter.sh/do-not-disrupt' || k == 'centerpivot.unbounded-cloud.io/do-not-disrupt' ||
           k == 'cluster-autoscaler.kubernetes.io/scale-down-disabled' || k == 'centerpivot.unbounded-cloud.io/scale-down-disabled' ||
           (k in oldObject.metadata.?annotations.orValue({}) && object.metadata.annotations[k] == oldObject.metadata.annotations[k])) &&
-        oldObject.metadata.?annotations.orValue({}).all(k, k == 'centerpivot.unbounded-cloud.io/update-request' ||
+        oldObject.metadata.?annotations.orValue({}).all(k, k == {{ $request }} ||
           k == 'karpenter.sh/do-not-disrupt' || k == 'centerpivot.unbounded-cloud.io/do-not-disrupt' ||
           k == 'cluster-autoscaler.kubernetes.io/scale-down-disabled' || k == 'centerpivot.unbounded-cloud.io/scale-down-disabled' ||
           (k in object.metadata.?annotations.orValue({}) && oldObject.metadata.annotations[k] == object.metadata.annotations[k]))
@@ -89,12 +90,12 @@ spec:
           !('centerpivot.unbounded-cloud.io/scale-down-disabled' in object.metadata.?annotations.orValue({})))
       message: "centerpivot may only set cluster-autoscaler.kubernetes.io/scale-down-disabled with its own marker, and remove only one it set"
     - expression: >-
-        !('centerpivot.unbounded-cloud.io/update-request' in object.metadata.?annotations.orValue({})) ||
-        object.metadata.annotations['centerpivot.unbounded-cloud.io/update-request'] ==
-          oldObject.metadata.?annotations.orValue({})[?'centerpivot.unbounded-cloud.io/update-request'].orValue('') ||
+        !({{ $request }} in object.metadata.?annotations.orValue({})) ||
+        object.metadata.annotations[{{ $request }}] ==
+          oldObject.metadata.?annotations.orValue({})[?{{ $request }}].orValue('') ||
         variables.allowedSources.exists(s,
-          object.metadata.annotations['centerpivot.unbounded-cloud.io/update-request'].contains(s[0]) &&
-          object.metadata.annotations['centerpivot.unbounded-cloud.io/update-request'].contains(s[1]))
+          object.metadata.annotations[{{ $request }}].contains(s[0]) &&
+          object.metadata.annotations[{{ $request }}].contains(s[1]))
       message: "centerpivot may only name the Nebraska URL and an app ID of a Site that enables it"
 ---
 apiVersion: admissionregistration.k8s.io/v1

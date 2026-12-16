@@ -6,6 +6,7 @@ package operatorapi
 import (
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/google/cel-go/common/types/ref"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/yaml"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/manifesttest"
 	centerpivotmanifests "github.com/Azure/unbounded/deploy/centerpivot"
+	"github.com/Azure/unbounded/hack/cmd/render-manifests/render"
 )
 
 // TestMain refuses to run this package's tests until the manifests they read
@@ -44,7 +47,13 @@ const (
 func renderedPolicy(t *testing.T, name string) *unstructured.Unstructured {
 	t.Helper()
 
-	data, err := fs.ReadFile(centerpivotmanifests.Manifests, "05-admission.yaml")
+	return policyFrom(t, centerpivotmanifests.Manifests, name)
+}
+
+func policyFrom(t *testing.T, manifests fs.FS, name string) *unstructured.Unstructured {
+	t.Helper()
+
+	data, err := fs.ReadFile(manifests, "05-admission.yaml")
 	require.NoError(t, err)
 
 	for _, document := range strings.Split(string(data), "\n---") {
@@ -172,6 +181,39 @@ func request(t *testing.T, server, appID string) string {
 	require.NoError(t, err)
 
 	return value
+}
+
+func TestTridentPrefixInControllerAndPolicy(t *testing.T) {
+	t.Parallel()
+
+	const prefix = "updates.example.com"
+	dir := t.TempDir()
+	require.NoError(t, render.Render(filepath.Join("..", "..", "..", "deploy", "centerpivot"), dir,
+		map[string]string{"TridentAnnotationPrefix": prefix}))
+	manifests := os.DirFS(dir)
+	data, err := fs.ReadFile(manifests, "02-configmap.yaml")
+	require.NoError(t, err)
+
+	var cm corev1.ConfigMap
+	require.NoError(t, yaml.Unmarshal(data, &cm))
+	var config map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(cm.Data["config.yaml"]), &config))
+	require.Equal(t, prefix, config["tridentAnnotationPrefix"])
+
+	policy := policyFrom(t, manifests, NodePolicyName)
+	keys := contract.KeysFor(prefix)
+	valid := request(t, server, appID)
+	empty := node(map[string]any{})
+	requested := node(map[string]any{keys.Request: valid})
+	assert.True(t, admits(t, policy, serviceUser, "acl-1", empty, requested))
+	assert.True(t, admits(t, policy, serviceUser, "acl-1", requested, empty))
+	assert.False(t, admits(t, policy, serviceUser, "acl-1", empty,
+		node(map[string]any{keys.Request: request(t, otherServer, appID)})))
+	for _, forbidden := range []string{contract.KeysFor(names.Prefix).Request, keys.Status, keys.CommitStatus} {
+		other := node(map[string]any{forbidden: valid})
+		assert.False(t, admits(t, policy, serviceUser, "acl-1", empty, other), forbidden)
+		assert.False(t, admits(t, policy, serviceUser, "acl-1", other, empty), forbidden)
+	}
 }
 
 func TestNodePolicy(t *testing.T) {

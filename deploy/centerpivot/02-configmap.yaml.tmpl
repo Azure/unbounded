@@ -10,3 +10,4 @@ data:
     metricsAddr: ":8080"
     probeAddr: ":8081"
     enableLeaderElection: true
+    tridentAnnotationPrefix: {{ default "centerpivot.unbounded-cloud.io" .TridentAnnotationPrefix | quote }}

@@ -28,11 +28,20 @@ func TestLoadConfig(t *testing.T) {
 
 	cfg, err := LoadConfig(write(t, "enableLeaderElection: true\n"))
 	require.NoError(t, err)
-	assert.Equal(t, Config{MetricsAddr: ":8080", ProbeAddr: ":8081", EnableLeaderElection: true, Workers: defaultWorkers}, cfg)
+	assert.Equal(t, Config{
+		MetricsAddr: ":8080", ProbeAddr: ":8081", EnableLeaderElection: true, Workers: defaultWorkers,
+		TridentAnnotationPrefix: "centerpivot.unbounded-cloud.io",
+	}, cfg)
 
-	cfg, err = LoadConfig(write(t, "workers: 8\n"))
+	cfg, err = LoadConfig(write(t, "workers: 8\ntridentAnnotationPrefix: updates.example.com\n"))
 	require.NoError(t, err)
 	assert.Equal(t, 8, cfg.Workers)
+	assert.Equal(t, "updates.example.com", cfg.TridentAnnotationPrefix)
+
+	for _, prefix := range []string{"", "example.com/", "Example", "a..b"} {
+		_, err := LoadConfig(write(t, "tridentAnnotationPrefix: '"+prefix+"'\n"))
+		require.ErrorContains(t, err, "tridentAnnotationPrefix")
+	}
 }
 
 func TestTrimNodeKeepsWhatTheControllerReads(t *testing.T) {
