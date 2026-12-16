@@ -17,7 +17,6 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
-	"github.com/Azure/unbounded/cmd/centerpivot/internal/controller"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/cmd/unbounded-operator/manifesttest"
 	centerpivotmanifests "github.com/Azure/unbounded/deploy/centerpivot"
@@ -183,7 +182,7 @@ func TestNodePolicy(t *testing.T) {
 	info := map[string]any{names.AgentInfoAnnotation: "{}"}
 
 	withRequest := func(value string) map[string]any {
-		return map[string]any{names.AgentInfoAnnotation: "{}", controller.Keys.Request: value}
+		return map[string]any{names.AgentInfoAnnotation: "{}", contract.KeysFor(names.Prefix).Request: value}
 	}
 
 	// with returns info's annotations with pairs, a key then its value, added.

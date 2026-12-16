@@ -91,7 +91,7 @@ func newHarness(t *testing.T) *harness {
 		},
 	}, testSite("edge", nil), testNode(t, "acl-1", "edge", running), testMachine(t, "acl-1", &State{Phase: PhaseChecking}))
 	h.r = &Reconciler{
-		Client: h.client, Reader: h.client, Namespace: "unbounded-system",
+		Client: h.client, Reader: h.client, Namespace: "unbounded-system", Keys: Keys,
 		Nebraska: h.nebraska, Drainer: h.drainer, Clock: h.clock, Recorder: events.NewFakeRecorder(100),
 		Wake: NewWakeup(), Writes: &Writes{},
 	}
@@ -158,7 +158,7 @@ func (h *harness) request() contract.Request {
 	h.t.Helper()
 
 	var request contract.Request
-	require.NoError(h.t, json.Unmarshal([]byte(h.node().Annotations[Keys.Request]), &request))
+	require.NoError(h.t, json.Unmarshal([]byte(h.node().Annotations[h.r.Keys.Request]), &request))
 
 	return request
 }
@@ -184,7 +184,7 @@ func (h *harness) agentAnswersTo(request contract.Request, key string, code cont
 
 	operation := request.Operation
 
-	if key == Keys.CommitStatus {
+	if strings.HasSuffix(key, "/update-commit-status") {
 		operation = contract.OperationCommit
 	}
 
@@ -210,7 +210,7 @@ func (h *harness) agentRestartsInto(version string, code contract.Code) {
 func (h *harness) agentRestartsAfter(finalize contract.Request, version string, code contract.Code) {
 	h.t.Helper()
 
-	h.agentAnswersTo(finalize, Keys.CommitStatus, code)
+	h.agentAnswersTo(finalize, h.r.Keys.CommitStatus, code)
 	h.setVersion(version)
 }
 
@@ -278,9 +278,9 @@ func (h *harness) runTo(phase Phase) State {
 		// Checking records its check, then sends it.
 		{PhaseChecking, func() {}},
 		{PhaseStaging, func() {}},
-		{PhaseDraining, func() { h.agentAnswers(Keys.Status, contract.CodeSuccess) }},
+		{PhaseDraining, func() { h.agentAnswers(h.r.Keys.Status, contract.CodeSuccess) }},
 		{PhaseFinalizing, func() {}},
-		{PhaseRestarting, func() { h.agentAnswers(Keys.Status, contract.CodeSuccess) }},
+		{PhaseRestarting, func() { h.agentAnswers(h.r.Keys.Status, contract.CodeSuccess) }},
 		{PhaseRecovering, func() { h.agentRestartsInto(newer, contract.CodeSuccess) }},
 	}
 
@@ -309,6 +309,45 @@ func (h *harness) runTo(phase Phase) State {
 	h.t.Fatalf("no step reaches %s", phase)
 
 	return State{}
+}
+
+func TestUpdateUsesOnlyTheConfiguredTridentAnnotations(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.r.Keys = contract.KeysFor("updates.example.com")
+	h.updateNode(func(node *corev1.Node) { node.Annotations[Keys.Request] = "unrelated" })
+
+	// Even a success with matching IDs under another prefix cannot authorize a drain or reboot.
+	h.runTo(PhaseStaging)
+	stage := h.request()
+	h.agentAnswers(Keys.Status, contract.CodeSuccess)
+	require.Equal(t, PhaseStaging, h.reconcile().Phase)
+	assert.False(t, h.tainted())
+	h.restart()
+	assert.Equal(t, PhaseStaging, h.reconcile().Phase)
+	assert.Equal(t, stage, h.request())
+	h.runTo(PhaseFinalizing)
+	finalize := h.request()
+	assert.Equal(t, stage.NodeUpdateID, finalize.NodeUpdateID)
+	assert.NotEqual(t, stage.OperationID, finalize.OperationID)
+	assert.Equal(t, requestSource(&stage), requestSource(&finalize))
+	assert.Equal(t, stage.TargetVersion, finalize.TargetVersion)
+	h.agentAnswers(Keys.Status, contract.CodeSuccess)
+	require.Equal(t, PhaseFinalizing, h.reconcile().Phase)
+	h.runTo(PhaseRestarting)
+	h.setVersion(newer)
+	h.agentAnswers(Keys.CommitStatus, contract.CodeSuccess)
+	require.Equal(t, PhaseRestarting, h.reconcile().Phase)
+	h.runTo(PhaseRecovering)
+	h.drainer.recovered = true
+	h.reconcile()
+	h.wait(DefaultSettleTime)
+	require.Equal(t, PhaseIdle, h.reconcile().Phase)
+	annotations := h.node().Annotations
+	assert.NotContains(t, annotations, h.r.Keys.Request)
+	assert.Equal(t, "unrelated", annotations[Keys.Request])
+	assert.Contains(t, annotations, names.AgentInfoAnnotation)
 }
 
 func TestAnUpdateFromCheckToIdle(t *testing.T) {
@@ -1283,7 +1322,7 @@ func TestANodeNeverGivenASlotKeepsNoState(t *testing.T) {
 	t.Parallel()
 
 	c := testClient(t, testSite("edge", nil), testNode(t, "acl-1", "edge", running), testMachine(t, "acl-1", nil))
-	r := &Reconciler{Client: c, Reader: c, Nebraska: &fakeNebraska{}, Drainer: &fakeDrainer{}, Clock: clocktesting.NewFakePassiveClock(start)}
+	r := &Reconciler{Client: c, Reader: c, Keys: Keys, Nebraska: &fakeNebraska{}, Drainer: &fakeDrainer{}, Clock: clocktesting.NewFakePassiveClock(start)}
 
 	_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "acl-1"}})
 	require.NoError(t, err)
@@ -1304,7 +1343,7 @@ func TestTheNodesAppLabelChoosesItsApp(t *testing.T) {
 		gpu, testMachine(t, "gpu-1", &State{Phase: PhaseChecking}),
 		testNode(t, "unlabeled", "edge", running), testMachine(t, "unlabeled", &State{Phase: PhaseChecking}))
 	nebraska := &fakeNebraska{result: omaha.Result{Kind: omaha.Granted, Version: newer}}
-	r := &Reconciler{Client: c, Reader: c, Nebraska: nebraska, Drainer: &fakeDrainer{}, Clock: clocktesting.NewFakePassiveClock(start)}
+	r := &Reconciler{Client: c, Reader: c, Keys: Keys, Nebraska: nebraska, Drainer: &fakeDrainer{}, Clock: clocktesting.NewFakePassiveClock(start)}
 
 	// Checking records the check, then sends it.
 	for _, name := range []string{"gpu-1", "gpu-1", "unlabeled"} {
@@ -1798,7 +1837,7 @@ func machineConflict(obj client.Object) error {
 // which remembers nothing of the last one's.
 func (h *harness) restart() {
 	h.r = &Reconciler{
-		Client: h.r.Client, Reader: h.r.Reader, Namespace: h.r.Namespace,
+		Client: h.r.Client, Reader: h.r.Reader, Namespace: h.r.Namespace, Keys: h.r.Keys,
 		Nebraska: h.r.Nebraska, Drainer: h.r.Drainer, Clock: h.r.Clock, Recorder: h.r.Recorder,
 		Wake: h.r.Wake, Writes: &Writes{},
 	}

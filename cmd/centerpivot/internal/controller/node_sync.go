@@ -49,9 +49,9 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 			return err
 		}
 
-		patched.Annotations[Keys.Request] = value
+		patched.Annotations[r.Keys.Request] = value
 	case state.Phase == PhaseIdle || state.Phase == PhaseHeld:
-		delete(patched.Annotations, Keys.Request)
+		delete(patched.Annotations, r.Keys.Request)
 	}
 
 	for _, protection := range autoscalerProtections {

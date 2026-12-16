@@ -25,8 +25,10 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
+	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/controller"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
+	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/internal/systemns"
 )
 
@@ -126,6 +128,7 @@ func runController(ctx context.Context, cfg Config) error {
 
 	if err := (&controller.Reconciler{
 		Client:    mgr.GetClient(),
+		Keys:      contract.KeysFor(names.Prefix),
 		Reader:    mgr.GetAPIReader(),
 		Namespace: systemns.Name(),
 		Nebraska:  &controller.HTTPNebraska{},

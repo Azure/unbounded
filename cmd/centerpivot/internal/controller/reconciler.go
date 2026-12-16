@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
+// Package controller is centerpivot's controller: a scheduler that hands out
+// update slots, and a node reconciler that takes each node with a slot
+// through its update, one step per pass.
 package controller
 
 import (
@@ -63,6 +66,8 @@ const (
 // step per pass, without blocking.
 type Reconciler struct {
 	Client client.Client
+	// Keys are the three Node annotations shared with trident-acl-agent.
+	Keys contract.Keys
 	// Reader reads CA ConfigMaps straight from the API server, so the
 	// namespace's ConfigMaps aren't cached.
 	Reader    client.Reader
@@ -450,14 +455,14 @@ func (r *Reconciler) grant(p *pass, s State, version string) State {
 
 // checkStageWrite revalidates a stage that may not have reached the Node,
 // as after a patch conflict. A matching request is already in the agent's hands.
-func (p *pass) checkStageWrite() error {
+func (r *Reconciler) checkStageWrite(p *pass) error {
 	s := p.state
 	if s.Request == nil {
 		return errors.New("the stage request is missing")
 	}
 
 	value, err := s.Request.Marshal()
-	if err != nil || p.node.Annotations[Keys.Request] == value {
+	if err != nil || p.node.Annotations[r.Keys.Request] == value {
 		return err
 	}
 
@@ -481,9 +486,9 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		return rebuilt(p)
 	}
 
-	status := answer(p.node, Keys.Status, s.Request)
+	status := answer(p.node, r.Keys.Status, s.Request)
 	if status == nil {
-		if err := p.checkStageWrite(); err != nil {
+		if err := r.checkStageWrite(p); err != nil {
 			return s.idle(p.now, err.Error()), 0, nil
 		}
 	}
@@ -607,7 +612,7 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 
 	// The host may already be restarting. A rebuilt Node can report the
 	// commit, but InProgress alone mustn't restart the deadline.
-	commit := answer(p.node, Keys.CommitStatus, s.Request)
+	commit := answer(p.node, r.Keys.CommitStatus, s.Request)
 	if p.node.UID != s.NodeUID && (commit == nil || !commit.Code.Final()) {
 		if p.now.Sub(s.RequestedAt) < p.settings.FinalizeDeadline()+p.settings.RestartDeadline {
 			return s, pollInterval, nil
@@ -630,7 +635,7 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 		return s, 0, nil
 	}
 
-	status := answer(p.node, Keys.Status, s.Request)
+	status := answer(p.node, r.Keys.Status, s.Request)
 	if status == nil || !status.Code.Final() {
 		return waitForStatus(p, status, p.settings.FinalizeDeadline(), true), pollInterval, nil
 	}
@@ -680,13 +685,13 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	if p.node == nil {
 		missing = append(missing, "the Node")
 	} else {
-		commit = answer(p.node, Keys.CommitStatus, s.Request)
+		commit = answer(p.node, r.Keys.CommitStatus, s.Request)
 
 		// The agent reports the finalize a success before it restarts the
 		// node, and replaces that with a failure if the restart fails. The
 		// node may then start from the new version at its next restart, so
 		// it's held, keeping its taint; nothing says the version is bad.
-		if status := answer(p.node, Keys.Status, s.Request); commit == nil && status != nil &&
+		if status := answer(p.node, r.Keys.Status, s.Request); commit == nil && status != nil &&
 			status.Code.Final() && status.Code != contract.CodeSuccess {
 			return s.held(p.now, fmt.Sprintf("the node didn't restart into %s after its finalize: %s: %s",
 				s.TargetVersion, status.Code, status.Message), true), 0, nil
@@ -902,7 +907,7 @@ func (r *Reconciler) lateReport(p *pass, s *State) {
 		return
 	}
 
-	commit := answer(p.node, Keys.CommitStatus, s.Request)
+	commit := answer(p.node, r.Keys.CommitStatus, s.Request)
 	if commit == nil || commit.Code != contract.CodeSuccess {
 		return
 	}
