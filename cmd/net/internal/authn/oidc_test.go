@@ -29,7 +29,7 @@ func TestKubernetesOIDCVerifierRejectsDiscoveryIssuerMismatch(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if _, err := newKubernetesOIDCVerifier(t.Context(), server.URL, "api", server.Client(), time.Now); err == nil {
+	if _, err := newKubernetesOIDCVerifier(t.Context(), server.URL, []string{"api"}, server.Client(), time.Now); err == nil {
 		t.Fatal("expected mismatched discovery issuer rejection")
 	}
 }
@@ -70,7 +70,7 @@ func TestKubernetesOIDCVerifier(t *testing.T) {
 
 	issuer = server.URL
 
-	verifier, err := newKubernetesOIDCVerifier(t.Context(), issuer, "https://kubernetes.default.svc", server.Client(), time.Now)
+	verifier, err := newKubernetesOIDCVerifier(t.Context(), issuer, []string{"https://kubernetes.default.svc", "kubernetes.default.svc"}, server.Client(), time.Now)
 	if err != nil {
 		t.Fatalf("create verifier: %v", err)
 	}
@@ -185,6 +185,19 @@ func TestKubernetesOIDCVerifier(t *testing.T) {
 		t.Fatal("expected token with the wrong audience to be rejected")
 	}
 
+	claims.Audience = jwt.ClaimStrings{"other-service", "kubernetes.default.svc"}
+	sharedAudienceToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	sharedAudienceToken.Header["kid"] = keyID
+
+	sharedAudienceTokenString, err := sharedAudienceToken.SignedString(privateKey)
+	if err != nil {
+		t.Fatalf("sign shared-audience token: %v", err)
+	}
+
+	if _, err := verifier.Verify(context.Background(), sharedAudienceTokenString); err != nil {
+		t.Fatalf("expected token sharing one expected audience to be accepted: %v", err)
+	}
+
 	claims.Audience = jwt.ClaimStrings{"https://kubernetes.default.svc"}
 	claims.Kubernetes.Node.Name = ""
 	unboundToken := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
@@ -237,7 +250,7 @@ func TestKubernetesOIDCVerifierECDSA(t *testing.T) {
 
 	issuer = server.URL
 
-	verifier, err := newKubernetesOIDCVerifier(t.Context(), issuer, "https://kubernetes.default.svc", server.Client(), time.Now)
+	verifier, err := newKubernetesOIDCVerifier(t.Context(), issuer, []string{"https://kubernetes.default.svc"}, server.Client(), time.Now)
 	if err != nil {
 		t.Fatalf("create verifier: %v", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -54,26 +55,34 @@ func DecodeKubernetesServiceAccountIdentity(token string) (*KubernetesServiceAcc
 
 // DiscoverKubernetesOIDCConfig reads discovery hints from the controller's own
 // trusted, mounted service account token. It must not be used on client tokens.
-func DiscoverKubernetesOIDCConfig(token, audienceOverride string) (string, string, error) {
+// Without an override, it returns every audience on the mounted token. Those are
+// the API server's audiences, which TokenReview accepts by default.
+func DiscoverKubernetesOIDCConfig(token, audienceOverride string) (string, []string, error) {
 	claims, err := decodeKubernetesTokenClaims(token)
 	if err != nil {
-		return "", "", err
+		return "", nil, err
 	}
 
 	if err := validateOIDCHTTPSURL(claims.Issuer, false); err != nil {
-		return "", "", fmt.Errorf("mounted token issuer: %w", err)
+		return "", nil, fmt.Errorf("mounted token issuer: %w", err)
 	}
 
-	audience := strings.TrimSpace(audienceOverride)
-	if audience == "" {
-		if len(claims.Audiences) != 1 || strings.TrimSpace(claims.Audiences[0]) == "" {
-			return "", "", fmt.Errorf("mounted token has no unambiguous audience; set controller.oidcAudience")
+	if audience := strings.TrimSpace(audienceOverride); audience != "" {
+		return claims.Issuer, []string{audience}, nil
+	}
+
+	audiences := make([]string, 0, len(claims.Audiences))
+	for _, aud := range claims.Audiences {
+		if aud = strings.TrimSpace(aud); aud != "" && !slices.Contains(audiences, aud) {
+			audiences = append(audiences, aud)
 		}
-
-		audience = claims.Audiences[0]
 	}
 
-	return claims.Issuer, audience, nil
+	if len(audiences) == 0 {
+		return "", nil, fmt.Errorf("mounted token has no audience; set controller.oidcAudience")
+	}
+
+	return claims.Issuer, audiences, nil
 }
 
 func decodeKubernetesTokenClaims(token string) (*kubernetesTokenClaims, error) {
