@@ -120,8 +120,12 @@ authorization. This code is unchanged from released v0.30.0. Cache and peer
 availability allowed this run to recover, but it does not prove that an
 uncached private-origin range can be fetched successfully.
 
-Cold-origin credential delegation requires separate work. The restart-free
-host preparation and native-runtime fixes must not be presented as fixing it.
+Cold-origin credential delegation required separate Gantry agent and operator
+changes (implemented afterward on the same branch and validated live against a
+cold uncached 1-GB private-ACR streaming image with zero warning events and
+zero `source="origin",outcome="error"` range requests). The timed 40-GB
+benchmark metrics above reflect the v0.30.0 Gantry agent run before that
+authentication fix was deployed.
 
 ## Comparison and limitations
 

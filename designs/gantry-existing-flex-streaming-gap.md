@@ -188,14 +188,30 @@ it must not be presented as a fully cold repetition of the original run.
 Raw canary and rollout evidence is retained in the local deployment workspace
 and is not included in the repository.
 
-## Separate private-origin authentication limitation
+## Private-origin range authentication fix
 
-The benchmark exposed recovered private-ACR range-read authorization failures
-and mount I/O errors. All workers eventually became Ready, but that is not
-evidence of reliable uncached private-origin range fallback. The canonical
-range path does not carry the requester-delegated credentials used by OCI
-pulls, and this behavior is unchanged from Gantry v0.30.0.
+The initial streaming benchmark (run with released Gantry v0.30.0 agents)
+exposed recovered private-ACR range-read HTTP 401 failures and mount I/O
+errors because the v0.30.0 streaming origin client issued unauthenticated
+requests for canonical registry URLs.
 
-The host-preparation changes solve live device exposure and runtime selection,
-not private-origin credential delegation. Fixing that separate authentication
-path must preserve request scoping and must not persist workload credentials.
+To close that gap without persisting workload credentials:
+
+- The streaming origin client now supports canonical HTTPS Bearer/Basic
+  challenge exchange with per-scope in-memory token caching and singleflight
+  deduplication, using configured `credentials_path` entries or managed ACR
+  `aks-identity-binding` (`node-auth.yaml` + a projected ServiceAccount token).
+- The operator automatically projects the configured `serviceAccountToken`
+  audience and sets `GANTRY_NODE_AUTH_PATH` / `GANTRY_NODE_AUTH_TOKEN_PATH` on
+  `DaemonSet/gantry` when both Artifact Streaming and `aks-identity-binding`
+  are enabled.
+- Pre-signed URLs and plaintext HTTP mirrors never receive registry
+  credentials, and redirect hops unconditionally strip `Authorization`,
+  `Cookie`, and `Proxy-Authorization` while enforcing `URLPolicy` and digest
+  consistency.
+- Live validation on Flex worker `vapa-flex100-flex884` verified cold uncached
+  private-ACR range reads (`HTTP/1.1 206 Partial Content`) and a cold 1-GB
+  converted streaming Pod (`gantry-demo/generated@sha256:dd2e846b...`) reading
+  payload files with zero warning events and `source="origin",outcome="error"`
+  at zero (`outcome="success"` = 9). Projected token mounting was verified on
+  both the AKS system node and Flex workers.

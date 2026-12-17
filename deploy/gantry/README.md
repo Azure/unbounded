@@ -327,6 +327,15 @@ When an AKSFlex agent executable is present, the configurator delegates module
 loading to the host agent too. This avoids charging host NBD module allocations
 to the configurator container's memory limit. Other installations retain
 configurator-managed module loading.
+For cold canonical-origin range misses against an HTTPS registry, the Gantry
+agent authenticates using explicit per-registry `credentials_path` entries when
+configured, or the managed ACR `aks-identity-binding` policy from
+`GANTRY_NODE_AUTH_PATH` paired with a projected ServiceAccount token at
+`GANTRY_NODE_AUTH_TOKEN_PATH` (configured automatically by the operator when
+both Artifact Streaming and managed ACR authentication are enabled). Tokens are
+kept in memory only, scoped per repository challenge, and stripped on every
+redirect hop. Pre-signed data URLs and plaintext HTTP mirrors never receive
+registry credentials.
 Unchanged configuration still requires an active containerd service before the
 configurator reports readiness. A second writer
 is never overwritten: if either managed file differs from the recorded bytes,
