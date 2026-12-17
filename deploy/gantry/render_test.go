@@ -236,10 +236,15 @@ func TestOverlayBDConfiguratorEnabled(t *testing.T) {
 	}
 
 	foundBidirectional := false
+	foundDevicePropagation := false
 
 	for _, volumeMount := range containers[0].VolumeMounts {
 		if volumeMount.Name == "snapshotter-state" && volumeMount.MountPropagation == "Bidirectional" {
 			foundBidirectional = true
+		}
+
+		if volumeMount.Name == "host-dev" && volumeMount.MountPath == "/dev" && volumeMount.MountPropagation == "HostToContainer" {
+			foundDevicePropagation = true
 		}
 
 		if volumeMount.Name == "containerd-runtime" {
@@ -249,6 +254,10 @@ func TestOverlayBDConfiguratorEnabled(t *testing.T) {
 
 	if !foundBidirectional {
 		t.Fatal("snapshotter state mount is not bidirectionally propagated")
+	}
+
+	if !foundDevicePropagation {
+		t.Fatal("snapshotter must receive devices bound after its pod starts")
 	}
 
 	for _, volume := range daemonSet.Spec.Template.Spec.Volumes {

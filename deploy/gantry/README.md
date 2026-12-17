@@ -321,6 +321,8 @@ during snapshotter recovery and is removed on restoration; removing it does
 not authorize revoking devices from running workloads. Older agents require
 explicit host preparation. A timeout reports missing device exposure rather
 than treating streaming as configured.
+The snapshotter's device mount uses host-to-container propagation so NBD binds
+created after the pod starts become visible inside it.
 Unchanged configuration still requires an active containerd service before the
 configurator reports readiness. A second writer
 is never overwritten: if either managed file differs from the recorded bytes,
