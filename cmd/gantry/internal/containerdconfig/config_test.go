@@ -265,6 +265,65 @@ func TestContainerdLoadsActivationOnlyWhilePresent(t *testing.T) {
 	}
 }
 
+// Containerd 2.3 migrates version = 2 configs to version = 4 at startup. Verify
+// that the migrated CRI images plugin keeps gantry-overlaybd selected across
+// versions 2, 3, and 4 rather than falling back to overlayfs.
+func TestContainerdMigratedConfigSelectsSnapshotter(t *testing.T) {
+	for _, version := range []int{2, 3, 4} {
+		t.Run(fmt.Sprintf("version-%d", version), func(t *testing.T) {
+			root := t.TempDir()
+			configPath := filepath.Join(root, "etc/containerd/config.toml")
+			dropInPath := filepath.Join(root, "etc/containerd/conf.d/99-gantry-overlaybd.toml")
+			activationPath := filepath.Join(root, "run/gantry-overlaybd/containerd.d/99-gantry-overlaybd.toml")
+			address := "/run/gantry-overlaybd/gantry-overlaybd.sock"
+
+			config := fmt.Appendf(nil, "version = %d\nimports = [%q]\n", version, filepath.Join(root, "etc/containerd/conf.d/*.toml"))
+
+			dropIn, err := marshalImportDropIn(config, filepath.Join(root, "run/gantry-overlaybd/containerd.d/*.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			activation, err := marshalDropIn(config, address, "gantry-overlaybd", DefaultSnapshotterRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for path, data := range map[string][]byte{configPath: config, dropInPath: dropIn, activationPath: activation} {
+				if err := atomicWrite(path, data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var loaded srvconfig.Config
+			if err := srvconfig.LoadConfig(context.Background(), configPath, &loaded); err != nil {
+				t.Fatalf("containerd LoadConfig: %v", err)
+			}
+
+			if err := loaded.MigrateConfig(context.Background()); err != nil {
+				t.Fatalf("containerd MigrateConfig: %v", err)
+			}
+
+			images, ok := loaded.Plugins["io.containerd.cri.v1.images"].(map[string]any)
+			if !ok {
+				t.Fatalf("migrated plugins missing io.containerd.cri.v1.images: %+v", loaded.Plugins)
+			}
+
+			if got := images["snapshotter"]; got != "gantry-overlaybd" {
+				t.Fatalf("migrated CRI images snapshotter = %v, want gantry-overlaybd", got)
+			}
+
+			if got := images["use_local_image_pull"]; got != true {
+				t.Fatalf("migrated CRI images use_local_image_pull = %v, want true", got)
+			}
+
+			if got := images["disable_snapshot_annotations"]; got != false {
+				t.Fatalf("migrated CRI images disable_snapshot_annotations = %v, want false", got)
+			}
+		})
+	}
+}
+
 // An activation that could outlive a boot, or that containerd could not skip
 // while it is missing, would bring the deadlock back, so neither is accepted.
 func TestApplyRejectsPersistentOrMismatchedActivation(t *testing.T) {
