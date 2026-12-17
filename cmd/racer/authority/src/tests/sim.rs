@@ -997,3 +997,146 @@ fn dropped_authority_restarts_with_the_same_identity() {
     assert!(w.run_until(Duration::from_secs(120), |w| w.ready(1)
         && matches!(w.role(1), Role::Primary(0))));
 }
+
+#[test]
+fn cache_prefill_reconciles_status_publishes_delta_and_reports() {
+    let mut w = World::new(1);
+    ready_single(&mut w);
+    w.authority_mut(1).report(4, vec![]).unwrap();
+    assert!(w.run_until(
+        Duration::from_secs(30),
+        |w| w.authority(1).diagnostics().sequence >= 1
+    ));
+
+    let prefill_path =
+        "/apis/racer.unbounded-cloud.io/v1alpha1/namespaces/team-a/cacheprefills/weights";
+    w.api.put_object(
+        prefill_path,
+        json!({
+            "metadata": {
+                "uid": "77777777-7777-4777-8777-777777777777",
+                "namespace": "team-a",
+                "name": "weights",
+                "generation": 1
+            },
+            "spec": {
+                "cache": "models",
+                "prefixes": ["llama/70b/", "llama/", "mistral/"]
+            }
+        }),
+    );
+
+    // Target ClusterCache does not exist yet: primary writes CacheNotFound status.
+    assert!(w.run_until(Duration::from_secs(30), |w| {
+        let Some(obj) = w.api.object(prefill_path) else {
+            return false;
+        };
+        obj["status"]["conditions"][0]["reason"].as_str() == Some("CacheNotFound")
+    }));
+
+    // Create the Azure-backed ClusterCache: primary admits and publishes the prefill.
+    let before_seq = w.authority(1).diagnostics().sequence;
+    w.api.put_object(
+        "/apis/racer.unbounded-cloud.io/v1alpha1/clustercaches/models",
+        json!({
+            "metadata": {
+                "uid": "11111111-1111-4111-8111-111111111111",
+                "name": "models"
+            },
+            "spec": {
+                "origin": {
+                    "azure": {
+                        "containerURL": "https://acct.blob.core.windows.net/weights"
+                    }
+                }
+            }
+        }),
+    );
+    assert!(w.run_until(Duration::from_secs(30), |w| {
+        w.authority(1).diagnostics().sequence > before_seq
+    }));
+
+    // Coordinator updates CachePrefill status to Resident.
+    w.authority(1)
+        .set_prefill_statuses(vec![crate::PrefillStatusReport {
+            id: wire::PrefillId("77777777-7777-4777-8777-777777777777".into()),
+            namespace: "team-a".into(),
+            name: "weights".into(),
+            observed_generation: 1,
+            objects: 12,
+            total_bytes: 4096,
+            resident_bytes: 4096,
+            ready: true,
+            reason: "Resident".into(),
+            message: "All 12 object(s) (4096 bytes) are resident and pinned in cache.".into(),
+        }]);
+    assert!(w.run_until(Duration::from_secs(30), |w| {
+        let Some(obj) = w.api.object(prefill_path) else {
+            return false;
+        };
+        obj["status"]["conditions"][0]["status"].as_str() == Some("True")
+            && obj["status"]["residentBytes"].as_i64() == Some(4096)
+    }));
+
+    // Enroll and verify snapshot + delta removal when the CachePrefill is deleted.
+    let endpoint = w.authority(1).endpoints().read().unwrap()[0].clone();
+    let cert = w.client(async move {
+        let node_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let csr = rcgen::CertificateParams::new(Vec::<String>::new())
+            .unwrap()
+            .serialize_request(&node_key)
+            .unwrap();
+        let request = wire::EnrollmentRequest {
+            shares: 4,
+            rdma_nics: vec![],
+            schema_version: wire::SCHEMA_VERSION,
+            cluster: wire::ClusterId(SECRET_UID.into()),
+            enrollment: wire::EnrollmentId("12345678-1234-4234-8234-123456789012".into()),
+            csr_der: csr.der().to_vec(),
+        };
+        let body = wire::encode_enrollment_request(&request).unwrap();
+        let bearer = format!("Bearer {}", token(1));
+        let (url, pin) = (&endpoint.url, &endpoint.ca);
+        let auth = [("Authorization", bearer.as_str())];
+        let (status, out) = call(url, pin, None, "POST", wire::BOOTSTRAP_PATH, &auth, &body).await;
+        assert_eq!(status, 200);
+        let response = wire::decode_enrollment_response(&out).unwrap();
+        let cert = Some((response.certificate_chain, node_key.serialize_der()));
+        let (status, out) =
+            call(url, pin, cert.clone(), "GET", wire::SNAPSHOT_PATH, &[], &[]).await;
+        assert_eq!(status, 200);
+        let pub1 = wire::decode_publication(&out).unwrap();
+        assert_eq!(pub1.prefills.len(), 1);
+        assert_eq!(pub1.prefills[0].prefixes, vec!["llama/", "mistral/"]);
+        (url.clone(), pin.clone(), cert, pub1)
+    });
+
+    let (url, pin, cert, pub1) = cert;
+    w.authority(1).set_prefill_statuses(vec![]);
+    w.api.delete_object(prefill_path);
+    assert!(w.run_until(Duration::from_secs(30), |w| {
+        w.authority(1).diagnostics().sequence > pub1.sequence.0
+    }));
+
+    w.client(async move {
+        let base_hash = wire::content_hash(&pub1).unwrap();
+        let target = format!("{}?after={}", wire::SNAPSHOT_PATH, pub1.sequence.0);
+        let (status, out) = call(
+            &url,
+            &pin,
+            cert,
+            "GET",
+            &target,
+            &[(wire::DELTA_BASE_HEADER, base_hash.as_str())],
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (pub2, _) =
+            wire::decode_publication_response(&out, Some((&pub1, base_hash.as_str()))).unwrap();
+        assert!(pub2.prefills.is_empty());
+        let delta = crate::rules::publication::encode_delta(&pub1, &pub2).unwrap();
+        let applied = wire::apply_delta(&pub1, &delta).unwrap();
+        assert!(applied.prefills.is_empty());
+    });
+}

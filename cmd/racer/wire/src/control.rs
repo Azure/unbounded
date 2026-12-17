@@ -136,6 +136,12 @@ pub const DEFAULT_PRIORITY: u16 = 500;
 /// Highest valid cache priority. The lowest is 0.
 pub const MAX_PRIORITY: u16 = 1000;
 
+/// Maximum prefixes allowed in one [`PrefillDefinition`].
+pub const MAX_PREFILL_PREFIXES: usize = 64;
+
+/// Maximum UTF-8 byte length of a single prefill key prefix.
+pub const MAX_PREFILL_PREFIX_BYTES: usize = 1024;
+
 /// Monotonic publication cursor within a cluster.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct PublicationSequence(pub u64);
@@ -177,6 +183,9 @@ pub struct Publication {
 
     /// Node pools of the catalog's caches. Each cache is in exactly one pool.
     pub pools: Vec<Pool>,
+
+    /// Active cache pre-fill specifications bound to catalog caches.
+    pub prefills: Vec<PrefillDefinition>,
 }
 
 impl Publication {
@@ -539,6 +548,10 @@ mod definitions {
     #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
     pub struct NodeId(pub String);
 
+    /// Kubernetes CachePrefill UID, not its reusable namespace and name.
+    #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    pub struct PrefillId(pub String);
+
     /// Version of the membership portion of a publication.
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub struct MembershipVersion(pub u64);
@@ -599,6 +612,23 @@ mod definitions {
         /// Object origin the dataplane reads directly. None keeps the cache's
         /// origin Unix socket as the only origin.
         pub origin: Option<crate::control::OriginDefinition>,
+    }
+
+    /// Published CachePrefill specification bound to an active ClusterCache.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct PrefillDefinition {
+        pub id: PrefillId,
+
+        pub namespace: String,
+
+        pub name: String,
+
+        pub generation: u64,
+
+        pub cache: CacheId,
+
+        /// Sorted, prefix-minimal object key prefixes to fill and pin.
+        pub prefixes: Vec<String>,
     }
 
     /// Pool identity: `default`, or `sel-` and 32 lowercase hexadecimal digits.
@@ -794,6 +824,89 @@ mod definitions {
             if d.client_socket.as_os_str() != client.as_os_str()
                 || d.origin_socket.as_os_str() != origin.as_os_str()
             {
+                return Err(Error::InvalidRequest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate a Kubernetes namespace name (DNS-1123 label).
+    pub fn valid_resource_namespace(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 63
+            && value.bytes().enumerate().all(|(i, b)| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || (b == b'-' && i != 0 && i + 1 != value.len())
+            })
+    }
+
+    /// Validate a Kubernetes object name (DNS-1123 subdomain).
+    pub fn valid_resource_name(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 253
+            && value.split('.').all(|part| {
+                !part.is_empty()
+                    && part.bytes().enumerate().all(|(i, b)| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || (b == b'-' && i != 0 && i + 1 != part.len())
+                    })
+            })
+    }
+
+    /// Validate prefix bounds, sort lexicographically, and elide redundant nested prefixes.
+    pub fn canonicalize_prefixes(prefixes: &[String]) -> Result<Vec<String>> {
+        if prefixes.is_empty() || prefixes.len() > crate::control::MAX_PREFILL_PREFIXES {
+            return Err(Error::InvalidRequest);
+        }
+        for prefix in prefixes {
+            if prefix.is_empty() || prefix.len() > crate::control::MAX_PREFILL_PREFIX_BYTES {
+                return Err(Error::InvalidRequest);
+            }
+        }
+        let mut sorted: Vec<String> = prefixes.to_vec();
+        sorted.sort();
+        let mut minimal: Vec<String> = Vec::with_capacity(sorted.len());
+        for prefix in sorted {
+            if minimal
+                .last()
+                .is_some_and(|prev| prefix.starts_with(prev.as_str()))
+            {
+                continue;
+            }
+            minimal.push(prefix);
+        }
+        Ok(minimal)
+    }
+
+    /// Validate published prefills against the catalog's active origin-backed caches.
+    pub fn validate_prefills(
+        prefills: &[PrefillDefinition],
+        definitions: &[CacheDefinition],
+    ) -> Result<()> {
+        let caches: std::collections::HashMap<&CacheId, &CacheDefinition> =
+            definitions.iter().map(|d| (&d.id, d)).collect();
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        for p in prefills {
+            if !crate::control::valid_uuid(&p.id.0)
+                || !ids.insert(&p.id)
+                || !valid_resource_namespace(&p.namespace)
+                || !valid_resource_name(&p.name)
+                || !names.insert((&p.namespace, &p.name))
+                || p.generation == 0
+            {
+                return Err(Error::InvalidRequest);
+            }
+            let Some(cache) = caches.get(&p.cache) else {
+                return Err(Error::InvalidRequest);
+            };
+            if cache.mode.passthrough() || cache.origin.is_none() {
+                return Err(Error::InvalidRequest);
+            }
+            let canonical = canonicalize_prefixes(&p.prefixes)?;
+            if canonical != p.prefixes {
                 return Err(Error::InvalidRequest);
             }
         }
@@ -1536,6 +1649,74 @@ mod codec {
         caches: Vec<Cache>,
 
         pools: Vec<PoolDto>,
+
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "nonnull_prefills"
+        )]
+        prefills: Vec<PrefillDto>,
+    }
+
+    /// Published CachePrefill JSON record.
+    #[derive(Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PrefillDto {
+        id: String,
+
+        namespace: String,
+
+        name: String,
+
+        generation: String,
+
+        cache: String,
+
+        prefixes: Vec<String>,
+    }
+
+    /// Accept present prefills only as an array, never explicit null.
+    fn nonnull_prefills<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Vec<PrefillDto>, D::Error> {
+        Vec::<PrefillDto>::deserialize(d)
+    }
+
+    /// Convert decoded prefills; validation happens against the decoded catalog.
+    fn prefills_from_dto(prefills: Vec<PrefillDto>) -> Result<Vec<PrefillDefinition>> {
+        let mut out = Vec::with_capacity(prefills.len());
+        for p in prefills {
+            out.push(PrefillDefinition {
+                id: PrefillId(p.id),
+                namespace: p.namespace,
+                name: p.name,
+                generation: counter(&p.generation)?,
+                cache: CacheId(p.cache),
+                prefixes: p.prefixes,
+            });
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+
+    /// Encode prefills in canonical order: by ID, with sorted minimal prefixes.
+    fn prefills_to_dto(prefills: &[PrefillDefinition]) -> Result<Vec<PrefillDto>> {
+        let mut out = Vec::with_capacity(prefills.len());
+        for p in prefills {
+            if p.generation == 0 {
+                return Err(Error::InvalidRequest);
+            }
+            out.push(PrefillDto {
+                id: p.id.0.clone(),
+                namespace: p.namespace.clone(),
+                name: p.name.clone(),
+                generation: p.generation.to_string(),
+                cache: p.cache.0.clone(),
+                prefixes: canonicalize_prefixes(&p.prefixes)?,
+            });
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
     }
 
     /// Pool JSON record. `members` is absent, never null, for the default pool.
@@ -1663,6 +1844,8 @@ mod codec {
         for pool in &mut pools {
             pool.caches.sort();
         }
+        let prefills = prefills_from_dto(p.prefills)?;
+        validate_prefills(&prefills, &caches)?;
         Ok(Publication {
             schema_version: p.schema_version,
             cluster: ClusterId(p.cluster),
@@ -1671,6 +1854,7 @@ mod codec {
             members,
             caches,
             pools,
+            prefills,
         })
     }
 
@@ -1721,6 +1905,7 @@ mod codec {
             members,
             caches,
             pools: pools_to_dto(&p.pools),
+            prefills: prefills_to_dto(&p.prefills)?,
         })
     }
 
@@ -1765,6 +1950,9 @@ mod codec {
             caches: &'a [Cache],
 
             pools: &'a [PoolDto],
+
+            #[serde(skip_serializing_if = "<[PrefillDto]>::is_empty")]
+            prefills: &'a [PrefillDto],
         }
 
         /// Canonical membership bytes exclude cursors and cache definitions, but
@@ -1787,6 +1975,7 @@ mod codec {
                     members: &d.members,
                     caches: &d.caches,
                     pools: &d.pools,
+                    prefills: &d.prefills,
                 },
                 MAX_PUBLICATION_BYTES,
             )?,
@@ -1828,6 +2017,13 @@ mod codec {
 
         /// Complete pool list of the target; member indexes refer to its members.
         pools: Vec<PoolDto>,
+
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "nonnull_prefills"
+        )]
+        prefills: Vec<PrefillDto>,
     }
 
     /// Hash the canonical publication content using lowercase SHA-256 hexadecimal.
@@ -1922,6 +2118,7 @@ mod codec {
         original.members = members.into_values().collect();
         original.caches = d.caches;
         original.pools = d.pools;
+        original.prefills = d.prefills;
         original.sequence = d.sequence;
         original.membership_version = d.membership_version;
         encode(&original, MAX_PUBLICATION_BYTES)?;
@@ -2417,6 +2614,143 @@ mod codec {
             assert_eq!(mh, hashes["membership"]);
             let b = encode_publication(&p).unwrap();
             assert_eq!(b, round_trip("publication.json", &b).unwrap());
+        }
+
+        /// Prefills round-trip, canonicalize nested prefixes, omit when empty, and reject invalid targets.
+        #[test]
+        fn prefill_round_trip_canonicalization_delta_and_validation() {
+            let mut base = decode_publication(&fixture("publication.json")).unwrap();
+            base.sequence.0 = 1;
+            base.membership_version.0 = 1;
+            assert!(base.prefills.is_empty());
+            let base_bytes = encode_publication(&base).unwrap();
+            assert!(
+                !String::from_utf8(base_bytes.clone())
+                    .unwrap()
+                    .contains("\"prefills\"")
+            );
+
+            let url = crate::control::AzureContainerUrl::parse(
+                "https://acct.blob.core.windows.net/models",
+            )
+            .unwrap();
+            base.caches[0].origin = Some(crate::control::OriginDefinition::azure(
+                url,
+                crate::control::AzureCredential::Anonymous,
+            ));
+            let (origin_content, origin_membership) = content_hashes(&base).unwrap();
+
+            let mut next = base.clone();
+            next.sequence.0 += 1;
+            next.prefills = vec![PrefillDefinition {
+                id: PrefillId("99999999-9999-4999-8999-999999999999".into()),
+                namespace: "team-a".into(),
+                name: "llama.weights".into(),
+                generation: 3,
+                cache: next.caches[0].id.clone(),
+                prefixes: vec![
+                    "models/llama/70b/".into(),
+                    "datasets/".into(),
+                    "models/llama/".into(),
+                ],
+            }];
+            let normalized = validate_publication(&next).unwrap();
+            assert_eq!(
+                normalized.prefills[0].prefixes,
+                vec!["datasets/".to_string(), "models/llama/".to_string()]
+            );
+
+            let encoded = encode_publication(&next).unwrap();
+            let decoded = decode_publication(&encoded).unwrap();
+            assert_eq!(decoded.prefills, normalized.prefills);
+            let (prefill_content, prefill_membership) = content_hashes(&next).unwrap();
+            assert_ne!(prefill_content, origin_content);
+            assert_eq!(prefill_membership, origin_membership);
+
+            // Delta carries prefills when non-empty and clears them when omitted.
+            let next_dto = dto(&next).unwrap();
+            let delta = serde_json::to_vec(&serde_json::json!({
+                "delta_version": DELTA_VERSION,
+                "cluster": base.cluster.0,
+                "base_sequence": base.sequence.0.to_string(),
+                "base_hash": content_hash(&base).unwrap(),
+                "sequence": next.sequence.0.to_string(),
+                "membership_version": next.membership_version.0.to_string(),
+                "content_hash": content_hash(&next).unwrap(),
+                "upsert_members": [],
+                "remove_members": [],
+                "caches": next_dto.caches,
+                "pools": next_dto.pools,
+                "prefills": next_dto.prefills,
+            }))
+            .unwrap();
+            assert_eq!(
+                apply_delta(&base, &delta).unwrap().prefills,
+                normalized.prefills
+            );
+
+            let mut cleared = next.clone();
+            cleared.sequence.0 += 1;
+            cleared.prefills.clear();
+            let cleared_dto = dto(&cleared).unwrap();
+            let clear_delta = serde_json::to_vec(&serde_json::json!({
+                "delta_version": DELTA_VERSION,
+                "cluster": next.cluster.0,
+                "base_sequence": next.sequence.0.to_string(),
+                "base_hash": content_hash(&next).unwrap(),
+                "sequence": cleared.sequence.0.to_string(),
+                "membership_version": cleared.membership_version.0.to_string(),
+                "content_hash": content_hash(&cleared).unwrap(),
+                "upsert_members": [],
+                "remove_members": [],
+                "caches": cleared_dto.caches,
+                "pools": cleared_dto.pools,
+            }))
+            .unwrap();
+            assert!(
+                apply_delta(&next, &clear_delta)
+                    .unwrap()
+                    .prefills
+                    .is_empty()
+            );
+
+            // Reject non-Azure cache, passthrough cache, unknown cache, generation 0, and bad prefixes.
+            let mut no_origin = next.clone();
+            no_origin.caches[0].origin = None;
+            assert!(validate_publication(&no_origin).is_err());
+
+            let mut passthrough = next.clone();
+            passthrough.caches[0].mode = CacheMode::PassthroughPeers;
+            assert!(validate_publication(&passthrough).is_err());
+
+            let mut unknown_cache = next.clone();
+            unknown_cache.prefills[0].cache =
+                CacheId("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into());
+            assert!(validate_publication(&unknown_cache).is_err());
+
+            let mut zero_gen = next.clone();
+            zero_gen.prefills[0].generation = 0;
+            assert!(validate_publication(&zero_gen).is_err());
+
+            let mut empty_prefix = next.clone();
+            empty_prefix.prefills[0].prefixes = vec!["".into()];
+            assert!(validate_publication(&empty_prefix).is_err());
+
+            // Reject explicit null and non-canonical prefix order on the wire.
+            let encoded_str = String::from_utf8(encoded).unwrap();
+            let non_canonical = encoded_str.replace(
+                "[\"datasets/\",\"models/llama/\"]",
+                "[\"models/llama/\",\"datasets/\"]",
+            );
+            assert_ne!(non_canonical, encoded_str);
+            assert!(decode_publication(non_canonical.as_bytes()).is_err());
+
+            let null_prefills = String::from_utf8(base_bytes).unwrap().replacen(
+                "\"pools\":",
+                "\"prefills\":null,\"pools\":",
+                1,
+            );
+            assert!(decode_publication(null_prefills.as_bytes()).is_err());
         }
 
         /// Origins round trip, are omitted when absent, and are validated on decode.

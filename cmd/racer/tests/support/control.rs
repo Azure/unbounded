@@ -95,6 +95,7 @@ impl Control {
         let publication = Arc::new(Mutex::new(
             wire::Publication {
                 pools: Vec::new(),
+                prefills: Vec::new(),
                 schema_version: racer_wire::control::SCHEMA_VERSION,
                 cluster: ClusterId(CLUSTER.into()),
                 sequence: wire::PublicationSequence(1),

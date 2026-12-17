@@ -22,6 +22,7 @@
 //! operation, including token acquisition.
 
 pub mod identity;
+pub mod list;
 pub mod request;
 pub mod response;
 pub mod tokens;
@@ -144,6 +145,16 @@ pub trait AzureTransport {
         head: MessageHead,
         scope: &'a RequestScope,
     ) -> Operation<'a, Self::Exchange>;
+
+    /// Send `head` with no body and read a bounded response body (including
+    /// `Transfer-Encoding: chunked`) into memory, returning `(head, body)`.
+    fn exchange_small<'a>(
+        &'a self,
+        url: &'a AzureContainerUrl,
+        head: MessageHead,
+        limit: usize,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, (MessageHead, Vec<u8>)>;
 
     /// Drop per-endpoint state for endpoints not used by any of `live`.
     /// Called when the worker observes a new snapshot; in-flight exchanges
@@ -689,6 +700,68 @@ impl<T: AzureTransport, K: AzureTokenSource> AzureOrigin<T, K> {
             plaintext,
             page_size,
         })
+    }
+
+    /// List one page of blobs matching `prefix` against an explicit definition.
+    pub async fn list_with(
+        &self,
+        definition: &OriginDefinition,
+        cache: &CacheId,
+        prefix: &str,
+        marker: Option<&str>,
+        scope: &RequestScope,
+    ) -> Result<list::ListedPage> {
+        scope.check()?;
+        if prefix.is_empty() || prefix.len() > racer_wire::control::MAX_PREFILL_PREFIX_BYTES {
+            return Err(Error::InvalidRequest);
+        }
+        let _permit = self
+            .limits
+            .acquire(cache, definition.max_concurrent_requests)?;
+        let mut scope = scope.clone();
+        let limit = scope
+            .clock()
+            .now()
+            .checked_add(definition.request_timeout)
+            .unwrap_or(scope.deadline.0);
+        scope.deadline = Deadline(scope.deadline.0.min(limit));
+        scope.check()?;
+
+        let url = &definition.azure.container_url;
+        let credential = &definition.azure.credential;
+        let mut retried = false;
+        let (head, body) = loop {
+            let token = self.tokens.bearer(credential, &scope).await?;
+            let req = request::list_head(
+                url,
+                prefix,
+                marker,
+                token.as_ref().map(BearerToken::as_bytes),
+                scope.clock().wall_now(),
+            )?;
+            let (resp_head, resp_body) = self
+                .transport
+                .exchange_small(url, req, list::MAX_LIST_XML_BYTES, &scope)
+                .await
+                .map_err(transport_error)?;
+            scope.check()?;
+            if retried || status(&resp_head)? != 401 {
+                break (resp_head, resp_body);
+            }
+            let challenge = response::field(&resp_head, "WWW-Authenticate")
+                .ok()
+                .flatten();
+            let sent = token.as_ref().map(BearerToken::as_bytes);
+            if !self.tokens.rejected(credential, challenge, sent) {
+                break (resp_head, resp_body);
+            }
+            drop(token);
+            retried = true;
+        };
+        match status(&head)? {
+            200 => list::parse_enumeration_results(&body, url.container(), prefix),
+            _ => Err(classify(&head, false)),
+        }
     }
 }
 

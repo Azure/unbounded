@@ -112,4 +112,37 @@ impl<U: Origin, T: AzureTransport, K: AzureTokenSource> Origin for OriginRouter<
                 .await
         })
     }
+
+    fn list_prefix<'a>(
+        &'a self,
+        cache: &'a racer_wire::control::CacheId,
+        prefix: &'a str,
+        marker: Option<&'a str>,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, crate::origin::azure::list::ListedPage> {
+        let Some(azure) = self.azure.as_ref() else {
+            return self.adapter.list_prefix(cache, prefix, marker, scope);
+        };
+        let Ok(Some(snapshot)) = self.snapshots.current() else {
+            return Box::pin(async { Err(Error::Unavailable) });
+        };
+        azure.observe(&snapshot);
+        let Some(index) = snapshot
+            .caches
+            .position(cache)
+            .filter(|i| snapshot.caches[*i].origin.is_some())
+        else {
+            return Box::pin(async { Err(Error::Unavailable) });
+        };
+        Box::pin(async move {
+            scope.check()?;
+            let definition = snapshot.caches[index]
+                .origin
+                .as_ref()
+                .ok_or(Error::Unavailable)?;
+            azure
+                .list_with(definition, cache, prefix, marker, scope)
+                .await
+        })
+    }
 }

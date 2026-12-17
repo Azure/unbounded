@@ -260,6 +260,7 @@ fn project(
         membership,
         caches: Arc::new(publication.caches.into()),
         pools: publication.pools,
+        prefills: publication.prefills,
         page_size,
         content_hash,
         membership_hash,

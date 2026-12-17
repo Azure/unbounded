@@ -134,6 +134,20 @@ pub enum PrefetchAction {
     },
     /// Report which pages are resident, without filling.
     Probe { pages: Vec<u64> },
+    /// Fill and hard-pin pages on the owner's disk for `prefill`.
+    PinFill {
+        prefill: racer_wire::control::PrefillId,
+        pages: Vec<u64>,
+        length: u64,
+        content_type: Option<crate::model::ContentType>,
+        priority: racer_core::prefetch::Priority,
+        page_size: crate::model::PageSize,
+    },
+    /// Report which pages are resident and pinned for `prefill`.
+    PinProbe {
+        prefill: racer_wire::control::PrefillId,
+        pages: Vec<u64>,
+    },
 }
 
 impl PrefetchAction {
@@ -141,18 +155,23 @@ impl PrefetchAction {
         match self {
             Self::Fill { .. } => "fill",
             Self::Probe { .. } => "probe",
+            Self::PinFill { .. } => "pin-fill",
+            Self::PinProbe { .. } => "pin-probe",
         }
     }
 
     /// The requested pages.
     pub fn pages(&self) -> &[u64] {
         match self {
-            Self::Fill { pages, .. } | Self::Probe { pages } => pages,
+            Self::Fill { pages, .. }
+            | Self::Probe { pages }
+            | Self::PinFill { pages, .. }
+            | Self::PinProbe { pages, .. } => pages,
         }
     }
 
     pub fn is_probe(&self) -> bool {
-        matches!(self, Self::Probe { .. })
+        matches!(self, Self::Probe { .. } | Self::PinProbe { .. })
     }
 }
 
@@ -331,23 +350,49 @@ pub fn request_head(clock: &racer_io::Clock, request: &PeerRequest) -> Result<Me
             let pages =
                 racer_core::prefetch::encode_pages(action.pages()).ok_or(Error::InvalidRequest)?;
             push_binary(&mut head, "racer-prefetch-pages", &pages);
-            if let PrefetchAction::Fill {
-                pages,
-                length,
-                content_type,
-                priority,
-                page_size,
-            } = action
-            {
-                if !prefetch_fill_in_range(pages, *length, *page_size) {
-                    return Err(Error::InvalidRequest);
+            match action {
+                PrefetchAction::Fill {
+                    pages,
+                    length,
+                    content_type,
+                    priority,
+                    page_size,
+                } => {
+                    if !prefetch_fill_in_range(pages, *length, *page_size) {
+                        return Err(Error::InvalidRequest);
+                    }
+                    push(&mut head, "racer-object-length", *length);
+                    push(&mut head, "racer-page-size", page_size.get());
+                    if let Some(content_type) = content_type {
+                        push(&mut head, "racer-content-type", content_type.as_str());
+                    }
+                    push(&mut head, "racer-priority", priority.as_str());
                 }
-                push(&mut head, "racer-object-length", *length);
-                push(&mut head, "racer-page-size", page_size.get());
-                if let Some(content_type) = content_type {
-                    push(&mut head, "racer-content-type", content_type.as_str());
+                PrefetchAction::Probe { .. } => {}
+                PrefetchAction::PinFill {
+                    prefill,
+                    pages,
+                    length,
+                    content_type,
+                    priority,
+                    page_size,
+                } => {
+                    uuid(&prefill.0)?;
+                    if !prefetch_fill_in_range(pages, *length, *page_size) {
+                        return Err(Error::InvalidRequest);
+                    }
+                    push(&mut head, "racer-prefill-id", &prefill.0);
+                    push(&mut head, "racer-object-length", *length);
+                    push(&mut head, "racer-page-size", page_size.get());
+                    if let Some(content_type) = content_type {
+                        push(&mut head, "racer-content-type", content_type.as_str());
+                    }
+                    push(&mut head, "racer-priority", priority.as_str());
                 }
-                push(&mut head, "racer-priority", priority.as_str());
+                PrefetchAction::PinProbe { prefill, .. } => {
+                    uuid(&prefill.0)?;
+                    push(&mut head, "racer-prefill-id", &prefill.0);
+                }
             }
             (&version.object, &PREFETCH_MODE)
         }
@@ -428,6 +473,37 @@ fn prefetch_action(head: &MessageHead) -> Result<PrefetchAction> {
             }
         }
         "probe" => PrefetchAction::Probe { pages },
+        "pin-fill" => {
+            let prefill_id = field(head, "racer-prefill-id")?;
+            uuid(&prefill_id)?;
+            let length = number(head, "racer-object-length")?;
+            let page_size =
+                racer_wire::object::PageSize::from_wire(number(head, "racer-page-size")?)
+                    .map_err(|_| Error::InvalidRequest)?;
+            if !prefetch_fill_in_range(&pages, length, page_size) {
+                return Err(Error::InvalidRequest);
+            }
+            PrefetchAction::PinFill {
+                prefill: racer_wire::control::PrefillId(prefill_id),
+                pages,
+                length,
+                page_size,
+                content_type: head
+                    .unique("racer-content-type")?
+                    .map(crate::model::ContentType::parse)
+                    .transpose()?,
+                priority: racer_core::prefetch::Priority::parse(&field(head, "racer-priority")?)
+                    .ok_or(Error::InvalidRequest)?,
+            }
+        }
+        "pin-probe" => {
+            let prefill_id = field(head, "racer-prefill-id")?;
+            uuid(&prefill_id)?;
+            PrefetchAction::PinProbe {
+                prefill: racer_wire::control::PrefillId(prefill_id),
+                pages,
+            }
+        }
         _ => return Err(Error::InvalidRequest),
     })
 }
@@ -1116,6 +1192,173 @@ pub(crate) mod tests {
             ),
             Err(Error::InvalidRequest)
         ));
+    }
+
+    #[test]
+    fn pin_fill_and_pin_probe_round_trip_and_validate_prefill_id() {
+        let env = racer_io::Env::host();
+        let clock = &env.ctx.clock;
+        let signers = crate::peer::tests::signers(&env);
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let buffers = BufferPool::new(admission.clone());
+        let codec = SecurityCodec::new(admission.clone(), buffers);
+        let scope = RequestScope::on(
+            clock,
+            RequestId([9; 16]),
+            clock.now() + Duration::from_secs(30),
+        )
+        .unwrap();
+
+        let version = ObjectVersion {
+            object: ObjectId {
+                cache: CacheId("00000000-0000-4000-8000-000000000001".into()),
+                key: CacheKey([7; 32]),
+            },
+            etag: StrongEtag::test_value("v1"),
+        };
+        let prefill = racer_wire::control::PrefillId("11111111-1111-4111-8111-111111111111".into());
+        let build_req = |action: PrefetchAction, with_meta: bool, req_id: u8| PeerRequest {
+            operation: Operation::Prefetch {
+                version: version.clone(),
+                action,
+            },
+            origin: PeerOriginContext {
+                object: version.object.clone(),
+                request: RequestId([req_id; 16]),
+                attempt: AttemptId([req_id.wrapping_add(1); 16]),
+                metadata: with_meta.then(|| {
+                    crate::security::OpaqueMetadata::from_header(
+                        b"{\"schema\":1,\"bucket\":\"models\",\"key\":\"llama/a.bin\"}",
+                    )
+                    .unwrap()
+                }),
+                authorization: None,
+                reservation: admission
+                    .reserve(None, ResourceClass::RequestContext, 1)
+                    .unwrap(),
+                scope: scope.clone(),
+            },
+            route: RouteBudget {
+                membership: MembershipVersion(3),
+                request: RequestId([req_id; 16]),
+                attempt: AttemptId([req_id.wrapping_add(1); 16]),
+                destination: signers[1].node().clone(),
+                remaining_attempts: 3,
+                deadline: Deadline(clock.now() + Duration::from_secs(20)),
+            },
+        };
+
+        let fill_action = PrefetchAction::PinFill {
+            prefill: prefill.clone(),
+            pages: vec![0, 2, 5],
+            length: 100_000_000,
+            content_type: Some(
+                crate::model::ContentType::parse(b"application/octet-stream").unwrap(),
+            ),
+            priority: racer_core::prefetch::Priority::Normal,
+            page_size: racer_wire::object::PageSize::DEFAULT,
+        };
+        let mut head = request_head(clock, &build_req(fill_action.clone(), true, 1)).unwrap();
+        push(&mut head, "racer-receiver", &signers[1].node().0);
+        let decoded = codec
+            .request(
+                ForwardedHead {
+                    original: Arc::new(signers[0].authenticate(head).unwrap()),
+                },
+                &scope,
+            )
+            .unwrap();
+        let Operation::Prefetch {
+            version: decoded_ver,
+            action: decoded_action,
+        } = decoded.request.operation
+        else {
+            panic!("expected Operation::Prefetch");
+        };
+        assert_eq!(decoded_ver, version);
+        assert_eq!(decoded_action, fill_action);
+        assert_eq!(
+            decoded
+                .request
+                .origin
+                .metadata
+                .as_ref()
+                .unwrap()
+                .as_header(),
+            b"{\"schema\":1,\"bucket\":\"models\",\"key\":\"llama/a.bin\"}"
+        );
+
+        let probe_action = PrefetchAction::PinProbe {
+            prefill,
+            pages: vec![0, 2],
+        };
+        let mut probe_head =
+            request_head(clock, &build_req(probe_action.clone(), false, 3)).unwrap();
+        push(&mut probe_head, "racer-receiver", &signers[1].node().0);
+        let decoded_probe = codec
+            .request(
+                ForwardedHead {
+                    original: Arc::new(signers[0].authenticate(probe_head).unwrap()),
+                },
+                &scope,
+            )
+            .unwrap();
+        let Operation::Prefetch {
+            version: decoded_probe_ver,
+            action: decoded_probe_action,
+        } = decoded_probe.request.operation
+        else {
+            panic!("expected Operation::Prefetch");
+        };
+        assert_eq!(decoded_probe_ver, version);
+        assert_eq!(decoded_probe_action, probe_action);
+
+        for bad in [
+            None,
+            Some("not-a-uuid"),
+            Some("11111111-1111-4111-8111-11111111111G"),
+        ] {
+            let mut mutated =
+                request_head(clock, &build_req(fill_action.clone(), true, 5)).unwrap();
+            mutated.headers.retain(|h| h.name != "racer-prefill-id");
+            if let Some(value) = bad {
+                push(&mut mutated, "racer-prefill-id", value);
+            }
+            push(&mut mutated, "racer-receiver", &signers[1].node().0);
+            let auth = ForwardedHead {
+                original: Arc::new(signers[0].authenticate(mutated).unwrap()),
+            };
+            assert!(
+                codec.request(auth, &scope).is_err(),
+                "accepted bad prefill id: {bad:?}"
+            );
+        }
+
+        let outcomes = vec![
+            racer_core::prefetch::PageResult::Admitted,
+            racer_core::prefetch::PageResult::Resident,
+            racer_core::prefetch::PageResult::Failed(
+                racer_core::prefetch::FailCode::InsufficientCapacity,
+            ),
+        ];
+        let mut resp_head =
+            response_head(&PeerResponse::Prefetch(outcomes.clone()), &[0; 32], &[]).unwrap();
+        push(&mut resp_head, "racer-receiver", &signers[0].node().0);
+        let decoded_resp = codec
+            .response(
+                ForwardedHead {
+                    original: Arc::new(signers[1].authenticate(resp_head).unwrap()),
+                },
+                Vec::new(),
+                &scope,
+            )
+            .unwrap();
+        let PeerResponse::Prefetch(actual) = decoded_resp.response else {
+            panic!("expected prefetch response");
+        };
+        assert_eq!(actual, outcomes);
     }
 
     mod metadata_tests {

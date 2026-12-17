@@ -226,6 +226,7 @@ impl SubscriptionFixture {
                 }],
                 caches: vec![cache.clone()],
                 pools: racer_wire::control::default_pools(std::slice::from_ref(&cache)),
+                prefills: Vec::new(),
             })
             .unwrap();
         let directory = std::rc::Rc::new(

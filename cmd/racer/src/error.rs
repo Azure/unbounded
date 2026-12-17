@@ -69,6 +69,8 @@ boundary_errors! {
     CorruptRecord,
     MissingKey,
     DirectIoUnsupported,
+    /// Shard pinned-page or pinned-segment budget is full.
+    InsufficientPinCapacity,
     /// The request is valid, but this dataplane cannot serve it (HTTP 501).
     NotImplemented,
     Io,

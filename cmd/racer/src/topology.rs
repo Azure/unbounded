@@ -776,6 +776,38 @@ impl Placement {
         })
     }
 
+    /// Deterministic rank-0 coordinator node in `cache`'s pool for `prefill`.
+    pub fn prefill_coordinator(
+        membership: &Membership,
+        cache: &racer_wire::control::CacheId,
+        prefill: &racer_wire::control::PrefillId,
+    ) -> Option<NodeId> {
+        let pool = membership.cache_pool(cache);
+        let mut key = Vec::with_capacity(cache.0.len() + 1 + prefill.0.len());
+        key.extend_from_slice(cache.0.as_bytes());
+        key.push(0);
+        key.extend_from_slice(prefill.0.as_bytes());
+        Self::scorer()
+            .rank(pool.members, &key)
+            .first()
+            .copied()
+            .map(|index| pool.members.members()[index].node.clone())
+    }
+
+    /// Deterministic rank-0 owner node in `object.cache`'s pool for `(object, page)`.
+    pub fn primary_owner(
+        membership: &Membership,
+        object: &ObjectId,
+        page: PageNumber,
+    ) -> Option<NodeId> {
+        let pool = membership.cache_pool(&object.cache);
+        Self::scorer()
+            .rank(pool.members, &encoded_key(object, page))
+            .first()
+            .copied()
+            .map(|index| pool.members.members()[index].node.clone())
+    }
+
     /// Rank synchronously with the same on-demand scorer.
     #[cfg(test)]
     pub fn rank_async<'a>(

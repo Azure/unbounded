@@ -133,8 +133,18 @@ enum Work {
         Arc<crate::topology::Membership>,
         ChargedOriginContext,
     ),
+    /// Fill and hard-pin one prefill page on its owning worker.
+    PinFill(
+        racer_wire::control::PrefillId,
+        PageId,
+        crate::model::VersionMetadata,
+        Arc<crate::topology::Membership>,
+        ChargedOriginContext,
+    ),
     /// Whether this worker's disk index holds the page.
     Probe(PageId),
+    /// Whether this worker's disk index holds the page pinned for `PrefillId`.
+    PinProbe(racer_wire::control::PrefillId, PageId),
     Cached(PageId),
     Resolve(
         MetadataSelector,
@@ -427,6 +437,67 @@ impl WorkerDirectory {
             None,
             || Ok(Work::Probe(page)),
             move |local, _| Box::pin(async move { probe(&local, &local_page) }),
+            |value| match value {
+                Value::Resident(resident) => Ok(resident),
+                _ => Err(Error::StaleFlight),
+            },
+        )
+        .await
+    }
+
+    /// Fill and hard-pin one prefill page on its owning worker.
+    pub(crate) async fn pin_fill_page(
+        &self,
+        prefill: racer_wire::control::PrefillId,
+        page: PageId,
+        metadata: crate::model::VersionMetadata,
+        membership: Arc<crate::topology::Membership>,
+        context: &OriginContext,
+        scope: &RequestScope,
+    ) -> Result<racer_core::prefetch::PageResult> {
+        let owner = self.page_owner(&page)?;
+        let work = Work::PinFill(
+            prefill,
+            page,
+            metadata,
+            membership,
+            self.context(context, scope)?,
+        );
+        let receipt = self.submit(owner, work, scope, Some(super::default_budget(scope)))?;
+        match std::future::poll_fn(|cx| receipt.poll_completion(cx))
+            .await?
+            .value?
+        {
+            Value::Prefetched(result) => Ok(result),
+            _ => Err(Error::StaleFlight),
+        }
+    }
+
+    /// Whether the page's owning worker holds it resident and pinned for `prefill`.
+    pub(crate) async fn pin_probe_page(
+        &self,
+        prefill: racer_wire::control::PrefillId,
+        page: PageId,
+        scope: &RequestScope,
+    ) -> Result<bool> {
+        let owner = self.page_owner(&page)?;
+        let local_prefill = prefill.clone();
+        let local_page = page.clone();
+        self.dispatch(
+            owner,
+            scope,
+            None,
+            || Ok(Work::PinProbe(prefill, page)),
+            move |local, _| {
+                Box::pin(async move {
+                    local
+                        .fill
+                        .dependencies
+                        .writer
+                        .index()
+                        .has_prefill_resident(&local_prefill, &local_page)
+                })
+            },
             |value| match value {
                 Value::Resident(resident) => Ok(resident),
                 _ => Err(Error::StaleFlight),
@@ -845,13 +916,69 @@ async fn execute(
 ) -> Result<Value> {
     scope.check()?;
     match work {
-        Work::PrefetchFill(page, ..) if local.fill.passthrough(&page.version.object.cache) => {
+        Work::PrefetchFill(page, ..) | Work::PinFill(_, page, ..)
+            if local.fill.passthrough(&page.version.object.cache) =>
+        {
             Ok(Value::Prefetched(racer_core::prefetch::PageResult::Failed(
                 racer_core::prefetch::FailCode::Unavailable,
             )))
         }
         Work::WarmLocal(page) => local.fill.warm_local(&page, scope).await.map(Value::Page),
         Work::Probe(page) => probe(local, &page).map(Value::Resident),
+        Work::PinProbe(prefill, page) => local
+            .fill
+            .dependencies
+            .writer
+            .index()
+            .has_prefill_resident(&prefill, &page)
+            .map(Value::Resident),
+        Work::PinFill(prefill, page, metadata, membership, envelope) => {
+            let index = local.fill.dependencies.writer.index();
+            if index.has_prefill_resident(&prefill, &page)? {
+                return Ok(Value::Prefetched(
+                    racer_core::prefetch::PageResult::Resident,
+                ));
+            }
+            if index.has_pinned_resident(&page)? {
+                index.reserve_pin(&prefill, &page, 0)?;
+                return Ok(Value::Prefetched(
+                    racer_core::prefetch::PageResult::Resident,
+                ));
+            }
+            let context = envelope;
+            let result = local
+                .fill
+                .acquire_warm(
+                    page,
+                    membership,
+                    &context,
+                    scope,
+                    budget.ok_or(Error::StaleFlight)?,
+                )
+                .await?;
+            if !metadata.compatible(&result.metadata.immutable()) {
+                return Ok(Value::Prefetched(racer_core::prefetch::PageResult::Failed(
+                    racer_core::prefetch::FailCode::VersionChanged,
+                )));
+            }
+            match local
+                .fill
+                .dependencies
+                .writer
+                .persist_pinned(&prefill, result.copy(), scope)
+                .await
+            {
+                Ok(()) => Ok(Value::Prefetched(
+                    racer_core::prefetch::PageResult::Admitted,
+                )),
+                Err(Error::InsufficientPinCapacity) => {
+                    Ok(Value::Prefetched(racer_core::prefetch::PageResult::Failed(
+                        racer_core::prefetch::FailCode::InsufficientCapacity,
+                    )))
+                }
+                Err(error) => Err(error),
+            }
+        }
         Work::PrefetchFill(page, metadata, membership, envelope) => {
             if probe(local, &page)? {
                 return Ok(Value::Prefetched(

@@ -39,9 +39,11 @@ type racerPod struct {
 }
 
 type admissionFixture struct {
-	admin client.Client
-	env   *component.Env
-	a, b  racerPod
+	rc      *rest.Config
+	admin   client.Client
+	unbound client.Client
+	env     *component.Env
+	a, b    racerPod
 }
 
 func startAdmissionFixture(t *testing.T) *admissionFixture {
@@ -52,11 +54,16 @@ func startAdmissionFixture(t *testing.T) *admissionFixture {
 		t.Skip("set KUBEBUILDER_ASSETS to run the Racer admission policy and RBAC tests against a real API server")
 	}
 
-	environment := &envtest.Environment{BinaryAssetsDirectory: assets}
+	environment := &envtest.Environment{
+		BinaryAssetsDirectory: assets,
+		CRDDirectoryPaths:     []string{"../../../../../api/racer/v1alpha1/crd"},
+		ErrorIfCRDPathMissing: true,
+	}
 	rc, err := environment.Start()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
 
+	require.NoError(t, racerv1.AddToScheme(scheme.Scheme))
 	admin, err := client.New(rc, client.Options{Scheme: scheme.Scheme})
 	require.NoError(t, err)
 
@@ -73,7 +80,15 @@ func startAdmissionFixture(t *testing.T) *admissionFixture {
 
 	require.NoError(t, admin.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: dataplaneName, Namespace: env.Namespace}}))
 
-	fixture := &admissionFixture{admin: admin, env: env}
+	unboundCfg := rest.CopyConfig(rc)
+	unboundCfg.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:" + env.Namespace + ":" + dataplaneName,
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:" + env.Namespace, "system:authenticated"},
+	}
+	unbound, err := client.New(unboundCfg, client.Options{Scheme: scheme.Scheme})
+	require.NoError(t, err)
+
+	fixture := &admissionFixture{rc: rc, admin: admin, unbound: unbound, env: env}
 	fixture.a = fixture.pod(t, rc, "racer-a2b4c", "node-a")
 	fixture.b = fixture.pod(t, rc, "racer-b6d8f", "node-b")
 
@@ -316,6 +331,108 @@ func TestEnvtestRacerAdmissionAndRBAC(t *testing.T) {
 		denied(t, a.client.Get(ctx, client.ObjectKey{Namespace: ns, Name: "default"}, &corev1.ServiceAccount{}))
 		denied(t, a.client.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: ns}}))
 		denied(t, a.client.List(ctx, &corev1.PodList{}, client.InNamespace("default")))
+	})
+
+	t.Run("cacheprefill status", func(t *testing.T) {
+		prefill := &racerv1.CachePrefill{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "weights",
+				Namespace: "default",
+				Labels:    map[string]string{"app": "inference"},
+			},
+			Spec: racerv1.CachePrefillSpec{
+				Cache:    "models",
+				Prefixes: []racerv1.KeyPrefix{"llama/"},
+			},
+		}
+		require.NoError(t, f.admin.Create(ctx, prefill))
+
+		// Reads across namespaces are allowed; create, delete, and main-resource updates/patches are denied.
+		require.NoError(t, a.client.Get(ctx, client.ObjectKeyFromObject(prefill), &racerv1.CachePrefill{}))
+		require.NoError(t, a.client.List(ctx, &racerv1.CachePrefillList{}))
+		denied(t, a.client.Create(ctx, &racerv1.CachePrefill{
+			ObjectMeta: metav1.ObjectMeta{Name: "forged", Namespace: "default"},
+			Spec:       prefill.Spec,
+		}))
+		denied(t, a.client.Delete(ctx, prefill))
+		denied(t, update(t, f, a.client, &racerv1.CachePrefill{ObjectMeta: metav1.ObjectMeta{Name: "weights", Namespace: "default"}}, func(p *racerv1.CachePrefill) {
+			p.Labels["app"] = "tampered"
+		}))
+		denied(t, patch(t, f, a.client, &racerv1.CachePrefill{ObjectMeta: metav1.ObjectMeta{Name: "weights", Namespace: "default"}}, func(p *racerv1.CachePrefill) {
+			p.Finalizers = []string{"racer.unbounded-cloud.io/hold"}
+		}))
+
+		statusUpdate := func(as client.Client, mutate func(*racerv1.CachePrefill)) error {
+			current := &racerv1.CachePrefill{}
+			require.NoError(t, f.admin.Get(ctx, client.ObjectKeyFromObject(prefill), current))
+			mutate(current)
+
+			return as.Status().Update(ctx, current)
+		}
+
+		// Wait until racer-cacheprefill-status is compiled and enforcing pod-bound tokens.
+		require.Eventually(t, func() bool {
+			err := statusUpdate(f.unbound, func(p *racerv1.CachePrefill) {
+				p.Status.ObservedGeneration = p.Generation
+			})
+
+			return apierrors.IsInvalid(err) || apierrors.IsForbidden(err)
+		}, 30*time.Second, 200*time.Millisecond)
+
+		// Pod-bound status update succeeds.
+		require.NoError(t, statusUpdate(a.client, func(p *racerv1.CachePrefill) {
+			p.Status = racerv1.CachePrefillStatus{
+				ObservedGeneration: p.Generation,
+				Objects:            3,
+				TotalBytes:         4096,
+				ResidentBytes:      4096,
+				Conditions: []metav1.Condition{{
+					Type:               racerv1.CachePrefillConditionReady,
+					Status:             metav1.ConditionTrue,
+					ObservedGeneration: p.Generation,
+					LastTransitionTime: metav1.NewTime(time.Now().UTC().Truncate(time.Second)),
+					Reason:             racerv1.CachePrefillReasonResident,
+					Message:            "all objects resident",
+				}},
+			}
+		}))
+
+		// Non-DaemonSet Pod names, status patches, and non-Ready conditions are denied.
+		other := f.pod(t, f.rc, "other-a2b4c", "node-c")
+		denied(t, statusUpdate(other.client, func(p *racerv1.CachePrefill) {
+			p.Status.ObservedGeneration = p.Generation
+		}))
+
+		current := &racerv1.CachePrefill{}
+		require.NoError(t, f.admin.Get(ctx, client.ObjectKeyFromObject(prefill), current))
+		base := current.DeepCopy()
+		current.Status.ResidentBytes = 2048
+		denied(t, a.client.Status().Patch(ctx, current, client.MergeFrom(base)))
+
+		denied(t, statusUpdate(a.client, func(p *racerv1.CachePrefill) {
+			p.Status.Conditions = []metav1.Condition{{
+				Type:               "Tampered",
+				Status:             metav1.ConditionTrue,
+				LastTransitionTime: metav1.NewTime(time.Now().UTC().Truncate(time.Second)),
+				Reason:             "Injected",
+				Message:            "unexpected condition",
+			}}
+		}))
+
+		// Spec and metadata changes sent to /status are stripped by the status subresource strategy.
+		require.NoError(t, statusUpdate(a.client, func(p *racerv1.CachePrefill) {
+			p.Labels["app"] = "tampered"
+			p.Annotations = map[string]string{"extra": "x"}
+			p.Finalizers = []string{"example.com/hold"}
+			p.Spec.Cache = "hijacked"
+		}))
+
+		stored := &racerv1.CachePrefill{}
+		require.NoError(t, f.admin.Get(ctx, client.ObjectKeyFromObject(prefill), stored))
+		require.Equal(t, map[string]string{"app": "inference"}, stored.Labels)
+		require.Empty(t, stored.Annotations)
+		require.Empty(t, stored.Finalizers)
+		require.Equal(t, "models", stored.Spec.Cache)
 	})
 }
 

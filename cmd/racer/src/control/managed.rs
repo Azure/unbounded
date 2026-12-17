@@ -32,6 +32,9 @@ pub trait ClusterControl: Send + Sync + 'static {
     /// Enqueue a Pod report of usable disk cache bytes and rails; must not
     /// block the caller.
     fn report(&self, capacity_bytes: u64, rails: Vec<racer_wire::control::RailMapping>);
+
+    /// Enqueue coordinator `CachePrefill` status updates; must not block the caller.
+    fn report_prefill_statuses(&self, _statuses: Vec<racer_authority::PrefillStatusReport>) {}
 }
 
 /// Cluster state returned once cluster control has initialized or joined it.
@@ -124,9 +127,13 @@ fn start_with(
         }
     };
     let reporter = control.clone();
+    let prefill_reporter = control.clone();
     let managed = Managed {
         endpoints: control.endpoints(),
         report: std::sync::Arc::new(move |capacity, rails| reporter.report(capacity, rails)),
+        prefill_report: Some(std::sync::Arc::new(move |statuses| {
+            prefill_reporter.report_prefill_statuses(statuses)
+        })),
     };
     adopt(config, bootstrapped.cluster, managed)
 }
@@ -277,6 +284,7 @@ mod tests {
         Managed {
             endpoints: Default::default(),
             report: std::sync::Arc::new(|_, _| {}),
+            prefill_report: None,
         }
     }
 

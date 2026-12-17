@@ -89,6 +89,9 @@ pub struct ControlEndpoint {
 /// Called from the control reactor; implementations must only enqueue work.
 pub type Report = Arc<dyn Fn(u64, Vec<wire::RailMapping>) + Send + Sync>;
 
+/// Callback publishing coordinator `CachePrefill` status snapshots through authority.
+pub type PrefillReport = Arc<dyn Fn(Vec<racer_authority::PrefillStatusReport>) + Send + Sync>;
+
 /// Managed-mode bindings from the embedded authority service.
 #[derive(Clone)]
 pub struct Managed {
@@ -97,6 +100,9 @@ pub struct Managed {
 
     /// Background Pod report of capacity and discovered rails.
     pub report: Report,
+
+    /// Background reporter for coordinator `CachePrefill` statuses.
+    pub prefill_report: Option<PrefillReport>,
 }
 
 /// Reject overlapping owner-local operations without retaining a borrow.
@@ -143,6 +149,9 @@ pub struct Snapshot {
     /// reads them through `membership`.
     pub pools: Vec<racer_wire::control::Pool>,
 
+    /// Active `CachePrefill` definitions admitted by this publication.
+    pub prefills: Vec<racer_wire::control::PrefillDefinition>,
+
     /// Page size of every page this node cuts: the protocol's fixed size, smaller
     /// only in tests.
     pub page_size: racer_wire::object::PageSize,
@@ -162,6 +171,7 @@ impl Snapshot {
             membership,
             caches: Arc::default(),
             pools: Vec::new(),
+            prefills: Vec::new(),
             page_size: racer_wire::object::PageSize::DEFAULT,
             content_hash: [0; 32],
             membership_hash: [0; 32],
@@ -412,6 +422,7 @@ impl Availability {
         .apply(
             Publication {
                 pools: Vec::new(),
+                prefills: Vec::new(),
                 schema_version: SCHEMA_VERSION,
                 cluster: self.keys.cluster().clone(),
                 sequence: PublicationSequence(sequence),
