@@ -123,3 +123,26 @@ func TestConfiguratorRejectsInvalidRuntimeAndDeviceSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestConfiguratorDelegatesModuleLoadingToAKSFlex(t *testing.T) {
+	t.Parallel()
+
+	for _, directory := range []string{"usr/local/bin", "opt/unbounded/agent/bin"} {
+		t.Run(directory, func(t *testing.T) {
+			t.Parallel()
+			fixture := newConfiguratorFixture(t)
+
+			bin := filepath.Join(fixture.hostRoot, directory)
+			if err := os.MkdirAll(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			writeExecutable(t, bin, "aks-flex-node", "#!/bin/sh\nexit 0\n")
+			fixture.run(t, "apply", "changed")
+
+			if calls := readLines(t, fixture.modprobeLog); len(calls) != 0 {
+				t.Fatalf("configurator loaded NBD instead of the host agent: %v", calls)
+			}
+		})
+	}
+}

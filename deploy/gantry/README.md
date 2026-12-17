@@ -323,6 +323,10 @@ explicit host preparation. A timeout reports missing device exposure rather
 than treating streaming as configured.
 The snapshotter's device mount uses host-to-container propagation so NBD binds
 created after the pod starts become visible inside it.
+When an AKSFlex agent executable is present, the configurator delegates module
+loading to the host agent too. This avoids charging host NBD module allocations
+to the configurator container's memory limit. Other installations retain
+configurator-managed module loading.
 Unchanged configuration still requires an active containerd service before the
 configurator reports readiness. A second writer
 is never overwritten: if either managed file differs from the recorded bytes,

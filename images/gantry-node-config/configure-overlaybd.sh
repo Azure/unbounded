@@ -97,7 +97,11 @@ prepare_nbd() {
 	# The host agent consumes this request outside the node's isolation boundary.
 	printf '%s\n' "$GANTRY_NBD_MIN_DEVICES" > "$HOST_PREPARATION_REQUEST.tmp"
 	mv "$HOST_PREPARATION_REQUEST.tmp" "$HOST_PREPARATION_REQUEST"
-	host_exec modprobe nbd "nbds_max=$GANTRY_NBD_MAX_DEVICES"
+	if [ -x "$HOST_ROOT/usr/local/bin/aks-flex-node" ] || [ -x "$HOST_ROOT/opt/unbounded/agent/bin/aks-flex-node" ]; then
+		echo "waiting for the AKSFlex host agent to prepare NBD devices"
+	else
+		host_exec modprobe nbd "nbds_max=$GANTRY_NBD_MAX_DEVICES"
+	fi
 	deadline=$(($(date +%s) + GANTRY_READY_TIMEOUT_SECONDS))
 	while :; do
 		count=$(host_exec sh -c 'set -- /dev/nbd[0-9]*; [ -e "$1" ] || { echo 0; exit; }; echo "$#"')
