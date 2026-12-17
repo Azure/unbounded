@@ -699,11 +699,14 @@ racer-gpu-test: ## Run GPU hardware tests (needs a GPU)
 RACER_PY_VENV ?= $(CURDIR)/tmp/racer-python-venv
 
 .PHONY: racer-python-test
-racer-python-test: ## Run the Racer Python client and vLLM plugin tests (no GPU needed)
+racer-python-test: ## Test the Racer Python client, vLLM plugin and offline Hugging Face origin (no GPU needed)
 	@test -x "$(RACER_PY_VENV)/bin/pytest" || { timeout --signal=TERM --kill-after=10s 120s python3 -m venv "$(RACER_PY_VENV)" && \
 		timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pip" install -q pytest; }
 	cd clients/python/racer && PYTHONPATH=src timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pytest" -q -p no:cacheprovider
 	cd clients/python/racer-vllm && PYTHONPATH=src:../racer/src timeout --signal=TERM --kill-after=10s 300s "$(RACER_PY_VENV)/bin/pytest" -q -p no:cacheprovider
+	@mkdir -p tmp
+	TMPDIR="$(CURDIR)/tmp" PYTHONPATH=clients/python/racer/src timeout --signal=TERM --kill-after=10s 300s \
+		"$(RACER_PY_VENV)/bin/pytest" -q -p no:cacheprovider demo/racer-huggingface
 
 .PHONY: racer-python-dist
 racer-python-dist: ## Build sdists and wheels for racer-client and racer-vllm into tmp/racer-python-dist

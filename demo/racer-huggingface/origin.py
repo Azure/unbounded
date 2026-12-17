@@ -43,6 +43,13 @@ class Failure(Exception):
         self.status = status
 
 
+def valid_cache(name):
+    # Linux allows 107 bytes for the complete socket path.
+    return len(f"/run/racer/{name}/origin/socket") <= 107 and all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in name.split(".")
+    )
+
+
 def segment(value):
     return value not in (".", "..") and re.fullmatch(r"[a-zA-Z0-9._-]+", value)
 
@@ -68,9 +75,10 @@ def redirect(host, path, location):
 
 
 async def read_head(reader, *, upstream=False):
+    error_status = 502 if upstream else 400
     raw = await reader.readuntil(b"\r\n\r\n")
     if len(raw) > wire.MAX_HEAD_BYTES:
-        raise Failure()
+        raise Failure(error_status)
     start, *lines = raw[:-4].split(b"\r\n")
     headers = {}
     for line in lines:
@@ -79,12 +87,12 @@ async def read_head(reader, *, upstream=False):
             not sep or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9a-zA-Z-]+", name)
             or re.search(rb"[\x00-\x08\x0a-\x1f\x7f]", value)
         ):
-            raise Failure()
+            raise Failure(error_status)
         key = name.decode().lower()
         if upstream and key not in RESPONSE_FIELDS:
             continue
         if key in headers:
-            raise Failure()
+            raise Failure(error_status)
         value = value.removeprefix(b" ")
         if not upstream and key == "authorization":
             # Opaque bytes are valid, but never retain or forward this field.
@@ -114,7 +122,9 @@ class Origin:
         self.prefix = f"{model}/resolve/{revision}/"
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.tls.load_default_certs()
-        self.active = 0
+        self.connections = asyncio.Semaphore(32)
+        self.pages = asyncio.Semaphore(16)
+        self.heads = asyncio.Semaphore(4)
 
     def request(self, start, fields):
         match = re.fullmatch(r"(HEAD|GET) /v1/objects/([0-9a-f]{64}) HTTP/1\.1", start)
@@ -178,8 +188,10 @@ class Origin:
                 if not status:
                     raise Failure()
                 code = int(status[1])
-                if "transfer-encoding" in fields and "content-length" in fields:
-                    raise Failure()
+                if "content-length" in fields:
+                    if "transfer-encoding" in fields:
+                        raise Failure()
+                    fields["content-length"] = wire.decimal(fields["content-length"])
                 if code in (301, 302, 303, 307, 308):
                     host, path = redirect(host, path, fields["location"])
                     continue
@@ -194,7 +206,7 @@ class Origin:
                 if code == 416 and first == 0 and not pin and fields.get("content-range") == "bytes */0":
                     method, first, host, path = "HEAD", None, HUB, initial_path
                     continue
-                if bootstrap and code == 200 and fields.get("content-length") == "0":
+                if bootstrap and code == 200 and fields.get("content-length") == 0:
                     first = None
                 if code != (200 if first is None else 206):
                     raise Failure()
@@ -209,7 +221,7 @@ class Origin:
             or fields.get("content-type", "").strip().lower().startswith("multipart/")
         ):
             raise Failure()
-        length = wire.decimal(fields["content-length"])
+        length = fields["content-length"]
         tag = fields["etag"]
         wire.validate_etag(tag)
         if pin and tag != pin:
@@ -234,36 +246,53 @@ class Origin:
             raise Failure()
         return response(206, headers, body)
 
-    async def exchange(self, reader):
-        status = 400
+    async def exchange(self, reader, path, first, pin):
+        # Racer sends one bodyless request. EOF or another byte ends the exchange.
+        fetch = asyncio.create_task(self.fetch(path, first, pin))
+        peer = asyncio.create_task(reader.read(1))
+        peer.add_done_callback(lambda _: fetch.cancel())
         try:
-            request = self.request(*await read_head(reader))
-            status = 502
-            return await self.fetch(*request)
-        except Failure as error:
-            return response(error.status)
-        except (ValueError, TypeError, KeyError, RecursionError, RacerError, asyncio.LimitOverrunError,
-                asyncio.IncompleteReadError, OSError):
-            # Transport and URL errors can contain a signed target.
-            return response(status)
+            return await fetch
+        finally:
+            peer.cancel()
+            await asyncio.gather(peer, return_exceptions=True)
 
     async def handle(self, reader, writer):
-        # One request per connection, at most 16 pages buffered across requests.
         with closing(writer):
-            if self.active >= 16:
+            if self.connections.locked():
                 writer.write(response(503)[0])
+                # Let the transport consume queued input before close to avoid a Unix socket reset.
+                await asyncio.sleep(0)
                 return
-            self.active += 1
-            try:
-                async with asyncio.timeout(60):
-                    head, body = await self.exchange(reader)
-                    writer.write(head)
-                    writer.write(body)
-                    await writer.drain()
-            except OSError:
-                pass  # Timeout or disconnected peer. Never append errors to a partial response.
-            finally:
-                self.active -= 1
+            async with self.connections:
+                status = 400
+                committed = False
+                try:
+                    async with asyncio.timeout(5):
+                        path, first, pin = self.request(*await read_head(reader))
+                    slots = self.heads if first is None else self.pages
+                    if slots.locked():
+                        raise Failure(503)
+                    status = 502
+                    # Hold the page slot through the write, not just the fetch.
+                    async with slots, asyncio.timeout(60):
+                        head, body = await self.exchange(reader, path, first, pin)
+                        committed = True
+                        writer.write(head)
+                        writer.write(body)
+                        await writer.drain()
+                        return
+                except TimeoutError:
+                    status = 503
+                except Failure as error:
+                    status = error.status
+                except (ValueError, TypeError, KeyError, RecursionError, RacerError, asyncio.LimitOverrunError,
+                        asyncio.IncompleteReadError, OSError):
+                    pass  # Transport and URL errors can contain a signed target.
+                if committed:
+                    writer.transport.abort()  # Never append an error to a partial response.
+                else:
+                    writer.write(response(status)[0])
 
 
 @asynccontextmanager
@@ -294,7 +323,7 @@ async def main():
     parser.add_argument("repo")
     parser.add_argument("revision")
     args = parser.parse_args()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,81}", args.cache) or os.geteuid() != 65532:
+    if not valid_cache(args.cache) or os.geteuid() != 65532:
         parser.error("use a Racer cache name and run as UID 65532")
     adapter = Origin(args.uid, args.repo, args.revision)
     stop = asyncio.Event()

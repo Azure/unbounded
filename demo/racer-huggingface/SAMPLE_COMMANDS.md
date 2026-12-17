@@ -13,6 +13,7 @@ every eligible owner. Prefer a commit hash over `main` for repeatable loads.
 
 1. Check the adapter offline with pytest. The fixture uses temporary Unix
    sockets and loopback HTTP in place of the external TLS connection.
+   `make racer-python-test` also runs these tests on Python 3.11 or newer.
 
    ```sh
    mkdir -p tmp && TMPDIR="$PWD/tmp" PYTHONPATH=clients/python/racer/src python3 -B -m pytest -q -p no:cacheprovider demo/racer-huggingface
@@ -55,11 +56,14 @@ every eligible owner. Prefer a commit hash over `main` for repeatable loads.
 ## Limits and troubleshooting
 
 - **Bind failed:** verify the owned `0700` directory, user and cache name.
-  A second process will not replace a socket. After a crash, confirm that no
-  owner is listening before arranging stale socket cleanup.
+  Use lowercase DNS labels of at most 63 characters each, 82 characters total.
+  The adapter never replaces an existing socket. After a crash, confirm that
+  no owner is listening before manually removing a stale socket.
 - **403 or 503:** check public access, canonical key, cache UID and placement.
-  Never supply a Hub token. The adapter admits 16 concurrent requests, buffers
-  at most one 16 MiB page per request, and sets a 60-second operation deadline.
+  Never supply a Hub token. The adapter allows 32 connections, with 5 seconds
+  to send headers. It admits up to 16 page reads (one 16 MiB page each) and
+  4 independent metadata requests. Disconnects cancel upstream work. Overload
+  or expiry of the 60-second operation deadline before a response yields 503.
 - **412:** the final strong ETag changed or a pinned version disappeared.
   Use an immutable revision. Metadata is fresh for 60 seconds.
 - **502:** check system trust roots and HTTPS egress on port 443. The adapter
@@ -67,6 +71,7 @@ every eligible owner. Prefer a commit hash over `main` for repeatable loads.
   `us.aws.cdn.hf.co`, `cdn-lfs.huggingface.co`, `cdn-lfs.hf.co`,
   `cdn-lfs-us-1.hf.co` and `cdn-lfs-eu-1.hf.co`. Redirect URLs cannot include
   user information or an explicit port. At most five redirects are allowed.
+  Any Content-Length must be a canonical decimal, even on redirects and errors.
   Final responses must have a strong ETag and fixed length. Page reads require
   exact single-range 206 responses. Redirect metadata is not a substitute for
   a validated response.

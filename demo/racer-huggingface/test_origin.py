@@ -3,13 +3,19 @@
 """Run the adapter on a real Unix socket. Only the outbound TLS dial is simulated."""
 
 import asyncio
+import socket
 import ssl as tls
-from contextlib import closing
+import sys
+from contextlib import ExitStack, closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import racer
 
 import origin
+
+pytestmark = pytest.mark.skipif(sys.version_info < (3, 11), reason="the adapter requires Python 3.11")
 
 UID = "11111111-1111-4111-8111-111111111111"
 REPO = "deepseek-ai/DeepSeek-V3"
@@ -55,7 +61,14 @@ CHAIN = chain(CDN)
 
 
 @pytest.fixture
-def exchange(tmp_path, monkeypatch):
+def socket_dir():
+    # Keep the socket path short and the directory private regardless of pytest defaults.
+    with TemporaryDirectory() as directory:
+        yield Path(directory).resolve()
+
+
+@pytest.fixture
+def exchange(socket_dir, monkeypatch):
     connect = asyncio.open_connection
 
     async def run(raw, replies):
@@ -78,7 +91,7 @@ def exchange(tmp_path, monkeypatch):
                 return await connect(*server.sockets[0].getsockname())
 
             monkeypatch.setattr(asyncio, "open_connection", dial)
-            path = tmp_path / "socket"
+            path = socket_dir / "socket"
             adapter = origin.Origin(UID, REPO, "main")
             async with origin.listen(path, adapter):
                 assert path.stat().st_mode & 0o777 == 0o600
@@ -156,6 +169,13 @@ def test_bad_page(exchange, bad, status):
     assert head.status == status and not body and len(seen) == 3
 
 
+@pytest.mark.parametrize("extra", ["host: racer", "Content-Length: 0", f"Racer-Cache: {UID}", "missing-colon"])
+def test_malformed_request_headers(exchange, extra):
+    raw = request().replace(b"\r\n\r\n", f"\r\n{extra}\r\n\r\n".encode())
+    head, body, seen = exchange(raw)
+    assert head.status == 400 and not body and not seen
+
+
 def test_refuse_connection_header(exchange):
     raw = request().replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
     head, body, seen = exchange(raw)
@@ -213,18 +233,184 @@ def test_final_metadata(exchange):
         assert head.status == 502 and not body and len(seen) == 3
 
 
-def test_socket_refuses_replacement(tmp_path):
+def test_pinned_first_page_after_head(exchange):
+    meta, _, _ = exchange(request(), *CHAIN, HEAD)
+    assert meta.status == 200 and meta.get("ETag") == '"v1"'
+    span = f"bytes=0-{PAGE - 1}"
+    bounds = f"bytes 0-{PAGE - 1}/{meta.get('Content-Length')}"
+    raw = request("GET", span=span, pin=meta.get("ETag"))
+    fields = [f"Content-Length: {PAGE}", f"Content-Range: {bounds}"]
+    data = bytes(range(256)) * (PAGE // 256)
+    head, body, seen = exchange(raw, *CHAIN, reply(206, *fields, 'ETag: "v1"', body=data))
+    assert head.status == 206 and head.get("ETag") == meta.get("ETag")
+    assert head.get("Content-Range") == bounds and head.get("Content-Length") == str(PAGE)
+    assert body == data
+    for lines in seen:
+        assert "Range: " + span in lines and 'If-Match: "v1"' in lines
+    # A CDN may ignore If-Match. Reject the changed version before reading its body.
+    head, body, _ = exchange(raw, *CHAIN, reply(206, *fields, 'ETag: "v2"'))
+    assert head.status == 412 and not body
+
+
+@pytest.mark.parametrize("bad", [
+    reply(404, "Content-Length: -1"),
+    reply(404, "Content-Length: 00"),
+    reply(302, "Location: /next", "Content-Length: invalid"),
+    reply(307, "Location: /next", f"Content-Length: {1 << 63}"),
+])
+def test_invalid_length_before_status_or_redirect(exchange, bad):
+    head, body, seen = exchange(request(), bad, HEAD)
+    assert head.status == 502 and not body and len(seen) == 1
+
+
+@pytest.fixture
+def stalled(socket_dir, monkeypatch):
+    """Expose each upstream connection so the test controls when it replies."""
+    connect = asyncio.open_connection
+    path = socket_dir / "socket"
+
+    async def run(scenario):
+        peers = asyncio.Queue()
+        adapter = origin.Origin(UID, REPO, "main")
+
+        async def send(raw):
+            reader, writer = await asyncio.open_unix_connection(path)
+            stack.callback(writer.close)
+            writer.write(raw)
+            return reader, writer
+
+        async def upstream():
+            reader, writer = await peers.get()
+            await reader.readuntil(b"\r\n\r\n")
+            return reader, writer
+
+        def accept(reader, writer):
+            stack.callback(writer.close)
+            peers.put_nowait((reader, writer))
+
+        async def dial(*args, **kwargs):
+            return await connect(*server.sockets[0].getsockname())
+
+        monkeypatch.setattr(asyncio, "open_connection", dial)
+        async with await asyncio.start_server(accept, "127.0.0.1", 0) as server:
+            async with origin.listen(path, adapter):
+                with ExitStack() as stack:
+                    await scenario(send, upstream)
+
+    return lambda scenario: asyncio.run(asyncio.wait_for(run(scenario), 4))
+
+
+async def assert_unavailable(reader):
+    head = racer._wire.parse_response_head(await reader.readuntil(b"\r\n\r\n"))
+    assert head.status == 503 and head.get("Content-Length") == "0"
+    assert await reader.read() == b""
+
+
+def test_independent_metadata_capacity(stalled):
+    async def run(send, upstream):
+        get = request("GET", pin='"v1"', span=TAIL)
+        for _ in range(16):
+            await send(get)
+            await upstream()
+        heads = []
+        for _ in range(4):
+            reader, _ = await send(request())
+            _, writer = await upstream()
+            heads.append((reader, writer))
+        for raw in (get, request()):
+            excess, _ = await send(raw)
+            await assert_unavailable(excess)
+        for reader, writer in heads:
+            writer.write(HEAD)
+            writer.close()
+            assert racer._wire.parse_response_head(await reader.read()).status == 200
+
+    stalled(run)
+
+
+def test_bounded_header_admission(stalled):
+    async def run(send, upstream):
+        pending = [await send(b"HEAD ") for _ in range(32)]
+        for raw in (b"", request()):
+            excess, _ = await send(raw)
+            await assert_unavailable(excess)
+        reader, writer = pending[-1]
+        writer.write(request()[5:])
+        _, peer = await upstream()
+        peer.write(HEAD)
+        peer.close()
+        assert racer._wire.parse_response_head(await reader.read()).status == 200
+
+    stalled(run)
+
+
+@pytest.mark.parametrize("get", [False, True])
+def test_disconnect_cancels_fetch(stalled, get):
+    async def run(send, upstream):
+        raw = request("GET", pin='"v1"', span=TAIL) if get else request()
+        for _ in range(17 if get else 5):  # Exceed the limit to prove slots are returned.
+            _, writer = await send(raw)
+            peer, server = await upstream()
+            if get:
+                server.write(page(body=b"x"))  # Two bytes still outstanding.
+            writer.close()
+            assert await peer.read() == b""
+
+    stalled(run)
+
+
+@pytest.mark.parametrize("headers", [True, False])
+def test_timeout_is_retryable(stalled, monkeypatch, headers):
+    async def run(send, upstream):
+        # Expire the actual deadline once the operation is blocked, without sleeping.
+        timeout = asyncio.timeout
+        deadline = asyncio.get_running_loop().create_future()
+
+        def capture(delay):
+            timer = timeout(delay)
+            if delay == (5 if headers else 60):
+                deadline.set_result(timer)
+            return timer
+
+        monkeypatch.setattr(asyncio, "timeout", capture)
+        reader, _ = await send(b"" if headers else request())
+        if not headers:
+            peer, _ = await upstream()
+        (await deadline).reschedule(0)
+        await assert_unavailable(reader)
+        if not headers:
+            assert await peer.read() == b""
+
+    stalled(run)
+
+
+def test_cache_names():
+    longest = "a" * 63 + "." + "b" * 18
+    for name in ("a", "0", "a-b.c9", longest):
+        assert origin.valid_cache(name)
+    for name in ("a..b", "", ".a", "a.", "-a", "a-", "a.-b", "a-.b", "A", "a_b", "../a", "a" * 64, longest + "b"):
+        assert not origin.valid_cache(name)
+
+
+def test_socket_refuses_replacement(socket_dir):
     async def run():
         adapter = origin.Origin(UID, REPO, "main")
-        path = tmp_path / "socket"
+        path = socket_dir / "socket"
         async with origin.listen(path, adapter):
             inode = path.stat().st_ino
             with pytest.raises(OSError):
                 async with origin.listen(path, adapter):
                     pytest.fail("replaced a live origin")
             assert path.stat().st_ino == inode
-        link = tmp_path / "link"
-        link.symlink_to(tmp_path)
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(path))
+        inode = path.stat().st_ino
+        with pytest.raises(OSError):
+            async with origin.listen(path, adapter):
+                pytest.fail("replaced a stale socket")
+        assert path.stat().st_ino == inode
+        link = socket_dir / "link"
+        link.symlink_to(socket_dir)
         with pytest.raises(ValueError):
             async with origin.listen(link / "socket", adapter):
                 pytest.fail("followed a symlink")
