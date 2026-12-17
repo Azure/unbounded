@@ -208,7 +208,7 @@ fi
 [ "$1" != "${TEST_FAIL_SYSTEMCTL_ACTION:-}" ]
 `)
 	writeExecutable(t, binDir, "sh", `#!/bin/sh
-if [ "$1" = -c ]; then echo 64; exit 0; fi
+	if [ "$1" = -c ]; then echo "${TEST_NBD_COUNT:-64}"; exit 0; fi
 exec /bin/sh "$@"
 `)
 	// The watch returns at once, as if the snapshotter had stopped. The first
