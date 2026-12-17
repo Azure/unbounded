@@ -743,7 +743,7 @@ impl<C: Context> HttpIo<C> {
                     None
                 };
                 let decoded = match if complete || malformed || used == codec.header_limit() {
-                    codec.decode_head(&buffer.bytes[..used])
+                    codec.decode_head_for_request(&buffer.bytes[..used], connection.request_is_head)
                 } else {
                     Ok(None)
                 } {
@@ -765,7 +765,7 @@ impl<C: Context> HttpIo<C> {
                                 return Ok(rejected_head(connection, error));
                             }
                         };
-                    let wire = WireFraming::new(&head)?;
+                    let wire = WireFraming::new(&head, connection.request_is_head)?;
                     connection.close |= wire.close;
                     if let StartLine::Request { method, .. } = &head.start {
                         connection.request_is_head = method == "HEAD";
@@ -783,7 +783,7 @@ impl<C: Context> HttpIo<C> {
                     let head = connection.state_mut().admit(head)?;
                     // Admission may remove authentication fields, but it must not
                     // change the framing already received from the socket.
-                    if WireFraming::new(&head)? != wire {
+                    if WireFraming::new(&head, connection.request_is_head)? != wire {
                         return Err(Error::Malformed.into());
                     }
                     return Ok(HeadCompletion {
@@ -2481,20 +2481,39 @@ struct WireFraming {
 
     length: Option<u64>,
 
+    /// Whether a response to HEAD carries `Transfer-Encoding: chunked`.
+    transfer_coding: bool,
+
     close: bool,
 }
 
 impl WireFraming {
     /// Snapshot framing-sensitive fields before running an admission hook.
-    fn new(head: &MessageHead) -> std::result::Result<Self, Error> {
-        let (request_is_head, status) = match &head.start {
+    fn new(head: &MessageHead, request_is_head: bool) -> std::result::Result<Self, Error> {
+        let (head_is_head, status) = match &head.start {
             StartLine::Request { method, .. } => (Some(method == "HEAD"), None),
             StartLine::Response { status } => (None, Some(*status)),
         };
+        let response_to_head = request_is_head && matches!(head.start, StartLine::Response { .. });
+        let length = if response_to_head {
+            head.declared_content_length()?
+        } else {
+            head.content_length()?
+        };
+        let transfer_coding = if response_to_head {
+            match head.unique("transfer-encoding")? {
+                Some(value) if value.eq_ignore_ascii_case(b"chunked") => true,
+                Some(_) => return Err(Error::Malformed),
+                None => false,
+            }
+        } else {
+            false
+        };
         Ok(Self {
-            request_is_head,
+            request_is_head: head_is_head,
             status,
-            length: head.content_length()?,
+            length,
+            transfer_coding,
             close: head.closes_connection()?,
         })
     }
@@ -2506,7 +2525,12 @@ fn framing(
     request_is_head: bool,
     limit: u64,
 ) -> std::result::Result<u64, Error> {
-    let length = head.content_length()?;
+    let response_to_head = request_is_head && matches!(head.start, StartLine::Response { .. });
+    let length = if response_to_head {
+        head.declared_content_length()?
+    } else {
+        head.content_length()?
+    };
     let body = match head.start {
         StartLine::Request { .. } => length.unwrap_or(0),
         StartLine::Response { status: 100..=199 } => return Err(Error::Malformed),
@@ -2977,6 +3001,17 @@ mod tests {
         assert_eq!(framing(&head(304, u64::MAX), false, 8), Ok(0));
         assert_eq!(framing(&head(101, 0), false, 8), Err(Error::Malformed));
         assert_eq!(framing(&head(200, 8), false, 8), Ok(8));
+    }
+
+    /// A response to HEAD has no body even when Azure sends chunked transfer coding.
+    #[test]
+    fn framing_accepts_transfer_coding_on_a_response_to_head() {
+        let response = MessageHead {
+            start: StartLine::Response { status: 404 },
+            headers: vec![crate::Header::new("Transfer-Encoding", b"chunked")],
+        };
+        assert_eq!(framing(&response, true, 8), Ok(0));
+        assert_eq!(framing(&response, false, 8), Err(Error::Malformed));
     }
 
     /// Cached storage is cleared, charged, and unavailable after caller shutdown.
