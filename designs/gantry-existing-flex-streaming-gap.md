@@ -2,12 +2,16 @@
 
 ## Status
 
-Investigated December 16, 2026. A canary demonstrated live NBD device exposure
-and access without restarting its Flex node container or existing benchmark
-pods. The paired AKSFlex and Gantry fixes are implemented and pass their
-targeted tests and lint checks. Deployment of these changes and a complete
-streaming activation test are still pending. No node-container restart is an
-accepted prerequisite for this fix.
+Investigated December 16, 2026; deployed December 17, 2026 UTC. The paired
+AKSFlex and Gantry fixes are deployed to all 1,000 existing Flex workers.
+All 1,000 streaming adapters are Ready. Three canaries passed actual streamed
+payload reads while retaining their nspawn process identities and existing
+workload identities. No provisioning-script NBD preparation, node-container
+restart, host reboot, or VM restart was used.
+
+The live fleet uses nspawn isolation. Isolation off, called `none` in the
+agent API, is covered by automated tests but was not separately deployed
+in this live experiment.
 
 ## Observed gap
 
@@ -53,9 +57,10 @@ did not cause the pending streaming configurator to activate.
    The fleet still had 1,000 Ready workers and 1,000 Ready baseline benchmark
    pods.
 
-This establishes that live device visibility and access are feasible on the
-tested Ubuntu/systemd configuration. It does not yet establish successful
-NBD attachment, streamed filesystem reads, or compatibility with every
+This initial experiment established live device visibility and access on the
+tested Ubuntu/systemd configuration. By itself, it did not establish
+successful NBD attachment or streamed filesystem reads. The later paired
+deployment described below passed those checks; it does not certify every
 supported host and isolation backend.
 
 One implementation detail matters for safe cleanup: systemd's `DeviceAllow`
@@ -90,10 +95,11 @@ must operate on the agent-owned `unbounded-containerd.service` and
 `/etc/unbounded/containerd/config.toml`, not the distribution's containerd
 service and configuration. This requires a companion Unbounded change.
 
-The remaining end-to-end gate is successful streaming activation and payload
-reads while existing workload identities and restart counts remain unchanged.
-A containerd restart to apply snapshotter selection is separate from, and
-does not authorize, restarting the Flex node container.
+The end-to-end gate is successful streaming activation and payload reads while
+existing workload identities and restart counts remain unchanged. The live
+deployment passed this gate. A containerd restart to apply snapshotter
+selection is separate from, and does not authorize, restarting the Flex
+node container.
 
 ## Implemented coordination
 
@@ -121,6 +127,33 @@ restart is required. Experimental OCI isolation is outside this preparation
 loop's supported scope. An already-loaded NBD module with insufficient
 capacity is reported explicitly rather than unloaded.
 
+## Findings from live deployment
+
+Two additional gaps appeared during paired deployment:
+
+- The snapshotter's device mount must use `HostToContainer` propagation.
+  Without it, a device live-bound into the node can remain a regular placeholder
+  file inside the snapshotter Pod. The first canary failed NBD attachment with
+  `inappropriate ioctl for device` until this mount propagation was enabled.
+- AKSFlex installations must leave module loading to the host agent. Loading
+  1,024 NBD devices from the small configurator container caused `OOMKilled`
+  restarts because the kernel allocations were charged against its memory
+  limit. The configurator now publishes its request and waits when an AKSFlex
+  executable is present, in either supported isolation mode. Other installations
+  retain configurator-owned module loading.
+
+The rollout used the existing `AgentUpgrade` operation, not a bootstrap or
+provisioning-script reapply. All 1,000 operations completed for 1,000 distinct
+workers. Supported operator workload overrides supplied the fixed configurator
+and device-mount propagation while retaining released Gantry v0.30.0 binaries.
+
+The first 50 configurator containers were subsequently updated in place to the
+final image. All 1,000 snapshotter Pod UIDs, container IDs, and restart counts
+were unchanged across this alignment. The DaemonSet retains `OnDelete` so
+ordinary template updates do not replace owners of live NBD attachments.
+Retained Pods can therefore have older controller-revision labels despite
+running the final configurator image; those labels were not rewritten.
+
 ## Validation
 
 - Gantry configurator tests pass with the race detector, including native
@@ -133,8 +166,36 @@ capacity is reported explicitly rather than unloaded.
   unsafe request-file rejection.
 - Both changed packages pass their repository lint rules, and the AKSFlex
   agent builds successfully.
+- Gantry chart rendering tests cover propagation of live host-device mounts.
+- Each of three live canaries read 120 one-MiB samples: offsets 0, 476, and
+  952 MiB in each of 40 one-billion-byte payload files. All 120 SHA-256 hashes
+  per canary matched the original non-streaming image. An actual read-only
+  ext4 mount backed by an NBD device was observed.
+- The canaries retained nspawn service PIDs 3012, 3041, and 3036 and their
+  original service start times. Two began with NBD absent from the physical
+  host; the final host-agent-owned-module canary had zero configurator and
+  snapshotter restarts and used the image's original sleeping command.
+- Every fleet activation batch checked all 1,001 Kubernetes node identities,
+  boot IDs, and readiness, plus 3,004 preexisting Pod records, including
+  completed image-build Pods. Existing workload UIDs, container IDs, start
+  times, and restart counts were unchanged. Exact nspawn PID checks were
+  performed on the three canaries, not independently on all 1,000 hosts.
 
-These are local automated checks, not a successful streaming benchmark.
-Production deployment, streamed payload reads, and a comparable benchmark
-remain pending. Raw canary investigation evidence is retained in the local
-deployment workspace and is not included in the repository.
+The [streaming benchmark record](benchmarks/gantry-2026-12-17-1000-workers-40gb-streaming.md)
+reports startup timing, traffic, and measured cache conditions. Canary
+validation populated converted-image caches before the timed benchmark;
+it must not be presented as a fully cold repetition of the original run.
+Raw canary and rollout evidence is retained in the local deployment workspace
+and is not included in the repository.
+
+## Separate private-origin authentication limitation
+
+The benchmark exposed recovered private-ACR range-read authorization failures
+and mount I/O errors. All workers eventually became Ready, but that is not
+evidence of reliable uncached private-origin range fallback. The canonical
+range path does not carry the requester-delegated credentials used by OCI
+pulls, and this behavior is unchanged from Gantry v0.30.0.
+
+The host-preparation changes solve live device exposure and runtime selection,
+not private-origin credential delegation. Fixing that separate authentication
+path must preserve request scoping and must not persist workload credentials.
