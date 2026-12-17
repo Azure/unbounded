@@ -24,9 +24,28 @@ set -eu
 STATE_DIR="$HOST_ROOT$HOST_STATE_DIR"
 HOST_SOCKET="$HOST_ROOT$GANTRY_SNAPSHOTTER_ADDRESS"
 PENDING_ACTIVATION="$STATE_DIR/pending-activation"
+HOST_PREPARATION_REQUEST="$HOST_ROOT/var/lib/gantry/snapshotter-config/host-preparation-request"
+
+if [ -z "${GANTRY_CONTAINERD_CONFIG:-}" ] && [ -z "${GANTRY_CONTAINERD_SERVICE:-}" ]; then
+	if [ -f "$HOST_ROOT/etc/unbounded/containerd/config.toml" ]; then
+		GANTRY_CONTAINERD_CONFIG=/etc/unbounded/containerd/config.toml
+		GANTRY_CONTAINERD_SERVICE=unbounded-containerd.service
+	else
+		GANTRY_CONTAINERD_CONFIG=/etc/containerd/config.toml
+		GANTRY_CONTAINERD_SERVICE=containerd
+	fi
+elif [ -z "${GANTRY_CONTAINERD_CONFIG:-}" ] || [ -z "${GANTRY_CONTAINERD_SERVICE:-}" ]; then
+	echo "GANTRY_CONTAINERD_CONFIG and GANTRY_CONTAINERD_SERVICE must be set together" >&2
+	exit 1
+fi
+
+case "$GANTRY_CONTAINERD_CONFIG" in
+/*) ;;
+*) echo "GANTRY_CONTAINERD_CONFIG must be absolute" >&2; exit 1 ;;
+esac
 
 umask 077
-mkdir -p "$STATE_DIR" "$(dirname "$READY_MARKER")"
+mkdir -p "$STATE_DIR" "$(dirname "$READY_MARKER")" "$(dirname "$HOST_PREPARATION_REQUEST")"
 
 acquire_lock() {
 	exec 9>"$STATE_DIR/lock"
@@ -68,19 +87,34 @@ wait_for_services() {
 }
 
 prepare_nbd() {
-	host_exec modprobe nbd "nbds_max=$GANTRY_NBD_MAX_DEVICES"
-	count=$(host_exec sh -c 'set -- /dev/nbd[0-9]*; [ -e "$1" ] || { echo 0; exit; }; echo "$#"')
-	if [ "$count" -lt "$GANTRY_NBD_MIN_DEVICES" ]; then
-		echo "only $count NBD devices are available; need at least $GANTRY_NBD_MIN_DEVICES" >&2
+	case "$GANTRY_NBD_MIN_DEVICES" in
+	''|*[!0-9]*) echo "GANTRY_NBD_MIN_DEVICES must be an integer" >&2; return 1 ;;
+	esac
+	if [ "${#GANTRY_NBD_MIN_DEVICES}" -gt 4 ] || [ "$GANTRY_NBD_MIN_DEVICES" -lt 1 ] || [ "$GANTRY_NBD_MIN_DEVICES" -gt 1024 ]; then
+		echo "GANTRY_NBD_MIN_DEVICES must be between 1 and 1024" >&2
 		return 1
 	fi
+	# The host agent consumes this request outside the node's isolation boundary.
+	printf '%s\n' "$GANTRY_NBD_MIN_DEVICES" > "$HOST_PREPARATION_REQUEST.tmp"
+	mv "$HOST_PREPARATION_REQUEST.tmp" "$HOST_PREPARATION_REQUEST"
+	host_exec modprobe nbd "nbds_max=$GANTRY_NBD_MAX_DEVICES"
+	deadline=$(($(date +%s) + GANTRY_READY_TIMEOUT_SECONDS))
+	while :; do
+		count=$(host_exec sh -c 'set -- /dev/nbd[0-9]*; [ -e "$1" ] || { echo 0; exit; }; echo "$#"')
+		[ "$count" -lt "$GANTRY_NBD_MIN_DEVICES" ] || return 0
+		if [ "$(date +%s)" -ge "$deadline" ]; then
+			echo "only $count NBD devices are available; need at least $GANTRY_NBD_MIN_DEVICES; the host agent must expose NBD devices to an isolated node" >&2
+			return 1
+		fi
+		sleep 1
+	done
 }
 
 configure() {
 	"$CONFIG_TOOL" \
 		--action "$1" \
-		--config "$HOST_ROOT/etc/containerd/config.toml" \
-		--drop-in "$HOST_ROOT/etc/containerd/conf.d/99-gantry-overlaybd.toml" \
+		--config "$HOST_ROOT$GANTRY_CONTAINERD_CONFIG" \
+		--drop-in "$HOST_ROOT$(dirname "$GANTRY_CONTAINERD_CONFIG")/conf.d/99-gantry-overlaybd.toml" \
 		--activation "$HOST_ROOT$HOST_ACTIVATION_DIR/99-gantry-overlaybd.toml" \
 		--activation-import "$HOST_ACTIVATION_DIR/*.toml" \
 		--state "$STATE_DIR" \
@@ -89,7 +123,7 @@ configure() {
 }
 
 restart_containerd() {
-	host_exec systemctl restart containerd && host_exec systemctl is-active --quiet containerd
+	host_exec systemctl restart "$GANTRY_CONTAINERD_SERVICE" && host_exec systemctl is-active --quiet "$GANTRY_CONTAINERD_SERVICE"
 }
 
 # activate_config returns an error rather than relying on set -e, so it also
@@ -107,7 +141,7 @@ activate_config() {
 	if [ "$result" = changed ] || [ "$pending" = true ]; then
 		restart_containerd || return 1
 	else
-		host_exec systemctl is-active --quiet containerd || return 1
+		host_exec systemctl is-active --quiet "$GANTRY_CONTAINERD_SERVICE" || return 1
 	fi
 	rm -f "$PENDING_ACTIVATION"
 }
@@ -123,6 +157,7 @@ apply_config() {
 restore_config() {
 	rm -f "$READY_MARKER"
 	activate_config restore
+	rm -f "$HOST_PREPARATION_REQUEST"
 }
 
 # watch_snapshotter returns once the snapshotter has stopped serving.

@@ -299,6 +299,28 @@ then selects `gantry-overlaybd` again once the replacement serves.
 Containerd restarts when effective configuration changes or when a previous
 activation failed. A pending-activation marker survives apply or restore failures;
 retries clear it only after a successful restart and service health check.
+Host-native nodes use the agent-owned `unbounded-containerd.service` and
+`/etc/unbounded/containerd/config.toml` when that configuration is present.
+Other nodes retain the `containerd` service and its standard configuration.
+Set `GANTRY_CONTAINERD_CONFIG` and `GANTRY_CONTAINERD_SERVICE` together to select
+an explicit runtime; the configurator uses that selection for activation,
+health checks, recovery, and restoration. The persistent drop-in stays under
+the selected configuration directory, so native nodes do not write into the
+distribution containerd configuration directory.
+
+On isolated Flex nodes, loading NBD on the physical host does not expose its
+devices to an already-running node container. The configurator publishes the
+minimum device count as decimal text in
+`/var/lib/gantry/snapshotter-config/host-preparation-request` on the node and
+waits for the host agent to expose the devices. This request path stays fixed
+when `HOST_STATE_DIR` changes the configurator's own state directory.
+A compatible AKSFlex host agent
+consumes that request, applies live device access without restarting the node
+container, and persists the preparation for later starts. The request remains
+during snapshotter recovery and is removed on restoration; removing it does
+not authorize revoking devices from running workloads. Older agents require
+explicit host preparation. A timeout reports missing device exposure rather
+than treating streaming as configured.
 Unchanged configuration still requires an active containerd service before the
 configurator reports readiness. A second writer
 is never overwritten: if either managed file differs from the recorded bytes,
