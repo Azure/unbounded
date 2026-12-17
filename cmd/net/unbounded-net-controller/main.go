@@ -136,7 +136,7 @@ on site configuration, and maintain SiteNodeSlice and GatewayPool status.`,
 	flags.BoolVar(&cfg.RegisterAggregatedAPIServer, "register-aggregated-apiserver", true, "Serve node status push endpoints via aggregated API server paths")
 	flags.BoolVar(&cfg.RequireDashboardAuth, "require-dashboard-auth", true, "Require authentication and RBAC authorization for dashboard and status endpoints")
 	flags.StringVar(&cfg.OIDCIssuerURL, "oidc-issuer-url", "", "Kubernetes service account OIDC issuer URL (default: discover from controller token, then fall back to TokenReview)")
-	flags.StringVar(&cfg.OIDCAudience, "oidc-audience", "", "Required audience for local token validation (default: mounted token audience during discovery, otherwise explicit issuer URL)")
+	flags.StringVar(&cfg.OIDCAudience, "oidc-audience", "", "Required audience for local token validation (default: mounted token audiences during discovery, otherwise explicit issuer URL)")
 	flags.DurationVar(&cfg.InformerResyncPeriod, "informer-resync-period", 300*time.Second, "Resync period for Kubernetes informers")
 	flags.DurationVar(&cfg.KubeProxyHealthInterval, "kube-proxy-health-interval", 30*time.Second, "Interval between kube-proxy health checks on the controller node (0 to disable)")
 	flags.BoolVar(&cfg.ManagedKubeProxyEnabled, "managed-kube-proxy", true, "Create kube-proxy DaemonSets for unbounded-managed site nodes not covered by provider kube-proxy")
@@ -484,8 +484,8 @@ func run(cfg *config.Config, forceNotLeader bool) error {
 	podLister := nodeAuthCaches.pods.Lister()
 
 	nodeTokenVerifier, err := initializeNodeTokenVerifier(ctx, clientset, cfg.OIDCIssuerURL, cfg.OIDCAudience, controllerServiceAccountTokenPath,
-		nodeAuthCaches.wrapOIDCFactory(func(ctx context.Context, issuer, audience string) (serviceAccountTokenVerifier, error) {
-			return authn.NewKubernetesOIDCVerifier(ctx, issuer, audience)
+		nodeAuthCaches.wrapOIDCFactory(func(ctx context.Context, issuer string, audiences []string) (serviceAccountTokenVerifier, error) {
+			return authn.NewKubernetesOIDCVerifier(ctx, issuer, audiences)
 		}))
 	if err != nil {
 		klog.Fatalf("Failed to initialize node token verifier: %v", err)

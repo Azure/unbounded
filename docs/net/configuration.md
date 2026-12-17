@@ -83,8 +83,9 @@ controller:
   # When unset, discover from the controller's mounted token and fall back to
   # TokenReview if discovery or initialization fails. An explicit issuer must initialize.
   oidcIssuerURL: ""
-  # OIDC audience: inferred from the mounted token during automatic discovery,
-  # or defaults to oidcIssuerURL when the issuer is explicitly configured.
+  # OIDC audience: during automatic discovery, node tokens must share an audience
+  # with the controller's mounted token. Defaults to oidcIssuerURL when the issuer
+  # is explicitly configured. Setting it replaces the discovered audiences.
   oidcAudience: ""
   managedKubeProxy:
     enabled: true
@@ -234,7 +235,7 @@ unless another Node or pending assignment still owns the CIDR.
 | `--status-ws-keepalive-failure-count` | int | `2` | Sequential websocket keepalive ping failures before the controller closes a node status websocket. |
 | `--register-aggregated-apiserver` | bool | `true` | Enable aggregated API server status endpoints (`/apis/status.net.unbounded-cloud.io/v1alpha1/status/*`). |
 | `--oidc-issuer-url` | string | Auto-discovered | Optional Kubernetes service account OIDC issuer URL. If unset, discover the issuer from the controller's mounted token and fall back to TokenReview if discovery or verifier initialization fails. An explicitly configured issuer takes precedence and initialization failure stops startup rather than downgrading. |
-| `--oidc-audience` | string | Mounted token audience for discovery; otherwise explicit issuer URL | Audience required for local OIDC validation. This setting does not configure a custom-audience token projection on node pods. |
+| `--oidc-audience` | string | Mounted token audiences for discovery; otherwise explicit issuer URL | Audience required for local OIDC validation. This setting does not configure a custom-audience token projection on node pods. |
 | `--informer-resync-period` | duration | `300s` | How often informers resync with the API server. |
 | `--kube-proxy-health-interval` | duration | `30s` | Interval between kube-proxy health checks. 0s disables. |
 
@@ -513,7 +514,7 @@ The node agent uses configurable API server mode for websocket and push behavior
 
 Direct controller routes, including `/token/node`, `/status/nodews`, and `/status/push`, are available with either selected node verifier. The node presents its service account token when acquiring or refreshing an HMAC token, preferring `/token/node` with aggregated API fallback. It refreshes the HMAC token when 75% of its lifetime has elapsed or after a 401 response. Direct websocket and HTTP status uploads then use that HMAC token without a TokenReview or other Kubernetes API request for each upload. Aggregated API status paths continue to use the mounted service account token.
 
-When TokenReview is selected at startup, each aggregated HTTP status upload and new WebSocket handshake requires a TokenReview API call. Positive authentication results are not cached, preserving API-server bound-object revocation checks. Large deployments should use local OIDC with a suitable explicit audience when automatic discovery is ambiguous, prefer direct HMAC transport, and size the aggregated HTTP push interval for outage load.
+When TokenReview is selected at startup, each aggregated HTTP status upload and new WebSocket handshake requires a TokenReview API call. Positive authentication results are not cached, preserving API-server bound-object revocation checks. Large deployments should use local OIDC (set an explicit issuer and audience if automatic discovery fails), prefer direct HMAC transport, and size the aggregated HTTP push interval for outage load.
 
 `node.criticalDeltaEvery` (default `1s`) and `node.statsDeltaEvery` (default `15s`) are maximum publish frequencies.
 Critical updates are change-only: root collection timestamps, aggregate health-check timestamps, tunnel counters/handshakes, and peer health RTT/uptime do not trigger them.
@@ -582,7 +583,7 @@ HTTP push also supports delta mode (`node.statusPushDelta`). If the controller c
 **Notes:**
 - At startup, an explicit `controller.oidcIssuerURL` takes precedence. Otherwise, the controller reads `iss` from its own mounted service account token, requires an HTTPS issuer, and loads its OIDC discovery document and signing keys. These discovery hints are never taken from a client-supplied token.
 - Issuer and signing-key URLs must be absolute HTTPS URLs. Redirects cannot downgrade discovery or key retrieval to HTTP.
-- Without an explicit `controller.oidcAudience`, automatic discovery uses the mounted token's single audience, which may differ from the issuer. A missing or ambiguous audience requires an explicit audience setting for local validation.
+- Without an explicit `controller.oidcAudience`, automatic discovery accepts a node token when any of its audiences matches an audience on the controller's mounted token. Those are the API server's audiences, which TokenReview also accepts by default. AKS tokens, for example, carry the issuer URL and the API server FQDN. A mounted token with no audience requires an explicit audience setting for local validation.
 - If the mounted token is unavailable, its discovery hints are unusable, or automatic OIDC initialization fails, the controller logs the reason and uses TokenReview. An explicitly configured issuer that cannot initialize stops startup without downgrading. Discovery runs once at startup; OIDC signing keys continue to refresh afterward.
 - Signing keys refresh on demand when the cache is at least 15 minutes old or a token names an unknown key. Concurrent refreshes share one fetch, with a 30-second cooldown after completion, including failures. Runtime fetches have a 10-second timeout and are not canceled when an individual caller disconnects. A newly rotated key may therefore require a retry after the cooldown.
 - TokenReview uses the Kubernetes API server audience by default. `controller.oidcAudience` is used only by the OIDC verifier and does not affect TokenReview.

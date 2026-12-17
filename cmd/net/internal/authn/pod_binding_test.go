@@ -103,7 +103,7 @@ func newPodBindingFixture(t *testing.T) *podBindingFixture {
 	f.claims.Kubernetes.Pod.UID = string(f.pod.UID)
 	f.claims.Kubernetes.Node.Name = f.pod.Spec.NodeName
 	oidc := &KubernetesOIDCVerifier{
-		issuer: f.claims.Issuer, audience: "api", now: func() time.Time { return f.now },
+		issuer: f.claims.Issuer, audiences: []string{"api"}, now: func() time.Time { return f.now },
 		loadedAt: f.now,
 		keys:     map[string]oidcSigningKey{"key": {key: &key.PublicKey, algorithm: "ES256"}},
 	}

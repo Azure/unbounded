@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -24,19 +25,20 @@ func TestInitializeNodeTokenVerifier(t *testing.T) {
 		payload      string
 		factoryErr   error
 		wantIssuer   string
-		wantAudience string
+		wantAudience []string
 		wantFallback bool
 		wantErr      bool
 	}{
-		{name: "explicit issuer skips token file", issuer: "https://explicit.example", audience: "explicit-audience", wantIssuer: "https://explicit.example", wantAudience: "explicit-audience"},
-		{name: "discover issuer and audience", payload: `{"iss":"https://cluster.example","aud":["api-audience"]}`, wantIssuer: "https://cluster.example", wantAudience: "api-audience"},
-		{name: "explicit audience overrides discovery", audience: "custom", payload: `{"iss":"https://cluster.example","aud":["api-audience"]}`, wantIssuer: "https://cluster.example", wantAudience: "custom"},
+		{name: "explicit issuer skips token file", issuer: "https://explicit.example", audience: "explicit-audience", wantIssuer: "https://explicit.example", wantAudience: []string{"explicit-audience"}},
+		{name: "discover issuer and audience", payload: `{"iss":"https://cluster.example","aud":["api-audience"]}`, wantIssuer: "https://cluster.example", wantAudience: []string{"api-audience"}},
+		{name: "explicit audience overrides discovery", audience: "custom", payload: `{"iss":"https://cluster.example","aud":["api-audience"]}`, wantIssuer: "https://cluster.example", wantAudience: []string{"custom"}},
 		{name: "missing token falls back", wantFallback: true},
 		{name: "malformed token falls back", payload: `{`, wantFallback: true},
 		{name: "missing issuer falls back", payload: `{"aud":["api-audience"]}`, wantFallback: true},
 		{name: "legacy token falls back", payload: `{"iss":"kubernetes/serviceaccount"}`, wantFallback: true},
-		{name: "ambiguous audience falls back", payload: `{"iss":"https://cluster.example","aud":["api","other"]}`, wantFallback: true},
-		{name: "discovery or JWKS failure falls back", payload: `{"iss":"https://cluster.example","aud":["api-audience"]}`, wantIssuer: "https://cluster.example", wantAudience: "api-audience", factoryErr: errors.New("discovery unavailable"), wantFallback: true},
+		{name: "discover multiple audiences", payload: `{"iss":"https://cluster.example","aud":["api","other"]}`, wantIssuer: "https://cluster.example", wantAudience: []string{"api", "other"}},
+		{name: "missing audience falls back", payload: `{"iss":"https://cluster.example"}`, wantFallback: true},
+		{name: "discovery or JWKS failure falls back", payload: `{"iss":"https://cluster.example","aud":["api-audience"]}`, wantIssuer: "https://cluster.example", wantAudience: []string{"api-audience"}, factoryErr: errors.New("discovery unavailable"), wantFallback: true},
 		{name: "explicit failure does not downgrade", issuer: "https://explicit.example", wantIssuer: "https://explicit.example", factoryErr: errors.New("discovery unavailable"), wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -51,11 +53,11 @@ func TestInitializeNodeTokenVerifier(t *testing.T) {
 
 			calls := 0
 			expectedVerifier := &fakeServiceAccountTokenVerifier{}
-			factory := func(_ context.Context, issuer, audience string) (serviceAccountTokenVerifier, error) {
+			factory := func(_ context.Context, issuer string, audiences []string) (serviceAccountTokenVerifier, error) {
 				calls++
 
-				if issuer != tc.wantIssuer || audience != tc.wantAudience {
-					t.Fatalf("factory got issuer=%q audience=%q, want issuer=%q audience=%q", issuer, audience, tc.wantIssuer, tc.wantAudience)
+				if issuer != tc.wantIssuer || !slices.Equal(audiences, tc.wantAudience) {
+					t.Fatalf("factory got issuer=%q audiences=%q, want issuer=%q audiences=%q", issuer, audiences, tc.wantIssuer, tc.wantAudience)
 				}
 
 				return expectedVerifier, tc.factoryErr

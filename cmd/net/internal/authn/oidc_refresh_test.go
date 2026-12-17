@@ -99,7 +99,7 @@ func newOIDCTestIssuer(t *testing.T) *oidcTestIssuer {
 	t.Cleanup(issuer.server.Close)
 
 	issuer.verifier, err = newKubernetesOIDCVerifier(
-		t.Context(), issuer.server.URL, "api", issuer.server.Client(),
+		t.Context(), issuer.server.URL, []string{"api"}, issuer.server.Client(),
 		func() time.Time { return time.Unix(0, issuer.clock.Load()) },
 	)
 	if err != nil {
@@ -625,7 +625,7 @@ func TestOIDCConstructorCancellation(t *testing.T) {
 	result := make(chan error, 1)
 
 	go func() {
-		_, err := newKubernetesOIDCVerifier(ctx, issuer.server.URL, "api", issuer.server.Client(), time.Now)
+		_, err := newKubernetesOIDCVerifier(ctx, issuer.server.URL, []string{"api"}, issuer.server.Client(), time.Now)
 		result <- err
 	}()
 
@@ -696,7 +696,7 @@ func TestOIDCRefreshOutlivesInitializationContext(t *testing.T) {
 	defer cancel()
 
 	verifier, err := newKubernetesOIDCVerifier(
-		ctx, issuer.server.URL, "api", issuer.server.Client(),
+		ctx, issuer.server.URL, []string{"api"}, issuer.server.Client(),
 		func() time.Time { return time.Unix(0, issuer.clock.Load()) },
 	)
 	if err != nil {

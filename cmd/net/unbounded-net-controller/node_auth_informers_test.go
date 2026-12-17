@@ -298,9 +298,9 @@ func TestNodeAuthInformersInitialSyncFailure(t *testing.T) {
 				t.Fatal("informer did not attempt initial list")
 			}
 
-			verifier, err := caches.wrapOIDCFactory(func(context.Context, string, string) (serviceAccountTokenVerifier, error) {
+			verifier, err := caches.wrapOIDCFactory(func(context.Context, string, []string) (serviceAccountTokenVerifier, error) {
 				return fakeServiceAccountTokenVerifier{identity: identity}, nil
-			})(ctx, "", "")
+			})(ctx, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -335,9 +335,9 @@ func TestNodeAuthInformersStoppedCache(t *testing.T) {
 
 			waitNodeAuthCondition(t, caches.ready)
 
-			verifier, err := caches.wrapOIDCFactory(func(context.Context, string, string) (serviceAccountTokenVerifier, error) {
+			verifier, err := caches.wrapOIDCFactory(func(context.Context, string, []string) (serviceAccountTokenVerifier, error) {
 				return fakeServiceAccountTokenVerifier{identity: identity}, nil
-			})(t.Context(), "", "")
+			})(t.Context(), "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -393,7 +393,7 @@ func TestInitializedOIDCVerifierChecksBoundObjects(t *testing.T) {
 			}
 
 			verifier, err := initializeNodeTokenVerifier(t.Context(), client, issuer, "", tokenPath,
-				caches.wrapOIDCFactory(func(context.Context, string, string) (serviceAccountTokenVerifier, error) {
+				caches.wrapOIDCFactory(func(context.Context, string, []string) (serviceAccountTokenVerifier, error) {
 					return fakeServiceAccountTokenVerifier{identity: identity}, nil
 				}))
 			if err != nil {

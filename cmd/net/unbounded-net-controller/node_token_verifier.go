@@ -17,12 +17,17 @@ import (
 
 const controllerServiceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 
-type oidcVerifierFactory func(context.Context, string, string) (serviceAccountTokenVerifier, error)
+type oidcVerifierFactory func(context.Context, string, []string) (serviceAccountTokenVerifier, error)
 
 func initializeNodeTokenVerifier(ctx context.Context, client kubernetes.Interface, issuer, audience, tokenPath string, newOIDC oidcVerifierFactory) (serviceAccountTokenVerifier, error) {
 	issuer = strings.TrimSpace(issuer)
 	if issuer != "" {
-		verifier, err := newOIDC(ctx, issuer, audience)
+		var audiences []string
+		if audience = strings.TrimSpace(audience); audience != "" {
+			audiences = []string{audience}
+		}
+
+		verifier, err := newOIDC(ctx, issuer, audiences)
 		if err != nil {
 			return nil, fmt.Errorf("initialize configured Kubernetes OIDC verifier: %w", err)
 		}
@@ -52,17 +57,17 @@ func discoverNodeTokenVerifier(ctx context.Context, audience, tokenPath string, 
 		return nil, fmt.Errorf("read controller service account token: %w", err)
 	}
 
-	issuer, audience, err := authn.DiscoverKubernetesOIDCConfig(strings.TrimSpace(string(token)), audience)
+	issuer, audiences, err := authn.DiscoverKubernetesOIDCConfig(strings.TrimSpace(string(token)), audience)
 	if err != nil {
 		return nil, fmt.Errorf("discover OIDC configuration from mounted token: %w", err)
 	}
 
-	verifier, err := newOIDC(ctx, issuer, audience)
+	verifier, err := newOIDC(ctx, issuer, audiences)
 	if err != nil {
 		return nil, fmt.Errorf("initialize discovered Kubernetes OIDC verifier: %w", err)
 	}
 
-	klog.Infof("Enabled local Kubernetes service account token validation for discovered issuer %s", issuer)
+	klog.Infof("Enabled local Kubernetes service account token validation for discovered issuer %s with audiences %q", issuer, audiences)
 
 	return verifier, nil
 }

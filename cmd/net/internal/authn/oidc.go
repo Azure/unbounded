@@ -107,7 +107,7 @@ func (r *oidcKeyRefresh) wait(ctx context.Context) error {
 // using the cluster issuer's OIDC discovery document and JWKS.
 type KubernetesOIDCVerifier struct {
 	issuer     string
-	audience   string
+	audiences  []string
 	jwksURL    string
 	client     *http.Client
 	now        func() time.Time
@@ -120,11 +120,13 @@ type KubernetesOIDCVerifier struct {
 }
 
 // NewKubernetesOIDCVerifier initializes a verifier and loads its signing keys.
-func NewKubernetesOIDCVerifier(ctx context.Context, issuerURL, audience string) (*KubernetesOIDCVerifier, error) {
-	return newKubernetesOIDCVerifier(ctx, issuerURL, audience, newOIDCHTTPClient(), time.Now)
+// A token is accepted when any of its audiences is in audiences. An empty
+// list defaults to the issuer.
+func NewKubernetesOIDCVerifier(ctx context.Context, issuerURL string, audiences []string) (*KubernetesOIDCVerifier, error) {
+	return newKubernetesOIDCVerifier(ctx, issuerURL, audiences, newOIDCHTTPClient(), time.Now)
 }
 
-func newKubernetesOIDCVerifier(ctx context.Context, issuerURL, audience string, client *http.Client, now func() time.Time) (*KubernetesOIDCVerifier, error) {
+func newKubernetesOIDCVerifier(ctx context.Context, issuerURL string, audiences []string, client *http.Client, now func() time.Time) (*KubernetesOIDCVerifier, error) {
 	issuerURL = strings.TrimSpace(issuerURL)
 	if issuerURL == "" {
 		return nil, fmt.Errorf("OIDC issuer URL is required")
@@ -153,17 +155,23 @@ func newKubernetesOIDCVerifier(ctx context.Context, issuerURL, audience string, 
 		return nil, fmt.Errorf("OIDC jwks_uri: %w", err)
 	}
 
-	audience = strings.TrimSpace(audience)
-	if audience == "" {
-		audience = discovery.Issuer
+	expectedAudiences := make([]string, 0, len(audiences))
+	for _, aud := range audiences {
+		if aud = strings.TrimSpace(aud); aud != "" {
+			expectedAudiences = append(expectedAudiences, aud)
+		}
+	}
+
+	if len(expectedAudiences) == 0 {
+		expectedAudiences = []string{discovery.Issuer}
 	}
 
 	verifier := &KubernetesOIDCVerifier{
-		issuer:   discovery.Issuer,
-		audience: audience,
-		jwksURL:  discovery.JWKSURL,
-		client:   client,
-		now:      now,
+		issuer:    discovery.Issuer,
+		audiences: expectedAudiences,
+		jwksURL:   discovery.JWKSURL,
+		client:    client,
+		now:       now,
 	}
 	if err := verifier.loadKeys(ctx); err != nil {
 		return nil, err
@@ -239,7 +247,7 @@ func (v *KubernetesOIDCVerifier) Verify(ctx context.Context, tokenString string)
 			return key.key, nil
 		},
 		jwt.WithIssuer(v.issuer),
-		jwt.WithAudience(v.audience),
+		jwt.WithAudience(v.audiences...),
 		jwt.WithExpirationRequired(),
 		jwt.WithValidMethods([]string{"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}),
 	)

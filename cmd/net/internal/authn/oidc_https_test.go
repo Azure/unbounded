@@ -55,7 +55,7 @@ func TestOIDCRejectsUnsafeURLsBeforeRequests(t *testing.T) {
 					wantRequests = 1
 				}
 
-				if _, err := newKubernetesOIDCVerifier(t.Context(), issuer, "api", client, time.Now); err == nil {
+				if _, err := newKubernetesOIDCVerifier(t.Context(), issuer, []string{"api"}, client, time.Now); err == nil {
 					t.Fatal("expected unsafe URL rejection")
 				}
 
@@ -115,7 +115,7 @@ func TestOIDCRejectsHTTPSDowngradeRedirect(t *testing.T) {
 			}))
 			defer server.Close()
 
-			_, err := newKubernetesOIDCVerifier(t.Context(), server.URL, "api", server.Client(), time.Now)
+			_, err := newKubernetesOIDCVerifier(t.Context(), server.URL, []string{"api"}, server.Client(), time.Now)
 			if err == nil || !strings.Contains(err.Error(), "absolute HTTPS URL") {
 				t.Fatalf("downgrade redirect error = %v", err)
 			}
@@ -145,7 +145,7 @@ func TestOIDCRejectsUntrustedTLS(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if _, err := NewKubernetesOIDCVerifier(t.Context(), server.URL, "api"); err == nil || !strings.Contains(err.Error(), "certificate") {
+	if _, err := NewKubernetesOIDCVerifier(t.Context(), server.URL, []string{"api"}); err == nil || !strings.Contains(err.Error(), "certificate") {
 		t.Fatalf("untrusted TLS error = %v", err)
 	}
 
