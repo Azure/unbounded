@@ -1,0 +1,19 @@
+name: operator-scripts-example-v1
+displayName: Operator scripts example
+participants: 1
+selector:
+  kubernetes.io/os: linux
+stages:
+  - name: smoke
+    script: smoke.sh
+    timeout: 5m
+  - name: measurement
+    displayName: Sample measurement example
+    script: measurement-example.py
+    timeout: 5m
+    dependsOn:
+      - smoke
+    metrics:
+      samples: Count
+    env:
+      SAMPLE_COUNT: "10"

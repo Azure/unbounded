@@ -1,0 +1,18 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: certification-central-prometheus
+  namespace: certification
+spec:
+  template:
+    spec:
+      containers:
+        - name: prometheus
+          volumeMounts:
+            - name: remote-write-identity
+              mountPath: /var/run/certification-metrics
+              readOnly: true
+      volumes:
+        - name: remote-write-identity
+          secret:
+            secretName: replace-with-remote-write-identity-secret

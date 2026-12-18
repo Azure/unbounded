@@ -1,0 +1,21 @@
+{{- $namespace := default "certification" .Namespace }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: certification-controller-metrics
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: certification-controller
+    app.kubernetes.io/part-of: certification
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/path: /metrics
+    prometheus.io/port: "8080"
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: certification-controller
+  ports:
+    - name: metrics
+      port: 8080
+      targetPort: metrics

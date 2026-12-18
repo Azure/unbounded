@@ -1705,3 +1705,27 @@ CERTIFY_CMD=./cmd/certify
 
 certify-build: ## Build the standalone local GPU certification TUI CLI (no lint/test)
 	$(GOBUILD) -trimpath -ldflags '$(STAMP_LDFLAGS)' -o $(CERTIFY_BIN) $(CERTIFY_CMD)
+
+CERTIFICATION_CLI_BIN=bin/certification
+CERTIFICATION_CLI_CMD=./cmd/certification/cli
+CERTIFICATION_CONTROLLER_BIN=bin/certification-controller
+CERTIFICATION_CONTROLLER_CMD=./cmd/certification/controller
+CERTIFICATION_MANIFEST_RENDERED_DIR ?= deploy/certification/rendered
+CERTIFICATION_MANIFEST_CONFIG ?=
+CERTIFICATION_MANIFEST_INIT_CONFIG ?= certification-manifests.yaml
+
+.PHONY: certification-build certification-controller-build certification-manifests certification-manifests-init
+
+certification-build: ## Build the certification CLI binary (no lint/test)
+	$(GOBUILD) -trimpath -ldflags '$(STAMP_LDFLAGS)' -o $(CERTIFICATION_CLI_BIN) $(CERTIFICATION_CLI_CMD)
+
+certification-controller-build: ## Build the certification-controller binary (no lint/test)
+	$(GOBUILD) -trimpath -ldflags '$(STAMP_LDFLAGS)' -o $(CERTIFICATION_CONTROLLER_BIN) $(CERTIFICATION_CONTROLLER_CMD)
+
+certification-manifests-init: ## Create a starter CertificationManifestConfig YAML file
+	$(GOCMD) run $(CERTIFICATION_CLI_CMD) manifests init --output "$(CERTIFICATION_MANIFEST_INIT_CONFIG)"
+
+certification-manifests: ## Render certification manifests from CERTIFICATION_MANIFEST_CONFIG or CERTIFICATION_* env vars
+	@set -- --templates-dir deploy/certification --crd-dir deploy/certification/crd --output "$(CERTIFICATION_MANIFEST_RENDERED_DIR)"; \
+	if [ -n "$(CERTIFICATION_MANIFEST_CONFIG)" ]; then set -- "$$@" --config "$(CERTIFICATION_MANIFEST_CONFIG)"; fi; \
+	$(GOCMD) run $(CERTIFICATION_CLI_CMD) manifests render "$$@"

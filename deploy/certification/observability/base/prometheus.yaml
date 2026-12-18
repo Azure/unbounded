@@ -1,0 +1,145 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: certification-central-prometheus
+  namespace: certification
+  labels:
+    app.kubernetes.io/part-of: certification
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      scrape_timeout: 10s
+      external_labels:
+        cluster: replace-with-actual-cluster-identifier
+    scrape_configs:
+      - job_name: certification-controller
+        static_configs:
+          - targets:
+              - certification-controller-metrics.certification.svc:8080
+      - job_name: gpu-operator-dcgm-exporter
+        kubernetes_sd_configs:
+          - role: pod
+            attach_metadata:
+              node: true
+        relabel_configs:
+          - source_labels:
+              - __meta_kubernetes_pod_label_app
+              - __meta_kubernetes_pod_label_app_kubernetes_io_name
+            action: keep
+            regex: "(nvidia-dcgm-exporter;.*|.*;dcgm-exporter)"
+          - source_labels: [__meta_kubernetes_pod_container_port_number]
+            action: keep
+            regex: "9400|"
+          - source_labels: [__meta_kubernetes_pod_ip]
+            action: replace
+            regex: "(.+)"
+            replacement: "$1:9400"
+            target_label: __address__
+          - target_label: __metrics_path__
+            replacement: /metrics
+          - source_labels: [__meta_kubernetes_pod_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_pod_node_name]
+            target_label: node
+          - source_labels: [__meta_kubernetes_node_label_unbounded_cloud_io_site]
+            target_label: provider
+      - job_name: certification-prometheus
+        static_configs:
+          - targets:
+              - 127.0.0.1:9090
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: certification-central-prometheus
+  namespace: certification
+  labels:
+    app.kubernetes.io/part-of: certification
+spec:
+  selector:
+    app.kubernetes.io/name: certification-central-prometheus
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: certification-central-prometheus
+  namespace: certification
+  labels:
+    app.kubernetes.io/name: certification-central-prometheus
+    app.kubernetes.io/part-of: certification
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: certification-central-prometheus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: certification-central-prometheus
+        app.kubernetes.io/part-of: certification
+    spec:
+      serviceAccountName: certification-central-prometheus
+      securityContext:
+        fsGroup: 65534
+        runAsGroup: 65534
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: prometheus
+          image: mcr.microsoft.com/oss/v2/prometheus/prometheus@sha256:4fc1422e590a0ad214a59557b18d5f16ce50f655e96073612b9205b13ebee67a
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=24h
+            - --storage.tsdb.retention.size=768MB
+          ports:
+            - name: metrics
+              containerPort: 9090
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+            requests:
+              cpu: 100m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+              readOnly: true
+            - name: data
+              mountPath: /prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: certification-central-prometheus
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi

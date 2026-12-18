@@ -1,0 +1,87 @@
+{{- $controllerImage := .ControllerImage }}
+{{- if not (regexMatch "^[^@[:space:]]+@sha256:[0-9a-f]{64}$" $controllerImage) }}
+{{- fail "ControllerImage must be an immutable sha256 digest reference" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: certification-controller
+  namespace: {{ default "certification" .Namespace }}
+  labels:
+    app.kubernetes.io/name: certification-controller
+    app.kubernetes.io/part-of: certification
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: certification-controller
+  template:
+    metadata:
+      annotations:
+        adx-mon/path: /metrics
+        adx-mon/port: metrics
+        adx-mon/scrape: "true"
+      labels:
+        app.kubernetes.io/name: certification-controller
+        app.kubernetes.io/part-of: certification
+    spec:
+      serviceAccountName: certification-controller
+      automountServiceAccountToken: true
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: controller
+          image: {{ $controllerImage }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --namespace={{ default "certification" .Namespace }}
+            - --workflow-service-account=certification-workflow
+{{- if not (empty .Mode) }}
+            - --mode={{ .Mode }}
+{{- end }}
+{{- if not (empty .AutoCertifySuite) }}
+            - --auto-certify-suite={{ .AutoCertifySuite }}
+{{- end }}
+{{- if not (empty .FabricCertifySuite) }}
+            - --fabric-certify-suite={{ .FabricCertifySuite }}
+{{- end }}
+{{- if not (empty .RecurringCertifySuite) }}
+            - --recurring-certify-suite={{ .RecurringCertifySuite }}
+{{- end }}
+{{- if not (empty .RecurringCertifyInterval) }}
+            - --recurring-certify-interval={{ .RecurringCertifyInterval }}
+{{- end }}
+{{- if eq (default "false" .HoldOnFailure) "true" }}
+            - --hold-on-failure=true
+{{- end }}
+            - --leader-elect=true
+            - --max-concurrent-runs=4
+            - --metrics-bind-address=:8080
+            - --health-probe-bind-address=:8081
+          ports:
+            - name: metrics
+              containerPort: 8080
+            - name: health
+              containerPort: 8081
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
