@@ -703,6 +703,17 @@ for node status pulls while projected ConfigMaps update. Nodes request a new
 serving certificate as soon as the mounted CA changes; trust in the previous
 CA expires after two hours.
 
+For mixed-version rollouts, update all controllers first so they can issue node
+serving certificates, then update the node DaemonSet promptly. Pull fallback
+temporarily fails across versions: new controllers require HTTPS on the node's
+status port, which old nodes do not serve; old controllers try remote plain
+HTTP, which new nodes reject. Status push remains available during this gap,
+but cached summaries can become stale, and detail requests without a capable
+WebSocket may need to wait for an authenticated push. There is no plaintext
+compatibility fallback. Pull resumes for each node only after both sides are
+upgraded and that node obtains its serving certificate. Until upgraded, old
+nodes still expose their legacy HTTP status endpoint.
+
 | Path | Method | Description |
 |------|--------|-------------|
 | `/healthz` | GET | Liveness probe (API connectivity) |
