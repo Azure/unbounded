@@ -1,0 +1,59 @@
+name: unbounded-gpu-fabric-v1
+gpus: 8
+completedRunTTL: 168h
+selector:
+  nvidia.com/gpu.present: "true"
+topology:
+  labelKey: unbounded-cloud.io/topology-group
+  minParticipants: 2
+  maxParticipants: 18
+  settleWindow: 90s
+  maxWaitWindow: 10m
+  requireNodeCertification: true
+  continuousFabricPolicy: Manual
+  failureIsolation: Bisect
+  maxBisectDepth: 4
+
+phases:
+  - name: fabric-qualification
+    stages:
+      - name: fabric-link-check
+        displayName: Per-node IB/RoCE fabric link health pre-check
+        script: scripts/fabric-link-check.sh
+        timeout: 5m
+        security:
+          hostNetwork: true
+        metrics:
+          activeLinkCount: Count:links
+          downLinkCount: Count:links
+          linkErrorCount: Count
+          observedGPUCount: Count:devices
+        assertions:
+          - name: canonical-script-pass
+            metric: scriptResult
+            operator: StatusEquals
+            expected: Pass
+          - name: zero-link-errors
+            metric: linkErrorCount
+            operator: Maximum
+            expected: 0
+
+      - name: nccl-multinode-all-reduce
+        displayName: Multi-node fabric NCCL all-reduce
+        script: scripts/nccl-collective.sh
+        timeout: 30m
+        dependsOn:
+          - fabric-link-check:Succeeded
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          minimumBusBandwidthGBps: Bandwidth:GB/s
+          peakBusBandwidthGBps: Bandwidth:GB/s
+        security:
+          ipcLock: true
+        env:
+          NCCL_MAX_BYTES: "4G"
+          NCCL_MIN_BYTES: "8"
+          NCCL_NUM_CYCLES: "2"
+          NCCL_NUM_ITERATIONS: "20"
+          CERTIFICATION_NCCL_COLLECTIVE: "all-reduce"

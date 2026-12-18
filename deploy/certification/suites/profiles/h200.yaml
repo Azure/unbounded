@@ -1,0 +1,31 @@
+# Copyright (c) Microsoft Corporation.
+# SPDX-License-Identifier: Apache-2.0
+name: h200
+displayName: NVIDIA H200 (HGX Hopper, 18 NVLinks)
+hostArch: amd64
+gpus: 8
+productToken: H200
+productRegex: ".*H200.*"
+interconnect: NVLink NV18 / NVSwitch
+cpu:
+  onlineCount: 0
+  numaNodes: 0
+  modelRegex: ".*"
+  memoryMinMiB: 500000
+links:
+  nvlinkIndices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+  c2cMode: disabled
+# Single-node loopback transport only; override with IB + active HCAs for fabric testing.
+ncclBackend:
+  backend: Socket
+  socketInterface: lo
+  messageSizesBytes: "33554432,268435456"
+benchmarks:
+  bf16MinTflops: 700
+  fp8MinTflops: 1400
+  nvlink32MiBMinGBps: 250.0
+  nvlink32GiBMinGBps: 350.0
+  backend32MiBMinGBps: 2.0
+  backendLargePayloadMinGBps: 2.0
+  cpuStreamMinMBps: 50000
+  hbmMinBytesPerGPU: 107374182400
