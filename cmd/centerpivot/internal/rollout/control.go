@@ -6,6 +6,8 @@ package rollout
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
+	"time"
 )
 
 const (
@@ -18,7 +20,13 @@ const (
 type Control struct {
 	Enabled bool     `json:"enabled"`
 	Allowed []Source `json:"allowedSources"`
+	// Retained pairs permit outstanding requests, never a new check.
+	Retained      []Source  `json:"retainedSources,omitempty"`
+	RetainUntil   time.Time `json:"retainUntil,omitzero"`
+	ShutdownSince time.Time `json:"shutdownSince,omitzero"`
 }
+
+func (c Control) AdmissionSources() []Source { return slices.Concat(c.Allowed, c.Retained) }
 
 func ReadControl(raw string) (Control, error) {
 	var control Control
@@ -26,10 +34,12 @@ func ReadControl(raw string) (Control, error) {
 		return Control{}, fmt.Errorf("read installation controls: %w", err)
 	}
 
-	if len(control.Allowed) > 0 {
-		if err := ValidateSources(control.Allowed); err != nil {
-			return Control{}, err
-		}
+	if err := ValidateSources(control.AdmissionSources()); err != nil {
+		return Control{}, err
+	}
+
+	if control.Enabled && !control.ShutdownSince.IsZero() {
+		return Control{}, fmt.Errorf("running installation has a shutdown timestamp")
 	}
 
 	return control, nil

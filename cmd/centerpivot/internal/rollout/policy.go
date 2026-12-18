@@ -61,7 +61,8 @@ type Policy struct {
 }
 
 type Document struct {
-	Policies map[string]*Policy
+	EmergencyStop bool
+	Policies      map[string]*Policy
 }
 
 // Decode reads the whole document before returning any entry. A structural error or
@@ -80,7 +81,8 @@ func Decode(data []byte) (*Document, error) {
 	}
 
 	var file struct {
-		Policies []Spec `json:"policies"`
+		EmergencyStop json.RawMessage `json:"emergencyStop"`
+		Policies      []Spec          `json:"policies"`
 	}
 
 	raw, err := yaml.YAMLToJSONStrict(data)
@@ -93,7 +95,14 @@ func Decode(data []byte) (*Document, error) {
 		return nil, fmt.Errorf("decode rollout policies: %w", err)
 	}
 
-	if file.Policies == nil {
+	var stopped bool
+	if file.EmergencyStop != nil {
+		if string(file.EmergencyStop) == "null" || json.Unmarshal(file.EmergencyStop, &stopped) != nil {
+			return nil, errors.New("emergencyStop must be true or false")
+		}
+	}
+
+	if file.Policies == nil && !stopped {
 		return nil, errors.New("policies must be a list")
 	}
 
@@ -113,7 +122,7 @@ func Decode(data []byte) (*Document, error) {
 		result[spec.Name] = &Policy{Settings: settings, Revision: fmt.Sprintf("%x", sha256.Sum256(body)), Invalid: spec.validate(settings)}
 	}
 
-	return &Document{Policies: result}, nil
+	return &Document{Policies: result, EmergencyStop: stopped}, nil
 }
 
 func (spec Spec) validate(settings Settings) error {

@@ -49,6 +49,10 @@ const (
 	// grantsStuckAfter is how long centerpivot may try to end a grant before
 	// the condition reports it: one is normally ended at the next pass.
 	grantsStuckAfter = 10 * time.Minute
+	// Give in-flight checks time to record their grants before pruning a
+	// source. Always confirm against live inventory after this interval.
+	shutdownFence = 2 * time.Minute
+	shutdownPoll  = 30 * time.Second
 )
 
 // Component reconciles the centerpivot cluster singleton.
@@ -62,6 +66,14 @@ func New() component.ClusterComponent { return Component{} }
 
 func (Component) Name() string          { return name }
 func (Component) ConditionType() string { return "CenterPivotReady" }
+
+func (c Component) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+
+	return time.Now().UTC()
+}
 
 // EnabledFor reports whether a Site requests the shared installation.
 func EnabledFor(site *unboundedv1alpha3.Site) bool {
@@ -113,24 +125,46 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 	}
 
 	control := operatorapi.Control{Enabled: enabled, Allowed: sources}
+	now := c.clock()
 
 	if installed.Data != nil {
 		previous, err := operatorapi.ReadControl(installed.Data[operatorapi.ControlKey])
 		if err != nil {
-			return nil, component.Result{}, err
+			// Repair only from administrator-approved sources. Never derive
+			// a new permission from a Machine when the prior list is unknown.
+			previous = operatorapi.Control{}
 		}
 
-		for _, old := range previous.Allowed {
-			if !slices.Contains(sources, old) {
-				active, err := machineMetadata(ctx, env.LiveReader())
-				if err != nil {
-					return nil, component.Result{}, err
-				}
-
-				control.Allowed = operatorapi.RetainSources(sources, previous.Allowed, active.Items)
-
-				break
+		if !enabled {
+			control.ShutdownSince = previous.ShutdownSince
+			if control.ShutdownSince.IsZero() {
+				control.ShutdownSince = now
 			}
+		}
+
+		control.RetainUntil = previous.RetainUntil
+		for _, old := range previous.AdmissionSources() {
+			if slices.Contains(sources, old) {
+				continue
+			}
+
+			control.Retained = append(control.Retained, old)
+			if slices.Contains(previous.Allowed, old) {
+				control.RetainUntil = now.Add(shutdownFence)
+			}
+		}
+
+		if enabled && len(control.Retained) > 0 && !now.Before(control.RetainUntil) {
+			active, err := machineMetadata(ctx, env.LiveReader())
+			if err != nil {
+				return nil, component.Result{}, err
+			}
+
+			control.Retained = operatorapi.RetainSources(nil, control.Retained, active.Items)
+		}
+
+		if len(control.Retained) == 0 {
+			control.RetainUntil = time.Time{}
 		}
 	}
 
@@ -143,11 +177,18 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		return plan, component.NotReadyAfter("ShuttingDown", "new updates are disabled; retaining the controller for cleanup", 30*time.Second), nil
 	}
 
-	if policyErr != nil {
-		return plan, component.NotReadyAfter("InvalidPolicies", policyErr.Error(), 30*time.Second), nil
+	result, err := c.statusResult(ctx, env)
+	if err == nil && policyErr != nil {
+		if result.Ready {
+			result = component.NotReadyAfter("InvalidPolicies", policyErr.Error()+"; "+result.Message, shutdownPoll)
+		} else {
+			result.Message += "; rollout configuration: " + policyErr.Error()
+		}
 	}
 
-	result, err := c.statusResult(ctx, env)
+	if len(control.Retained) > 0 && (result.RequeueAfter == 0 || result.RequeueAfter > shutdownPoll) {
+		result.RequeueAfter = shutdownPoll
+	}
 
 	return plan, result, err
 }
@@ -205,7 +246,7 @@ func (c Component) installPlan(env *component.Env, control operatorapi.Control) 
 				return fmt.Errorf("set centerpivot-node-info image: %w", err)
 			}
 		case obj.GetKind() == "ValidatingAdmissionPolicy" && obj.GetName() == operatorapi.NodePolicyName:
-			if err := operatorapi.SetAllowedSources(obj, control.Allowed); err != nil {
+			if err := operatorapi.SetAllowedSources(obj, control.AdmissionSources()); err != nil {
 				return err
 			}
 		}

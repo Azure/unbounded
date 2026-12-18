@@ -112,6 +112,10 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		return err
 	}
 
+	if groups == nil {
+		return nil
+	}
+
 	nodes, err := s.nodesByName(ctx)
 	if err != nil {
 		return err
@@ -198,6 +202,12 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		if group != nil {
 			if stale && state.Phase == PhaseIdle && nodes[name] != nil {
 				if app, err := group.settings.AppFor(nodes[name].Labels); err == nil {
+					if state.ReservedApp != strings.ToLower(app.AppID) || state.Policy != machine.Labels[names.PolicyLabel] {
+						// The old app's outcomes don't belong to this reservation.
+						state.ProbeFailedAt = time.Time{}
+						state.ProbeSucceededAt = time.Time{}
+					}
+
 					state.ReservedApp = strings.ToLower(app.AppID)
 				}
 			}
@@ -283,7 +293,7 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			id = strings.ToLower(app.AppID)
 			// A cleared hold may delay a new reservation for one cache
 			// grace period. Existing updates verify recent holds directly.
-			if heldApps[id] != "" || s.Writes.recentHold(id) != "" {
+			if heldApps[id] != "" || len(s.Writes.recentHolds(id)) > 0 {
 				slots.heldBack = true
 				continue
 			}
@@ -369,8 +379,18 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		}
 
 		limits := slots.fleet.probeLimits()
+		// Bound a stale sweep without one ConfigMap read per Machine. Each
+		// reservation is rechecked before a grant or a new stage can start.
+		checkedAt := now
+		reservations := 0
+
 		for _, c := range slots.due {
-			if slots.free <= 0 || remaining <= 0 {
+			if slots.free <= 0 {
+				break
+			}
+
+			if remaining <= 0 {
+				blockedGauge.WithLabelValues(policyName, "rate_limit").Set(1)
 				break
 			}
 
@@ -378,6 +398,22 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 				blockedGauge.WithLabelValues(policyName, "probing").Set(1)
 				continue
 			}
+
+			if reservations%16 == 0 || s.Clock.Now().Sub(checkedAt) >= time.Second {
+				fresh, err := s.Policies.load(ctx)
+				if err != nil {
+					return err
+				}
+
+				g := fresh[policyName]
+				if g == nil || g.invalid != nil || g.revision != slots.revision || g.settings.MaxStartsPerMinute != slots.settings.MaxStartsPerMinute {
+					break
+				}
+
+				checkedAt = s.Clock.Now()
+			}
+
+			reservations++
 
 			state := c.state
 			if state.Policy != policyName || state.ReservedApp != c.app {
@@ -387,13 +423,13 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 
 			state.ReservedApp = c.app
 			state.Phase = PhaseChecking
-			state.ReservedAt = now
+			state.ReservedAt = s.Clock.Now().UTC().Truncate(time.Second)
 			state.Timing = timingFor(slots.settings)
 
 			state.Admission = slots.admission(nodes[c.name])
 			state.RetryAt = time.Time{}
 			state.Policy = policyName
-			state.Since = now
+			state.Since = state.ReservedAt
 
 			err := writeState(ctx, s.Client, s.Writes, c.machine, state)
 			if apierrors.IsConflict(err) {

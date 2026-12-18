@@ -105,6 +105,22 @@ func TestStrictPermissions(t *testing.T) {
 	}
 }
 
+func TestGlobalStop(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []string{"null", `"true"`, "1"} {
+		_, err := Decode([]byte("emergencyStop: " + value + "\n" + policyYAML))
+		require.Error(t, err)
+	}
+
+	doc, err := Decode([]byte("emergencyStop: true"))
+	require.NoError(t, err)
+	assert.True(t, doc.EmergencyStop)
+
+	_, err = Decode([]byte(policyYAML + "  emergencyStop: true\n"))
+	require.Error(t, err)
+}
+
 func TestUnavailableBudget(t *testing.T) {
 	t.Parallel()
 
