@@ -15,7 +15,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
@@ -26,7 +25,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
-	apiregistrationclientset "k8s.io/kube-aggregator/pkg/client/clientset_generated/clientset"
 
 	unboundednetv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 	"github.com/Azure/unbounded/cmd/net/contract"
@@ -123,6 +121,7 @@ on site configuration, and maintain SiteNodeSlice and GatewayPool status.`,
 	// General flags
 	flags.StringVar(&configFile, "config-file", "/etc/unbounded-net/config.yaml", "Path to runtime YAML config file")
 	flags.BoolVar(&forceNotLeader, "force-not-leader", false, "Force this pod to stay standby and never become leader (requires --leader-elect=true)")
+	flags.Bool("operator-owned-ca", true, "Require the operator to provision and renew the serving CA")
 	flags.StringVar(&cfg.KubeconfigPath, "kubeconfig", "", "Path to kubeconfig file (uses in-cluster config if not specified)")
 	flags.StringVar(&cfg.ApiserverURL, "apiserver-url", "", "Override Kubernetes API server URL (empty = use default from kubeconfig or in-cluster config)")
 	flags.BoolVar(&cfg.DryRun, "dry-run", false, "Run single evaluation loop and print proposed changes without applying (not supported for site-based pod CIDR assignments)")
@@ -448,22 +447,18 @@ func run(cfg *config.Config, forceNotLeader bool) error {
 
 	controllerNamespace := systemns.Name()
 
-	// Initialize the CertManager to obtain and rotate a cluster-CA-signed
-	// serving certificate via the Kubernetes CSR API.
+	// Load the operator-owned serving certificate and HMAC key. The CA key is
+	// read only to sign authenticated, node-bound serving CSRs.
 	certMgr := certmanager.NewCertManager(certmanager.Options{
 		Clientset:   clientset,
 		Namespace:   controllerNamespace,
 		ServiceName: "unbounded-net-controller",
+		ReadOnly:    true,
 	})
+
 	if err := certMgr.EnsureCertificate(ctx); err != nil {
 		klog.Fatalf("Failed to ensure serving certificate: %v", err)
 	}
-	// Inject the CA bundle into webhook and APIService configurations so the
-	// API server can verify the controller's self-signed serving certificate.
-	if err := injectCABundle(ctx, clientset, restConfig, certMgr.CABundle(), controllerNamespace); err != nil {
-		klog.Fatalf("Failed to inject CA bundle: %v", err)
-	}
-
 	go certMgr.RunRotationMonitor(ctx)
 
 	// Create HMAC token issuer for node and viewer authentication.
@@ -828,65 +823,4 @@ func startManagedKubeProxyController(
 			klog.Errorf("Managed kube-proxy controller error: %v", err)
 		}
 	}()
-}
-
-// injectCABundle updates the webhook and APIService configurations with the
-// controller's self-signed CA bundle so the API server can verify TLS
-// connections to the webhook/aggregated API endpoints.
-func injectCABundle(ctx context.Context, clientset kubernetes.Interface, restConfig *rest.Config, caBundle []byte, _ string) error {
-	if len(caBundle) == 0 {
-		return fmt.Errorf("CA bundle is empty")
-	}
-
-	// Update ValidatingWebhookConfiguration.
-	vwc, err := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "unbounded-net-validating-webhook", metav1.GetOptions{})
-	if err != nil {
-		klog.Warningf("Failed to get validating webhook configuration (may not be deployed yet): %v", err)
-	} else {
-		for i := range vwc.Webhooks {
-			vwc.Webhooks[i].ClientConfig.CABundle = caBundle
-		}
-
-		if _, err := clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Update(ctx, vwc, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("failed to update validating webhook caBundle: %w", err)
-		}
-
-		klog.Infof("Updated validating webhook configuration caBundle")
-	}
-
-	// Update MutatingWebhookConfiguration.
-	mwc, err := clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(ctx, "unbounded-net-mutating-webhook", metav1.GetOptions{})
-	if err != nil {
-		klog.Warningf("Failed to get mutating webhook configuration (may not be deployed yet): %v", err)
-	} else {
-		for i := range mwc.Webhooks {
-			mwc.Webhooks[i].ClientConfig.CABundle = caBundle
-		}
-
-		if _, err := clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Update(ctx, mwc, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("failed to update mutating webhook caBundle: %w", err)
-		}
-
-		klog.Infof("Updated mutating webhook configuration caBundle")
-	}
-
-	// Update APIService.
-	apiRegClient, err := apiregistrationclientset.NewForConfig(restConfig)
-	if err != nil {
-		return fmt.Errorf("failed to create apiregistration client: %w", err)
-	}
-
-	apiSvc, err := apiRegClient.ApiregistrationV1().APIServices().Get(ctx, "v1alpha1.status.net.unbounded-cloud.io", metav1.GetOptions{})
-	if err != nil {
-		klog.Warningf("Failed to get APIService (may not be deployed yet): %v", err)
-	} else {
-		apiSvc.Spec.CABundle = caBundle
-		if _, err := apiRegClient.ApiregistrationV1().APIServices().Update(ctx, apiSvc, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("failed to update APIService caBundle: %w", err)
-		}
-
-		klog.Infof("Updated APIService caBundle")
-	}
-
-	return nil
 }

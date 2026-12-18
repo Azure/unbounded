@@ -131,8 +131,9 @@ Verify aggregated API registration:
 kubectl get apiservice v1alpha1.status.net.unbounded-cloud.io
 ```
 
-The controller registers the validating admission webhook on startup and stores
-its TLS certificates in the `unbounded-net-serving-cert` secret. The webhook
+The operator registers the validating admission webhook only once the
+controller is serving, and provisions its TLS certificates in the
+`unbounded-net-serving-cert` Secret. The webhook
 Service is `unbounded-net-controller` (port 9999). The webhook uses
 `failurePolicy: Ignore` so that CRD operations are not blocked if the webhook
 is unavailable. Most validation constraints are enforced by CRD OpenAPI schema
@@ -697,7 +698,8 @@ from loopback for local tools. The controller uses authenticated HTTPS on
 `--health-port` plus 1000 (10998 by default): it verifies the controller-CA-signed
 node certificate and the agent verifies the controller service account token
 with Kubernetes TokenReview. The agent obtains a short-lived serving certificate
-using its node-bound token; the CA private key stays with the controller.
+using its node-bound token; the CA private key stays in the operator-managed
+Secret, which only the controller can read to sign node certificates.
 When the controller CA rotates, it temporarily trusts the previous public CA
 for node status pulls while projected ConfigMaps update. Nodes request a new
 serving certificate as soon as the mounted CA changes; trust in the previous
@@ -1343,22 +1345,37 @@ Token lifetimes are configurable:
 
 ### TLS Certificates
 
-The controller manages its own self-signed CA and uses it to issue a serving
-certificate for the unified HTTPS server on port 9999. The private key and
-serving certificate are stored in the `unbounded-net-serving-cert` secret
-in the `unbounded-system` namespace. The CA public certificate is published to the
-`unbounded-net-serving-ca` ConfigMap so that node agents can verify the
-controller's identity.
+The operator provisions and renews the controller's self-signed CA and serving
+certificate in the `unbounded-net-serving-cert` Secret. The controller reads
+the Secret for its HTTPS server on port 9999, its HMAC key and the CA key used
+to sign node serving certificates. It reloads the Secret periodically without
+writing it. The operator publishes the public CA in the
+`unbounded-net-serving-ca` ConfigMap for node agents and stamps CA trust into
+both webhook configurations and the aggregated APIService.
 
-The CA certificate is injected as the `caBundle` into webhook configurations
-and the aggregated APIService so the Kubernetes API server trusts the
-controller's self-signed certificate.
+The operator checks certificate validity every five minutes during net
+reconciliation. It renews the serving certificate under the existing CA when
+less than 30 days remain and renews the CA when less than one year remains. A
+CA renewal publishes the new and current public CAs to all existing webhook
+and APIService registrations and the node ConfigMap **before** switching the
+serving Secret. The previous public CA remains trusted for at most two hours
+afterward, then is removed on a subsequent reconciliation. Failed writes
+leave the old serving CA in place and are retried. The HMAC key is preserved so
+outstanding tokens remain valid. An expired or invalid existing CA/key fails
+closed and requires repair rather than silently replacing trust.
 
-Certificates are automatically rotated before expiry. The controller monitors
-certificate validity and regenerates the serving certificate (or the CA itself,
-if nearing expiry) without requiring a restart or manual intervention. The HMAC
-signing key is preserved across rotations so that outstanding tokens remain
-valid.
+Upgrade the operator first, then the net controller and node agents. The new
+operator leaves the old controller's CA write grants in place while old
+controller Pods run. Once no old controller Pod remains, it removes those
+grants and takes ownership of the serving Secret. Unknown controller images
+that do not support `--operator-owned-ca=true` fail to start rather than
+silently continuing as competing CA writers. A rollback to an old controller
+**after** the operator claims CA ownership is not automatic: its old write
+permissions stay revoked, so it cannot start. Restore the new controller
+before attempting CA maintenance; do not grant the old controller CA writes
+during the dual-CA overlap. Rolling back the operator itself across this
+ownership boundary likewise requires a planned migration, not a routine
+Deployment rollback.
 
 ---
 

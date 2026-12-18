@@ -1,10 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package certmanager manages TLS serving certificates for the controller
-// using a self-signed CA. It generates a CA key pair, uses it to sign server
-// certificates, persists both in a Kubernetes Secret, and publishes the CA
-// certificate in a ConfigMap so node agents can verify the controller.
+// Package certmanager loads TLS material from the operator-owned serving
+// Secret and signs node certificates using its CA key. Legacy rotation is
+// retained for existing callers; the controller runs with ReadOnly enabled.
 package certmanager
 
 import (
@@ -51,6 +50,7 @@ type Options struct {
 	ServiceName string // e.g. "unbounded-net-controller"
 	SecretName  string // defaults to "unbounded-net-serving-cert"
 	CAConfigMap string // defaults to "unbounded-net-serving-ca"
+	ReadOnly    bool   // operator owns certificate and CA publication
 }
 
 // CertManager manages a self-signed CA and uses it to issue serving
@@ -67,6 +67,7 @@ type CertManager struct {
 	serviceName    string
 	secretName     string
 	caConfigMap    string
+	readOnly       bool
 	certValue      atomic.Value // holds *tls.Certificate
 	caBundle       atomic.Value // holds []byte (PEM-encoded CA cert)
 	previousNodeCA atomic.Pointer[previousNodeCA]
@@ -101,6 +102,7 @@ func NewCertManager(opts Options) *CertManager {
 		serviceName: opts.ServiceName,
 		secretName:  secretName,
 		caConfigMap: caConfigMap,
+		readOnly:    opts.ReadOnly,
 	}
 }
 
@@ -108,6 +110,10 @@ func NewCertManager(opts Options) *CertManager {
 // validates it, and rotates it if missing, expired, or expiring soon. It also
 // ensures the CA certificate is published to the ConfigMap.
 func (cm *CertManager) EnsureCertificate(ctx context.Context) error {
+	if cm.readOnly {
+		return cm.loadOperatorCertificate(ctx)
+	}
+
 	secret, err := cm.clientset.CoreV1().Secrets(cm.namespace).Get(ctx, cm.secretName, metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -185,6 +191,63 @@ func (cm *CertManager) EnsureCertificate(ctx context.Context) error {
 	if err := cm.publishCA(ctx, caCertPEM); err != nil {
 		return fmt.Errorf("failed to publish CA ConfigMap: %w", err)
 	}
+
+	return nil
+}
+
+// loadOperatorCertificate accepts only a valid serving certificate signed by
+// the CA in the Secret. The operator alone creates and renews that Secret.
+func (cm *CertManager) loadOperatorCertificate(ctx context.Context) error {
+	secret, err := cm.clientset.CoreV1().Secrets(cm.namespace).Get(ctx, cm.secretName, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("get serving certificate: %w", err)
+	}
+
+	cert, err := tls.X509KeyPair(secret.Data["tls.crt"], secret.Data["tls.key"])
+	if err != nil {
+		return fmt.Errorf("parse serving certificate: %w", err)
+	}
+
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return fmt.Errorf("parse serving certificate leaf: %w", err)
+	}
+
+	ca, err := parseCertPEM(secret.Data["ca.crt"])
+	if err != nil {
+		return fmt.Errorf("parse serving CA: %w", err)
+	}
+
+	roots := x509.NewCertPool()
+	if !ca.IsCA || !roots.AppendCertsFromPEM(secret.Data["ca.crt"]) {
+		return fmt.Errorf("invalid serving CA")
+	}
+
+	caKey, err := parseRSAKeyPEM(secret.Data["ca.key"])
+	if err != nil {
+		return fmt.Errorf("parse serving CA key: %w", err)
+	}
+
+	caPublic, ok := ca.PublicKey.(*rsa.PublicKey)
+	if !ok || caPublic.E != caKey.E || caPublic.N.Cmp(caKey.N) != 0 {
+		return fmt.Errorf("serving CA key does not match its certificate")
+	}
+
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		Roots: roots, DNSName: cm.dnsNames()[0],
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		return fmt.Errorf("verify serving certificate: %w", err)
+	}
+
+	if len(secret.Data["hmac.key"]) < authn.HMACKeySize {
+		return fmt.Errorf("serving Secret has no valid HMAC key")
+	}
+
+	cm.certValue.Store(&cert)
+	cm.caBundle.Store(bytes.Clone(secret.Data["ca.crt"]))
+	cm.previousNodeCA.Store(previousCAFromSecret(secret, secret.Data["ca.crt"]))
+	cm.hmacKey.Store(bytes.Clone(secret.Data["hmac.key"]))
 
 	return nil
 }
@@ -341,9 +404,8 @@ func (cm *CertManager) HMACKey() []byte {
 	return nil
 }
 
-// RunRotationMonitor runs a loop that checks the current certificate every 24
-// hours and rotates it if it is within 30 days of expiry. It blocks until the
-// context is canceled.
+// RunRotationMonitor reloads operator-owned serving certificates periodically.
+// Legacy instances also rotate certificates when they are nearing expiry.
 func (cm *CertManager) RunRotationMonitor(ctx context.Context) {
 	ticker := time.NewTicker(monitorInterval)
 	defer ticker.Stop()
@@ -354,6 +416,14 @@ func (cm *CertManager) RunRotationMonitor(ctx context.Context) {
 			klog.Infof("Certificate rotation monitor stopped")
 			return
 		case <-ticker.C:
+			if cm.readOnly {
+				if err := cm.EnsureCertificate(ctx); err != nil {
+					klog.Errorf("Failed to reload operator serving certificate: %v", err)
+				}
+
+				continue
+			}
+
 			cert, ok := cm.certValue.Load().(*tls.Certificate)
 			if !ok || cert == nil {
 				klog.Warningf("No certificate loaded, attempting rotation")

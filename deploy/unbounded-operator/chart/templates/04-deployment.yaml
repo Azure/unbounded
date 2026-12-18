@@ -60,6 +60,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --leader-elect=true
+            - --operator-owned-net-ca=true
             - --leader-elect-namespace={{ .Release.Namespace }}
             - --namespace={{ .Release.Namespace }}
             - --webhook-port=9445

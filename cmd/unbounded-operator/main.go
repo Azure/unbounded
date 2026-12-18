@@ -86,6 +86,7 @@ func newCommand(runFn func(context.Context, config) error) *cobra.Command {
 	cmd.Flags().IntVar(&cfg.webhookPort, "webhook-port", 9445, "Port the admission webhook server listens on")
 	cmd.Flags().StringVar(&cfg.webhookService, "webhook-service", "unbounded-operator-webhook", "Service in --namespace that routes to the admission webhook, named in its serving certificate")
 	cmd.Flags().BoolVar(&cfg.leaderElection, "leader-elect", true, "Enable leader election")
+	cmd.Flags().Bool("operator-owned-net-ca", true, "Enable operator ownership of the net controller serving CA")
 	cmd.Flags().StringVar(&cfg.leaderElectionNamespace, "leader-elect-namespace", systemns.Name(), "Namespace for the leader election lease")
 	cmd.Flags().StringVar(&cfg.namespace, "namespace", systemns.Name(), "Namespace the operator reconciles components into and migrates legacy state to")
 	cmd.Flags().StringVar(&cfg.imageRegistry, "image-registry", envStringDefault("UNBOUNDED_IMAGE_REGISTRY", "ghcr.io/azure"), "Full image-repository prefix (registry host plus org/namespace) for operator-managed component images (defaults to $UNBOUNDED_IMAGE_REGISTRY or ghcr.io/azure)")
