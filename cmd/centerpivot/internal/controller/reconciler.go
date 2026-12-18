@@ -1202,7 +1202,7 @@ func (p *pass) answer(key string, expected contract.Operation) *contract.Status 
 
 	status, err := contract.ParseStatus(value)
 	if !status.Answers(*request) {
-		if err != nil && status.NodeUpdateID == "" && status.OperationID == "" {
+		if err != nil && status.NodeUpdateID == "" && status.OperationID == "" && p.problem == "" {
 			p.problem = "unreadable status on " + key
 		}
 
@@ -1210,12 +1210,18 @@ func (p *pass) answer(key string, expected contract.Operation) *contract.Status 
 	}
 
 	if status.Operation != expected || (expected == contract.OperationCommit && request.Operation != contract.OperationFinalize) {
-		p.problem = fmt.Sprintf("expected %s on %s, got %.32q", expected, key, status.Operation)
+		if p.problem == "" {
+			p.problem = fmt.Sprintf("expected %s on %s, got %.32q", expected, key, status.Operation)
+		}
+
 		return nil
 	}
 
 	if err != nil {
-		p.problem = fmt.Sprintf("invalid %s status: %v", expected, err)
+		if p.problem == "" {
+			p.problem = fmt.Sprintf("invalid %s status: %v", expected, err)
+		}
+
 		return nil
 	}
 

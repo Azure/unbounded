@@ -63,6 +63,19 @@ func TestRepairWrongOperation(t *testing.T) {
 	}
 }
 
+func TestBadStatusDiagnosticsPreferTheCurrentCommit(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.runTo(PhaseRestarting)
+	h.updateNode(func(n *corev1.Node) {
+		n.Annotations[Keys.CommitStatus] = `{"nodeUpdateId":"previous","operationId":"previous","code":7}`
+	})
+	assert.Empty(t, h.reconcile().Reason)
+	h.publish(Keys.CommitStatus, contract.OperationFinalize, contract.CodeSuccess, "1.0")
+	h.updateNode(func(n *corev1.Node) { n.Annotations[Keys.Status] = "{" })
+	assert.Contains(t, h.reconcile().Reason, "expected commit")
+}
+
 func TestAlreadyAtTargetNeedsIndependentEvidence(t *testing.T) {
 	t.Parallel()
 

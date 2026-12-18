@@ -215,7 +215,17 @@ var ErrIncompatible = errors.New("incompatible Trident response")
 func ParseStatus(value string) (Status, error) {
 	var status Status
 	if err := json.Unmarshal([]byte(value), &status); err != nil {
-		return Status{}, fmt.Errorf("decode update status: %w", err)
+		// A field of the wrong type can leave a partial result. Read only
+		// the IDs to distinguish stale evidence from a broken current reply.
+		var ids struct {
+			NodeUpdateID string `json:"nodeUpdateId"`
+			OperationID  string `json:"operationId"`
+		}
+		if json.Unmarshal([]byte(value), &ids) != nil {
+			return Status{}, errors.New("unreadable update status")
+		}
+
+		return Status{NodeUpdateID: ids.NodeUpdateID, OperationID: ids.OperationID}, errors.New("invalid update status fields")
 	}
 
 	status.Message = statusmsg.Truncate(status.Message, 2048)

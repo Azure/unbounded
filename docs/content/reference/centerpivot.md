@@ -828,7 +828,8 @@ minor version are compatible; requests still use `1.0`. Recognized codes are
 
 An unreadable or mismatched result never authorizes a drain or proves a
 reboot succeeded. Centerpivot reports invalid responses and waits for the
-agent to correct them within the deadline. `AlreadyAtTarget` needs independent
+agent to correct them within the applicable deadline. Until valid progress is
+observed, the initial `statusDeadline` applies. `AlreadyAtTarget` needs independent
 confirmation: `agent-info` must identify the original host and exact target,
 including build metadata. After a drain, the Node must also be Ready.
 
