@@ -42,6 +42,20 @@ func TestLoadConfig(t *testing.T) {
 		_, err := LoadConfig(write(t, "tridentAnnotationPrefix: '"+prefix+"'\n"))
 		require.ErrorContains(t, err, "tridentAnnotationPrefix")
 	}
+
+	for _, bad := range []string{"polciySource: configMap", "policySource: auto", "policySource: configMap", "allowedSources: []", "workers: 2\n---\nworkers: 4"} {
+		_, err = LoadConfig(write(t, bad))
+		require.Error(t, err, bad)
+	}
+
+	cfg, err = LoadConfig(write(t, "machineOperations: true\nnodeInfoSelector: {key: value}\n"))
+	require.NoError(t, err)
+	assert.True(t, cfg.MachineOperations)
+
+	for _, bad := range []string{"{}", "{key: val, other: val}", "{bad/key/name: val}", "{key: 'not a label'}"} {
+		_, err = LoadConfig(write(t, "nodeInfoSelector: "+bad))
+		require.ErrorContains(t, err, "nodeInfoSelector")
+	}
 }
 
 func TestTrimNodeKeepsWhatTheControllerReads(t *testing.T) {

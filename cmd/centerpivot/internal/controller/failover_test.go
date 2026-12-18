@@ -30,7 +30,7 @@ import (
 )
 
 // Start with two due Machines so the scheduler, rather than the harness,
-// gives acl-1 the Site's only slot.
+// gives acl-1 the policy's only slot.
 func startSingleSlotUpdate(t *testing.T) *harness {
 	t.Helper()
 
@@ -49,7 +49,7 @@ func startSingleSlotUpdate(t *testing.T) *harness {
 func (h *harness) scheduleWithPeer(wantPeer Phase) {
 	h.t.Helper()
 
-	scheduler := Scheduler{Client: h.client, Clock: h.clock, Writes: h.r.Writes, Wake: h.r.Wake}
+	scheduler := Scheduler{Policies: h.r.Policies, Client: h.client, Clock: h.clock, Writes: h.r.Writes, Wake: h.r.Wake}
 	require.NoError(h.t, scheduler.Schedule(h.t.Context()))
 	require.Equal(h.t, wantPeer, stateOf(h.t, h.client, "acl-2").Phase, "while acl-1 is %s", stateOf(h.t, h.client, "acl-1").Phase)
 }
@@ -277,7 +277,7 @@ func (h *harness) finishAfterFailover(grant *Grant, recoverWorkloads func()) {
 
 	require.Len(h.t, h.nebraska.checks, 1)
 
-	// Confirmation releases the grant, but not the Site's slot.
+	// Confirmation releases the grant, but not the policy's slot.
 	require.Zero(h.t, h.reconcile().RecoveredAt)
 	require.Nil(h.t, h.checkSlot(PhaseRecovering, nil).Confirm)
 	recoverWorkloads()

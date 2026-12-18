@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
@@ -16,7 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -26,6 +26,7 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/identity"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/omaha"
+	"github.com/Azure/unbounded/cmd/centerpivot/internal/rollout"
 )
 
 const (
@@ -58,6 +59,45 @@ func testClient(t *testing.T, objects ...client.Object) client.Client {
 func testClientWith(t *testing.T, funcs interceptor.Funcs, objects ...client.Object) client.Client {
 	t.Helper()
 
+	var doc *rollout.Document
+
+	for _, obj := range objects {
+		if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == rollout.PolicyConfigMap {
+			var err error
+
+			doc, err = rollout.Decode([]byte(cm.Data[rollout.PolicyKey]))
+			require.NoError(t, err)
+
+			sources, _ := doc.Sources()
+			objects = append(objects, testControl(t, true, sources))
+		}
+	}
+
+	for _, obj := range objects {
+		m, ok := obj.(*unboundedv1alpha3.Machine)
+		if !ok || doc == nil {
+			continue
+		}
+
+		state := StateOf(m)
+		if !state.outstanding() || state.Admission != nil || state.unreadable {
+			continue
+		}
+
+		if state.Policy == "" {
+			state.Policy = m.Labels[names.PolicyLabel]
+		}
+
+		if entry := doc.Policies[state.Policy]; entry != nil {
+			state.Admission = &admission{Revision: entry.Revision, Drain: entry.Settings.Drain, CAConfigMap: entry.Settings.CAConfigMap, App: "acl"}
+			state.Timing = timingFor(entry.Settings)
+			value, err := state.Marshal()
+			require.NoError(t, err)
+
+			m.Annotations[names.StateAnnotation] = value
+		}
+	}
+
 	return fake.NewClientBuilder().
 		WithScheme(testScheme(t)).
 		WithObjects(objects...).
@@ -66,23 +106,79 @@ func testClientWith(t *testing.T, funcs interceptor.Funcs, objects ...client.Obj
 		Build()
 }
 
-// testSite returns a Site that enables centerpivot, allowing maxUnavailable
-// nodes to update at once.
-func testSite(name string, maxUnavailable *intstr.IntOrString) *unboundedv1alpha3.Site {
-	return &unboundedv1alpha3.Site{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Spec: unboundedv1alpha3.SiteSpec{Components: unboundedv1alpha3.SiteComponents{
-			CenterPivot: &unboundedv1alpha3.CenterPivotComponentSpec{
-				SiteComponentSpec: unboundedv1alpha3.SiteComponentSpec{Enabled: ptr.To(true)},
-				NebraskaURL:       "https://nebraska.example.com/v1/update",
-				Apps:              []unboundedv1alpha3.CenterPivotApp{{Name: "acl", AppID: aclApp, DefaultTrack: "stable"}},
-				MaxUnavailable:    maxUnavailable,
-			},
-		}},
+const testNamespace = "unbounded-system"
+
+func testStore(c client.Reader) *Policies {
+	return &Policies{Reader: c, Namespace: testNamespace, MachineOperations: true}
+}
+
+func testPolicy(name string, limit *intstr.IntOrString) rollout.Spec {
+	return rollout.Spec{Name: name, NebraskaURL: "https://nebraska.example.com/v1/update", Apps: []App{{Name: "acl", AppID: aclApp, DefaultTrack: "stable"}}, MaxUnavailable: limit}
+}
+
+func policyConfig(t testing.TB, specs ...rollout.Spec) *corev1.ConfigMap {
+	t.Helper()
+
+	data, err := json.Marshal(map[string]any{"policies": specs})
+	require.NoError(t, err)
+
+	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: rollout.PolicyConfigMap, Namespace: testNamespace}, Data: map[string]string{rollout.PolicyKey: string(data)}}
+}
+
+func testControl(t testing.TB, enabled bool, sources []rollout.Source) *corev1.ConfigMap {
+	t.Helper()
+
+	raw, err := json.Marshal(rollout.Control{Enabled: enabled, Allowed: sources})
+	require.NoError(t, err)
+
+	return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: rollout.Installation, Namespace: testNamespace}, Data: map[string]string{rollout.ControlKey: string(raw)}}
+}
+
+func (h *harness) setControl(enabled bool, sources []rollout.Source) {
+	h.t.Helper()
+	cm := testControl(h.t, enabled, sources)
+
+	var old corev1.ConfigMap
+	require.NoError(h.t, h.client.Get(h.t.Context(), client.ObjectKeyFromObject(cm), &old))
+	cm.ResourceVersion = old.ResourceVersion
+	require.NoError(h.t, h.client.Update(h.t.Context(), cm))
+}
+
+func (h *harness) setPolicy(spec rollout.Spec) {
+	h.t.Helper()
+	cm := policyConfig(h.t, spec)
+
+	var old corev1.ConfigMap
+	require.NoError(h.t, h.client.Get(h.t.Context(), client.ObjectKeyFromObject(cm), &old))
+	cm.ResourceVersion = old.ResourceVersion
+	require.NoError(h.t, h.client.Update(h.t.Context(), cm))
+	doc, err := rollout.Decode([]byte(cm.Data[rollout.PolicyKey]))
+	require.NoError(h.t, err)
+
+	sources, _ := doc.Sources()
+	h.setControl(true, sources)
+	// A fixture changed before the first pass models a fresh reservation.
+	m := machineOf(h.t, h.client, "acl-1")
+
+	s := StateOf(m)
+	if s.Phase == PhaseChecking && s.Grant == nil {
+		s.Admission = &admission{Revision: doc.Policies[spec.Name].Revision, Drain: spec.Settings().Drain, CAConfigMap: spec.CAConfigMap, App: spec.Apps[0].Name}
+		s.Timing = timingFor(spec.Settings())
+		require.NoError(h.t, writeState(h.t.Context(), h.client, nil, m, s))
 	}
 }
 
-// testNode returns a Ready managed ACL node in the Site, whose agent reports
+func enrolled(m *unboundedv1alpha3.Machine, policy string) *unboundedv1alpha3.Machine {
+	if policy == "" {
+		delete(m.Labels, names.PolicyLabel)
+	} else {
+		m.Labels[names.PolicyLabel] = policy
+	}
+
+	return m
+}
+
+// testNode returns a Ready managed ACL node in the policy, whose agent reports
 // version.
 func testNode(t *testing.T, name, site, version string) *corev1.Node {
 	t.Helper()
@@ -108,12 +204,12 @@ func testNode(t *testing.T, name, site, version string) *corev1.Node {
 	}
 }
 
-// testMachine returns the Machine of a managed node in Site edge.
+// testMachine returns the Machine of a managed node in policy edge.
 func testMachine(t *testing.T, name string, state *State) *unboundedv1alpha3.Machine {
 	t.Helper()
 
 	machine := &unboundedv1alpha3.Machine{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{unboundedv1alpha3.MachineSiteLabelKey: "edge"}},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{names.PolicyLabel: "edge"}},
 		Spec: unboundedv1alpha3.MachineSpec{Kubernetes: &unboundedv1alpha3.KubernetesSpec{
 			NodeLabels: map[string]string{names.ManagedLabel: "true"},
 		}},

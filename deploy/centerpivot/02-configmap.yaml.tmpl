@@ -15,3 +15,7 @@ data:
     probeAddr: ":8081"
     enableLeaderElection: true
     tridentAnnotationPrefix: {{ $prefix | quote }}
+    machineOperations: true
+    nodeInfoSelector:
+      centerpivot.unbounded-cloud.io/managed: "true"
+  control.json: '{"enabled":false,"allowedSources":[]}'

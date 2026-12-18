@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	clocktesting "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -42,7 +41,7 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/omaha"
 )
 
-// harness is one ACL node, acl-1, in Site edge, with a fake Nebraska, a fake
+// harness is one ACL node, acl-1, in policy edge, with a fake Nebraska, a fake
 // drain, and the test playing the node's agent.
 type harness struct {
 	t        *testing.T
@@ -89,9 +88,10 @@ func newHarness(t *testing.T) *harness {
 
 			return nil
 		},
-	}, testSite("edge", nil), testNode(t, "acl-1", "edge", running), testMachine(t, "acl-1", &State{Phase: PhaseChecking}))
+	}, policyConfig(t, testPolicy("edge", nil)), testNode(t, "acl-1", "edge", running), testMachine(t, "acl-1", &State{Phase: PhaseChecking}))
 	h.r = &Reconciler{
-		Client: h.client, Reader: h.client, Namespace: "unbounded-system", Keys: Keys,
+		Policies: testStore(h.client),
+		Client:   h.client, Reader: h.client, Namespace: "unbounded-system", Keys: Keys,
 		Nebraska: h.nebraska, Drainer: h.drainer, Clock: h.clock, Recorder: events.NewFakeRecorder(100),
 		Wake: NewWakeup(), Writes: &Writes{},
 	}
@@ -99,20 +99,14 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
-// settings returns Site edge's settings.
 func (h *harness) settings() Settings {
 	h.t.Helper()
+	doc, err := h.r.Policies.document(h.t.Context())
+	require.NoError(h.t, err)
 
-	var site unboundedv1alpha3.Site
-	require.NoError(h.t, h.client.Get(h.t.Context(), client.ObjectKey{Name: "edge"}, &site))
-
-	settings, ok := SettingsFor(&site)
-	require.True(h.t, ok)
-
-	return settings
+	return doc.Policies["edge"].Settings
 }
 
-// reconcile runs one pass, and returns the node's state after it.
 func (h *harness) reconcile() State {
 	h.t.Helper()
 
@@ -246,15 +240,15 @@ func (h *harness) recordCheck() State {
 	return state
 }
 
-// setUpdateTimeout changes the Site's Nebraska update timeout.
+// setUpdateTimeout changes the policy's Nebraska update timeout.
 func (h *harness) setUpdateTimeout(timeout time.Duration) {
 	h.t.Helper()
 
-	var site unboundedv1alpha3.Site
-	require.NoError(h.t, h.client.Get(h.t.Context(), client.ObjectKey{Name: "edge"}, &site))
-
-	site.Spec.Components.CenterPivot.UpdateTimeout = &metav1.Duration{Duration: timeout}
-	require.NoError(h.t, h.client.Update(h.t.Context(), &site))
+	spec := testPolicy("edge", nil)
+	spec.UpdateTimeout = &metav1.Duration{Duration: timeout}
+	spec.DrainDeadline = &metav1.Duration{Duration: time.Minute}
+	spec.RestartDeadline = &metav1.Duration{Duration: time.Minute}
+	h.setPolicy(spec)
 }
 
 func (h *harness) tainted() bool {
@@ -432,7 +426,7 @@ func TestCleanupAfterLabelAndPrefixChange(t *testing.T) {
 	assert.Contains(t, h.node().Annotations, other.Request)
 	h.updateNode(func(n *corev1.Node) { n.Labels[names.ManagedLabel] = "true" })
 	h.wait(24 * time.Hour)
-	scheduler := &Scheduler{Client: h.client, Clock: h.clock}
+	scheduler := &Scheduler{Policies: h.r.Policies, Client: h.client, Clock: h.clock}
 	require.NoError(t, scheduler.Schedule(t.Context()))
 	assert.Equal(t, PhaseIdle, stateOf(t, h.client, "acl-1").Phase)
 	assert.Contains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
@@ -461,8 +455,8 @@ func TestUnenrolledNodeWithoutState(t *testing.T) {
 			node := testNode(t, "acl-1", "edge", running)
 			delete(node.Labels, names.ManagedLabel)
 			node.Annotations[keys.Request] = "outstanding"
-			c := testClient(t, testSite("edge", nil), node, testMachine(t, "acl-1", nil))
-			r := &Reconciler{Client: c, Reader: c, Keys: keys, Clock: clocktesting.NewFakePassiveClock(start)}
+			c := testClient(t, policyConfig(t, testPolicy("edge", nil)), node, testMachine(t, "acl-1", nil))
+			r := &Reconciler{Policies: testStore(c), Client: c, Reader: c, Keys: keys, Clock: clocktesting.NewFakePassiveClock(start)}
 			_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: node.Name}})
 			require.NoError(t, err)
 			_, remains := nodeOf(t, c, node.Name).Annotations[keys.Request]
@@ -890,7 +884,7 @@ func TestFailures(t *testing.T) {
 		{
 			name: "too little of the grant's time is left",
 			at:   PhaseDraining,
-			fail: func(h *harness) { h.setUpdateTimeout(DefaultRestartDeadline) },
+			fail: func(h *harness) { h.setUpdateTimeout(53 * time.Minute) },
 			want: PhaseIdle, attempts: 1, endsGrant: true, waitsForWorkloads: true,
 		},
 		{
@@ -1122,7 +1116,7 @@ func TestEndingAGrantIsTriedUntilNebraskaAcknowledgesIt(t *testing.T) {
 
 // TestAGrantThatCantBeEndedIsLetGo checks that a grant Nebraska never
 // acknowledges ending, as on a server that's gone, is let go once it's older
-// than the Site's updateTimeout, so it doesn't keep the node from updating for
+// than the policy's updateTimeout, so it doesn't keep the node from updating for
 // good.
 func TestAGrantThatCantBeEndedIsLetGo(t *testing.T) {
 	t.Parallel()
@@ -1242,20 +1236,13 @@ func TestRebuilds(t *testing.T) {
 		assert.Len(t, h.nebraska.failures, 1)
 	})
 
-	// Machines bootstrapped by earlier versions of kubectl-unbounded have no
-	// site label, so only the Node's label names the Site, until it's gone.
-	t.Run("a Node gone from a Machine without a site label", func(t *testing.T) {
+	t.Run("a Node gone after the Machine lost its policy label", func(t *testing.T) {
 		t.Parallel()
-
 		h := newHarness(t)
-
-		machine := machineOf(t, h.client, "acl-1")
-		delete(machine.Labels, unboundedv1alpha3.MachineSiteLabelKey)
-		require.NoError(t, h.client.Update(t.Context(), machine))
-		require.NoError(t, writeState(t.Context(), h.client, nil, machineOf(t, h.client, "acl-1"),
-			State{Phase: PhaseChecking, Site: "edge"}))
-
 		h.runTo(PhaseDraining)
+		m := machineOf(t, h.client, "acl-1")
+		delete(m.Labels, names.PolicyLabel)
+		require.NoError(t, h.client.Update(t.Context(), m))
 		h.deleteNode()
 		h.wait(DefaultRestartDeadline + time.Second)
 
@@ -1446,8 +1433,8 @@ func TestClearingAHoldRemovesTheTaint(t *testing.T) {
 func TestANodeNeverGivenASlotKeepsNoState(t *testing.T) {
 	t.Parallel()
 
-	c := testClient(t, testSite("edge", nil), testNode(t, "acl-1", "edge", running), testMachine(t, "acl-1", nil))
-	r := &Reconciler{Client: c, Reader: c, Keys: Keys, Nebraska: &fakeNebraska{}, Drainer: &fakeDrainer{}, Clock: clocktesting.NewFakePassiveClock(start)}
+	c := testClient(t, policyConfig(t, testPolicy("edge", nil)), testNode(t, "acl-1", "edge", running), testMachine(t, "acl-1", nil))
+	r := &Reconciler{Policies: testStore(c), Client: c, Reader: c, Keys: Keys, Nebraska: &fakeNebraska{}, Drainer: &fakeDrainer{}, Clock: clocktesting.NewFakePassiveClock(start)}
 
 	_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "acl-1"}})
 	require.NoError(t, err)
@@ -1457,18 +1444,18 @@ func TestANodeNeverGivenASlotKeepsNoState(t *testing.T) {
 func TestTheNodesAppLabelChoosesItsApp(t *testing.T) {
 	t.Parallel()
 
-	site := testSite("edge", nil)
-	site.Spec.Components.CenterPivot.Apps = append(site.Spec.Components.CenterPivot.Apps,
-		unboundedv1alpha3.CenterPivotApp{Name: "acl-nvidia", AppID: nvidiaApp, DefaultTrack: "gpu-stable"})
+	site := testPolicy("edge", nil)
+	site.Apps = append(site.Apps,
+		App{Name: "acl-nvidia", AppID: nvidiaApp, DefaultTrack: "gpu-stable"})
 
 	gpu := testNode(t, "gpu-1", "edge", running)
 	gpu.Labels[names.AppLabel] = "acl-nvidia"
 
-	c := testClient(t, site,
+	c := testClient(t, policyConfig(t, site),
 		gpu, testMachine(t, "gpu-1", &State{Phase: PhaseChecking}),
 		testNode(t, "unlabeled", "edge", running), testMachine(t, "unlabeled", &State{Phase: PhaseChecking}))
 	nebraska := &fakeNebraska{result: omaha.Result{Kind: omaha.Granted, Version: newer}}
-	r := &Reconciler{Client: c, Reader: c, Keys: Keys, Nebraska: nebraska, Drainer: &fakeDrainer{}, Clock: clocktesting.NewFakePassiveClock(start)}
+	r := &Reconciler{Policies: testStore(c), Client: c, Reader: c, Keys: Keys, Nebraska: nebraska, Drainer: &fakeDrainer{}, Clock: clocktesting.NewFakePassiveClock(start)}
 
 	// Checking records the check, then sends it.
 	for _, name := range []string{"gpu-1", "gpu-1", "unlabeled"} {
@@ -1579,23 +1566,17 @@ func TestAMachineDeletedDuringItsUpdate(t *testing.T) {
 		assert.True(t, deleted(t, h))
 	})
 
-	t.Run("a Site that no longer enables centerpivot lets it go", func(t *testing.T) {
+	t.Run("cleanup survives removal of the policy", func(t *testing.T) {
 		t.Parallel()
-
 		h := newHarness(t)
 		h.runTo(PhaseDraining)
 		require.NoError(t, h.client.Delete(t.Context(), machineOf(t, h.client, "acl-1")))
-
-		var site unboundedv1alpha3.Site
-		require.NoError(t, h.client.Get(t.Context(), client.ObjectKey{Name: "edge"}, &site))
-		site.Spec.Components.CenterPivot.Enabled = ptr.To(false)
-		require.NoError(t, h.client.Update(t.Context(), &site))
-
-		// Even a prefix change must not strand the finalizer on a disabled Site.
+		require.NoError(t, h.client.Delete(t.Context(), policyConfig(t)))
 		h.restart()
-		h.r.Keys = contract.KeysFor("updates.example.com")
+		require.NoError(t, h.tryReconcile())
 		require.NoError(t, h.tryReconcile())
 		assert.True(t, deleted(t, h))
+		assert.Len(t, h.nebraska.failures, 1)
 	})
 }
 
@@ -1914,7 +1895,7 @@ func TestALateRestartEndsTheGrantTheAgentsReportTook(t *testing.T) {
 			assert.Equal(t, PhaseHeld, state.Phase, "the hold stays until a person clears it")
 			require.NotNil(t, state.EndGrant)
 			assert.Equal(t, newer, state.EndGrant.Version, "as the node at the version it runs")
-			assert.True(t, state.EndGrant.At.Equal(h.clock.Now()), "with the Site's whole update timeout to be acknowledged")
+			assert.True(t, state.EndGrant.At.Equal(h.clock.Now()), "with the policy's whole update timeout to be acknowledged")
 
 			assert.Nil(t, h.reconcile().EndGrant)
 			h.reconcile()
@@ -1988,7 +1969,8 @@ func machineConflict(obj client.Object) error {
 // which remembers nothing of the last one's.
 func (h *harness) restart() {
 	h.r = &Reconciler{
-		Client: h.r.Client, Reader: h.r.Reader, Namespace: h.r.Namespace, Keys: h.r.Keys,
+		Policies: h.r.Policies,
+		Client:   h.r.Client, Reader: h.r.Reader, Namespace: h.r.Namespace, Keys: h.r.Keys,
 		Nebraska: h.r.Nebraska, Drainer: h.r.Drainer, Clock: h.r.Clock, Recorder: h.r.Recorder,
 		Wake: h.r.Wake, Writes: &Writes{},
 	}
@@ -2056,7 +2038,7 @@ func TestACheckSentAgainKeepsAGrantASendBeforeMayHaveTaken(t *testing.T) {
 
 // TestARequestTheNodeRefusesIsHeldAtItsDeadline checks that a Node patch that
 // keeps failing, as when the admission policy refuses a request after its
-// Site's Nebraska source changed, doesn't stop the node's deadlines: the
+// policy's Nebraska source changed, doesn't stop the node's deadlines: the
 // update is held, and its grant ended, as when the agent doesn't answer.
 func TestARequestTheNodeRefusesIsHeldAtItsDeadline(t *testing.T) {
 	t.Parallel()
@@ -2447,16 +2429,14 @@ func testCA(t *testing.T) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }
 
-// useCA has Site edge name the CA ConfigMap nebraska-ca, which holds data,
+// useCA has policy edge name the CA ConfigMap nebraska-ca, which holds data,
 // or, when data is nil, doesn't exist.
 func (h *harness) useCA(data map[string]string) {
 	h.t.Helper()
 
-	var site unboundedv1alpha3.Site
-	require.NoError(h.t, h.client.Get(h.t.Context(), client.ObjectKey{Name: "edge"}, &site))
-
-	site.Spec.Components.CenterPivot.CAConfigMap = "nebraska-ca"
-	require.NoError(h.t, h.client.Update(h.t.Context(), &site))
+	spec := testPolicy("edge", nil)
+	spec.CAConfigMap = "nebraska-ca"
+	h.setPolicy(spec)
 
 	if data != nil {
 		require.NoError(h.t, h.client.Create(h.t.Context(), &corev1.ConfigMap{
