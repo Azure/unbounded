@@ -152,7 +152,7 @@ func (c Component) shutdown(ctx context.Context, env *component.Env, installed *
 		}
 
 		del := component.Operation{Component: name, Kind: component.OpDelete, Object: obj}
-		if obj.GetKind() == "ConfigMap" {
+		if obj.GetKind() == "ConfigMap" && obj.GetName() == name {
 			last.Add(del)
 			continue
 		}
@@ -176,6 +176,10 @@ func (c Component) shutdown(ctx context.Context, env *component.Env, installed *
 
 	if len(protection) != 2 {
 		return nil, component.Result{}, fmt.Errorf("missing Machine state protection policy or binding")
+	}
+
+	if last.Len() != 1 {
+		return nil, component.Result{}, fmt.Errorf("expected one installation ConfigMap")
 	}
 
 	if writers.Len() > 0 {

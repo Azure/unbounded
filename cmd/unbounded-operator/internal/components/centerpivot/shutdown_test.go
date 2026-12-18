@@ -114,6 +114,46 @@ func TestShutdownAcrossOperatorRestarts(t *testing.T) {
 	require.NoError(t, env.Client.Get(t.Context(), client.ObjectKey{Namespace: env.Namespace, Name: operatorapi.PolicyConfigMap}, &corev1.ConfigMap{}))
 }
 
+func TestReleaseDiagnosticsOnlyAfterOtherBlockersClear(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	c := Component{now: func() time.Time { return now }}
+	for _, active := range []bool{true, false} {
+		control, err := json.Marshal(operatorapi.Control{ShutdownSince: now.Add(-shutdownFence)})
+		require.NoError(t, err)
+
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: component.DefaultNamespace, Labels: map[string]string{ownerLabel: operatorOwner}}, Data: map[string]string{operatorapi.ControlKey: string(control)}}
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Annotations: map[string]string{"centerpivot.unbounded-cloud.io/scale-down-disabled": "true"}}}
+		m := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "worker", Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Held","policy":"workers","admission":{"revision":"v"},"timing":{"update":10}}`}}}
+
+		other := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "other"}}
+		if active {
+			other.Finalizers = []string{operatorapi.GrantFinalizer}
+		}
+
+		env := testEnv(t, cm, m, node, other)
+		plan, _, err := c.Plan(t.Context(), env, nil)
+		require.NoError(t, err)
+
+		found := false
+
+		for _, op := range plan.Operations {
+			if op.Object.GetKind() == "ConfigMap" {
+				found = true
+				raw, _, err := unstructured.NestedString(op.Object.Object, "data", operatorapi.ControlKey)
+				require.NoError(t, err)
+				got, err := operatorapi.ReadControl(raw)
+				require.NoError(t, err)
+				assert.Equal(t, !active, got.ReleaseDiagnostics)
+			}
+		}
+
+		require.True(t, found)
+	}
+}
+
 func TestShutdownChecksBothSides(t *testing.T) {
 	t.Parallel()
 

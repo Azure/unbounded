@@ -56,6 +56,7 @@ func (p *Policies) read(ctx context.Context, name, key string) (string, error) {
 func (p *Policies) control(ctx context.Context) (rollout.Control, error) {
 	raw, err := p.read(ctx, rollout.Installation, rollout.ControlKey)
 	if err != nil {
+		p.releaseDiagnostics.Store(false)
 		return rollout.Control{}, err
 	}
 
