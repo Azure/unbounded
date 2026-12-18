@@ -116,6 +116,8 @@ UPDATING_TAINT = f"{PREFIX}/updating"
 AGENT_INFO = f"{PREFIX}/agent-info"
 STATE_ANNOTATION = f"{PREFIX}/state"
 REQUEST_ANNOTATION = f"{PREFIX}/update-request"
+EXTERNAL_PREFIX = "updates.example.com"
+PROTOCOL_KEYS = ("update-request", "update-status", "update-commit-status")
 # The annotations that keep Karpenter and the Cluster Autoscaler from removing a node, each with the
 # marker that shows centerpivot set it.
 AUTOSCALER_PROTECTIONS = (("karpenter.sh/do-not-disrupt", f"{PREFIX}/do-not-disrupt"),
@@ -129,6 +131,8 @@ CONFIG_VERSION_LABEL = "e2e.unbounded-cloud.io/config-version"
 # Marks what the scenarios create, so reset removes it.
 E2E_LABEL = "e2e.unbounded-cloud.io/centerpivot"
 HOST_AGENT_DROP_IN = f"/etc/systemd/system/{TRIDENT_AGENT}.d/zz-unbounded-centerpivot.conf"
+EXTERNAL_DROP_IN = f"/etc/systemd/system/{TRIDENT_AGENT}.d/zzz-external.conf"
+EXTERNAL_CONFIG = f"[Service]\nEnvironment=TRIDENT_ACL_AGENT_KUBERNETES_ANNOTATION_PREFIX={EXTERNAL_PREFIX}\n"
 # An ACL build tag, which names the build's IMAGE_VERSION: build 20261128.1 is 3.20261128.1.
 BUILD_TAG = re.compile(r"\d{8}\.\d+")
 UPDATING_PHASES = frozenset({"Checking", "Staging", "Draining", "Finalizing", "Restarting", "Recovering"})
@@ -392,8 +396,8 @@ def bootstrap_token_secret(token_id: str, token_secret: str, expires: str) -> di
 
 
 def workload_manifests(replicas: int) -> list[dict[str, Any]]:
-    """A Deployment on the managed nodes, a pod per node where it can, and a PodDisruptionBudget
-    that keeps one available, which centerpivot's drains have to respect."""
+    """Start with a replica on each worker. Exclude tainted workers from the spread calculation
+    during drain so the other worker can take both replicas under the PodDisruptionBudget."""
     labels = {"app.kubernetes.io/name": WORKLOAD}
     return [
         {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": WORKLOAD_NAMESPACE}},
@@ -406,10 +410,10 @@ def workload_manifests(replicas: int) -> list[dict[str, Any]]:
                  "affinity": {
                      "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
                          {"matchExpressions": [{"key": MANAGED_LABEL, "operator": "In", "values": ["true"]}]}]}},
-                     "podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{
-                         "weight": 100, "podAffinityTerm": {"labelSelector": {"matchLabels": labels},
-                                                            "topologyKey": "kubernetes.io/hostname"}}]},
                  },
+                 "topologySpreadConstraints": [{"maxSkew": 1, "topologyKey": "kubernetes.io/hostname",
+                                                "whenUnsatisfiable": "DoNotSchedule", "nodeTaintsPolicy": "Honor",
+                                                "nodeAffinityPolicy": "Honor", "labelSelector": {"matchLabels": labels}}],
                  "containers": [{"name": "sleep", "image": WORKLOAD_IMAGE, "command": ["sleep", "infinity"]}],
              }}}},
         {"apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
@@ -466,7 +470,8 @@ def state_of(machine: dict[str, Any] | None) -> dict[str, Any]:
     return {"phase": "Unreadable", "raw": value}
 
 
-def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None, *, busy: bool = False) -> dict[str, Any]:
+def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None, *, busy: bool = False,
+              trident_prefix: str = PREFIX) -> dict[str, Any]:
     """What a sample keeps of a node: its phase, and what centerpivot and the agent wrote."""
     annotations = ((node or {}).get("metadata", {}).get("annotations")) or {}
     labels = (node or {}).get("metadata", {}).get("labels") or {}
@@ -493,6 +498,7 @@ def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None, *, bu
         "endGrant": state.get("endGrant") is not None,
         "workloads": len(state.get("workloads") or []),
         "keepTaint": state.get("keepTaint", False),
+        "keepSlot": state.get("keepSlot", False),
         "busy": busy,
         "deleting": bool((machine or {}).get("metadata", {}).get("deletionTimestamp")),
         "uid": (node or {}).get("metadata", {}).get("uid", ""),
@@ -502,7 +508,8 @@ def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None, *, bu
         "tainted": any(t.get("key") == UPDATING_TAINT for t in taints),
         "version": info.get("currentVersion", ""),
         "machineId": info.get("machineId", ""),
-        "request": annotations.get(REQUEST_ANNOTATION, ""),
+        "request": annotations.get(f"{trident_prefix}/update-request", ""),
+        "defaultProtocolKeys": [key for key in PROTOCOL_KEYS if f"{PREFIX}/{key}" in annotations],
         "protections": protections_on(node),
     }
 
@@ -522,7 +529,8 @@ def unprotected(node: dict[str, Any] | None) -> bool:
 
 
 def sample_of(names: list[str], nodes: dict[str, Any], machines: dict[str, Any],
-              deployment: dict[str, Any] | None, operations: dict[str, Any] | None = None) -> dict[str, Any]:
+              deployment: dict[str, Any] | None, operations: dict[str, Any] | None = None,
+              trident_prefix: str = PREFIX) -> dict[str, Any]:
     by_node = {item["metadata"]["name"]: item for item in nodes.get("items", [])}
     by_machine = {item["metadata"]["name"]: item for item in machines.get("items", [])}
     busy = {op["spec"].get("machineRef") for op in (operations or {}).get("items", [])
@@ -531,7 +539,8 @@ def sample_of(names: list[str], nodes: dict[str, Any], machines: dict[str, Any],
     if deployment is not None:
         available = int((deployment.get("status") or {}).get("availableReplicas") or 0)
     return {"time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-            "nodes": {name: node_view(by_node.get(name), by_machine.get(name), busy=name in busy)
+            "nodes": {name: node_view(by_node.get(name), by_machine.get(name), busy=name in busy,
+                                      trident_prefix=trident_prefix)
                       for name in names},
             "available": available}
 
@@ -633,7 +642,7 @@ def unavailable(view: dict[str, Any]) -> bool:
     """A node uses at most one slot, even if several reasons apply. A stopped update can
     still have workloads recovering, and a held node may still be drained."""
     return (view["phase"] in UPDATING_PHASES or view["workloads"] > 0 or view["tainted"]
-            or (view["phase"] == "Held" and view["keepTaint"]) or not view["ready"]
+            or (view["phase"] == "Held" and (view["keepTaint"] or view.get("keepSlot"))) or not view["ready"]
             or view["cordoned"] or view["deleting"] or view["busy"])
 
 
@@ -872,6 +881,10 @@ class E2E:
         return self.record.get("install", INSTALL_DIRECT) == INSTALL_OPERATOR
 
     @property
+    def trident_prefix(self) -> str:
+        return EXTERNAL_PREFIX if self.record.get("externalTrident") else PREFIX
+
+    @property
     def update_url(self) -> str:
         """The Omaha endpoint the scenarios' front serves on the bridge, known before it starts."""
         return f"https://{serve.url_host(self.spec.gateway)}:{FRONT_PORT}{serve.UPDATE_PATH}"
@@ -907,7 +920,8 @@ class E2E:
         else:
             self.render("machina", {"Namespace": NAMESPACE, "ControllerImage": MACHINA_IMAGE,
                                     "APIServerEndpoint": self.api_server, "ExperimentalContainerIsolation": "false"})
-            self.render("centerpivot", {"Namespace": NAMESPACE, "Image": CENTERPIVOT_IMAGE})
+            self.render("centerpivot", {"Namespace": NAMESPACE, "Image": CENTERPIVOT_IMAGE,
+                                        "TridentAnnotationPrefix": self.trident_prefix})
         self.nebraska.build()
 
     def build_operator(self) -> None:
@@ -1484,10 +1498,11 @@ def cmd_up(args: argparse.Namespace) -> None:
         if problem:
             die(problem)
         spec = cluster.ClusterSpec(user=getpass.getuser(), node_image=KIND_NODE_IMAGE)
-        install = INSTALL_DIRECT if getattr(args, "direct", False) else INSTALL_OPERATOR
+        external = getattr(args, "external_trident", False)
+        install = INSTALL_DIRECT if external or getattr(args, "direct", False) else INSTALL_OPERATOR
         # Written first, so down can remove what a failed up made.
         e2e = E2E(spec, {"cluster": spec.to_dict(), "created": datetime.datetime.now().isoformat(timespec="seconds"),
-                         "install": install})
+                         "install": install, "externalTrident": external})
         e2e.save()
         try:
             up(e2e)
@@ -1520,6 +1535,10 @@ def up(e2e: E2E) -> None:
         if vm.version() != base_version:
             raise StepError(f"{vm.name} runs {vm.version()}, not the base's {base_version}")
         vm.trust(ca)
+        if e2e.trident_prefix == EXTERNAL_PREFIX:
+            # The host chooses the prefix before enrollment. The normal worker startup still
+            # provides kubelet credentials, but its drop-in sorts before the host's setting.
+            vm.ssh(f"sudo install -D -m 0644 /dev/stdin {EXTERNAL_DROP_IN}", input=EXTERNAL_CONFIG)
     parallel(e2e.join, e2e.vms)
     e2e.configure_machines()
     e2e.install_centerpivot(ca)
@@ -1643,7 +1662,7 @@ class Monitor:
                                       "--ignore-not-found").stdout
         sample = sample_of(self.names, self.e2e.kubectl_json("get", "nodes"), self.e2e.kubectl_json("get", "machines"),
                            json.loads(deployment) if deployment.strip() else None,
-                           self.e2e.kubectl_json("get", "machineoperations"))
+                           self.e2e.kubectl_json("get", "machineoperations"), self.e2e.trident_prefix)
         with self._lock:
             # The first read in one sample and the last in the next bound the blind interval.
             self._largest_gap = max(self._largest_gap, time.monotonic() - self._last_start)
@@ -1721,8 +1740,11 @@ class Context:
         parallel(lambda vm: vm.abupdate("snapshot", "restore", SNAPSHOT, "--hold", timeout=1800), e2e.vms)
         # The nodes joined without the autoscalers' annotations. One a held node kept would stay
         # without its marker, which the reset removes with centerpivot's other annotations.
+        annotations = {key: None for key in ALL_PROTECTIONS}
+        if e2e.trident_prefix == EXTERNAL_PREFIX:
+            annotations.update({f"{EXTERNAL_PREFIX}/{key}": None for key in PROTOCOL_KEYS})
         labels = json.dumps({"metadata": {"labels": {**joined_labels(e2e.record), CONFIG_VERSION_LABEL: None},
-                                          "annotations": {key: None for key in ALL_PROTECTIONS}}})
+                                          "annotations": annotations}})
         for vm in e2e.vms:
             if e2e.node_for_reset(vm, restoring=True) is not None:
                 e2e.cluster.reset_to(vm.name, e2e.record["nodes"][vm.name], PREFIX)
@@ -1743,6 +1765,11 @@ class Context:
     def deploy_workload(self, replicas: int = 2) -> None:
         self.e2e.apply(*workload_manifests(replicas))
         self.e2e.kubectl("-n", WORKLOAD_NAMESPACE, "rollout", "status", f"deployment/{WORKLOAD}", "--timeout=300s")
+        if replicas == len(self.e2e.vms):
+            pods = self.e2e.kubectl_json("-n", WORKLOAD_NAMESPACE, "get", "pods", "-l", f"app.kubernetes.io/name={WORKLOAD}")
+            hosts = sorted(p["spec"].get("nodeName", "") for p in pods["items"] if not p["metadata"].get("deletionTimestamp"))
+            if hosts != sorted(vm.name for vm in self.e2e.vms):
+                raise StepError(f"expected one workload replica on each worker before the rollout, found {hosts}")
 
     def enable(self, *, observe_rebuild: bool = False, **settings: Any) -> None:
         """A Nebraska app of the scenario's own, which offers the update, and centerpivot on for it."""
@@ -1996,8 +2023,49 @@ def rolling(ctx: Context) -> None:
                    and operations == {"stage", "finalize"},
                    f"{vm.name} staged, drained, finalized, restarted, and recovered",
                    f"phases {seen}, requests {sorted(operations)}")
+        if ctx.e2e.trident_prefix == EXTERNAL_PREFIX:
+            unexpected = {key for sample in samples for key in sample["nodes"][vm.name]["defaultProtocolKeys"]}
+            ctx.expect(not unexpected, f"{vm.name} used only {EXTERNAL_PREFIX} for Trident", str(unexpected))
+            config = vm.ssh(f"sudo cat {EXTERNAL_DROP_IN}").stdout
+            ctx.expect(config == EXTERNAL_CONFIG, f"{vm.name} kept its host's Trident prefix across reboot", config)
+            annotations = ctx.e2e.cluster.node(vm.name)["metadata"]["annotations"]
+            ctx.expect(f"{EXTERNAL_PREFIX}/update-request" not in annotations and
+                       all(f"{EXTERNAL_PREFIX}/{key}" in annotations for key in ("update-status", "update-commit-status")),
+                       f"{vm.name} kept both Trident statuses and cleared the completed request", str(list(annotations)))
     ctx.check_one_instance_each([ctx.a, ctx.b])
     ctx.check_ready("True", "Reconciled", "CenterPivotReady is True, with no node held", excludes="held")
+
+
+@scenario("status-repair", "A broken status cannot authorize a drain; the agent repairs it on the same request")
+def status_repair(ctx: Context) -> None:
+    ctx.step("Pause node 2, deploy a workload and stop node 1's agent before it sees the request.")
+    ctx.label(ctx.b, PAUSED_LABEL)
+    ctx.deploy_workload()
+    ctx.a.stop_agent()
+    ctx.step("Inject malformed JSON during stage. Restart the agent as soon as centerpivot diagnoses it.")
+    with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.enable()
+        name = ctx.a.name
+        issued = ctx.wait("the original stage request", lambda s: caught_staging(name, s, ctx.target))
+        request = issued["nodes"][name]["request"]
+        key = f"{ctx.e2e.trident_prefix}/update-status"
+        ctx.e2e.kubectl("annotate", "node", name, "--overwrite", key + "={")
+        observed = ctx.wait("the invalid status diagnostic",
+                            lambda s: "Invalid Trident status" in s["nodes"][name]["reason"], 90)
+        before = observed["nodes"][name]
+        ctx.expect(before["phase"] == "Staging" and not before["tainted"] and before["request"] == request,
+                   "the invalid status left the host serving on the original request", str(before))
+        ctx.a.start_agent()
+        ctx.wait("the agent to repair status and complete the update", ctx.updated(ctx.a))
+    ctx.step("Inspect the repaired update, its request IDs, and Nebraska's record.")
+    samples = ctx.monitor.all()
+    requests = {s["nodes"][name]["request"] for s in samples} - {""}
+    ctx.expect(len(requests) == 2 and {update_id(r) for r in requests} == {update_id(request)}
+               and operations_seen(samples, name) == {"stage", "finalize"},
+               "one stage and one finalize completed the same update", str(len(requests)))
+    ctx.check_rollout(samples, [ctx.a])
+    ctx.check_updated(ctx.a)
+    ctx.check_one_instance_each([ctx.a])
 
 
 @scenario("silent-agent", "A node whose agent doesn't answer is held on its own, and the other node updates")
@@ -2362,7 +2430,7 @@ def cmd_test(args: argparse.Namespace) -> None:
         die(problem)
     try:
         cmd_up(args)
-        code = run_scenarios(list(SCENARIOS))
+        code = run_scenarios(["rolling"] if getattr(args, "external_trident", False) else list(SCENARIOS))
     finally:
         if not args.keep:
             cmd_down(args)
@@ -2388,6 +2456,8 @@ def build_parser() -> argparse.ArgumentParser:
     test = commands.add_parser("test", help="up, run every scenario, and down")
     test.add_argument("--keep", action="store_true", help="leave the environment up afterward")
     test.add_argument("--direct", action="store_true", help=direct)
+    test.add_argument("--external-trident", action="store_true",
+                      help="run rolling with a host-selected Trident prefix (implies --direct)")
     test.set_defaults(func=cmd_test)
     commands.add_parser("status", help="show the VMs and nodes").set_defaults(func=cmd_status)
     commands.add_parser("scenarios", help="list the scenarios").set_defaults(func=cmd_scenarios)

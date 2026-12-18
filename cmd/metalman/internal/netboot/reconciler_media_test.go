@@ -232,7 +232,7 @@ func TestOCIReconcilerRestoresFrozenMediaAfterRestart(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(cloudInitDir, "vendor-data.tmpl"), []byte("frozen cloud-init {{ .Machine.Name }}"), 0o600))
 
 			r := &OCIReconciler{Client: c, Cache: cache, Site: "rack-a"}
-			for _, req := range r.mapMachineToImage(ctx, machine) {
+			for _, req := range filterAgentImageRequests(r.mapMachineToImage(ctx, machine)) {
 				result, err := r.Reconcile(ctx, req)
 				require.NoError(t, err)
 				require.Equal(t, imageResyncInterval, result.RequeueAfter)
@@ -251,7 +251,7 @@ func TestOCIReconcilerRestoresFrozenMediaAfterRestart(t *testing.T) {
 			require.NoError(t, c.List(ctx, &machines))
 
 			for i := range machines.Items {
-				for _, req := range r.mapMachineToImage(ctx, &machines.Items[i]) {
+				for _, req := range filterAgentImageRequests(r.mapMachineToImage(ctx, &machines.Items[i])) {
 					result, err := r.Reconcile(ctx, req)
 					require.NoError(t, err)
 					require.Equal(t, imageResyncInterval, result.RequeueAfter)
