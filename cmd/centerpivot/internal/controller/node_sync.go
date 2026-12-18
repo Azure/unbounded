@@ -91,11 +91,8 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 	}
 
 	protect := state.DoNotDisrupt()
-	if state.diagnostic() {
-		control, err := r.Policies.control(ctx)
-		if err == nil && !control.Enabled {
-			protect = false
-		}
+	if state.diagnostic() && r.Policies.releaseDiagnostics.Load() {
+		protect = false
 	}
 
 	for _, protection := range autoscalerProtections {

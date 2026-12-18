@@ -64,10 +64,6 @@ func inspect(ctx context.Context, r client.Reader) (blockers, error) {
 		}
 	}
 
-	if b.first != "" {
-		return b, nil
-	}
-
 	for next := ""; ; {
 		var list corev1.NodeList
 		if err := r.List(ctx, &list, client.Limit(inventoryPage), client.Continue(next)); err != nil {
@@ -107,10 +103,6 @@ func (c Component) shutdown(ctx context.Context, env *component.Env, installed *
 		return nil, component.Result{}, err
 	}
 
-	if b.first != "" {
-		return waiting(installed, fmt.Sprintf("waiting for cleanup: %v; inspect %s", b.counts, b.first))
-	}
-
 	var current unboundedv1alpha3.SiteList
 	if err := r.List(ctx, &current); err != nil {
 		return nil, component.Result{}, err
@@ -122,13 +114,40 @@ func (c Component) shutdown(ctx context.Context, env *component.Env, installed *
 		}
 	}
 
+	if b.first != "" {
+		// Release only settled diagnostic protections, and only once the
+		// live inventory has no other reason to retain the installation.
+		if len(b.counts) == 1 && b.counts["autoscaler protection"] > 0 {
+			control.ReleaseDiagnostics = true
+
+			installed, err = c.installPlan(env, control)
+			if err != nil {
+				return nil, component.Result{}, err
+			}
+		}
+
+		return waiting(installed, fmt.Sprintf("waiting for cleanup: %v; inspect %s", b.counts, b.first))
+	}
+
 	// The executor normally removes admission before workloads. Separate
 	// passes keep restrictions until writers and their access have gone.
 	writers, resources, last := component.NewPlan(), component.NewPlan(), component.NewPlan()
 
+	var protection []component.Operation
+
 	for _, op := range installed.Operations {
 		obj := op.Object
 		if obj.GetName() == operatorapi.StateProtection {
+			if obj.GetKind() == "ValidatingAdmissionPolicy" {
+				// Once the writers have exited, no service account may supply
+				// new state, even if the previous account name is reused.
+				if err := unstructured.SetNestedSlice(obj.Object, []any{map[string]any{"name": "protect-disabled-state", "expression": "true"}}, "spec", "matchConditions"); err != nil {
+					return nil, component.Result{}, err
+				}
+			}
+
+			protection = append(protection, op)
+
 			continue
 		}
 
@@ -155,6 +174,10 @@ func (c Component) shutdown(ctx context.Context, env *component.Env, installed *
 		}
 	}
 
+	if len(protection) != 2 {
+		return nil, component.Result{}, fmt.Errorf("missing Machine state protection policy or binding")
+	}
+
 	if writers.Len() > 0 {
 		return waiting(writers, "stopping workloads and revoking access")
 	}
@@ -173,6 +196,11 @@ func (c Component) shutdown(ctx context.Context, env *component.Env, installed *
 
 	if resources.Len() > 0 {
 		return waiting(resources, "removing remaining permissions and workload admission policies")
+	}
+
+	for _, op := range protection {
+		last.Operations[0].DependsOn = append(last.Operations[0].DependsOn, op.Ref())
+		last.Add(op)
 	}
 
 	return waiting(last, "removing the installation ConfigMap; preserving protected Machine state and administrator policies")

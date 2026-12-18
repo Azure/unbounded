@@ -21,9 +21,10 @@ type Control struct {
 	Enabled bool     `json:"enabled"`
 	Allowed []Source `json:"allowedSources"`
 	// Retained pairs permit outstanding requests, never a new check.
-	Retained      []Source  `json:"retainedSources,omitempty"`
-	RetainUntil   time.Time `json:"retainUntil,omitzero"`
-	ShutdownSince time.Time `json:"shutdownSince,omitzero"`
+	Retained           []Source  `json:"retainedSources,omitempty"`
+	RetainUntil        time.Time `json:"retainUntil,omitzero"`
+	ShutdownSince      time.Time `json:"shutdownSince,omitzero"`
+	ReleaseDiagnostics bool      `json:"releaseDiagnostics,omitempty"`
 }
 
 func (c Control) AdmissionSources() []Source { return slices.Concat(c.Allowed, c.Retained) }
@@ -38,8 +39,8 @@ func ReadControl(raw string) (Control, error) {
 		return Control{}, err
 	}
 
-	if control.Enabled && !control.ShutdownSince.IsZero() {
-		return Control{}, fmt.Errorf("running installation has a shutdown timestamp")
+	if control.Enabled && (!control.ShutdownSince.IsZero() || control.ReleaseDiagnostics) {
+		return Control{}, fmt.Errorf("running installation has shutdown controls")
 	}
 
 	return control, nil

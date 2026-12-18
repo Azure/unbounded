@@ -5,6 +5,7 @@ package centerpivot
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +36,8 @@ func TestShutdownAcrossOperatorRestarts(t *testing.T) {
 
 		c := Component{now: func() time.Time { return now }}
 		plan, res, err := c.Plan(t.Context(), env, sites)
+		require.NoError(t, err)
+		_, err = plan.ExecutionOrder()
 		require.NoError(t, err)
 
 		if len(sites) == 0 {
@@ -86,7 +89,17 @@ func TestShutdownAcrossOperatorRestarts(t *testing.T) {
 	}
 
 	last := run(nil)
-	require.Len(t, last.Operations, 1)
+	order, err := last.ExecutionOrder()
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(strings.TrimSpace(order), "ConfigMap/"+env.Namespace+"/centerpivot"), order)
+	require.Len(t, last.Operations, 3)
+	assert.Len(t, last.Operations[0].DependsOn, 2)
+
+	for _, op := range last.Operations[1:] {
+		assert.Equal(t, operatorapi.StateProtection, op.Object.GetName())
+		assert.Equal(t, component.OpApply, op.Kind)
+	}
+
 	assert.Equal(t, name, last.Operations[0].Object.GetName())
 	assert.Equal(t, "ConfigMap", last.Operations[0].Object.GetKind())
 
@@ -115,6 +128,12 @@ func TestShutdownChecksBothSides(t *testing.T) {
 		{state: `{"phase":"Held","lateReport":{}}`, reason: "uncertain reboot"},
 		{state: `{"phase":"Held","keepSlot":true}`, reason: "retained slot"},
 		{state: `{"phase":"Idle","endGrant":{}}`, reason: "grant"},
+		{state: `{"phase":"Idle","confirm":{}}`, reason: "grant"},
+		{state: `{"phase":"Idle","grant":{}}`, reason: "grant"},
+		{state: `{"phase":"Checking"}`, reason: "Checking"},
+		{state: `{"phase":"Held","keepTaint":true}`, reason: "retained slot"},
+		{state: `{"phase":"Held"}`, reason: "unreadable"},
+		{state: `{"phase":"Unknown"}`, reason: "unreadable"},
 		{state: `{"phase":"Finalizing"}`, reason: "Finalizing"},
 		{finalizer: true, reason: "finalizer"},
 		{marker: true, reason: "autoscaler protection"},
