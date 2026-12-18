@@ -1,0 +1,26 @@
+# Copyright (c) Microsoft Corporation.
+# SPDX-License-Identifier: Apache-2.0
+name: b200
+displayName: NVIDIA B200 (HGX Blackwell, 18 NVLinks)
+hostArch: amd64
+gpus: 8
+productToken: B200
+productRegex: "^NVIDIA B200$"
+interconnect: NVLink NV18 / NVSwitch
+cpu:
+  onlineCount: 256
+  numaNodes: 2
+  modelRegex: ".*"
+  memoryMinMiB: 2000000
+links:
+  nvlinkIndices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+  c2cMode: disabled
+benchmarks:
+  bf16MinTflops: 1220
+  fp8MinTflops: 2540
+  nvlink32MiBMinGBps: 385.4
+  nvlink32GiBMinGBps: 641.08
+  backend32MiBMinGBps: 70.0
+  backendLargePayloadMinGBps: 90.0
+  cpuStreamMinMBps: 50000
+  hbmMinBytesPerGPU: 137438953472

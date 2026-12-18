@@ -1,0 +1,203 @@
+name: unbounded-gpu-certification-v1
+gpus: 8
+completedRunTTL: 168h
+selector:
+  nvidia.com/gpu.present: "true"
+
+phases:
+  - name: diagnostics
+    stages:
+      - name: gpu-inventory
+        displayName: GPU inventory and health
+        script: scripts/gpu-inventory.sh
+        timeout: 10m
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          eccUncorrectableCount: Count
+          gpuArchitecture: Status
+        env:
+          MAX_UNCORRECTABLE_ECC: "0"
+        assertions:
+          - name: canonical-script-pass
+            metric: scriptResult
+            operator: StatusEquals
+            expected: Pass
+          - name: no-uncorrectable-ecc
+            metric: eccUncorrectableCount
+            operator: Maximum
+            expected: 0
+
+      - name: dcgm-level4
+        displayName: DCGM Level 4 diagnostics
+        script: scripts/dcgm-level4.sh
+        runtime: dcgm
+        timeout: 2h
+        dependsOn:
+          - gpu-inventory:Completed
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          testCount: Count:tests
+        security:
+          hostNetwork: true
+        env:
+          DCGM_HOST: "127.0.0.1:5555"
+          DCGM_TARGETED_POWER_DURATION: "1200s"
+          DCGM_TARGETED_STRESS_DURATION: "1200s"
+
+  - name: compute
+    stages:
+      - name: cutlass-gemm
+        displayName: Concurrent per-GPU GEMM soak
+        script: scripts/cutlass-gemm.sh
+        timeout: 1h30m
+        dependsOn:
+          - dcgm-level4:Completed
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          minAchievedTflops: Throughput:TFLOP/s
+          maxAchievedTflops: Throughput:TFLOP/s
+          failedGPUCount: Count
+        env:
+          NVCRE_GEMM_DURATION_SECONDS: "1800"
+          NVCRE_GEMM_MIN_RATIO_PERCENT: "95"
+          NVCRE_GEMM_SAMPLE_SECONDS: "30"
+        assertions:
+          - name: canonical-script-pass
+            metric: scriptResult
+            operator: StatusEquals
+            expected: Pass
+          - name: zero-failed-gpus
+            metric: failedGPUCount
+            operator: Maximum
+            expected: 0
+
+  - name: communication
+    stages:
+      - name: nccl-all-reduce
+        displayName: NCCL all-reduce
+        script: scripts/nccl-collective.sh
+        timeout: 30m
+        dependsOn:
+          - cutlass-gemm:Completed
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          minimumBusBandwidthGBps: Bandwidth:GB/s
+          peakBusBandwidthGBps: Bandwidth:GB/s
+        security:
+          ipcLock: true
+        env:
+          NCCL_MAX_BYTES: "16G"
+          NCCL_MIN_BYTES: "8"
+          NCCL_NUM_CYCLES: "2"
+          NCCL_NUM_ITERATIONS: "20"
+          CERTIFICATION_NCCL_COLLECTIVE: "all-reduce"
+
+      - name: nccl-all-gather
+        displayName: NCCL all-gather
+        script: scripts/nccl-collective.sh
+        timeout: 30m
+        dependsOn:
+          - nccl-all-reduce:Completed
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          minimumBusBandwidthGBps: Bandwidth:GB/s
+          peakBusBandwidthGBps: Bandwidth:GB/s
+        security:
+          ipcLock: true
+        env:
+          NCCL_MAX_BYTES: "16G"
+          NCCL_MIN_BYTES: "8"
+          NCCL_NUM_CYCLES: "2"
+          NCCL_NUM_ITERATIONS: "20"
+          CERTIFICATION_NCCL_COLLECTIVE: "all-gather"
+
+      - name: nccl-alltoall
+        displayName: NCCL all-to-all
+        script: scripts/nccl-collective.sh
+        timeout: 30m
+        dependsOn:
+          - nccl-all-gather:Completed
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          minimumBusBandwidthGBps: Bandwidth:GB/s
+          peakBusBandwidthGBps: Bandwidth:GB/s
+        security:
+          ipcLock: true
+        env:
+          NCCL_MAX_BYTES: "16G"
+          NCCL_MIN_BYTES: "8"
+          NCCL_NUM_CYCLES: "2"
+          NCCL_NUM_ITERATIONS: "20"
+          CERTIFICATION_NCCL_COLLECTIVE: "alltoall"
+
+      - name: nccl-loopback
+        displayName: NCCL loopback
+        script: scripts/nccl-collective.sh
+        timeout: 30m
+        dependsOn:
+          - nccl-alltoall:Completed
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          minimumBusBandwidthGBps: Bandwidth:GB/s
+          peakBusBandwidthGBps: Bandwidth:GB/s
+        security:
+          ipcLock: true
+        env:
+          NCCL_MAX_BYTES: "16G"
+          NCCL_MIN_BYTES: "8"
+          NCCL_NUM_CYCLES: "2"
+          NCCL_NUM_ITERATIONS: "10"
+          CERTIFICATION_NCCL_COLLECTIVE: "loopback"
+
+  - name: training
+    stages:
+      - name: nemotron5-8b
+        displayName: Nemotron-5 8B training burn-in
+        requires:
+          - certification-storage
+        script: scripts/nemotron5-8b.sh
+        timeout: 2h
+        dependsOn:
+          - nccl-loopback:Completed
+        metrics:
+          worldSize: Count:devices
+          tokensPerSecond: Throughput:tokens/s
+          initialLoss: Gauge
+          finalLoss: Gauge
+          nonFiniteGradientCount: Count
+          steps: Count:steps
+        security:
+          ipcLock: true
+          hostPaths:
+            - path: /var/lib/unbounded/certification-storage
+              mountPath: /var/lib/unbounded/certification-storage
+              readOnly: true
+        resources:
+          requests:
+            cpu: "16"
+            memory: 128Gi
+          limits:
+            cpu: "32"
+            memory: 256Gi
+        env:
+          NEMOTRON_MAXIMUM_LOSS_RATIO: "2.0"
+          NEMOTRON_MICRO_BATCH_SIZE: "1"
+          NEMOTRON_SEQUENCE_LENGTH: "2048"
+          NEMOTRON_STEPS: "20"
+          NEMOTRON_WARMUP_STEPS: "2"
+        assertions:
+          - name: canonical-script-pass
+            metric: scriptResult
+            operator: StatusEquals
+            expected: Pass
+          - name: finite-gradients
+            metric: nonFiniteGradientCount
+            operator: Maximum
+            expected: 0

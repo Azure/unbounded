@@ -1,0 +1,32 @@
+# Copyright (c) Microsoft Corporation.
+# SPDX-License-Identifier: Apache-2.0
+name: gb300
+displayName: NVIDIA GB300 (Full NVL72, 18 NVLinks)
+hostArch: arm64
+gpus: 4
+productToken: GB300
+productRegex: ".*GB300.*"
+interconnect: NVLink NV18 / NVSwitch
+cpu:
+  onlineCount: 144
+  numaNodes: 34
+  modelRegex: ".*"
+  memoryMinMiB: 500000
+links:
+  nvlinkIndices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+  c2cMode: required
+  c2cIndices: [0, 1, 2, 3, 4]
+# Single-node loopback transport only; override with IB + active HCAs for fabric testing.
+ncclBackend:
+  backend: Socket
+  socketInterface: lo
+  messageSizesBytes: "33554432,268435456"
+benchmarks:
+  bf16MinTflops: 1500
+  fp8MinTflops: 3000
+  nvlink32MiBMinGBps: 385.4
+  nvlink32GiBMinGBps: 641.08
+  backend32MiBMinGBps: 2.0
+  backendLargePayloadMinGBps: 2.0
+  cpuStreamMinMBps: 50000
+  hbmMinBytesPerGPU: 206158430208

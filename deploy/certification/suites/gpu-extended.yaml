@@ -1,0 +1,1148 @@
+name: unbounded-gpu-extended-v1
+displayName: Extended GPU Certification Suite (Hardware, Compute, Communication, Storage & Inference)
+gpus: 8
+completedRunTTL: 168h
+selector:
+  nvidia.com/gpu.present: 'true'
+phases:
+- name: certification
+  stages:
+  - name: r01-hardware-preflight
+    displayName: R01 Hardware preflight
+    script: scripts/hardware-preflight.sh
+    timeout: 10m
+    security:
+      hostNetwork: true
+      hostPaths:
+      - path: /proc/cpuinfo
+        mountPath: /host/proc/cpuinfo
+        readOnly: true
+      - path: /proc/meminfo
+        mountPath: /host/proc/meminfo
+        readOnly: true
+      - path: /sys
+        mountPath: /host/sys
+        readOnly: true
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    env:
+      COMMAND_TIMEOUT_SECONDS: '120'
+      DURATION_SECONDS: '0'
+      EXPECTED_HARDWARE_JSON: '{"gpu":{"count":8,"product_regex":"^NVIDIA B200$","vbios_regex":"^97\\.00\\.FA\\.00\\.09$","ecc":"Enabled","memory_min_mib":180000},"cpu":{"online_count":256,"numa_nodes":2,"model_regex":"^AMD
+        EPYC 9575F 64-Core Processor$"},"memory_min_mib":2000000,"nics":[{"name":"enp49s0f0np0","state":"UP","mtu_min":1500,"speed_min_mbps":100000},{"name":"enp49s0f1np1","state":"UP","mtu_min":1500,"speed_min_mbps":100000},{"name":"enp81s0f0np0","state":"DOWN","mtu_min":1500,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"enp81s0f1np1","state":"DOWN","mtu_min":1500,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"enxbe3af2b6059f","state":"DOWN","mtu_min":1500,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibp193s0f0","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibp193s0f1","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibp210s0f0","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibp210s0f1","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibp210s0f2","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibp210s0f3","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibs21","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibs22","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibs23","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibs24","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibs25","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibs26","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibs27","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}},{"name":"ibs28","state":"DOWN","mtu_min":4092,"speed":{"kind":"inventory_only","reason":"Unused
+        or IPoIB interface without carrier","approval_reference":"provider-gpu-suite-b200-baseline"}}],"fabric":[{"device":"ibp4s0","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":400},{"device":"ibp20s0","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":400},{"device":"ibp100s0","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":400},{"device":"ibp116s0","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":400},{"device":"ibp132s0","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":400},{"device":"ibp228s0","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":400},{"device":"ibp244s0","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":400},{"device":"ibp148s0","port":1,"state":"DOWN","physical_state":"Polling","link_layer":"InfiniBand","rate_min_gbps":10},{"device":"ibp193s0f0","port":1,"state":"DOWN","physical_state":"Disabled","link_layer":"InfiniBand","rate_min_gbps":10},{"device":"ibp193s0f1","port":1,"state":"DOWN","physical_state":"Disabled","link_layer":"InfiniBand","rate_min_gbps":10},{"device":"ibp210s0f0","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":100},{"device":"ibp210s0f1","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":100},{"device":"ibp210s0f2","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":100},{"device":"ibp210s0f3","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"InfiniBand","rate_min_gbps":100},{"device":"rocep49s0f0","port":1,"state":"ACTIVE","physical_state":"LinkUp","link_layer":"Ethernet","rate_min_gbps":100}],"nvme":[{"name":"nvme0n1","model_regex":"^SAMSUNG
+        MZQL23T8HCLS-00A07$","size_min_bytes":3840755982336},{"name":"nvme1n1","model_regex":"^SAMSUNG MZQL23T8HCLS-00A07$","size_min_bytes":3840755982336},{"name":"nvme2n1","model_regex":"^SAMSUNG
+        MZQL23T8HCLS-00A07$","size_min_bytes":3840755982336},{"name":"nvme3n1","model_regex":"^SAMSUNG MZQL23T8HCLS-00A07$","size_min_bytes":3840755982336},{"name":"nvme4n1","model_regex":"^SAMSUNG
+        MZQL23T8HCLS-00A07$","size_min_bytes":3840755982336},{"name":"nvme5n1","model_regex":"^SAMSUNG MZQL23T8HCLS-00A07$","size_min_bytes":3840755982336},{"name":"nvme6n1","model_regex":"^SAMSUNG
+        MZQL23T8HCLS-00A07$","size_min_bytes":3840755982336},{"name":"nvme7n1","model_regex":"^SAMSUNG MZQL23T8HCLS-00A07$","size_min_bytes":3840755982336}]}'
+      SCRATCH_ROOT: /results
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+  - name: r02-gpu-identity
+    displayName: R02 GPU identity
+    script: scripts/gpu-identity-example.sh
+    timeout: 5m
+    dependsOn:
+    - r01-hardware-preflight:Completed
+    resources:
+      requests:
+        cpu: '2'
+        memory: 4Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '4'
+        memory: 8Gi
+        nvidia.com/gpu: '8'
+    env:
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+  - name: r03-gpu-identity-mpi
+    displayName: R03 GPU identity through MPI
+    script: scripts/gpu-identity-mpi.sh
+    timeout: 10m
+    dependsOn:
+    - r02-gpu-identity:Completed
+    env:
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+  - name: r04-gpu-full-node
+    displayName: R04 Full-node staged validation
+    script: scripts/gpu-full-node.sh
+    timeout: 15m
+    dependsOn:
+    - r03-gpu-identity-mpi:Completed
+    env:
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      OBSERVED_GPU_ALLOCATABLE: '8'
+      OBSERVED_GPU_CAPACITY: '8'
+      CERTIFICATION_STAGE_NAME: workload
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+  - name: r05-gpu-full-node-mpi
+    displayName: R05 Full-node staged MPI validation
+    script: scripts/gpu-full-node-mpi.sh
+    timeout: 15m
+    dependsOn:
+    - r04-gpu-full-node:Completed
+    env:
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      OBSERVED_GPU_ALLOCATABLE: '8'
+      OBSERVED_GPU_CAPACITY: '8'
+      CERTIFICATION_STAGE_NAME: workload
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+  - name: r06-gpu-health
+    displayName: R06 GPU health snapshot
+    script: scripts/gpu-health-monitor.sh
+    timeout: 10m
+    dependsOn:
+    - r05-gpu-full-node-mpi:Completed
+    metrics:
+      xidEvents: Count
+      eccUncorrectableDelta: Count
+    security:
+      privileged: true
+      hostPaths:
+      - path: /var/log
+        mountPath: /var/log
+        readOnly: true
+      - path: /run/log
+        mountPath: /run/log
+        readOnly: true
+      - path: /etc/machine-id
+        mountPath: /etc/machine-id
+        readOnly: true
+      runAsRoot: true
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    env:
+      COMMAND_TIMEOUT_SECONDS: '120'
+      DURATION_SECONDS: '0'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      GPU_DEVICES: 0,1,2,3,4,5,6,7
+      GPU_HEALTH_C2C_MODE: disabled
+      GPU_HEALTH_TEMPERATURE_MODE: observe
+      HEALTH_LIMITS_JSON: '{"max_ecc_corrected_delta":0,"max_ecc_corrected_total":0,"max_ecc_uncorrected_delta":0,"max_ecc_uncorrected_total":0,"max_nvlink_delta":"0","max_nvlink_total":"0","max_power_w":"2000","max_xids":0,"min_graphics_clock_mhz":"0","min_memory_clock_mhz":"0"}'
+      HEALTH_LINKS_JSON: '{"0":{"nvlink":{"links":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"expected_state":"Active","error_counters":["Malformed
+        packet Errors","Buffer overrun Errors","Rx Errors","Rx remote Errors","Rx General Errors","Local link integrity Errors","Tx
+        discards","Link recovery successful events","Link recovery failed events","Total link recovery events","Effective
+        Errors","Symbol Errors"],"observation_counters":["Tx packets","Tx bytes","Rx packets","Rx bytes","Effective BER","Symbol
+        BER","FEC Errors - 0","FEC Errors - 1","FEC Errors - 2","FEC Errors - 3","FEC Errors - 4","FEC Errors - 5","FEC Errors
+        - 6","FEC Errors - 7","FEC Errors - 8","FEC Errors - 9","FEC Errors - 10","FEC Errors - 11","FEC Errors - 12","FEC
+        Errors - 13","FEC Errors - 14","FEC Errors - 15"]}},"1":{"nvlink":{"links":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"expected_state":"Active","error_counters":["Malformed
+        packet Errors","Buffer overrun Errors","Rx Errors","Rx remote Errors","Rx General Errors","Local link integrity Errors","Tx
+        discards","Link recovery successful events","Link recovery failed events","Total link recovery events","Effective
+        Errors","Symbol Errors"],"observation_counters":["Tx packets","Tx bytes","Rx packets","Rx bytes","Effective BER","Symbol
+        BER","FEC Errors - 0","FEC Errors - 1","FEC Errors - 2","FEC Errors - 3","FEC Errors - 4","FEC Errors - 5","FEC Errors
+        - 6","FEC Errors - 7","FEC Errors - 8","FEC Errors - 9","FEC Errors - 10","FEC Errors - 11","FEC Errors - 12","FEC
+        Errors - 13","FEC Errors - 14","FEC Errors - 15"]}},"2":{"nvlink":{"links":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"expected_state":"Active","error_counters":["Malformed
+        packet Errors","Buffer overrun Errors","Rx Errors","Rx remote Errors","Rx General Errors","Local link integrity Errors","Tx
+        discards","Link recovery successful events","Link recovery failed events","Total link recovery events","Effective
+        Errors","Symbol Errors"],"observation_counters":["Tx packets","Tx bytes","Rx packets","Rx bytes","Effective BER","Symbol
+        BER","FEC Errors - 0","FEC Errors - 1","FEC Errors - 2","FEC Errors - 3","FEC Errors - 4","FEC Errors - 5","FEC Errors
+        - 6","FEC Errors - 7","FEC Errors - 8","FEC Errors - 9","FEC Errors - 10","FEC Errors - 11","FEC Errors - 12","FEC
+        Errors - 13","FEC Errors - 14","FEC Errors - 15"]}},"3":{"nvlink":{"links":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"expected_state":"Active","error_counters":["Malformed
+        packet Errors","Buffer overrun Errors","Rx Errors","Rx remote Errors","Rx General Errors","Local link integrity Errors","Tx
+        discards","Link recovery successful events","Link recovery failed events","Total link recovery events","Effective
+        Errors","Symbol Errors"],"observation_counters":["Tx packets","Tx bytes","Rx packets","Rx bytes","Effective BER","Symbol
+        BER","FEC Errors - 0","FEC Errors - 1","FEC Errors - 2","FEC Errors - 3","FEC Errors - 4","FEC Errors - 5","FEC Errors
+        - 6","FEC Errors - 7","FEC Errors - 8","FEC Errors - 9","FEC Errors - 10","FEC Errors - 11","FEC Errors - 12","FEC
+        Errors - 13","FEC Errors - 14","FEC Errors - 15"]}},"4":{"nvlink":{"links":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"expected_state":"Active","error_counters":["Malformed
+        packet Errors","Buffer overrun Errors","Rx Errors","Rx remote Errors","Rx General Errors","Local link integrity Errors","Tx
+        discards","Link recovery successful events","Link recovery failed events","Total link recovery events","Effective
+        Errors","Symbol Errors"],"observation_counters":["Tx packets","Tx bytes","Rx packets","Rx bytes","Effective BER","Symbol
+        BER","FEC Errors - 0","FEC Errors - 1","FEC Errors - 2","FEC Errors - 3","FEC Errors - 4","FEC Errors - 5","FEC Errors
+        - 6","FEC Errors - 7","FEC Errors - 8","FEC Errors - 9","FEC Errors - 10","FEC Errors - 11","FEC Errors - 12","FEC
+        Errors - 13","FEC Errors - 14","FEC Errors - 15"]}},"5":{"nvlink":{"links":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"expected_state":"Active","error_counters":["Malformed
+        packet Errors","Buffer overrun Errors","Rx Errors","Rx remote Errors","Rx General Errors","Local link integrity Errors","Tx
+        discards","Link recovery successful events","Link recovery failed events","Total link recovery events","Effective
+        Errors","Symbol Errors"],"observation_counters":["Tx packets","Tx bytes","Rx packets","Rx bytes","Effective BER","Symbol
+        BER","FEC Errors - 0","FEC Errors - 1","FEC Errors - 2","FEC Errors - 3","FEC Errors - 4","FEC Errors - 5","FEC Errors
+        - 6","FEC Errors - 7","FEC Errors - 8","FEC Errors - 9","FEC Errors - 10","FEC Errors - 11","FEC Errors - 12","FEC
+        Errors - 13","FEC Errors - 14","FEC Errors - 15"]}},"6":{"nvlink":{"links":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"expected_state":"Active","error_counters":["Malformed
+        packet Errors","Buffer overrun Errors","Rx Errors","Rx remote Errors","Rx General Errors","Local link integrity Errors","Tx
+        discards","Link recovery successful events","Link recovery failed events","Total link recovery events","Effective
+        Errors","Symbol Errors"],"observation_counters":["Tx packets","Tx bytes","Rx packets","Rx bytes","Effective BER","Symbol
+        BER","FEC Errors - 0","FEC Errors - 1","FEC Errors - 2","FEC Errors - 3","FEC Errors - 4","FEC Errors - 5","FEC Errors
+        - 6","FEC Errors - 7","FEC Errors - 8","FEC Errors - 9","FEC Errors - 10","FEC Errors - 11","FEC Errors - 12","FEC
+        Errors - 13","FEC Errors - 14","FEC Errors - 15"]}},"7":{"nvlink":{"links":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],"expected_state":"Active","error_counters":["Malformed
+        packet Errors","Buffer overrun Errors","Rx Errors","Rx remote Errors","Rx General Errors","Local link integrity Errors","Tx
+        discards","Link recovery successful events","Link recovery failed events","Total link recovery events","Effective
+        Errors","Symbol Errors"],"observation_counters":["Tx packets","Tx bytes","Rx packets","Rx bytes","Effective BER","Symbol
+        BER","FEC Errors - 0","FEC Errors - 1","FEC Errors - 2","FEC Errors - 3","FEC Errors - 4","FEC Errors - 5","FEC Errors
+        - 6","FEC Errors - 7","FEC Errors - 8","FEC Errors - 9","FEC Errors - 10","FEC Errors - 11","FEC Errors - 12","FEC
+        Errors - 13","FEC Errors - 14","FEC Errors - 15"]}}}'
+      HEALTH_MODE: snapshot
+      MAX_KERNEL_LOG_AGE_SECONDS: '3600'
+      SAMPLE_INTERVAL_SECONDS: '10'
+      SCRATCH_ROOT: /results
+      XID_LOOKBACK_SECONDS: '3600'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: no-xid-errors
+      metric: xidEvents
+      operator: Maximum
+      expected: 0
+    - name: no-uncorrectable-ecc-growth
+      metric: eccUncorrectableDelta
+      operator: Maximum
+      expected: 0
+  - name: r07-gpu-gemm-bf16
+    displayName: R07 BF16 GEMM correctness
+    script: scripts/gpu-gemm-bf16.sh
+    timeout: 10m
+    dependsOn:
+    - r06-gpu-health:Completed
+    metrics:
+      bf16MinimumTflops: Throughput:TFLOP/s
+      gpu0MinTflops: Throughput:TFLOP/s
+      gpu1MinTflops: Throughput:TFLOP/s
+      gpu2MinTflops: Throughput:TFLOP/s
+      gpu3MinTflops: Throughput:TFLOP/s
+      gpu4MinTflops: Throughput:TFLOP/s
+      gpu5MinTflops: Throughput:TFLOP/s
+      gpu6MinTflops: Throughput:TFLOP/s
+      gpu7MinTflops: Throughput:TFLOP/s
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    env:
+      ABS_TOLERANCE: '1.0'
+      COMMAND_TIMEOUT_SECONDS: '600'
+      DURATION_SECONDS: '120'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      GEMM_K: '8192'
+      GEMM_M: '8192'
+      GEMM_N: '8192'
+      GPU_DEVICES: 0,1,2,3,4,5,6,7
+      INPUT_SEED: '1337'
+      ITERATIONS: '2'
+      MEMORY_BUDGET_MIB: '24576'
+      REL_TOLERANCE: '0.05'
+      SCRATCH_ROOT: /results
+      WORKSPACE_MIB: '384'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: bf16-throughput
+      metric: bf16MinimumTflops
+      operator: Minimum
+      expected: 1220
+  - name: r08-gpu-gemm-fp8
+    displayName: R08 FP8 GEMM correctness
+    script: scripts/gpu-gemm-fp8.sh
+    timeout: 10m
+    dependsOn:
+    - r07-gpu-gemm-bf16:Completed
+    metrics:
+      fp8MinimumTflops: Throughput:TFLOP/s
+      gpu0MinTflops: Throughput:TFLOP/s
+      gpu1MinTflops: Throughput:TFLOP/s
+      gpu2MinTflops: Throughput:TFLOP/s
+      gpu3MinTflops: Throughput:TFLOP/s
+      gpu4MinTflops: Throughput:TFLOP/s
+      gpu5MinTflops: Throughput:TFLOP/s
+      gpu6MinTflops: Throughput:TFLOP/s
+      gpu7MinTflops: Throughput:TFLOP/s
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    env:
+      ABS_TOLERANCE: '8.0'
+      COMMAND_TIMEOUT_SECONDS: '600'
+      DURATION_SECONDS: '120'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      GEMM_K: '8192'
+      GEMM_M: '8192'
+      GEMM_N: '8192'
+      GPU_DEVICES: 0,1,2,3,4,5,6,7
+      INPUT_SEED: '1337'
+      ITERATIONS: '2'
+      MEMORY_BUDGET_MIB: '24576'
+      REL_TOLERANCE: '0.20'
+      SCRATCH_ROOT: /results
+      WORKSPACE_MIB: '128'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: fp8-throughput
+      metric: fp8MinimumTflops
+      operator: Minimum
+      expected: 2540
+  - name: r09-softmax-determinism
+    displayName: R09 Softmax determinism
+    script: scripts/softmax-determinism.sh
+    timeout: 10m
+    dependsOn:
+    - r08-gpu-gemm-fp8:Completed
+    metrics:
+      softmaxErrors: Count
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    env:
+      ABS_TOLERANCE: '0.001'
+      COMMAND_TIMEOUT_SECONDS: '600'
+      DURATION_SECONDS: '120'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      GPU_DEVICES: 0,1,2,3,4,5,6,7
+      INPUT_SEED: '1337'
+      ITERATIONS: '2'
+      MEMORY_BUDGET_MIB: '8192'
+      REL_TOLERANCE: '0.01'
+      SCRATCH_ROOT: /results
+      SOFTMAX_COLUMNS: '1024'
+      SOFTMAX_DTYPES: float16,bfloat16,float32
+      SOFTMAX_ROWS: '128'
+      WORKSPACE_MIB: '128'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: softmax-deterministic
+      metric: softmaxErrors
+      operator: Maximum
+      expected: 0
+  - name: r10-nvbandwidth
+    displayName: R10 Local GPU bandwidth and latency
+    script: scripts/nvbandwidth.sh
+    timeout: 15m
+    dependsOn:
+    - r09-softmax-determinism:Completed
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    env:
+      COMMAND_TIMEOUT_SECONDS: '600'
+      DURATION_SECONDS: '300'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      GPU_DEVICES: 0,1,2,3,4,5,6,7
+      ITERATIONS: '1'
+      NVBANDWIDTH_BUFFER_MIB: '64'
+      NVBANDWIDTH_CASES: host_to_device_memcpy_ce,device_to_host_memcpy_ce,device_to_device_memcpy_read_ce,device_to_device_memcpy_write_ce,host_device_latency_sm,device_to_device_latency_sm
+      NVBANDWIDTH_LIMITS_JSON: '{}'
+      NVBANDWIDTH_SAMPLES: '5'
+      SCRATCH_ROOT: /results
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+  - name: r11-nccl-nvlink
+    displayName: R11 Local NCCL NVLink all-reduce
+    script: scripts/nccl-nvlink.sh
+    timeout: 10m
+    dependsOn:
+    - r10-nvbandwidth:Completed
+    metrics:
+      ncclNvlink32MiBGbps: Bandwidth:GB/s
+      ncclNvlink32GiBGbps: Bandwidth:GB/s
+    security:
+      ipcLock: true
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    env:
+      COMMAND_TIMEOUT_SECONDS: '600'
+      DURATION_SECONDS: '300'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      GPU_DEVICES: 0,1,2,3,4,5,6,7
+      ITERATIONS: '1'
+      NCCL_MESSAGE_SIZES_BYTES: 33554432,34359738368
+      NCCL_MIN_BUS_BANDWIDTH_GBPS_JSON: '{}'
+      NCCL_TEST_ITERATIONS: '5'
+      NCCL_WARMUP_ITERATIONS: '1'
+      SCRATCH_ROOT: /results
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: nccl-nvlink-32mb-bandwidth
+      metric: ncclNvlink32MiBGbps
+      operator: Minimum
+      expected: 385.4
+    - name: nccl-nvlink-32gb-bandwidth
+      metric: ncclNvlink32GiBGbps
+      operator: Minimum
+      expected: 641.08
+  - name: r12-nccl-backend
+    displayName: R12 Explicit NCCL backend all-reduce
+    script: scripts/nccl-backend.sh
+    timeout: 10m
+    dependsOn:
+    - r11-nccl-nvlink:Completed
+    metrics:
+      ncclBackend32MiBGbps: Bandwidth:GB/s
+      ncclBackendLargePayloadGbps: Bandwidth:GB/s
+    security:
+      hostNetwork: true
+      ipcLock: true
+      privileged: true
+      runAsRoot: true
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    env:
+      COMMAND_TIMEOUT_SECONDS: '600'
+      DURATION_SECONDS: '300'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      GPU_DEVICES: 0,1,2,3,4,5,6,7
+      ITERATIONS: '1'
+      NCCL_BACKEND: IB
+      NCCL_IB_HCAS: ibp4s0:1,ibp20s0:1,ibp100s0:1,ibp116s0:1,ibp132s0:1,ibp228s0:1,ibp244s0:1
+      NCCL_MESSAGE_SIZES_BYTES: 33554432,34359738368
+      NCCL_MIN_BUS_BANDWIDTH_GBPS_JSON: '{}'
+      NCCL_SOCKET_INTERFACE: bond0
+      NCCL_TEST_ITERATIONS: '5'
+      NCCL_WARMUP_ITERATIONS: '1'
+      SCRATCH_ROOT: /results
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: nccl-backend-32mb-bandwidth
+      metric: ncclBackend32MiBGbps
+      operator: Minimum
+      expected: 70
+    - name: nccl-backend-large-payload-bandwidth
+      metric: ncclBackendLargePayloadGbps
+      operator: Minimum
+      expected: 90
+  - name: r13-cpu-stream
+    displayName: R13 CPU NUMA STREAM-like correctness
+    script: scripts/cpu-stream.sh
+    timeout: 10m
+    dependsOn:
+    - r12-nccl-backend:Completed
+    metrics:
+      cpuStreamMinimumMBps: Bandwidth:MB/s
+      copyWorstMBps: Bandwidth:MB/s
+      copyMeanMBps: Bandwidth:MB/s
+      scaleWorstMBps: Bandwidth:MB/s
+      scaleMeanMBps: Bandwidth:MB/s
+      addWorstMBps: Bandwidth:MB/s
+      addMeanMBps: Bandwidth:MB/s
+      triadWorstMBps: Bandwidth:MB/s
+      triadMeanMBps: Bandwidth:MB/s
+    security:
+      hostPaths:
+      - path: /proc/cpuinfo
+        mountPath: /host/proc/cpuinfo
+        readOnly: true
+      - path: /sys
+        mountPath: /host/sys
+        readOnly: true
+    resources:
+      requests:
+        cpu: '128'
+        memory: 4Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '128'
+        memory: 8Gi
+        nvidia.com/gpu: '8'
+    env:
+      COMMAND_TIMEOUT_SECONDS: '600'
+      CPU_LIST: 0-31
+      C_COMPILER: /usr/bin/cc
+      DURATION_SECONDS: '10'
+      EXPECTED_CPU_MODEL_REGEX: ^AMD EPYC 9575F 64-Core Processor$
+      EXPECTED_NUMA_NODE_COUNT: '2'
+      EXPECTED_ONLINE_CPU_COUNT: '256'
+      NUMA_NODES: '0'
+      SCRATCH_ROOT: /results
+      STREAM_ABS_TOLERANCE: '0.000000001'
+      STREAM_ALPHA: '3.0'
+      STREAM_ELEMENTS: '67108864'
+      STREAM_ITERATIONS: '2'
+      STREAM_LIMITS_JSON: '{"add":50000,"copy":50000,"scale":50000,"triad":50000}'
+      STREAM_MAX_BYTES: '2147483648'
+      STREAM_REL_TOLERANCE: '0.000000001'
+      STREAM_THREADS: '32'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: cpu-stream-bandwidth
+      metric: cpuStreamMinimumMBps
+      operator: Minimum
+      expected: 50000
+  - name: r14-fio-storage
+    displayName: R14 Scratch storage fio
+    requires:
+    - certification-storage
+    script: scripts/fio-storage.sh
+    timeout: 15m
+    dependsOn:
+    - r13-cpu-stream:Completed
+    security:
+      hostPaths:
+      - path: /var/lib/unbounded/certification-storage
+        mountPath: /var/lib/unbounded/certification-storage
+        readOnly: false
+      - path: /sys
+        mountPath: /host/sys
+        readOnly: true
+    resources:
+      requests:
+        cpu: '8'
+        memory: 8Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 16Gi
+        nvidia.com/gpu: '8'
+    env:
+      COMMAND_TIMEOUT_SECONDS: '600'
+      DURATION_SECONDS: '30'
+      EXPECTED_BLOCK_DEVICE: md0
+      EXPECTED_BLOCK_MEMBERS_JSON: '["nvme0n1","nvme1n1","nvme2n1","nvme3n1","nvme4n1","nvme5n1","nvme6n1","nvme7n1"]'
+      EXPECTED_FILESYSTEM_TYPE: ext4
+      EXPECTED_MOUNT_SOURCE: /dev/md0[/certification/certification-storage]
+      FIO_BIN: /usr/bin/fio
+      FIO_BLOCK_BYTES: '1048576'
+      FIO_BYTES: '1073741824'
+      FIO_DIRECT: '1'
+      FIO_IODEPTH: '1'
+      FIO_IOENGINE: sync
+      FIO_JOBS: '1'
+      FIO_LIMITS_JSON: '{}'
+      FIO_RANDOM_SEED: '1337'
+      SCRATCH_ROOT: /var/lib/unbounded/certification-storage
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+  - name: r15-gpu-burn
+    displayName: R15 Coupled GPU burn canary
+    script: scripts/gpu-burn-canary.sh
+    timeout: 3h
+    dependsOn:
+    - r14-fio-storage:Completed
+    security:
+      privileged: true
+      hostPaths:
+      - path: /var/lib/certification
+        mountPath: /var/lib/certification
+        readOnly: false
+      runAsRoot: true
+    env:
+      BURN_DURATION_SECONDS: '7200'
+      CPU_WORKERS: '32'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      MEMORY_MIB: '8192'
+      OBSERVED_GPU_ALLOCATABLE: '8'
+      OBSERVED_GPU_CAPACITY: '8'
+      POWER_LIMIT_CONSECUTIVE_SAMPLES: '3'
+      POWER_LIMIT_TOLERANCE_PERCENT: '5'
+      SAMPLE_INTERVAL_SECONDS: '10'
+      STORAGE_MIB: '8192'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+  - name: r16-gpu-one-device
+    displayName: R16 Single-GPU runtime delivery
+    script: scripts/gpu-one-device.sh
+    timeout: 5m
+    dependsOn:
+    - r15-gpu-burn:Completed
+    metrics:
+      visibleGpuCount: Count:devices
+      cudaInitialized: Boolean
+    resources:
+      requests:
+        cpu: '2'
+        memory: 4Gi
+        nvidia.com/gpu: '1'
+      limits:
+        cpu: '4'
+        memory: 8Gi
+        nvidia.com/gpu: '1'
+    env:
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: one-gpu-visible
+      metric: visibleGpuCount
+      operator: Range
+      minimum: 1
+      maximum: 1
+    - name: cuda-initialized
+      metric: cudaInitialized
+      operator: BooleanEquals
+      expected: true
+  - name: r17-scratch-contract
+    displayName: R17 Persistent scratch contract
+    requires:
+    - certification-storage
+    script: scripts/scratch-contract.sh
+    timeout: 5m
+    dependsOn:
+    - r16-gpu-one-device:Completed
+    metrics:
+      freeBytes: Gauge:bytes
+      nonRootWritable: Boolean
+    security:
+      hostPaths:
+      - path: /var/lib/unbounded/certification-storage
+        mountPath: /var/lib/unbounded/certification-storage
+        readOnly: false
+    resources:
+      requests:
+        cpu: '2'
+        memory: 2Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '4'
+        memory: 4Gi
+        nvidia.com/gpu: '8'
+    env:
+      EXPECTED_FILESYSTEM_TYPE: ext4
+      EXPECTED_MOUNT_SOURCE_REGEX: ^/dev/md0\[/certification/certification-storage\]$
+      MINIMUM_FREE_BYTES: '107374182400'
+      SCRATCH_CONTRACT_PATH: /var/lib/unbounded/certification-storage
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: minimum-scratch-free
+      metric: freeBytes
+      operator: Minimum
+      expected: 107374182400
+    - name: non-root-writable
+      metric: nonRootWritable
+      operator: BooleanEquals
+      expected: true
+  - name: r18-dcgm-telemetry
+    displayName: R18 GPU telemetry coverage
+    script: scripts/dcgm-telemetry.sh
+    timeout: 5m
+    dependsOn:
+    - r17-scratch-contract:Completed
+    metrics:
+      requiredMetricFamilies: Count
+      completeMetricFamilies: Count
+    security:
+      hostNetwork: true
+    resources:
+      requests:
+        cpu: '2'
+        memory: 2Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '4'
+        memory: 4Gi
+        nvidia.com/gpu: '8'
+    env:
+      DCGM_METRICS_ENDPOINT: http://127.0.0.1:9400/metrics
+      DCGM_REQUIRED_METRICS_JSON: '["DCGM_FI_DEV_FB_USED","DCGM_FI_DEV_GPU_TEMP_CELSIUS","DCGM_FI_DEV_GPU_UTIL","DCGM_FI_DEV_NVLINK_THROUGHPUT_TOTAL","DCGM_FI_DEV_PCIE_REPLAY_TOTAL","DCGM_FI_DEV_BOARD_POWER_WATTS","DCGM_FI_DEV_ROW_REMAP_FAILED","DCGM_FI_DEV_SM_CLOCK"]'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_INDICES_JSON: '[0,1,2,3,4,5,6,7]'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: all-required-metrics-present
+      metric: completeMetricFamilies
+      operator: Range
+      minimum: 8
+      maximum: 8
+  - name: r19-qwen38-flash-vllm
+    displayName: R19 Qwen3.8 Flash vLLM serving
+    requires:
+    - certification-storage
+    script: scripts/vllm-inference.sh
+    timeout: 4h
+    dependsOn:
+    - r18-dcgm-telemetry:Completed
+    metrics:
+      serviceReady: Boolean
+      modelIdentity: Status
+      modelRevision: Status
+      observedGpuCount: Count:devices
+      activeGpuCount: Count:devices
+      modelLoadSeconds: Gauge:s
+      promptTokens: Count:tokens
+      completionTokens: Count:tokens
+      endToEndLatency: Latency:ms
+      timeToFirstToken: Latency:ms
+      outputTokensPerSecond: Throughput:tokens/s
+      gpuMemoryUsed: Gauge:bytes
+      peakGpuUtilization: Gauge:percent
+      concurrentRequestSuccesses: Count:requests
+      cleanShutdown: Boolean
+    security:
+      ipcLock: true
+      hostPaths:
+      - path: /var/lib/unbounded/certification-storage
+        mountPath: /var/lib/unbounded/certification-storage
+        readOnly: false
+    resources:
+      requests:
+        cpu: '64'
+        memory: 256Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '128'
+        memory: 768Gi
+        nvidia.com/gpu: '8'
+    env:
+      CHAT_TEMPLATE_KWARGS_JSON: '{"enable_thinking":false}'
+      CONCURRENT_REQUESTS: '4'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_SUBSTRING: '42'
+      LONG_CONTEXT_WORDS: '2048'
+      MAX_TOKENS: '64'
+      MINIMUM_FREE_BYTES: '236223201280'
+      MODEL_CACHE_ROOT: /var/lib/unbounded/certification-storage/huggingface
+      MODEL_ID: Qwen/Qwen3.8-Flash-Next-FP8
+      MODEL_REVISION: 7fb48d708ca6cd8eeed8f4db0433be18af96984f
+      PROMPT: Reply with only the number 42.
+      REQUEST_TIMEOUT_SECONDS: '900'
+      SERVED_MODEL_NAME: qwen38-flash-next-fp8
+      SERVER_ARGS_JSON: '["--max-num-seqs","16","--enable-prefix-caching","--enable-expert-parallel","--tensor-parallel-size","8","--kv-cache-dtype","fp8","--attention-config.indexer_kv_dtype","fp8","--enable-auto-tool-choice","--tool-call-parser","qwen3_coder","--reasoning-parser","qwen3","--speculative-config","{\"method\":\"mtp\",\"num_speculative_tokens\":3}","--language-model-only"]'
+      STARTUP_TIMEOUT_SECONDS: '7200'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: service-ready
+      metric: serviceReady
+      operator: BooleanEquals
+      expected: true
+    - name: eight-gpus-visible
+      metric: observedGpuCount
+      operator: Range
+      minimum: 8
+      maximum: 8
+    - name: eight-gpus-active
+      metric: activeGpuCount
+      operator: Range
+      minimum: 8
+      maximum: 8
+    - name: prompt-observed
+      metric: promptTokens
+      operator: Minimum
+      expected: 1
+    - name: completion-observed
+      metric: completionTokens
+      operator: Minimum
+      expected: 1
+    - name: concurrent-requests-succeeded
+      metric: concurrentRequestSuccesses
+      operator: Range
+      minimum: 4
+      maximum: 4
+    - name: clean-shutdown
+      metric: cleanShutdown
+      operator: BooleanEquals
+      expected: true
+  - name: r20-deepseek-v41-flash-vllm
+    displayName: R20 DeepSeek V4.1 Flash vLLM serving
+    requires:
+    - certification-storage
+    script: scripts/vllm-inference.sh
+    timeout: 4h
+    dependsOn:
+    - r19-qwen38-flash-vllm:Completed
+    metrics:
+      serviceReady: Boolean
+      modelIdentity: Status
+      modelRevision: Status
+      observedGpuCount: Count:devices
+      activeGpuCount: Count:devices
+      modelLoadSeconds: Gauge:s
+      promptTokens: Count:tokens
+      completionTokens: Count:tokens
+      endToEndLatency: Latency:ms
+      timeToFirstToken: Latency:ms
+      outputTokensPerSecond: Throughput:tokens/s
+      gpuMemoryUsed: Gauge:bytes
+      peakGpuUtilization: Gauge:percent
+      concurrentRequestSuccesses: Count:requests
+      cleanShutdown: Boolean
+    security:
+      ipcLock: true
+      hostPaths:
+      - path: /var/lib/unbounded/certification-storage
+        mountPath: /var/lib/unbounded/certification-storage
+        readOnly: false
+    resources:
+      requests:
+        cpu: '64'
+        memory: 256Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '128'
+        memory: 768Gi
+        nvidia.com/gpu: '8'
+    env:
+      CHAT_TEMPLATE_KWARGS_JSON: '{"thinking":false}'
+      CONCURRENT_REQUESTS: '4'
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_SUBSTRING: '42'
+      LONG_CONTEXT_WORDS: '2048'
+      MAX_TOKENS: '64'
+      MINIMUM_FREE_BYTES: '644245094400'
+      MODEL_CACHE_ROOT: /var/lib/unbounded/certification-storage/huggingface
+      MODEL_ID: deepseek-ai/DeepSeek-V4.1-Flash-1017
+      MODEL_REVISION: 08c8657f02291e11b6f6b63e0e16014f8e748518
+      PROMPT: Reply with only the number 42.
+      REQUEST_TIMEOUT_SECONDS: '900'
+      SERVED_MODEL_NAME: deepseek-v41-flash-1017
+      SERVER_ARGS_JSON: '["--tokenizer-mode","deepseek_v41","--enable-expert-parallel","--tensor-parallel-size","8","--kv-cache-dtype","fp8","--gpu-memory-utilization","0.93","--max-num-seqs","8","--enable-auto-tool-choice","--tool-call-parser","deepseek_v41","--reasoning-parser","deepseek_v41","--speculative-config","{\"method\":\"dspark\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\",\"enable_adaptive_verification\":false}","--language-model-only"]'
+      STARTUP_TIMEOUT_SECONDS: '7200'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: service-ready
+      metric: serviceReady
+      operator: BooleanEquals
+      expected: true
+    - name: eight-gpus-visible
+      metric: observedGpuCount
+      operator: Range
+      minimum: 8
+      maximum: 8
+    - name: eight-gpus-active
+      metric: activeGpuCount
+      operator: Range
+      minimum: 8
+      maximum: 8
+    - name: prompt-observed
+      metric: promptTokens
+      operator: Minimum
+      expected: 1
+    - name: completion-observed
+      metric: completionTokens
+      operator: Minimum
+      expected: 1
+    - name: concurrent-requests-succeeded
+      metric: concurrentRequestSuccesses
+      operator: Range
+      minimum: 4
+      maximum: 4
+    - name: clean-shutdown
+      metric: cleanShutdown
+      operator: BooleanEquals
+      expected: true
+  - name: r21-hbm-correctness
+    displayName: R21 HBM pattern correctness
+    script: scripts/gpu-hbm-correctness.sh
+    timeout: 45m
+    dependsOn:
+    - r20-deepseek-v41-flash-vllm:Completed
+    metrics:
+      hbmGpuCount: Count:devices
+      hbmIterations: Count:iterations
+      hbmMismatchCount: Count:bytes
+      hbmPatternPasses: Count:chunks
+      hbmTestedBytesPerGpuMinimum: Gauge:bytes
+      hbmTestedBytesTotal: Gauge:bytes
+      diagnosticMessage: Status
+    resources:
+      requests:
+        cpu: '4'
+        memory: 8Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '8'
+        memory: 16Gi
+        nvidia.com/gpu: '8'
+    env:
+      EXPECTED_GPU_COUNT: '8'
+      EXPECTED_GPU_PRODUCT_REGEX: ^NVIDIA B200$
+      GPU_DEVICES: 0,1,2,3,4,5,6,7
+      HBM_CHUNK_MIB: '4096'
+      HBM_ITERATIONS: '2'
+      HBM_MEMORY_FRACTION: '0.80'
+      HBM_MINIMUM_TESTED_BYTES_PER_GPU: '137438953472'
+      HBM_RESERVE_MIB: '8192'
+      HBM_VERIFY_BLOCK_MIB: '64'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: all-gpus-tested
+      metric: hbmGpuCount
+      operator: Range
+      minimum: 8
+      maximum: 8
+    - name: no-hbm-mismatches
+      metric: hbmMismatchCount
+      operator: Maximum
+      expected: 0
+    - name: minimum-hbm-coverage
+      metric: hbmTestedBytesPerGpuMinimum
+      operator: Minimum
+      expected: 137438953472
+- name: readiness
+  stages:
+  - name: readiness-dcgm-level4
+    displayName: DCGM Level 4 readiness
+    script: scripts/dcgm-level4.sh
+    runtime: dcgm
+    timeout: 2h
+    dependsOn:
+    - r21-hbm-correctness:Completed
+    env:
+      DCGM_HOST: 127.0.0.1:5555
+      EXPECTED_GPU_COUNT: '8'
+      CERTIFICATION_READINESS_SUITE: dcgm-level4
+    metrics:
+      observedGPUCount: Count:devices
+      coveredGPUCount: Count:devices
+      testCount: Count:tests
+    security:
+      hostNetwork: true
+    resources:
+      requests:
+        cpu: '4'
+        memory: 16Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: eight-gpus-observed
+      metric: observedGPUCount
+      operator: Range
+      minimum: 8
+      maximum: 8
+    - name: eight-gpus-covered
+      metric: coveredGPUCount
+      operator: Range
+      minimum: 8
+      maximum: 8
+  - name: readiness-nemotron-5-8b
+    displayName: Nemotron 5 8B training readiness
+    requires:
+    - certification-storage
+    script: scripts/nemotron5-8b.sh
+    timeout: 2h
+    dependsOn:
+    - readiness-dcgm-level4:Completed
+    env:
+      EXPECTED_GPU_COUNT: '8'
+      CERTIFICATION_READINESS_SUITE: nemotron-5-8b-training
+    metrics:
+      worldSize: Count:devices
+      tokensPerSecond: Throughput:tokens/s
+      initialLoss: Gauge
+      finalLoss: Gauge
+      nonFiniteGradientCount: Count
+      modelParameterCount: Count:parameters
+      steps: Count:steps
+    security:
+      ipcLock: true
+      hostPaths:
+      - path: /var/lib/unbounded/certification-storage
+        mountPath: /var/lib/unbounded/certification-storage
+        readOnly: true
+    resources:
+      requests:
+        cpu: '32'
+        memory: 256Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '64'
+        memory: 512Gi
+        nvidia.com/gpu: '8'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+    - name: eight-training-ranks
+      metric: worldSize
+      operator: Range
+      minimum: 8
+      maximum: 8
+    - name: finite-gradients
+      metric: nonFiniteGradientCount
+      operator: Maximum
+      expected: 0
+  - name: readiness-nccl-all-gather
+    displayName: Intra-node NCCL all-gather readiness
+    script: scripts/nccl-collective.sh
+    timeout: 30m
+    dependsOn:
+    - readiness-nemotron-5-8b:Completed
+    env:
+      NCCL_MESSAGE_SIZES_BYTES: 33554432,34359738368
+      NCCL_MIN_BUS_BANDWIDTH_GBPS_JSON: '{"33554432":100,"34359738368":300}'
+      EXPECTED_GPU_COUNT: '8'
+      CERTIFICATION_READINESS_SUITE: nccl-all-gather
+      CERTIFICATION_NCCL_COLLECTIVE: all-gather
+    metrics:
+      minimumBusBandwidthGBps: Bandwidth:GB/s
+    security:
+      ipcLock: true
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
+  - name: readiness-nccl-all-to-all
+    displayName: Intra-node NCCL all-to-all readiness
+    script: scripts/nccl-collective.sh
+    timeout: 30m
+    dependsOn:
+    - readiness-nccl-all-gather:Completed
+    env:
+      NCCL_MESSAGE_SIZES_BYTES: 33554432,34359738368
+      NCCL_MIN_BUS_BANDWIDTH_GBPS_JSON: '{"33554432":100,"34359738368":300}'
+      EXPECTED_GPU_COUNT: '8'
+      CERTIFICATION_READINESS_SUITE: nccl-all-to-all
+      CERTIFICATION_NCCL_COLLECTIVE: alltoall
+    metrics:
+      minimumBusBandwidthGBps: Bandwidth:GB/s
+    security:
+      ipcLock: true
+    resources:
+      requests:
+        cpu: '8'
+        memory: 32Gi
+        nvidia.com/gpu: '8'
+      limits:
+        cpu: '16'
+        memory: 64Gi
+        nvidia.com/gpu: '8'
+    assertions:
+    - name: canonical-script-pass
+      metric: scriptResult
+      operator: StatusEquals
+      expected: Pass
