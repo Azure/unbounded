@@ -364,7 +364,13 @@ func fetchClusterStatus(ctx context.Context, health *healthState, pullEnabled bo
 
 				defer func() { <-sem }()
 
-				overview, fetchErr := fetchNodeOverview(ctx, nodeName, ip, health.nodeAgentHealthPort)
+				auth, authErr := health.statusAuth(nodeName)
+				if authErr != nil {
+					resultCh <- nodeResult{nodeName: nodeName, err: authErr}
+					return
+				}
+
+				overview, fetchErr := fetchNodeOverview(ctx, nodeName, ip, health.nodeAgentHealthPort+1000, auth)
 				resultCh <- nodeResult{nodeName: nodeName, overview: overview, err: fetchErr}
 			}(pn.nodeName, pn.nodeIP)
 		}

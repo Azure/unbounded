@@ -306,8 +306,8 @@ curl http://<node-agent-pod-ip>:9998/readyz
 #### Node Status Endpoint
 
 ```bash
-# Node status JSON (full tunnel, route, and health state)
-curl http://<node-agent-pod-ip>:9998/status/json
+# Local node status JSON (full tunnel, route, and health state)
+curl http://127.0.0.1:9998/status/json
 ```
 
 #### Controller Status Endpoints
@@ -689,9 +689,15 @@ ip route show dev wg51821
 
 ### Health Endpoints and Status Reporting
 
-#### Node Agent Endpoints (Port 9998)
+#### Node Agent Endpoints
 
-The node agent status server listens on port 9998 (configurable via `--health-port`):
+The node agent serves unauthenticated probes and metrics over HTTP on port 9998
+(configurable via `--health-port`). Its status paths are accessible there only
+from loopback for local tools. The controller uses authenticated HTTPS on
+`--health-port` plus 1000 (10998 by default): it verifies the controller-CA-signed
+node certificate and the agent verifies the controller service account token
+with Kubernetes TokenReview. The agent obtains a short-lived serving certificate
+using its node-bound token; the CA private key stays with the controller.
 
 | Path | Method | Description |
 |------|--------|-------------|
@@ -699,15 +705,15 @@ The node agent status server listens on port 9998 (configurable via `--health-po
 | `/readyz` | GET | Readiness probe |
 | `/status/json` | GET | Full node status (tunnels, routes, health, BPF entries) |
 | `/status/summary` | GET | Overview metadata and observed counts, without diagnostic arrays |
-| `/status` | GET | Human-readable status page |
+| `/status` | GET | Full node status JSON |
 | `/metrics` | GET | Prometheus metrics |
 
 ```bash
 # Liveness check
 curl http://<node-agent-pod-ip>:9998/healthz
 
-# Full status JSON (includes BpfEntries)
-curl http://<node-agent-pod-ip>:9998/status/json
+# Full status JSON on the node host (includes BpfEntries)
+curl http://127.0.0.1:9998/status/json
 
 # Prometheus metrics
 curl http://<node-agent-pod-ip>:9998/metrics

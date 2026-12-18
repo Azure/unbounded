@@ -270,6 +270,7 @@ func startServer(ctx context.Context, healthPort int, requireDashboardAuth bool,
 	registerPushHandlers(mux, health, webhookServer, wsSemaphore, tokenIssuer)
 	registerDashboardHandlers(mux, health, broadcaster, requireDashboardAuth, webhookServer, dashAuthorizer, tokenIssuer)
 	registerTokenEndpoints(mux, health, webhookServer, tokenIssuer, tokenCfg)
+	mux.HandleFunc("/cert/node", nodeServingCertificateHandler(certMgr, tokenCfg))
 	startStatusCacheCleanupLoop(health)
 
 	if healthPort > 0 {

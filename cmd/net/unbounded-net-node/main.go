@@ -832,6 +832,7 @@ func run(cfg *config) (resultErr error) {
 
 	if cfg.HealthPort > 0 {
 		go startHealthServer(cfg.HealthPort, healthState)
+		go startSecureStatusServer(ctx, cfg.HealthPort, healthState, clientset, os.Getenv("POD_NAMESPACE"))
 	}
 
 	adoptedAssignment, err := waitForNodeAssignment(ctx, clientset, cfg.NodeName)

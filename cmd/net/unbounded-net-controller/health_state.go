@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
+	"github.com/Azure/unbounded/cmd/net/internal/certmanager"
 	"github.com/Azure/unbounded/cmd/net/internal/controller"
 )
 
@@ -28,6 +29,8 @@ import (
 type healthState struct {
 	clientset             kubernetes.Interface
 	nodeAgentHealthPort   int
+	nodeServingCA         *certmanager.CertManager
+	nodeStatusCredentials func(string) (nodeStatusAuth, error)
 	healthPort            int
 	azureTenantID         string
 	leaderElectionNS      string
