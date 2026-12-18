@@ -402,6 +402,12 @@ func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duratio
 		return s.idle(p.now, err.Error()), 0, nil
 	}
 
+	if !s.ReservedAt.IsZero() && s.ReservedApp != strings.ToLower(check.AppID) {
+		// Keep the reservation charge but don't delay the new app by a
+		// full check interval for a check we never made.
+		return p.state.idle(p.now, "application changed after reservation"), 0, nil
+	}
+
 	if err := r.Drainer.Check(ctx, p.node.Name, drain.Options(p.settings.Drain)); err != nil {
 		reason := "the node can't be drained now: " + err.Error()
 		r.event(p, corev1.EventTypeWarning, "DrainBlocked", reason)
@@ -618,6 +624,7 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 
 	switch status.Code {
 	case contract.CodeSuccess:
+		s.ProbeSucceededAt = p.now
 		if s.operationExpired(p.now, p.settings) {
 			return s.expiredStage(p.now), 0, nil
 		}
@@ -635,6 +642,15 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 			return s, 0, err
 		}
 
+		if next, allowed, err := r.allowDisruption(ctx, s); !allowed {
+			return next, 0, err
+		}
+
+		p.now = r.now()
+		if s.operationExpired(p.now, p.settings) {
+			return s.expiredStage(p.now), 0, nil
+		}
+
 		s.Phase = PhaseDraining
 		s.Reason = ""
 		s.Since = p.now
@@ -645,6 +661,8 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		if !p.atTarget() {
 			return waitForTarget(p, p.settings.StageDeadline(), false), pollInterval, nil
 		}
+
+		s.ProbeSucceededAt = p.now
 
 		s.Attempts = 0
 
@@ -717,6 +735,10 @@ func (r *Reconciler) draining(ctx context.Context, p *pass) (State, time.Duratio
 		return s, 0, nil
 	}
 
+	if next, allowed, err := r.allowDisruption(ctx, s); !allowed {
+		return next, 0, err
+	}
+
 	if now := r.now(); now.Sub(s.Since) >= p.settings.DrainDeadline || !p.settings.TimeLeftToFinalize(s.grantedAt(), now) {
 		return s.failed(now, "authorization expired before eviction"), 0, nil
 	}
@@ -732,6 +754,10 @@ func (r *Reconciler) draining(ctx context.Context, p *pass) (State, time.Duratio
 		s.Reason = fmt.Sprintf("%d pods left to move", left)
 
 		return s, drainInterval, nil
+	}
+
+	if next, allowed, err := r.allowDisruption(ctx, s); !allowed {
+		return next, 0, err
 	}
 
 	p.now = r.now()
@@ -1190,6 +1216,10 @@ func waitForStatus(p *pass, status *contract.Status, keepTaint bool) State {
 	}
 
 	if !s.Acknowledged {
+		if s.Phase == PhaseStaging {
+			s.ProbeFailedAt = p.now
+		}
+
 		return s.held(p.now, fmt.Sprintf("the agent didn't answer the %s request within %s", s.Request.Operation, p.settings.StatusDeadline), keepTaint)
 	}
 

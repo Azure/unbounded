@@ -102,6 +102,7 @@ func testClientWith(t *testing.T, funcs interceptor.Funcs, objects ...client.Obj
 		WithScheme(testScheme(t)).
 		WithObjects(objects...).
 		WithIndex(&unboundedv1alpha3.Machine{}, MachineNodeIndex, IndexMachineNode).
+		WithIndex(&unboundedv1alpha3.Machine{}, HeldAppIndex, IndexHeldApp).
 		WithInterceptorFuncs(funcs).
 		Build()
 }

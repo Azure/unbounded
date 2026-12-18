@@ -154,6 +154,11 @@ func runController(ctx context.Context, cfg Config) error {
 	}
 
 	wake := controller.NewWakeup()
+
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &unboundedv1alpha3.Machine{}, controller.HeldAppIndex, controller.IndexHeldApp); err != nil {
+		return fmt.Errorf("index application holds: %w", err)
+	}
+
 	writes := &controller.Writes{}
 	keys := contract.KeysFor(cfg.TridentAnnotationPrefix)
 
