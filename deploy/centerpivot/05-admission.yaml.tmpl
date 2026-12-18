@@ -29,7 +29,7 @@ spec:
       expression: "request.userInfo.username == 'system:serviceaccount:{{ default "unbounded-system" .Namespace }}:centerpivot'"
   variables:
     - name: allowedSources
-      expression: "[]"
+      expression: {{ default "[]" .AllowedSources | quote }}
   validations:
     - expression: "object.status == oldObject.status"
       message: "centerpivot may not change a Node's status"
