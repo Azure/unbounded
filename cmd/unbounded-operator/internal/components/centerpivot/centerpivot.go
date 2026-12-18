@@ -125,7 +125,11 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 	}
 
 	control := operatorapi.Control{Enabled: enabled, Allowed: sources}
+
 	now := c.clock()
+	if !enabled {
+		control.ShutdownSince = now
+	}
 
 	if installed.Data != nil {
 		previous, err := operatorapi.ReadControl(installed.Data[operatorapi.ControlKey])
@@ -174,7 +178,7 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 	}
 
 	if !enabled {
-		return plan, component.NotReadyAfter("ShuttingDown", "new updates are disabled; retaining the controller for cleanup", 30*time.Second), nil
+		return c.shutdown(ctx, env, plan, control, now)
 	}
 
 	result, err := c.statusResult(ctx, env)
