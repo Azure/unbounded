@@ -1486,7 +1486,7 @@ func TestTheNodesAppLabelChoosesItsApp(t *testing.T) {
 
 	state := stateOf(t, c, "unlabeled")
 	assert.Equal(t, PhaseIdle, state.Phase)
-	assert.Contains(t, state.Reason, "the Site has 2 apps")
+	assert.Contains(t, state.Reason, "the policy has 2 apps")
 }
 
 func nodeOf(t *testing.T, c client.Client, name string) *corev1.Node {

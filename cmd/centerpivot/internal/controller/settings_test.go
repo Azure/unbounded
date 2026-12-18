@@ -115,7 +115,7 @@ func TestValidate(t *testing.T) {
 			change: func(spec *unboundedv1alpha3.CenterPivotComponentSpec) {
 				spec.UpdateTimeout = &metav1.Duration{Duration: time.Hour}
 			},
-			wantErr: "updateTimeout 1h0m0s is shorter than the 1h40m0s an update may hold its grant",
+			wantErr: "updateTimeout 1h0m0s must fit",
 		},
 		{
 			name: "a percentage that isn't one",
@@ -129,7 +129,7 @@ func TestValidate(t *testing.T) {
 			change: func(spec *unboundedv1alpha3.CenterPivotComponentSpec) {
 				spec.NebraskaURL = "https:///v1/update"
 			},
-			wantErr: "isn't an https URL with a host",
+			wantErr: "HTTPS URL with a host",
 		},
 	}
 	for _, tt := range tests {
