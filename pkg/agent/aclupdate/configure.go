@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -35,7 +36,8 @@ const (
 	FinalizeTimeout = 10 * time.Minute
 
 	// unit performs Azure Container Linux's A/B updates.
-	unit = "trident-acl-agent.service"
+	unit          = "trident-acl-agent.service"
+	managedHeader = "# Managed by the host agent for annotation-driven ACL updates."
 	// dropInName sorts after the drop-ins ACL images ship, such as
 	// override.conf, which sets the same variables. systemd applies a
 	// unit's drop-ins from every directory in filename order, and the last
@@ -95,6 +97,88 @@ func (h tridentACLAgentHost) pending() string { return filepath.Join(h.dir, "rel
 type Config struct {
 	Enabled          bool
 	AnnotationPrefix string
+	// ConfigDir is a dedicated, absolute directory for the agent's kubeconfig
+	// and service markers. DropInName is a basename in the unit's drop-in
+	// directory. Leave either empty for its default. Keep them stable from
+	// first reconciliation through reset, including when disabling updates.
+	ConfigDir  string
+	DropInName string
+}
+
+var (
+	safeDir    = regexp.MustCompile(`^/[A-Za-z0-9_./-]+$`)
+	safeDropIn = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.conf$`)
+)
+
+func (h tridentACLAgentHost) withPaths(cfg Config) (tridentACLAgentHost, error) {
+	if dir := cfg.ConfigDir; dir != "" {
+		if !safeDir.MatchString(dir) || filepath.Clean(dir) != dir {
+			return h, fmt.Errorf("invalid Trident configuration directory %q", dir)
+		}
+
+		h.dir = dir
+	}
+
+	if name := cfg.DropInName; name != "" {
+		if !safeDropIn.MatchString(name) {
+			return h, fmt.Errorf("invalid Trident drop-in name %q", name)
+		}
+
+		h.dropIn = filepath.Join(filepath.Dir(h.dropIn), name)
+	}
+
+	return h, nil
+}
+
+// An existing drop-in must identify our kubeconfig. For a custom location
+// refuse to take over an existing kubeconfig unless a previous pass left
+// the matching drop-in or a pending write for this exact location.
+func (h tridentACLAgentHost) checkPaths() error {
+	for _, path := range []string{h.dir, h.kubeconfig(), h.dropIn, h.enabledMarker(), h.pending()} {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+
+		if err != nil {
+			return err
+		}
+
+		if (path == h.dir && !info.IsDir()) || (path != h.dir && !info.Mode().IsRegular()) {
+			return fmt.Errorf("unexpected file type at %s", path)
+		}
+	}
+
+	pending, err := os.ReadFile(h.pending())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	if err == nil && string(pending) != h.dropIn && (len(pending) != 0 || h.dir != configDir || filepath.Base(h.dropIn) != dropInName) {
+		return fmt.Errorf("another Trident drop-in has pending changes in %s", h.dir)
+	}
+
+	reloading := err == nil
+
+	data, err := os.ReadFile(h.dropIn)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(h.kubeconfig()); !reloading && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("refusing to adopt existing kubeconfig %s", h.kubeconfig())
+		}
+
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if (!strings.Contains(string(data), managedHeader+"\n") && !strings.HasPrefix(string(data), "# Written by the Unbounded agent: centerpivot ")) ||
+		!strings.Contains(string(data), "\nEnvironment=TRIDENT_ACL_AGENT_KUBERNETES_KUBECONFIG="+h.kubeconfig()+"\n") {
+		return fmt.Errorf("refusing to replace unrelated Trident drop-in %s", h.dropIn)
+	}
+
+	return nil
 }
 
 // Reconcile configures the installed agent with the active worker's kubelet
@@ -107,6 +191,15 @@ func Reconcile(ctx context.Context, log *slog.Logger, gs *goalstates.NodeStart, 
 func (h tridentACLAgentHost) reconcile(ctx context.Context, gs *goalstates.NodeStart, cfg Config) error {
 	if !h.isACL() {
 		return nil
+	}
+
+	h, err := h.withPaths(cfg)
+	if err != nil {
+		return err
+	}
+
+	if err := h.checkPaths(); err != nil {
+		return err
 	}
 
 	if !cfg.Enabled {
@@ -167,7 +260,7 @@ func (h tridentACLAgentHost) configure(ctx context.Context, gs *goalstates.NodeS
 	}
 
 	dropIn := strings.Join([]string{
-		"# Managed by the host agent for annotation-driven ACL updates.",
+		managedHeader,
 		"[Service]",
 		"Environment=TRIDENT_ACL_AGENT_ORCHESTRATION_MODE=annotations",
 		"Environment=TRIDENT_ACL_AGENT_KUBERNETES_ANNOTATION_PREFIX=" + prefix,
@@ -202,7 +295,7 @@ func (h tridentACLAgentHost) configure(ctx context.Context, gs *goalstates.NodeS
 		return h.run(ctx, "enable", "--now", unit)
 	}
 
-	if err := fsutil.WriteFileAtomic(h.pending(), nil, 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(h.pending(), []byte(h.dropIn), 0o600); err != nil {
 		return fmt.Errorf("record pending Trident reload: %w", err)
 	}
 
@@ -238,7 +331,7 @@ func (h tridentACLAgentHost) remove(ctx context.Context) error {
 		}
 	} else if err != nil {
 		return err
-	} else if err := fsutil.WriteFileAtomic(h.pending(), nil, 0o600); err != nil {
+	} else if err := fsutil.WriteFileAtomic(h.pending(), []byte(h.dropIn), 0o600); err != nil {
 		return err
 	}
 
@@ -297,8 +390,22 @@ func (h tridentACLAgentHost) run(ctx context.Context, args ...string) error {
 	return nil
 }
 
-// Remove undoes Reconcile on host reset. It disables the service only if
-// Reconcile enabled it.
+// Remove undoes Reconcile at the default locations.
 func Remove(ctx context.Context, log *slog.Logger) error {
-	return realTridentACLAgentHost(log).remove(ctx)
+	return Config{}.Remove(ctx, log)
+}
+
+// Remove undoes Reconcile at the configured locations on host reset. It
+// disables the service only if Reconcile enabled it.
+func (cfg Config) Remove(ctx context.Context, log *slog.Logger) error {
+	h, err := realTridentACLAgentHost(log).withPaths(cfg)
+	if err != nil {
+		return err
+	}
+
+	if err := h.checkPaths(); err != nil {
+		return err
+	}
+
+	return h.remove(ctx)
 }

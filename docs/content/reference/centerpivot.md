@@ -792,7 +792,7 @@ An example, for a node that's restarting into a new version:
 | `endingSince` | When centerpivot began trying to end `endGrant`. |
 | `request` | The request the node's agent is carrying out. |
 | `requestKey` | The Node annotation used for this update. Earlier states without a key used the default prefix. |
-| `cleanupId` | The last update ID, so centerpivot can recognize a request left on the Node after going Idle. |
+| `previousRequest` | Fingerprint of the original Node UID, request key and value to recognize an unfinished replacement or cleanup after a restart. |
 | `requestedAt` | When `request` was written. The agent's deadlines count from then. |
 | `workloads` | The workloads whose pods the drain moved, with how many of each's pods were available before. |
 | `recoveredAt` | When the moved workloads recovered. The settle time counts from then. |
@@ -824,8 +824,13 @@ left over from an earlier request doesn't answer a new one. Their codes are
 
 centerpivot writes a request only to the Node its update started on, and
 removes it when the node goes back to Idle or is held. The default request
-key is reserved for centerpivot. On an unenrolled Node with a custom prefix,
-centerpivot removes a request only when it recognizes the update ID.
+key is reserved for centerpivot. On a custom key even an enrolled Node can
+have a request from an earlier writer. An unrecognized request is never
+replaced or removed. The Node counts as unavailable while it carries the
+request. If an update is in progress, centerpivot holds the Node and keeps
+any drain protection. Check the host and the previous writer before cleaning
+up the request. Removing it does not automatically clear a recorded hold.
+Clearing Machine state first can leave a request centerpivot no longer owns.
 
 ### Using another Trident annotation prefix
 
@@ -882,6 +887,16 @@ and admission policy together. Verify the effective settings before restoring
 the budgets. If centerpivot reports an unfinished request under another key,
 restore the previous prefix and let it finish. It will not replay the recorded
 request under a new key.
+
+Other host agents using `aclupdate.Reconcile` can select a dedicated absolute
+`ConfigDir` and a systemd `DropInName` ending in `.conf`. Use the same settings
+for disable and `Config.Remove` on reset. Leave them empty to use the defaults.
+Choose trusted, stable locations before enrollment; changing them later requires
+removing the old configuration first. The host owner decides when to enable
+Trident independently of which controller writes requests.
+
+For version-specific tracks that include `+` build metadata, set the app's
+`defaultTrack`. The `+` character is not valid in Kubernetes label values.
 
 ## Status, metrics, and Events
 

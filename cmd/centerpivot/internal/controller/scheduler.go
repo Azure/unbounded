@@ -25,9 +25,10 @@ import (
 // Scheduler hands out update slots. It is the only writer of the Checking
 // phase; the Reconciler takes the node from there. It runs only on the leader.
 type Scheduler struct {
-	Client   client.Client
-	Clock    clock.PassiveClock
-	Interval time.Duration
+	Client     client.Client
+	RequestKey string
+	Clock      clock.PassiveClock
+	Interval   time.Duration
 	// Wake runs a pass before the next Interval, when a slot frees.
 	Wake Wakeup
 	// Writes is shared with the reconciler.
@@ -158,8 +159,16 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		name := machine.NodeName()
 
 		state := StateOf(machine)
+
 		u := usage[name]
-		u.unavailable = u.unavailable || state.UsesSlot() || !machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) || busy[machine.Name]
+		if state.foreignRequest(nodes[name], s.RequestKey) {
+			u.unavailable = true
+
+			log.FromContext(ctx).V(1).Info("Skipping a Node with an unrecognized update request", "node", name, "key", s.RequestKey)
+		}
+
+		u.unavailable = u.unavailable || state.UsesSlot() ||
+			!machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) || busy[machine.Name]
 		usage[name] = u
 
 		// Unlike availability, grants and holds belong to their original

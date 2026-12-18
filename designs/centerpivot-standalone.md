@@ -1,130 +1,81 @@
 # Centerpivot on independently provisioned workers
 
-**Proposal.** A host can already choose the prefix that `trident-acl-agent`
-watches. The controller still needs a Machine for each host and a Site for
-its rollout policy. This proposal describes how an installation could run
-without those resources. It introduces no new requirement for existing Sites.
+**Proposal.** Keep Machines as inventory and durable update records. Allow a
+cluster to supply rollout policies without installing Sites or running a
+provisioning controller. Today the controller still reads Sites and lists
+MachineOperations, including when installed from manifests directly.
 
-## The problem
+## One record per host
 
-Consider two workers with `maxUnavailable: 1`. The first has been drained and
-asked to restart. Its Node disappears. If the scheduler lists only Nodes, it
-now sees one healthy worker and might restart that one too. Even if nothing
-is updating, an absent worker might be using the pool's only spare slot.
+Suppose two workers share a budget of one unavailable host. The first is
+drained, then loses its Node. A scheduler counting only Nodes could restart
+the second worker. Instead, the owner publishes one Machine per expected
+host, including workers that have not joined. The Machine survives a worker
+rebuild. The owner preserves other controllers' labels, annotations and
+finalizers, and respects resource-version preconditions during retirement.
 
-The controller needs a list of expected hosts that survives Node deletion,
-including hosts that have never joined. It also needs to remember exactly
-what it authorized before a restart. A label selector over live Nodes cannot
-provide either guarantee.
-
-## Proposed installation
-
-Choose one inventory source at installation. In the existing mode Machines
-provide inventory and state, and Sites provide policy. In independent mode
-use a dedicated namespace, a policy ConfigMap and one enrollment ConfigMap
-per host. Do not discover a mode by probing for CRDs: installing or removing
-a CRD must never change which controller owns work in progress.
-
-Both modes use the same scheduler, reconciler, drain, Nebraska client, Node
-annotations, and recovery rules. Resolve inventory and policy before scheduling
-and persist the resulting state through the selected inventory source. Keep
-the protocol prefix fixed across the installation. The host owner configures
-Trident and supplies access to host identity and version for node-info.
-
-### Inventory and policy
-
-An administrator or provisioning controller enrolls each host **before**
-enabling the pool. The record has a stable name derived from the host's
-Nebraska machine ID, the expected Node name and a policy name. It has no Node
-owner reference. The provisioner owns these inputs and requests retirement;
-only centerpivot writes the serialized update state and its finalizer. Bind
-each record to one immutable host identity. Reusing a Node name does not
-transfer enrollment or permission to restart.
-
-The policy names an availability budget, Nebraska endpoint, apps, tracks and
-deadlines, using the same defaults and validation as a Site. A Node label
-selector may narrow eligibility within a pool. Removing a label prevents new
-work; it does not retire a host, cancel recovery or change the denominator of
-the budget. Keep a host charged to its original pool through recovery. Require
-an idle host and explicit reassignment to move it between pools.
-
-Before granting a slot, list the expected hosts and match each to its Node,
-using the host identity published in `agent-info`. Count an absent, unready,
-cordoned, draining or otherwise unavailable host once. A host with no identity
-yet is unavailable. Duplicate names or identities, missing policies, malformed
-records or an incomplete inventory read block new work in every affected pool.
-If the affected pools cannot be determined, block new work across the installation.
-Continue reconciling known grants and holds. The provisioner must retain the
-original policy and CA until cleanup finishes.
-
-### State and identity
-
-| Storage | Survives Node deletion | Tradeoff |
-|---|---|---|
-| Machine annotation | Yes | Keep for existing installations; requires a Machine lifecycle owner. |
-| Node annotation alone | No | Loses both inventory and the outstanding grant. A Node finalizer could block worker replacement. |
-| Enrollment ConfigMap | Yes | Standard resource with optimistic locking and finalizers; needs explicit field protection and validation. |
-| Dedicated host resource | Yes | Schema and status separation, at the cost of another API to install and maintain. |
-
-Start with the enrollment ConfigMap proposal. Use the record UID to distinguish
-enrollments and its `resourceVersion` for every conditional write. Persist the
-check and grant finalizer together before contacting Nebraska. Record the exact
-request, Node UID and workload baseline before their corresponding side effects.
-After a conflict, reread and reconcile; never mint a new operation ID merely
-because the Node patch failed. Keep the scheduler's stale-write protection for
-the new record type. A restart must preserve holds, deadlines, occupied slots
-and any obligation to end a grant.
+The existing Machine state annotation and grant finalizer protect update
+progress and cleanup. A finalizer retains the record, not the physical host.
+The provisioner remains responsible for retirement and for excluding other
+disruptive maintenance. A temporary Node absence is not retirement.
 
 | Observation | Action |
 |---|---|
-| Same host and Node UID | Continue the recorded operation within its original deadlines. |
-| Same host, new Node UID | Never replay the old request. Follow the existing rebuild rules, including accepting a matching post-reboot commit. |
-| Different host, same Node name | Block further operations. Resolve the old host's grant and reboot outcome separately before replacement. |
-| Node absent | Keep counting it. Apply the normal deadlines and hold an uncertain reboot. Absence is not retirement. |
+| Same host and Node UID | Continue the recorded operation within its authorization window. |
+| Same host, new Node UID | Never replay the old request. A matching commit may still establish the reboot outcome. |
+| Different host, same Node name | Resolve the old host's update before authorizing work on its replacement. |
+| Node absent | Keep charging the original budget. Preserve the record for recovery. |
 
-Restrict provisioning and state writes with separate identities and admission
-rules. Enforce immutable enrollment inputs and protect state, finalizers and
-record deletion. A namespace administrator who can bypass these controls can
-invalidate the inventory. If field ownership cannot be enforced reliably with
-ConfigMaps, prefer a dedicated resource with a status subresource.
+## Policy and enrollment
 
-### Retirement and handoff
+Use one administrator-owned policy ConfigMap for direct and operator-managed
+installs. Each named policy supplies the Nebraska endpoint, trust configuration,
+applications, tracks, availability budget and deadlines. Use the same defaults
+and validation in both modes. Keep the protocol prefix an installation setting
+shared by the controller, admission rules and independently configured hosts.
 
-Request retirement explicitly while the record still exists. Stop new checks,
-resolve outstanding Nebraska grants and late reports, and verify the host has
-finished or can no longer act on an old request. A timeout alone is not that
-proof. If the host is missing, require the provisioner to confirm permanent
-removal. Remove only protections centerpivot owns. Allow record deletion only
-after cleanup and release of the finalizer. Do not use a time-to-live to infer
-that a host is gone.
+In direct mode an explicit Machine policy label enrolls a host and selects its
+budget. The Node's networking labels do not determine the update policy. The
+node-info DaemonSet needs a separate Node selector to reach the hosts that
+publish identity and version. Require one Machine per Node. Count unavailable
+hosts once, including absent workers. Block starts for incomplete inventory,
+ambiguous mapping or invalid policy. Do not let relabeling release a slot or
+discard an outstanding grant. Retain the original policy through recovery.
 
-To replace the orchestrator, pause new work, reconcile all records to idle,
-resolve holds, and verify no grants, requests, displaced workloads or owned
-protections remain. Check the Nodes as well as the records: a controller can
-stop between a state write and a Node patch. Stop the old controller and revoke
-its write access before granting the next one access. Pausing scheduling alone
-does not stop reconciliation. The successor uses the existing host protocol;
-it does not need the previous controller's private records. Do not transfer an
-in-flight operation between orchestrators.
+Choose integrations at installation. A direct deployment can omit Sites,
+MachineConfigurations and MachineOperations, including their permissions.
+If maintenance coordination is enabled and the API fails, stop new starts
+rather than assuming no maintenance is under way.
 
-## Decisions to validate before implementation
+For operator installations, migrate existing Site settings to equivalent
+policies before reducing the Site to an enable switch. Preserve separate
+budgets. The operator installs the shared controller and reports status;
+it must not overwrite or delete the administrator's policies. Render source
+restrictions from the same validated policy revision. Keep the original
+sources and CA available for obligations that survive policy changes.
 
-1. Can the provisioner supply a complete inventory and stable machine IDs before
-   first registration? If not, define a trusted initial binding and a way to
-   account for expected but unbound hosts before opening the budget.
-2. Can the admission rules enforce retirement, policy retention and state
-   ownership without a new API? Test deletion during a check, a controller
-   outage, and a lost response immediately after Nebraska grants an update.
-3. How will the inventory owner declare a host unavailable for maintenance?
-   Verify that overlapping maintenance cannot spend the same slot twice.
-4. Can the policy owner render the Node admission policy's `allowedSources`
-   from the same rollout configuration? Test adding and retiring an app while
-   a previous grant still needs its original source.
+## Stopping and removing the controller
 
-Run the same update and failure scenarios in both modes. In independent mode
-use a cluster without Machine or Site CRDs. Delete the first of two Nodes
-after finalization with one slot available, restart the controller, and prove
-the second worker stays available. Exercise same-host rebuild, name reuse by a
-different host, late boot reports, failed grant cleanup and retirement. Finally
-replace the controller between two successful updates without changing host
-configuration or recreating either Node.
+Graceful disable stops new starts. A durably recorded stage request identifies
+an existing update that can finish, subject to its deadlines and safety checks.
+Do not backfill its slot. An emergency stop or a hold on the affected app takes
+precedence: prevent new disruptive actions, then observe and recover hosts
+that may already have received a finalize. Holds and grant cleanup continue
+to protect other policies during disablement.
+
+Before uninstalling, check both Machines and Nodes: a controller can stop
+between a state write and a Node patch. Resolve outstanding grants, requests,
+late reboot uncertainty, finalizers, displaced workloads, retained slots and
+owned scheduling protections. A settled diagnostic hold alone need not prevent
+removal; preserve it on the Machine for re-enablement. Stop the old writer
+before another orchestrator takes over. Do not transfer in-flight operations.
+
+## Validation before rollout
+
+Exercise both installation paths, including migration, rollback, policy edits,
+lost patch replies and leader replacement. Test the two-worker outage above,
+deletion during an outstanding grant, a real worker rebuild, reuse of a Node
+name by a different host, and late boot reports. Test disabling during a large
+scheduling pass and ensure a restart admits no additional work. Verify that
+the provisioner preserves update metadata through a source refresh and waits
+for finalizer removal before the Kubernetes record disappears.

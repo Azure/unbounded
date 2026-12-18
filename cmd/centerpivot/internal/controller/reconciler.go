@@ -147,6 +147,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	before := StateOf(machine)
+	// Machine and Node watches can lag one another. Confirm a conflict from
+	// the API server before recording a hold that requires intervention.
+	if before.Phase.Updating() && before.foreignRequest(node, r.Keys.Request) {
+		node = &corev1.Node{}
+		if err := r.Reader.Get(ctx, req.NamespacedName, node); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
+
 	site := siteOf(node, machine, before)
 
 	settings, ok, err := r.settingsFor(ctx, site)
@@ -163,8 +172,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// A controller restarted with a different prefix must never publish a
 	// recorded request a second time or mistake a missing status for failure.
 	// Idle can still owe the Node a cleanup patch under the old key.
-	key := cmp.Or(before.RequestKey, contract.KeysFor(names.Prefix).Request)
-	mismatch := key != r.Keys.Request && (before.Request != nil || (node != nil && before.ownsRequest(node.Annotations[key])))
+	key := cmp.Or(before.RequestKey, defaultRequestKey)
+	mismatch := key != r.Keys.Request && (before.Request != nil || before.ownsRequest(node, key))
 
 	p := &pass{node: node, machine: machine, state: before, settings: settings, now: r.now()}
 
@@ -195,8 +204,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	case mismatch:
 		// Save any grant cleanup, without advancing the operation.
 		next = p.state
+	case before.Phase.Updating() && before.foreignRequest(node, r.Keys.Request):
+		reason := "another request occupies " + r.Keys.Request
+		r.event(p, corev1.EventTypeWarning, "RequestConflict", reason)
+		next = p.state.held(p.now, reason, before.Tainted())
 	default:
 		next, after, advanceErr = r.advance(ctx, p)
+	}
+
+	if before.Request != next.Request && before.ownsRequest(p.node, key) {
+		next.PreviousRequest = requestFingerprint(p.node, key)
+	}
+
+	if before.Phase != next.Phase && next.PreviousRequest != "" && (p.node == nil || next.PreviousRequest != requestFingerprint(p.node, key)) {
+		next.PreviousRequest = ""
 	}
 
 	if mismatch {
@@ -221,7 +242,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 	keep := next.holdsGrant()
 	if finalized && !keep && (mismatch || !machine.DeletionTimestamp.IsZero()) && p.node != nil {
-		keep = before.ownsRequest(p.node.Annotations[key])
+		keep = before.ownsRequest(p.node, key)
 	}
 
 	// A Machine never given a slot keeps having no state.
@@ -468,7 +489,6 @@ func (r *Reconciler) grant(p *pass, s State, version string) State {
 
 	s.TargetVersion = version
 	s.RequestKey = r.Keys.Request
-	s.CleanupID = ""
 	s.Workloads = nil
 	s.RecoveredAt = time.Time{}
 	s.KeepTaint = false

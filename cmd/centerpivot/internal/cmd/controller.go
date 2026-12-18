@@ -133,10 +133,11 @@ func runController(ctx context.Context, cfg Config) error {
 
 	wake := controller.NewWakeup()
 	writes := &controller.Writes{}
+	keys := contract.KeysFor(cfg.TridentAnnotationPrefix)
 
 	if err := (&controller.Reconciler{
 		Client:    mgr.GetClient(),
-		Keys:      contract.KeysFor(cfg.TridentAnnotationPrefix),
+		Keys:      keys,
 		Reader:    mgr.GetAPIReader(),
 		Namespace: systemns.Name(),
 		Nebraska:  &controller.HTTPNebraska{},
@@ -151,7 +152,8 @@ func runController(ctx context.Context, cfg Config) error {
 	}
 
 	if err := mgr.Add(&controller.Scheduler{
-		Client: mgr.GetClient(), Clock: clock.RealClock{}, Interval: schedulerInterval, Wake: wake, Writes: writes,
+		RequestKey: keys.Request,
+		Client:     mgr.GetClient(), Clock: clock.RealClock{}, Interval: schedulerInterval, Wake: wake, Writes: writes,
 	}); err != nil {
 		return fmt.Errorf("add the scheduler: %w", err)
 	}

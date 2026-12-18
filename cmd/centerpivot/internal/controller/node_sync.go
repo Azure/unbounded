@@ -5,7 +5,7 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/sha256"
 	"fmt"
 	"maps"
 
@@ -14,22 +14,41 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 )
 
-// ownsRequest recognizes a stage or finalize still on the Node when a Machine
-// write succeeded but the following Node patch did not. The two operations
-// share an update ID, so a stage still there during finalize belongs to us too.
-func (s State) ownsRequest(value string) bool {
-	id := s.CleanupID
-	if s.Request != nil {
-		id = s.Request.NodeUpdateID
+const defaultRequestKey = names.Prefix + "/update-request"
+
+// A Machine patch can succeed before the Node patch fails. Remember what we
+// actually observed on the original Node, even across a new stage ID. A copied
+// ID on a changed payload or a replacement Node is not proof of ownership.
+func requestFingerprint(node *corev1.Node, key string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(node.UID)+"\x00"+key+"\x00"+node.Annotations[key])))
+}
+
+func (s State) ownsRequest(node *corev1.Node, key string) bool {
+	if node == nil || node.Annotations[key] == "" {
+		return false
 	}
 
-	var request contract.Request
+	if s.Request != nil && s.NodeUID != "" && s.NodeUID == node.UID {
+		value, err := s.Request.Marshal()
+		if err == nil && value == node.Annotations[key] {
+			return true
+		}
+	}
 
-	return id != "" && value != "" && json.Unmarshal([]byte(value), &request) == nil && request.NodeUpdateID == id
+	return s.PreviousRequest != "" && s.PreviousRequest == requestFingerprint(node, key)
+}
+
+func (s State) foreignRequest(node *corev1.Node, key string) bool {
+	if node == nil || key == "" || key == defaultRequestKey {
+		return false
+	}
+
+	_, present := node.Annotations[key]
+
+	return present && (s.RequestKey != key || !s.ownsRequest(node, key))
 }
 
 // syncNode gives the Node the taint and request its state calls for. It clears
@@ -55,6 +74,8 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 	}
 
 	switch request := state.RequestToWrite(); {
+	case state.foreignRequest(node, r.Keys.Request):
+		// A custom key can outlive its previous writer. Never claim it.
 	case request != nil && state.NodeUID != "" && node.UID != state.NodeUID:
 		// Not this Node's update: leave its annotations alone.
 	case request != nil && !writeRequest:
@@ -67,13 +88,7 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 
 		patched.Annotations[r.Keys.Request] = value
 	case state.Phase == PhaseIdle || state.Phase == PhaseHeld:
-		// The default key is reserved for centerpivot, even after a hold
-		// is cleared by removing state. An external key on an unenrolled
-		// Node may instead belong to another orchestrator.
-		if r.Keys.Request == contract.KeysFor(names.Prefix).Request || node.Labels[names.ManagedLabel] == "true" ||
-			state.ownsRequest(node.Annotations[r.Keys.Request]) {
-			delete(patched.Annotations, r.Keys.Request)
-		}
+		delete(patched.Annotations, r.Keys.Request)
 	}
 
 	for _, protection := range autoscalerProtections {

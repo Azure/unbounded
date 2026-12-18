@@ -244,6 +244,50 @@ func TestUnmanagingANodeUndoesTheConfiguration(t *testing.T) {
 	}
 }
 
+func TestCustomPaths(t *testing.T) {
+	t.Parallel()
+
+	systemctl := &fakeSystemctl{installed: true}
+	_, host := aclHost(t, systemctl)
+	cfg := Config{Enabled: true, AnnotationPrefix: "updates.example.com", ConfigDir: filepath.Join(t.TempDir(), "worker"), DropInName: "zz-worker.conf"}
+	custom, err := host.withPaths(cfg)
+	require.NoError(t, err)
+	require.NoError(t, host.reconcile(t.Context(), managedNode("kube1"), cfg))
+
+	data, err := os.ReadFile(custom.dropIn)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "KUBERNETES_KUBECONFIG="+filepath.Join(cfg.ConfigDir, "kubeconfig"))
+	assert.FileExists(t, custom.kubeconfig())
+	assert.NoFileExists(t, host.dropIn)
+	assert.NoDirExists(t, host.dir)
+
+	cfg.Enabled = false
+	require.NoError(t, host.reconcile(t.Context(), managedNode("kube1"), cfg))
+	assert.NoFileExists(t, custom.kubeconfig())
+	assert.NoFileExists(t, custom.dropIn)
+
+	require.NoError(t, os.WriteFile(custom.dropIn, []byte("[Service]\n"), 0o644))
+
+	systemctl.calls = nil
+
+	for _, enabled := range []bool{true, false} {
+		cfg.Enabled = enabled
+		require.ErrorContains(t, host.reconcile(t.Context(), managedNode("kube1"), cfg), "unrelated")
+	}
+
+	assert.Empty(t, systemctl.calls)
+	assert.FileExists(t, custom.dropIn)
+}
+
+func TestUnsafePaths(t *testing.T) {
+	t.Parallel()
+
+	for _, cfg := range []Config{{ConfigDir: "relative"}, {ConfigDir: "/"}, {ConfigDir: "/etc/../var"}, {ConfigDir: "/etc/%n"}, {ConfigDir: "/etc/d\nExecStart="}, {DropInName: "../escape.conf"}, {DropInName: ".conf"}, {DropInName: "not-a-conf"}} {
+		_, err := (tridentACLAgentHost{}).withPaths(cfg)
+		require.Error(t, err, "%+v", cfg)
+	}
+}
+
 func TestInvalidPrefixLeavesRunningAgentAlone(t *testing.T) {
 	t.Parallel()
 
