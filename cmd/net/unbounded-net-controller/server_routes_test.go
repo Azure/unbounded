@@ -547,6 +547,52 @@ func TestRegisterPushHandlers(t *testing.T) {
 		}
 	})
 
+	for _, compressed := range []bool{false, true} {
+		name := "oversized plain push"
+		if compressed {
+			name = "oversized gzip push"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			h := newHealth()
+			ws := testWebhookServerForPush(t, caPEM)
+			mux := http.NewServeMux()
+			registerPushHandlers(mux, h, ws, make(chan struct{}, maxConcurrentNodeWS), issuer)
+
+			payload := []byte(strings.Repeat(" ", 1<<20) + `{"mode":"full","nodeName":"node-a"}`)
+			body := payload
+
+			if compressed {
+				var buf bytes.Buffer
+
+				gz := gzip.NewWriter(&buf)
+				if _, err := gz.Write(payload); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := gz.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				body = buf.Bytes()
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/status/push", bytes.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+validToken)
+
+			if compressed {
+				req.Header.Set("Content-Encoding", "gzip")
+			}
+
+			resp := httptest.NewRecorder()
+			mux.ServeHTTP(resp, req)
+
+			if resp.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("expected 413 for oversized push, got %d body=%q", resp.Code, resp.Body.String())
+			}
+		})
+	}
+
 	t.Run("node websocket endpoint requires leader", func(t *testing.T) {
 		h := newHealth()
 		h.isLeader.Store(false)
