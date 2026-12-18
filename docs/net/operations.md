@@ -698,6 +698,10 @@ from loopback for local tools. The controller uses authenticated HTTPS on
 node certificate and the agent verifies the controller service account token
 with Kubernetes TokenReview. The agent obtains a short-lived serving certificate
 using its node-bound token; the CA private key stays with the controller.
+When the controller CA rotates, it temporarily trusts the previous public CA
+for node status pulls while projected ConfigMaps update. Nodes request a new
+serving certificate as soon as the mounted CA changes; trust in the previous
+CA expires after two hours.
 
 | Path | Method | Description |
 |------|--------|-------------|

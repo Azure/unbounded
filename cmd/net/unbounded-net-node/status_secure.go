@@ -30,6 +30,11 @@ import (
 	"k8s.io/klog/v2"
 )
 
+const (
+	nodeServingCAPath          = "/var/run/secrets/unbounded-net/ca.crt"
+	nodeServingCACheckInterval = 5 * time.Second
+)
+
 func statusPath(path string) bool {
 	return path == "/status" || strings.HasPrefix(path, "/status/")
 }
@@ -156,7 +161,73 @@ func requestNodeServingCert(ctx context.Context, nodeName string) (tls.Certifica
 		return tls.Certificate{}, fmt.Errorf("incorrect node certificate identity or expiry")
 	}
 
+	caPEM, err := readNodeServingCA()
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		return tls.Certificate{}, fmt.Errorf("invalid mounted node serving CA")
+	}
+
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}); err != nil {
+		return tls.Certificate{}, fmt.Errorf("verify node serving certificate: %w", err)
+	}
+
+	publicKey, err := x509.MarshalPKIXPublicKey(key.Public())
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+
+	certKey, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
+	if err != nil || !bytes.Equal(publicKey, certKey) {
+		return tls.Certificate{}, fmt.Errorf("node serving certificate does not match requested key")
+	}
+
 	return tls.Certificate{Certificate: [][]byte{block.Bytes}, PrivateKey: key, Leaf: cert}, nil
+}
+
+func readNodeServingCA() ([]byte, error) {
+	return os.ReadFile(nodeServingCAPath)
+}
+
+func refreshNodeServingCertificate(
+	ctx context.Context, nodeName string, current *atomic.Pointer[tls.Certificate],
+	readCA func() ([]byte, error), request func(context.Context, string) (tls.Certificate, error),
+	checkInterval time.Duration,
+) {
+	ticker := time.NewTicker(checkInterval)
+	defer ticker.Stop()
+
+	var lastCA []byte
+
+	nextRenewal := time.Time{}
+
+	for {
+		caPEM, err := readCA()
+		if err == nil && len(caPEM) != 0 {
+			if current.Load() == nil || !bytes.Equal(lastCA, caPEM) || !time.Now().Before(nextRenewal) {
+				cert, requestErr := request(ctx, nodeName)
+				if requestErr != nil {
+					klog.Warningf("Node serving certificate unavailable: %v", requestErr)
+				} else {
+					current.Store(&cert)
+
+					lastCA = append(lastCA[:0], caPEM...)
+					nextRenewal = time.Now().Add(time.Hour)
+				}
+			}
+		} else {
+			klog.V(2).Infof("Node serving CA unavailable: %v", err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func startSecureStatusServer(ctx context.Context, healthPort int, state *nodeHealthState, client kubernetes.Interface, namespace string) {
@@ -194,25 +265,7 @@ func startSecureStatusServer(ctx context.Context, healthPort int, state *nodeHea
 		}
 	}()
 	go func() {
-		for ctx.Err() == nil {
-			cert, err := requestNodeServingCert(ctx, state.nodeName)
-			if err != nil {
-				klog.Warningf("Node serving certificate unavailable: %v", err)
-			} else {
-				current.Store(&cert)
-			}
-
-			wait := time.Hour
-			if err != nil {
-				wait = 30 * time.Second
-			}
-
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(wait):
-			}
-		}
+		refreshNodeServingCertificate(ctx, state.nodeName, &current, readNodeServingCA, requestNodeServingCert, nodeServingCACheckInterval)
 	}()
 
 	listener, err := tls.Listen("tcp", server.Addr, server.TLSConfig)

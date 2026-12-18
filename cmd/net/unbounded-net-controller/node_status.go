@@ -599,7 +599,12 @@ type nodeStatusAuth struct {
 }
 
 func controllerNodeStatusAuth(name string, manager *certmanager.CertManager) (nodeStatusAuth, error) {
-	if manager == nil || len(manager.CABundle()) == 0 {
+	if manager == nil {
+		return nodeStatusAuth{}, fmt.Errorf("node serving CA is unavailable")
+	}
+
+	caBundle := manager.NodeCABundle()
+	if len(caBundle) == 0 {
 		return nodeStatusAuth{}, fmt.Errorf("node serving CA is unavailable")
 	}
 
@@ -612,7 +617,7 @@ func controllerNodeStatusAuth(name string, manager *certmanager.CertManager) (no
 		return nodeStatusAuth{}, fmt.Errorf("controller token is empty")
 	}
 
-	return nodeStatusAuth{ca: manager.CABundle(), token: strings.TrimSpace(string(token)), nodeName: name}, nil
+	return nodeStatusAuth{ca: caBundle, token: strings.TrimSpace(string(token)), nodeName: name}, nil
 }
 
 func (h *healthState) statusAuth(name string) (nodeStatusAuth, error) {
