@@ -70,10 +70,14 @@ func TestSnapshotActivationCandidatePinsOpenedContent(t *testing.T) {
 
 	require.NoError(t, os.WriteFile(sourcePath, original, 0o755))
 
-	snapshotPath, cleanup, err := snapshotActivationCandidate(sourcePath, 0o755)
+	snapshotPath, cleanup, err := snapshotActivationCandidate(sourcePath, dir, 0o755)
 	require.NoError(t, err)
 
 	defer cleanup()
+
+	info, err := os.Stat(filepath.Dir(snapshotPath))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
 
 	require.NoError(t, os.WriteFile(sourcePath, replacement, 0o755))
 	assert.Equal(t, original, mustReadFile(t, snapshotPath))
