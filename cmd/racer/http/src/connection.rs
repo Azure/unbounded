@@ -2501,11 +2501,7 @@ impl WireFraming {
             head.content_length()?
         };
         let transfer_coding = if response_to_head {
-            match head.unique("transfer-encoding")? {
-                Some(value) if value.eq_ignore_ascii_case(b"chunked") => true,
-                Some(_) => return Err(Error::Malformed),
-                None => false,
-            }
+            accepts_chunked_transfer_coding(head)?
         } else {
             false
         };
@@ -2519,6 +2515,34 @@ impl WireFraming {
     }
 }
 
+/// Trim optional whitespace around an HTTP field value.
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = value {
+        if *first == b' ' || *first == b'\t' {
+            value = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = value {
+        if *last == b' ' || *last == b'\t' {
+            value = rest;
+        } else {
+            break;
+        }
+    }
+    value
+}
+
+/// Accept only a unique, single `chunked` transfer coding on a response to HEAD.
+fn accepts_chunked_transfer_coding(head: &MessageHead) -> std::result::Result<bool, Error> {
+    match head.unique("transfer-encoding")? {
+        Some(value) if trim_ows(value).eq_ignore_ascii_case(b"chunked") => Ok(true),
+        Some(_) => Err(Error::Malformed),
+        None => Ok(false),
+    }
+}
+
 /// Validate fixed-length message semantics and return the effective body length.
 fn framing(
     head: &MessageHead,
@@ -2527,6 +2551,7 @@ fn framing(
 ) -> std::result::Result<u64, Error> {
     let response_to_head = request_is_head && matches!(head.start, StartLine::Response { .. });
     let length = if response_to_head {
+        accepts_chunked_transfer_coding(head)?;
         head.declared_content_length()?
     } else {
         head.content_length()?
@@ -3012,6 +3037,32 @@ mod tests {
         };
         assert_eq!(framing(&response, true, 8), Ok(0));
         assert_eq!(framing(&response, false, 8), Err(Error::Malformed));
+        for value in [&b" chunked\t"[..], b"\tChunked "] {
+            let padded = MessageHead {
+                start: StartLine::Response { status: 404 },
+                headers: vec![crate::Header::new("Transfer-Encoding", value)],
+            };
+            assert_eq!(framing(&padded, true, 8), Ok(0));
+        }
+        for value in [&b"gzip"[..], b"chunked, chunked", b"gzip, chunked"] {
+            let unsupported = MessageHead {
+                start: StartLine::Response { status: 404 },
+                headers: vec![crate::Header::new("Transfer-Encoding", value)],
+            };
+            assert_eq!(framing(&unsupported, true, 8), Err(Error::Malformed));
+        }
+        let duplicate = MessageHead {
+            start: StartLine::Response { status: 404 },
+            headers: vec![
+                crate::Header::new("Transfer-Encoding", b"chunked"),
+                crate::Header::new("Transfer-Encoding", b"chunked"),
+            ],
+        };
+        assert_eq!(framing(&duplicate, true, 8), Err(Error::Malformed));
+        assert!(matches!(
+            WireFraming::new(&duplicate, true),
+            Err(Error::Malformed)
+        ));
     }
 
     /// Cached storage is cleared, charged, and unavailable after caller shutdown.
