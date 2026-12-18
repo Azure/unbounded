@@ -187,6 +187,10 @@ func TestRecoveryReadErrorsDontExtendTheDeadline(t *testing.T) {
 				h.nebraska.reportErr = assert.AnError
 			}
 
+			if tt.code == contract.CodeAlreadyAtTarget {
+				h.setVersion(newer)
+			}
+
 			h.agentAnswers(Keys.Status, tt.code)
 			want := h.reconcile()
 			require.Equal(t, tt.phase, want.Phase)

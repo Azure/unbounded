@@ -497,7 +497,8 @@ too. Give rollouts that should fail independently their own app IDs.
 | The agent doesn't answer the `stage` within `statusDeadline`, or doesn't finish it within 20 minutes plus `statusDeadline` | Node | Removed |
 | The agent refuses the `stage` with `InvalidRequest`, and the repeat check offers no different upgrade | Node | Removed |
 | The agent doesn't answer the `finalize` within `statusDeadline`, or doesn't finish it within 10 minutes plus `statusDeadline` | Node | Kept |
-| The `finalize` ends with `AgentInternalError`, `InvalidRequest`, or another status not listed under [Phases](#phases) | Node | Kept |
+| The `finalize` ends with `AgentInternalError` or `InvalidRequest` | Node | Kept |
+| `AlreadyAtTarget` is not confirmed by the operation deadline | Node | Kept after drain |
 | The agent replaces a successful `finalize` status with a failure, with no commit: the restart failed | Node | Kept |
 | The third failed [attempt](#attempts) at one version | Node | Removed |
 | The Node is gone past `restartDeadline` in Staging or Draining | Node | Removed |
@@ -817,10 +818,20 @@ written as compact JSON with exactly the contract's fields:
 | `server`, `appId`, `track` | Where to get it: the grant's Nebraska URL, app ID, and track. |
 
 The agent's statuses carry the same `nodeUpdateId` and `operationId`. A status
-left over from an earlier request doesn't answer a new one. Their codes are
+left over from an earlier request doesn't answer a new one. A commit must
+use the finalize IDs and report `commit` on the commit key. The ordinary
+status must name the requested operation. Status schemas `1.x` with a numeric
+minor version are compatible; requests still use `1.0`. Recognized codes are
 `InProgress`, `Success`, `AlreadyAtTarget`, `NotStaged`, `OperationFailed`,
 `TargetBootFailed`, `AgentInternalError`, and `InvalidRequest`; all but
 `InProgress` are final.
+
+An unreadable or mismatched result never authorizes a drain or proves a
+reboot succeeded. Centerpivot reports invalid responses and waits for the
+agent to correct them within the applicable deadline. Until valid progress is
+observed, the initial `statusDeadline` applies. `AlreadyAtTarget` needs independent
+confirmation: `agent-info` must identify the original host and exact target,
+including build metadata. After a drain, the Node must also be Ready.
 
 centerpivot writes a request only to the Node its update started on, and
 removes it when the node goes back to Idle or is held. The default request

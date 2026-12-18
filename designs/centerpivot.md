@@ -537,13 +537,13 @@ that happens only if the service itself stopped for a while.
 
 | What happens | What the service does | Hold |
 |---|---|---|
-| `stage` reports `AlreadyAtTarget` | The node already runs V: back to Idle. The service's check took a grant with the older version `agent-info` showed, so it ends that grant. | |
+| `stage` reports `AlreadyAtTarget` | Wait for the same host's `agent-info` to confirm exactly V. Go back to Idle and end the grant. | The node if not confirmed in time |
 | `stage` reports `OperationFailed` or `AgentInternalError` | Back to Idle; counts an attempt. | The node, after 3 attempts |
 | `stage` reports `InvalidRequest` | Repeats the grant's own check. Stages a different target only if it's an upgrade, keeping the grant's time. Otherwise holds the node and ends the grant. | The node |
 | `finalize` reports `OperationFailed` | Removes the taint, back to Idle; counts an attempt. | The node, after 3 attempts |
 | `finalize` reports any other failure, such as `AgentInternalError` or `InvalidRequest` | Holds the node and keeps the taint. After `AgentInternalError`, the node may be set to start from the new copy at its next restart. | The node |
 | `finalize` reports `NotStaged` | The agent lost what it staged. Removes the taint, back to Idle; counts an attempt. Staging again within the grant would let pods back onto the drained node and drain it twice, and the grant's time covers one stage and one drain. | The node, after 3 attempts |
-| `finalize` reports `AlreadyAtTarget` | The node already runs V, so no restart follows: it removes the taint, and waits for the workloads, as after a restart. Nothing reports the update to Nebraska, so it ends the grant. | |
+| `finalize` reports `AlreadyAtTarget` | Verify the same host runs exactly V and the Node is Ready before removing the taint and waiting for workloads. End the grant. | The node, keeping the taint if not confirmed in time |
 | `finalize` reports `Success`, then a failure, with no commit | The agent reports the finalize a success before it restarts the node, and replaces that when the restart fails. Holds the node and keeps the taint: it may start from the new copy at its next restart, and nothing says the version is bad. | The node |
 | No status within the status deadline | The agent isn't answering: holds the node. | The node |
 | `InProgress` past the stage or finalize deadline | The agent is stuck, or keeps restarting, since it writes `InProgress` again each time it starts: holds the node. | The node |

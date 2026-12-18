@@ -35,6 +35,7 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/identity"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/omaha"
+	"github.com/Azure/unbounded/internal/helpers/statusmsg"
 )
 
 // Drainer drains nodes; *drain.Drainer is the real one.
@@ -126,6 +127,8 @@ type pass struct {
 	state    State
 	settings Settings
 	now      time.Time
+	// problem is the bounded diagnostic for invalid evidence in this pass.
+	problem string
 }
 
 // Reconcile takes one step of the node's update.
@@ -233,6 +236,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if mismatch {
 		advanceErr = fmt.Errorf("unfinished Trident request under %s: restore the previous annotation prefix before continuing", key)
 	}
+	// Persist changes only. An invalid annotation can survive many passes;
+	// don't flood Events or leave the warning behind after a correction.
+	const invalid = "Invalid Trident status: "
+
+	if !mismatch && (before.Phase == PhaseStaging || before.Phase == PhaseFinalizing || before.Phase == PhaseRestarting) {
+		switch {
+		case p.problem != "" && next.Phase == before.Phase:
+			next.Reason = invalid + p.problem
+		case p.problem != "" && next.Phase == PhaseHeld:
+			next.Reason += "; " + p.problem
+		case strings.HasPrefix(next.Reason, invalid):
+			next.Reason = ""
+		}
+	}
 
 	next.endingSince(before, p.now)
 
@@ -267,6 +284,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	// After the write, so a pass that's tried again doesn't count twice.
+	if next.Reason != before.Reason && strings.HasPrefix(next.Reason, invalid) {
+		r.event(p, corev1.EventTypeWarning, "InvalidUpdateStatus", next.Reason)
+	}
+
 	if spent, left := phaseTime(before, next, p.now); changed && left {
 		phaseSeconds.WithLabelValues(site, appName(p), string(before.Phase), string(next.Phase)).Observe(spent.Seconds())
 	}
@@ -543,7 +564,7 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		return rebuilt(p)
 	}
 
-	status := answer(p.node, r.Keys.Status, s.Request)
+	status := p.answer(r.Keys.Status, contract.OperationStage)
 	if status == nil {
 		if err := r.checkStageWrite(p); err != nil {
 			return s.idle(p.now, err.Error()), 0, nil
@@ -567,11 +588,16 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		}
 
 		s.Phase = PhaseDraining
+		s.Reason = ""
 		s.Since = p.now
 		s.Workloads = pods.Workloads
 
 		return s, 0, nil
 	case contract.CodeAlreadyAtTarget:
+		if !p.atTarget() {
+			return waitForTarget(p, p.settings.StageDeadline(), false), pollInterval, nil
+		}
+
 		s.Attempts = 0
 
 		return s.idle(p.now, "the node already runs "+s.TargetVersion), 0, nil
@@ -669,7 +695,7 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 
 	// The host may already be restarting. A rebuilt Node can report the
 	// commit, but InProgress alone mustn't restart the deadline.
-	commit := answer(p.node, r.Keys.CommitStatus, s.Request)
+	commit := p.answer(r.Keys.CommitStatus, contract.OperationCommit)
 	if p.node.UID != s.NodeUID && (commit == nil || !commit.Code.Final()) {
 		if p.now.Sub(s.RequestedAt) < p.settings.FinalizeDeadline()+p.settings.RestartDeadline {
 			return s, pollInterval, nil
@@ -692,7 +718,7 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 		return s, 0, nil
 	}
 
-	status := answer(p.node, r.Keys.Status, s.Request)
+	status := p.answer(r.Keys.Status, contract.OperationFinalize)
 	if status == nil || !status.Code.Final() {
 		return waitForStatus(p, status, p.settings.FinalizeDeadline(), true), pollInterval, nil
 	}
@@ -704,8 +730,12 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 
 		return s, 0, nil
 	case contract.CodeAlreadyAtTarget:
+		if !p.atTarget() || !ready(p.node) {
+			return waitForTarget(p, p.settings.FinalizeDeadline(), true), pollInterval, nil
+		}
 		// The node already runs the version, so no restart or commit
 		// follows, and nothing reports the update to Nebraska.
+		s.Reason = ""
 		r.event(p, corev1.EventTypeNormal, "Updated", "the node already runs "+s.TargetVersion)
 
 		s.Phase = PhaseRecovering
@@ -742,13 +772,13 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	if p.node == nil {
 		missing = append(missing, "the Node")
 	} else {
-		commit = answer(p.node, r.Keys.CommitStatus, s.Request)
+		commit = p.answer(r.Keys.CommitStatus, contract.OperationCommit)
 
 		// The agent reports the finalize a success before it restarts the
 		// node, and replaces that with a failure if the restart fails. The
 		// node may then start from the new version at its next restart, so
 		// it's held, keeping its taint; nothing says the version is bad.
-		if status := answer(p.node, r.Keys.Status, s.Request); commit == nil && status != nil &&
+		if status := p.answer(r.Keys.Status, contract.OperationFinalize); commit == nil && status != nil &&
 			status.Code.Final() && status.Code != contract.CodeSuccess {
 			return s.held(p.now, fmt.Sprintf("the node didn't restart into %s after its finalize: %s: %s",
 				s.TargetVersion, status.Code, status.Message), true), 0, nil
@@ -765,7 +795,7 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 				s.TargetVersion, commit.Code, commit.Message))), 0, nil
 		}
 
-		if info, err := agentInfoOf(p.node); err != nil || info.CurrentVersion != s.TargetVersion {
+		if !p.atTarget() {
 			missing = append(missing, "agent-info showing "+s.TargetVersion)
 		}
 
@@ -964,7 +994,7 @@ func (r *Reconciler) lateReport(p *pass, s *State) {
 		return
 	}
 
-	commit := answer(p.node, r.Keys.CommitStatus, s.Request)
+	commit := p.answer(r.Keys.CommitStatus, contract.OperationCommit)
 	if commit == nil || commit.Code != contract.CodeSuccess {
 		return
 	}
@@ -1154,11 +1184,13 @@ func (r *Reconciler) event(p *pass, eventType, reason, note string) {
 		regarding = p.node
 	}
 
-	r.Recorder.Eventf(regarding, nil, eventType, reason, "Update", "%s", note)
+	r.Recorder.Eventf(regarding, nil, eventType, reason, "Update", "%s", statusmsg.Truncate(note, 1024))
 }
 
-// answer returns the node's status under key if it answers the request.
-func answer(node *corev1.Node, key string, request *contract.Request) *contract.Status {
+// answer ignores stale results. Finalize and commit share both IDs, so only
+// the operation tells a pre-reboot reply from post-reboot evidence.
+func (p *pass) answer(key string, expected contract.Operation) *contract.Status {
+	node, request := p.node, p.state.Request
 	if node == nil || request == nil {
 		return nil
 	}
@@ -1169,11 +1201,49 @@ func answer(node *corev1.Node, key string, request *contract.Request) *contract.
 	}
 
 	status, err := contract.ParseStatus(value)
-	if err != nil || !status.Answers(*request) {
+	if !status.Answers(*request) {
+		if err != nil && status.NodeUpdateID == "" && status.OperationID == "" && p.problem == "" {
+			p.problem = "unreadable status on " + key
+		}
+
+		return nil
+	}
+
+	if status.Operation != expected || (expected == contract.OperationCommit && request.Operation != contract.OperationFinalize) {
+		if p.problem == "" {
+			p.problem = fmt.Sprintf("expected %s on %s, got %.32q", expected, key, status.Operation)
+		}
+
+		return nil
+	}
+
+	if err != nil {
+		if p.problem == "" {
+			p.problem = fmt.Sprintf("invalid %s status: %v", expected, err)
+		}
+
 		return nil
 	}
 
 	return &status
+}
+
+// atTarget checks the physical host as well as the exact image, including
+// build metadata. A new Node may still report the old Node's commit.
+func (p *pass) atTarget() bool {
+	info, err := agentInfoOf(p.node)
+	return err == nil && p.state.Grant != nil && info.MachineID == p.state.Grant.MachineID && info.CurrentVersion == p.state.TargetVersion
+}
+
+func waitForTarget(p *pass, deadline time.Duration, drained bool) State {
+	s := p.state
+
+	s.Reason = "waiting for the host to confirm AlreadyAtTarget"
+	if p.now.Sub(s.RequestedAt) >= deadline {
+		return s.held(p.now, "the host did not confirm AlreadyAtTarget before the deadline", drained)
+	}
+
+	return s
 }
 
 // agentInfoOf returns the node's agent-info, which must have a version.
