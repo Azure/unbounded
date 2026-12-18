@@ -1,9 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
+// Package controller is centerpivot's controller: a scheduler that hands out
+// update slots, and a node reconciler that takes each node with a slot
+// through its update, one step per pass.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -63,6 +67,8 @@ const (
 // step per pass, without blocking.
 type Reconciler struct {
 	Client client.Client
+	// Keys are the three Node annotations shared with trident-acl-agent.
+	Keys contract.Keys
 	// Reader reads CA ConfigMaps straight from the API server, so the
 	// namespace's ConfigMaps aren't cached.
 	Reader    client.Reader
@@ -88,6 +94,10 @@ type Reconciler struct {
 // again within retryMax, so its deadlines still hold inside the grant's
 // margin.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Keys.Request == "" || r.Keys.Status == "" || r.Keys.CommitStatus == "" {
+		return errors.New("missing Trident annotation keys")
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("centerpivot").
 		For(&corev1.Node{}).
@@ -141,6 +151,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	before := StateOf(machine)
+	// A Machine event can precede the matching Node event. Confirm missing,
+	// previous or foreign requests before acting, not after a Nebraska call
+	// whose outcome must be persisted even if a later read fails.
+	key := cmp.Or(before.RequestKey, defaultRequestKey)
+	if before.Phase.Updating() && ((key != defaultRequestKey && before.Request != nil && (node == nil || !before.matchesCurrent(node, key))) ||
+		before.foreignRequest(node, r.Keys.Request)) {
+		node = &corev1.Node{}
+		if err := r.Reader.Get(ctx, req.NamespacedName, node); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return reconcile.Result{}, err
+			}
+
+			node = nil
+		}
+	}
+
 	site := siteOf(node, machine, before)
 
 	settings, ok, err := r.settingsFor(ctx, site)
@@ -154,6 +180,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, r.releaseDeleted(ctx, machine)
 	}
 
+	// A controller restarted with a different prefix must never publish a
+	// recorded request a second time or mistake a missing status for failure.
+	// Idle can still owe the Node a cleanup patch under the old key.
+	mismatch := key != r.Keys.Request && (before.Request != nil || before.ownsRequest(node, key))
+
 	p := &pass{node: node, machine: machine, state: before, settings: settings, now: r.now()}
 
 	// The Node catches up with the state first, in case the last pass ended
@@ -161,8 +192,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// apply: a request the Node refuses is then held like one the agent never
 	// answered. The end of the pass tries again. A request isn't written yet,
 	// in case its deadline has passed since the pass that recorded it.
-	if err := r.syncNode(ctx, p.node, p.state, false); err != nil {
-		logNodeWriteFailure(ctx, err, "Bringing the Node up to date failed; trying again after this pass")
+	if !mismatch {
+		if err := r.syncNode(ctx, p.node, p.state, false); err != nil {
+			logNodeWriteFailure(ctx, err, "Bringing the Node up to date failed; trying again after this pass")
+		}
 	}
 
 	// A grant left to end is ended first, and again at each pass until
@@ -175,10 +208,30 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		advanceErr error
 	)
 
-	if machine.DeletionTimestamp.IsZero() {
-		next, after, advanceErr = r.advance(ctx, p)
-	} else {
+	switch {
+	case !machine.DeletionTimestamp.IsZero():
 		next = r.deleting(p)
+	case mismatch:
+		// Save any grant cleanup, without advancing the operation.
+		next = p.state
+	case before.Phase.Updating() && before.foreignRequest(node, r.Keys.Request):
+		reason := "another request occupies " + r.Keys.Request
+		r.event(p, corev1.EventTypeWarning, "RequestConflict", reason)
+		next = p.state.held(p.now, reason, before.Tainted())
+	default:
+		next, after, advanceErr = r.advance(ctx, p)
+	}
+
+	if before.Request != next.Request && before.ownsRequest(p.node, key) {
+		next.PreviousRequest = requestFingerprint(p.node, key)
+	}
+
+	if before.Phase != next.Phase && next.PreviousRequest != "" && (p.node == nil || next.PreviousRequest != requestFingerprint(p.node, key)) {
+		next.PreviousRequest = ""
+	}
+
+	if mismatch {
+		advanceErr = fmt.Errorf("unfinished Trident request under %s: restore the previous annotation prefix before continuing", key)
 	}
 
 	next.endingSince(before, p.now)
@@ -193,10 +246,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, err
 	}
 
-	// A Machine never given a slot keeps having no state. writeState also
-	// keeps the Machine's finalizer in step, when the state is unchanged.
-	if changed || before.holdsGrant() != controllerutil.ContainsFinalizer(machine, names.GrantFinalizer) {
-		if err := writeState(ctx, r.Client, r.Writes, machine, next); err != nil {
+	// Ending a grant doesn't retract a request. Keep the existing finalizer
+	// if a prefix change or a failed cleanup patch leaves that request live.
+	finalized := controllerutil.ContainsFinalizer(machine, names.GrantFinalizer)
+
+	keep := next.holdsGrant()
+	if finalized && !keep && (mismatch || !machine.DeletionTimestamp.IsZero() || next.Phase == PhaseIdle || next.Phase == PhaseHeld) && p.node != nil {
+		keep = before.ownsRequest(p.node, key)
+	}
+
+	// A Machine never given a slot keeps having no state.
+	if changed || keep != finalized {
+		if err := patchState(ctx, r.Client, r.Writes, machine, next, keep); err != nil {
 			return reconcile.Result{}, err
 		}
 
@@ -437,6 +498,7 @@ func (r *Reconciler) grant(p *pass, s State, version string) State {
 	}
 
 	s.TargetVersion = version
+	s.RequestKey = r.Keys.Request
 	s.Workloads = nil
 	s.RecoveredAt = time.Time{}
 	s.KeepTaint = false
@@ -450,14 +512,14 @@ func (r *Reconciler) grant(p *pass, s State, version string) State {
 
 // checkStageWrite revalidates a stage that may not have reached the Node,
 // as after a patch conflict. A matching request is already in the agent's hands.
-func (p *pass) checkStageWrite() error {
+func (r *Reconciler) checkStageWrite(p *pass) error {
 	s := p.state
 	if s.Request == nil {
 		return errors.New("the stage request is missing")
 	}
 
 	value, err := s.Request.Marshal()
-	if err != nil || p.node.Annotations[Keys.Request] == value {
+	if err != nil || p.node.Annotations[r.Keys.Request] == value {
 		return err
 	}
 
@@ -481,9 +543,9 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		return rebuilt(p)
 	}
 
-	status := answer(p.node, Keys.Status, s.Request)
+	status := answer(p.node, r.Keys.Status, s.Request)
 	if status == nil {
-		if err := p.checkStageWrite(); err != nil {
+		if err := r.checkStageWrite(p); err != nil {
 			return s.idle(p.now, err.Error()), 0, nil
 		}
 	}
@@ -607,7 +669,7 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 
 	// The host may already be restarting. A rebuilt Node can report the
 	// commit, but InProgress alone mustn't restart the deadline.
-	commit := answer(p.node, Keys.CommitStatus, s.Request)
+	commit := answer(p.node, r.Keys.CommitStatus, s.Request)
 	if p.node.UID != s.NodeUID && (commit == nil || !commit.Code.Final()) {
 		if p.now.Sub(s.RequestedAt) < p.settings.FinalizeDeadline()+p.settings.RestartDeadline {
 			return s, pollInterval, nil
@@ -630,7 +692,7 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 		return s, 0, nil
 	}
 
-	status := answer(p.node, Keys.Status, s.Request)
+	status := answer(p.node, r.Keys.Status, s.Request)
 	if status == nil || !status.Code.Final() {
 		return waitForStatus(p, status, p.settings.FinalizeDeadline(), true), pollInterval, nil
 	}
@@ -680,13 +742,13 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	if p.node == nil {
 		missing = append(missing, "the Node")
 	} else {
-		commit = answer(p.node, Keys.CommitStatus, s.Request)
+		commit = answer(p.node, r.Keys.CommitStatus, s.Request)
 
 		// The agent reports the finalize a success before it restarts the
 		// node, and replaces that with a failure if the restart fails. The
 		// node may then start from the new version at its next restart, so
 		// it's held, keeping its taint; nothing says the version is bad.
-		if status := answer(p.node, Keys.Status, s.Request); commit == nil && status != nil &&
+		if status := answer(p.node, r.Keys.Status, s.Request); commit == nil && status != nil &&
 			status.Code.Final() && status.Code != contract.CodeSuccess {
 			return s.held(p.now, fmt.Sprintf("the node didn't restart into %s after its finalize: %s: %s",
 				s.TargetVersion, status.Code, status.Message), true), 0, nil
@@ -902,7 +964,7 @@ func (r *Reconciler) lateReport(p *pass, s *State) {
 		return
 	}
 
-	commit := answer(p.node, Keys.CommitStatus, s.Request)
+	commit := answer(p.node, r.Keys.CommitStatus, s.Request)
 	if commit == nil || commit.Code != contract.CodeSuccess {
 		return
 	}

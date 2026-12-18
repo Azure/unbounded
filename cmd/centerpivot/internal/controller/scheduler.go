@@ -25,9 +25,10 @@ import (
 // Scheduler hands out update slots. It is the only writer of the Checking
 // phase; the Reconciler takes the node from there. It runs only on the leader.
 type Scheduler struct {
-	Client   client.Client
-	Clock    clock.PassiveClock
-	Interval time.Duration
+	Client     client.Client
+	RequestKey string
+	Clock      clock.PassiveClock
+	Interval   time.Duration
 	// Wake runs a pass before the next Interval, when a slot frees.
 	Wake Wakeup
 	// Writes is shared with the reconciler.
@@ -158,8 +159,17 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		name := machine.NodeName()
 
 		state := StateOf(machine)
+
 		u := usage[name]
-		u.unavailable = u.unavailable || state.UsesSlot() || !machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) || busy[machine.Name]
+		if state.foreignRequest(nodes[name], s.RequestKey) ||
+			(state.RequestKey != "" && s.RequestKey != "" && state.RequestKey != s.RequestKey && state.ownsRequest(nodes[name], state.RequestKey)) {
+			u.unavailable = true
+
+			log.FromContext(ctx).V(1).Info("Skipping a Node with an unrecognized update request", "node", name, "key", s.RequestKey)
+		}
+
+		u.unavailable = u.unavailable || state.UsesSlot() ||
+			!machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) || busy[machine.Name]
 		usage[name] = u
 
 		// Unlike availability, grants and holds belong to their original
@@ -220,8 +230,10 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			continue
 		}
 
-		// A grant left to end must end before the node's next check.
+		// Only the reconciler may release the finalizer. Even after a grant
+		// ends it can still protect a request left under a previous prefix.
 		if node == nil || usage[name].unavailable || state.Phase != PhaseIdle || state.EndGrant != nil ||
+			slices.Contains(machine.Finalizers, names.GrantFinalizer) ||
 			node.Labels[names.PausedLabel] == "true" || !due(node, state, slots.settings, now) {
 			continue
 		}

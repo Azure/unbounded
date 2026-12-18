@@ -81,6 +81,11 @@ type State struct {
 	EndingSince time.Time `json:"endingSince,omitzero"`
 	// Request is the request the node's agent is asked to carry out.
 	Request *contract.Request `json:"request,omitempty"`
+	// RequestKey binds a recorded request to its original annotation. Older
+	// states used the default key. PreviousRequest identifies the exact value
+	// an optimistic Node patch may still need to replace or remove.
+	RequestKey      string `json:"requestKey,omitempty"`
+	PreviousRequest string `json:"previousRequest,omitempty"`
 	// RequestedAt is when Request was written, for the status deadlines.
 	RequestedAt time.Time `json:"requestedAt,omitzero"`
 	// Workloads are the workloads whose pods the drain moved. An Idle or
@@ -227,15 +232,17 @@ func (s State) RequestToWrite() *contract.Request {
 // recover before the slot is given back.
 func (s State) idle(now time.Time, reason string) State {
 	return State{
-		Phase:         PhaseIdle,
-		Site:          s.Site,
-		Since:         now,
-		LastCheck:     s.LastCheck,
-		TargetVersion: s.TargetVersion,
-		Attempts:      s.Attempts,
-		EndGrant:      s.grantToEnd(),
-		Workloads:     s.Workloads,
-		Reason:        reason,
+		Phase:           PhaseIdle,
+		RequestKey:      s.RequestKey,
+		PreviousRequest: s.PreviousRequest,
+		Site:            s.Site,
+		Since:           now,
+		LastCheck:       s.LastCheck,
+		TargetVersion:   s.TargetVersion,
+		Attempts:        s.Attempts,
+		EndGrant:        s.grantToEnd(),
+		Workloads:       s.Workloads,
+		Reason:          reason,
 	}
 }
 
@@ -369,12 +376,16 @@ func (s State) holdsGrant() bool {
 // being deleted can't be given the finalizer, but keeps one it has. writes
 // remembers the write until the cache has seen it.
 func writeState(ctx context.Context, c client.Client, writes *Writes, machine *unboundedv1alpha3.Machine, state State) error {
+	return patchState(ctx, c, writes, machine, state, state.holdsGrant())
+}
+
+// patchState writes state and the finalizer decision in one conditional patch.
+func patchState(ctx context.Context, c client.Client, writes *Writes, machine *unboundedv1alpha3.Machine, state State, keep bool) error {
 	value, err := state.Marshal()
 	if err != nil {
 		return err
 	}
 
-	keep := state.holdsGrant()
 	finalized := controllerutil.ContainsFinalizer(machine, names.GrantFinalizer)
 
 	if machine.Annotations[names.StateAnnotation] == value && (keep == finalized || (keep && !machine.DeletionTimestamp.IsZero())) {
