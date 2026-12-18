@@ -151,9 +151,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	before := StateOf(machine)
-	// Machine and Node watches can lag one another. Confirm a conflict from
-	// the API server before recording a hold that requires intervention.
-	if before.Phase.Updating() && before.foreignRequest(node, r.Keys.Request) {
+	// A Machine event can precede the matching Node event. Confirm missing,
+	// previous or foreign requests before acting, not after a Nebraska call
+	// whose outcome must be persisted even if a later read fails.
+	key := cmp.Or(before.RequestKey, defaultRequestKey)
+	if before.Phase.Updating() && ((key != defaultRequestKey && before.Request != nil && (node == nil || !before.matchesCurrent(node, key))) ||
+		before.foreignRequest(node, r.Keys.Request)) {
 		node = &corev1.Node{}
 		if err := r.Reader.Get(ctx, req.NamespacedName, node); err != nil {
 			if !apierrors.IsNotFound(err) {
@@ -180,7 +183,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// A controller restarted with a different prefix must never publish a
 	// recorded request a second time or mistake a missing status for failure.
 	// Idle can still owe the Node a cleanup patch under the old key.
-	key := cmp.Or(before.RequestKey, defaultRequestKey)
 	mismatch := key != r.Keys.Request && (before.Request != nil || before.ownsRequest(node, key))
 
 	p := &pass{node: node, machine: machine, state: before, settings: settings, now: r.now()}
@@ -218,22 +220,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		next = p.state.held(p.now, reason, before.Tainted())
 	default:
 		next, after, advanceErr = r.advance(ctx, p)
-	}
-
-	// A Machine event can arrive before the watch has seen the matching
-	// Node write. Before forgetting the request, identify the value that
-	// actually needs cleanup, not a stale stage from the Node cache.
-	if key != defaultRequestKey && before.Request != nil && next.Request == nil {
-		live := &corev1.Node{}
-		if err := r.Reader.Get(ctx, req.NamespacedName, live); err != nil {
-			if !apierrors.IsNotFound(err) {
-				return reconcile.Result{}, err
-			}
-
-			live = nil
-		}
-
-		p.node = live
 	}
 
 	if before.Request != next.Request && before.ownsRequest(p.node, key) {

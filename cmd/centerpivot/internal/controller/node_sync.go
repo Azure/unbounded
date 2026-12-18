@@ -26,19 +26,18 @@ func requestFingerprint(node *corev1.Node, key string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(node.UID)+"\x00"+key+"\x00"+node.Annotations[key])))
 }
 
-func (s State) ownsRequest(node *corev1.Node, key string) bool {
-	if node == nil || node.Annotations[key] == "" {
-		return false
-	}
-
+func (s State) matchesCurrent(node *corev1.Node, key string) bool {
 	if s.Request != nil && s.NodeUID != "" && s.NodeUID == node.UID {
 		value, err := s.Request.Marshal()
-		if err == nil && value == node.Annotations[key] {
-			return true
-		}
+		return err == nil && value == node.Annotations[key]
 	}
 
-	return s.PreviousRequest != "" && s.PreviousRequest == requestFingerprint(node, key)
+	return false
+}
+
+func (s State) ownsRequest(node *corev1.Node, key string) bool {
+	return node != nil && node.Annotations[key] != "" && (s.matchesCurrent(node, key) ||
+		s.PreviousRequest != "" && s.PreviousRequest == requestFingerprint(node, key))
 }
 
 func (s State) foreignRequest(node *corev1.Node, key string) bool {
