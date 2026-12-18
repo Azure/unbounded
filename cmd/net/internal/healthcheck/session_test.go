@@ -51,10 +51,13 @@ func TestScopedSessionMultihomedReplies(t *testing.T) {
 				port: port, localHostname: "local", settings: DefaultSettings(), conn: conn,
 			})
 			s.remoteHostname = "remote"
+			s.mu.Lock()
+			s.pendingProbes[42] = time.Now()
+			s.mu.Unlock()
 
 			packet, err := proto.Marshal(&pb.HealthCheckPacket{
 				SourceHostname: tc.source, DestinationHostname: tc.destination,
-				Type: tc.kind, TimestampNs: time.Now().UnixNano(),
+				Type: tc.kind, TimestampNs: time.Now().UnixNano(), SequenceNumber: 42,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -124,7 +127,7 @@ func TestSessionGoesUpOnReply(t *testing.T) {
 			TimestampNs:    time.Now().UnixNano(),
 			Type:           pb.PacketType_REPLY,
 		}
-		s.receiveReply(pkt)
+		receiveReplyForTest(s, pkt)
 	}
 
 	select {
@@ -145,7 +148,7 @@ func TestSessionGoesUpOnReply(t *testing.T) {
 		TimestampNs:    time.Now().UnixNano(),
 		Type:           pb.PacketType_REPLY,
 	}
-	s.receiveReply(pkt)
+	receiveReplyForTest(s, pkt)
 
 	select {
 	case state := <-stateChanges:
@@ -167,6 +170,99 @@ func TestSessionGoesUpOnReply(t *testing.T) {
 
 	if status.RequiredReplies != detectMult {
 		t.Errorf("expected RequiredReplies=%d, got %d", detectMult, status.RequiredReplies)
+	}
+}
+
+func TestSessionRejectsUnsolicitedAndReplayedReplies(t *testing.T) {
+	remote, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = remote.Close() }()
+
+	sender, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sender.Close() }()
+
+	s := newSession(sessionConfig{
+		peerHostname: "peer-a", overlayIP: net.ParseIP("127.0.0.1"),
+		port: remote.LocalAddr().(*net.UDPAddr).Port, localHostname: "local",
+		settings: HealthCheckSettings{TransmitInterval: time.Second, ReceiveInterval: time.Second, DetectMultiplier: 1},
+		conn:     sender,
+	})
+	reply := &pb.HealthCheckPacket{
+		SourceHostname: "peer-a", DestinationHostname: "local",
+		SequenceNumber: 123, Type: pb.PacketType_REPLY, TimestampNs: time.Now().UnixNano(),
+	}
+	s.receiveReply(reply)
+
+	if s.status().PacketsReceived != 0 {
+		t.Fatal("unsolicited reply was accepted")
+	}
+
+	s.sendProbe()
+
+	if err := remote.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, maxPacketSize)
+
+	n, _, err := remote.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	probe := &pb.HealthCheckPacket{}
+	if err := proto.Unmarshal(buf[:n], probe); err != nil {
+		t.Fatal(err)
+	}
+
+	if probe.SequenceNumber == 0 {
+		t.Fatal("probe must carry a nonzero challenge")
+	}
+
+	reply.SequenceNumber = probe.SequenceNumber
+	reply.SourceHostname = "other-peer"
+	s.receiveReply(reply)
+	reply.SourceHostname = "peer-a"
+	reply.SequenceNumber ^= 1
+	s.receiveReply(reply)
+
+	if s.status().PacketsReceived != 0 {
+		t.Fatal("wrong peer or challenge was accepted")
+	}
+
+	reply.SequenceNumber = probe.SequenceNumber
+	s.receiveReply(reply)
+	s.receiveReply(reply)
+
+	if status := s.status(); status.PacketsReceived != 1 || status.State != StateUp {
+		t.Fatalf("expected one accepted reply, got %+v", status)
+	}
+
+	s.sendProbe()
+
+	n, _, err = remote.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := proto.Unmarshal(buf[:n], probe); err != nil {
+		t.Fatal(err)
+	}
+
+	s.mu.Lock()
+	s.pendingProbes[probe.SequenceNumber] = time.Now().Add(-s.detectTimeout() - time.Second)
+	s.mu.Unlock()
+
+	reply.SequenceNumber = probe.SequenceNumber
+	s.receiveReply(reply)
+
+	if s.status().PacketsReceived != 1 {
+		t.Fatal("expired challenge was accepted")
 	}
 }
 
@@ -210,7 +306,7 @@ func TestSessionGoesDownOnTimeout(t *testing.T) {
 			TimestampNs:    time.Now().UnixNano(),
 			Type:           pb.PacketType_REPLY,
 		}
-		s.receiveReply(pkt)
+		receiveReplyForTest(s, pkt)
 	}
 
 	<-stateChanges // consume Up
@@ -335,10 +431,36 @@ func makeReply(peer string) *pb.HealthCheckPacket {
 	}
 }
 
+func receiveReplyForTest(s *session, pkt *pb.HealthCheckPacket) {
+	s.mu.Lock()
+
+	seq := uint64(1)
+	for {
+		if _, exists := s.pendingProbes[seq]; !exists {
+			break
+		}
+
+		seq++
+	}
+
+	s.pendingProbes[seq] = time.Now()
+	s.mu.Unlock()
+
+	pkt.SequenceNumber = seq
+	pkt.Type = pb.PacketType_REPLY
+
+	pkt.DestinationHostname = s.localHost
+	if pkt.SourceHostname == "" {
+		pkt.SourceHostname = s.peerHostname
+	}
+
+	s.receiveReply(pkt)
+}
+
 // sendNReplies sends n reply packets to the session.
 func sendNReplies(s *session, peer string, n int) {
 	for i := 0; i < n; i++ {
-		s.receiveReply(makeReply(peer))
+		receiveReplyForTest(s, makeReply(peer))
 	}
 }
 
@@ -479,7 +601,7 @@ func TestConsecutiveRepliesRequired(t *testing.T) {
 	defer s.stop()
 
 	// Send 1 reply -- still Down.
-	s.receiveReply(makeReply("peer-consec"))
+	receiveReplyForTest(s, makeReply("peer-consec"))
 
 	status := s.status()
 	if status.State != StateDown {
@@ -491,7 +613,7 @@ func TestConsecutiveRepliesRequired(t *testing.T) {
 	}
 
 	// Send 2nd reply -- still Down.
-	s.receiveReply(makeReply("peer-consec"))
+	receiveReplyForTest(s, makeReply("peer-consec"))
 
 	status = s.status()
 	if status.State != StateDown {
@@ -510,7 +632,7 @@ func TestConsecutiveRepliesRequired(t *testing.T) {
 	}
 
 	// Send 3rd reply -- should transition to Up.
-	s.receiveReply(makeReply("peer-consec"))
+	receiveReplyForTest(s, makeReply("peer-consec"))
 
 	waitForSessionState(t, stateChanges, StateUp, time.Second, "3rd reply")
 
@@ -590,7 +712,7 @@ func TestConsecutiveRepliesResetOnTimeout(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	s.receiveReply(makeReply("peer-reset"))
+	receiveReplyForTest(s, makeReply("peer-reset"))
 	waitForSessionState(t, stateChanges, StateUp, time.Second, "3rd new reply")
 }
 
