@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -18,6 +19,25 @@ import (
 
 	"github.com/Azure/unbounded/cmd/agent/internal/daemon"
 )
+
+func TestDaemonNodeFactsReportIntervalFlag(t *testing.T) {
+	const flag = "node-facts-report-interval"
+
+	cmd := newCmdDaemon(nil)
+	interval, err := cmd.Flags().GetDuration(flag)
+	require.NoError(t, err)
+	require.Equal(t, time.Minute, interval)
+
+	require.NoError(t, cmd.ParseFlags([]string{"--" + flag + "=30s"}))
+	interval, err = cmd.Flags().GetDuration(flag)
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Second, interval)
+
+	require.NoError(t, cmd.ParseFlags([]string{"--" + flag + "=0"}))
+	interval, err = cmd.Flags().GetDuration(flag)
+	require.NoError(t, err)
+	require.Zero(t, interval)
+}
 
 // TestDaemonCommandKeepsDeferredOutOfTheJournalAsAnError covers what an
 // operator actually sees when the daemon stands down for an unfinished

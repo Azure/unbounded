@@ -29,6 +29,11 @@ var GitCommit = "unknown"
 // Set at build time; defaults to "unknown" for local builds.
 var BuildTime = "unknown"
 
+// AgentVersion identifies the running Unbounded agent build for reporting.
+func AgentVersion() string {
+	return "unbounded-agent/" + Version
+}
+
 // String returns a human-readable version string.
 func String() string {
 	return fmt.Sprintf("%s (commit: %s, built: %s)", Version, GitCommit, BuildTime)
