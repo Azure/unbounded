@@ -364,6 +364,9 @@ func TestUnrecognizedFinalizeResultKeepsTheNodeDrained(t *testing.T) {
 	h.r.Keys = contract.KeysFor("updates.example.com")
 	h.runTo(PhaseFinalizing)
 	h.agentAnswers(h.r.Keys.Status, contract.Code("UnknownResult"))
+	require.Equal(t, PhaseFinalizing, h.reconcile().Phase)
+	assert.True(t, h.tainted())
+	h.wait(h.settings().StatusDeadline)
 	state := h.reconcile()
 	require.Equal(t, PhaseHeld, state.Phase)
 	assert.True(t, state.UsesSlot())
@@ -875,7 +878,7 @@ func TestFailures(t *testing.T) {
 		{
 			name: "already at the target",
 			at:   PhaseStaging,
-			fail: func(h *harness) { h.agentAnswers(Keys.Status, contract.CodeAlreadyAtTarget) },
+			fail: func(h *harness) { h.setVersion(newer); h.agentAnswers(Keys.Status, contract.CodeAlreadyAtTarget) },
 			want: PhaseIdle, endsGrant: true,
 		},
 		{
@@ -911,7 +914,7 @@ func TestFailures(t *testing.T) {
 		{
 			name: "finalize finds the node already at the target",
 			at:   PhaseFinalizing,
-			fail: func(h *harness) { h.agentAnswers(Keys.Status, contract.CodeAlreadyAtTarget) },
+			fail: func(h *harness) { h.setVersion(newer); h.agentAnswers(Keys.Status, contract.CodeAlreadyAtTarget) },
 			want: PhaseRecovering, endsGrant: true,
 		},
 		{
