@@ -190,6 +190,10 @@ class SiteTest(unittest.TestCase):
         terms = deployment["spec"]["template"]["spec"]["affinity"]["nodeAffinity"][
             "requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
         self.assertEqual(terms[0]["matchExpressions"][0]["key"], e2e.MANAGED_LABEL)
+        spread, = deployment["spec"]["template"]["spec"]["topologySpreadConstraints"]
+        self.assertEqual(spread["labelSelector"], deployment["spec"]["selector"])
+        self.assertEqual((spread["whenUnsatisfiable"], spread["maxSkew"], spread["nodeTaintsPolicy"]),
+                         ("DoNotSchedule", 1, "Honor"))
         self.assertEqual(budget["spec"], {"minAvailable": 1, "selector": deployment["spec"]["selector"]})
 
 
@@ -658,7 +662,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(parser.parse_args(["run", "rolling", "boot-failure"]).scenarios, ["rolling", "boot-failure"])
         self.assertTrue(parser.parse_args(["test", "--keep"]).keep)
         self.assertEqual(list(e2e.SCENARIOS),
-                         ["rolling", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild",
+                         ["rolling", "status-repair", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild",
                           "next-grant"])
         self.assertEqual(parser.parse_args(["run", "rebuild"]).scenarios, ["rebuild"])
         # Through the operator, unless --direct.

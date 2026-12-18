@@ -396,8 +396,8 @@ def bootstrap_token_secret(token_id: str, token_secret: str, expires: str) -> di
 
 
 def workload_manifests(replicas: int) -> list[dict[str, Any]]:
-    """A Deployment on the managed nodes, a pod per node where it can, and a PodDisruptionBudget
-    that keeps one available, which centerpivot's drains have to respect."""
+    """Start with a replica on each worker. Exclude tainted workers from the spread calculation
+    during drain so the other worker can take both replicas under the PodDisruptionBudget."""
     labels = {"app.kubernetes.io/name": WORKLOAD}
     return [
         {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": WORKLOAD_NAMESPACE}},
@@ -410,10 +410,10 @@ def workload_manifests(replicas: int) -> list[dict[str, Any]]:
                  "affinity": {
                      "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
                          {"matchExpressions": [{"key": MANAGED_LABEL, "operator": "In", "values": ["true"]}]}]}},
-                     "podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{
-                         "weight": 100, "podAffinityTerm": {"labelSelector": {"matchLabels": labels},
-                                                            "topologyKey": "kubernetes.io/hostname"}}]},
                  },
+                 "topologySpreadConstraints": [{"maxSkew": 1, "topologyKey": "kubernetes.io/hostname",
+                                                "whenUnsatisfiable": "DoNotSchedule", "nodeTaintsPolicy": "Honor",
+                                                "nodeAffinityPolicy": "Honor", "labelSelector": {"matchLabels": labels}}],
                  "containers": [{"name": "sleep", "image": WORKLOAD_IMAGE, "command": ["sleep", "infinity"]}],
              }}}},
         {"apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
@@ -498,6 +498,7 @@ def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None, *, bu
         "endGrant": state.get("endGrant") is not None,
         "workloads": len(state.get("workloads") or []),
         "keepTaint": state.get("keepTaint", False),
+        "keepSlot": state.get("keepSlot", False),
         "busy": busy,
         "deleting": bool((machine or {}).get("metadata", {}).get("deletionTimestamp")),
         "uid": (node or {}).get("metadata", {}).get("uid", ""),
@@ -641,7 +642,7 @@ def unavailable(view: dict[str, Any]) -> bool:
     """A node uses at most one slot, even if several reasons apply. A stopped update can
     still have workloads recovering, and a held node may still be drained."""
     return (view["phase"] in UPDATING_PHASES or view["workloads"] > 0 or view["tainted"]
-            or (view["phase"] == "Held" and view["keepTaint"]) or not view["ready"]
+            or (view["phase"] == "Held" and (view["keepTaint"] or view.get("keepSlot"))) or not view["ready"]
             or view["cordoned"] or view["deleting"] or view["busy"])
 
 
@@ -1764,6 +1765,11 @@ class Context:
     def deploy_workload(self, replicas: int = 2) -> None:
         self.e2e.apply(*workload_manifests(replicas))
         self.e2e.kubectl("-n", WORKLOAD_NAMESPACE, "rollout", "status", f"deployment/{WORKLOAD}", "--timeout=300s")
+        if replicas == len(self.e2e.vms):
+            pods = self.e2e.kubectl_json("-n", WORKLOAD_NAMESPACE, "get", "pods", "-l", f"app.kubernetes.io/name={WORKLOAD}")
+            hosts = sorted(p["spec"].get("nodeName", "") for p in pods["items"] if not p["metadata"].get("deletionTimestamp"))
+            if hosts != sorted(vm.name for vm in self.e2e.vms):
+                raise StepError(f"expected one workload replica on each worker before the rollout, found {hosts}")
 
     def enable(self, *, observe_rebuild: bool = False, **settings: Any) -> None:
         """A Nebraska app of the scenario's own, which offers the update, and centerpivot on for it."""
@@ -2028,6 +2034,38 @@ def rolling(ctx: Context) -> None:
                        f"{vm.name} kept both Trident statuses and cleared the completed request", str(list(annotations)))
     ctx.check_one_instance_each([ctx.a, ctx.b])
     ctx.check_ready("True", "Reconciled", "CenterPivotReady is True, with no node held", excludes="held")
+
+
+@scenario("status-repair", "A broken status cannot authorize a drain; the agent repairs it on the same request")
+def status_repair(ctx: Context) -> None:
+    ctx.step("Pause node 2, deploy a workload and stop node 1's agent before it sees the request.")
+    ctx.label(ctx.b, PAUSED_LABEL)
+    ctx.deploy_workload()
+    ctx.a.stop_agent()
+    ctx.step("Inject malformed JSON during stage. Restart the agent as soon as centerpivot diagnoses it.")
+    with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.enable()
+        name = ctx.a.name
+        issued = ctx.wait("the original stage request", lambda s: caught_staging(name, s, ctx.target))
+        request = issued["nodes"][name]["request"]
+        key = f"{ctx.e2e.trident_prefix}/update-status"
+        ctx.e2e.kubectl("annotate", "node", name, "--overwrite", key + "={")
+        observed = ctx.wait("the invalid status diagnostic",
+                            lambda s: "Invalid Trident status" in s["nodes"][name]["reason"], 90)
+        before = observed["nodes"][name]
+        ctx.expect(before["phase"] == "Staging" and not before["tainted"] and before["request"] == request,
+                   "the invalid status left the host serving on the original request", str(before))
+        ctx.a.start_agent()
+        ctx.wait("the agent to repair status and complete the update", ctx.updated(ctx.a))
+    ctx.step("Inspect the repaired update, its request IDs, and Nebraska's record.")
+    samples = ctx.monitor.all()
+    requests = {s["nodes"][name]["request"] for s in samples} - {""}
+    ctx.expect(len(requests) == 2 and {update_id(r) for r in requests} == {update_id(request)}
+               and operations_seen(samples, name) == {"stage", "finalize"},
+               "one stage and one finalize completed the same update", str(len(requests)))
+    ctx.check_rollout(samples, [ctx.a])
+    ctx.check_updated(ctx.a)
+    ctx.check_one_instance_each([ctx.a])
 
 
 @scenario("silent-agent", "A node whose agent doesn't answer is held on its own, and the other node updates")

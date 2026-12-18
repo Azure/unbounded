@@ -940,6 +940,9 @@ func TestFailures(t *testing.T) {
 				node.Status.Conditions[0].Status = corev1.ConditionFalse
 				require.NoError(h.t, h.client.Status().Update(h.t.Context(), node))
 				h.wait(DefaultRestartDeadline + time.Second)
+				grace := h.reconcile()
+				require.Equal(h.t, PhaseRestarting, grace.Phase)
+				h.wait(grace.VerificationUntil.Sub(h.clock.Now()))
 			},
 			want: PhaseHeld, endsGrant: true, holdsApp: true, waitsForWorkloads: true,
 		},
@@ -1070,6 +1073,7 @@ func TestStatusDeadlines(t *testing.T) {
 
 			if tt.inProgress {
 				h.agentAnswers(Keys.Status, contract.CodeInProgress)
+				require.True(t, h.reconcile().Acknowledged)
 			}
 
 			deadline := tt.deadline(h.settings())

@@ -166,11 +166,20 @@ func (s Settings) Validate() error {
 		return errors.New("maxUnavailable must be a signed 32-bit integer or a whole percentage from 0% to 100% without leading zeros")
 	}
 
-	if need := s.StageDeadline() + s.DrainDeadline + s.FinalizeDeadline() + s.RestartDeadline + grantMargin; need > s.UpdateTimeout {
+	if need := s.updateBudget(); need > s.UpdateTimeout {
 		return fmt.Errorf("updateTimeout %s is shorter than the %s an update may hold its grant, with %s to spare", s.UpdateTimeout, need-grantMargin, grantMargin)
 	}
 
 	return nil
+}
+
+func (s Settings) updateBudget() time.Duration {
+	return s.StageDeadline() + s.DrainDeadline + s.FinalizeDeadline() + s.RestartDeadline + grantMargin
+}
+
+// A retried check may be spending a grant taken on the first send.
+func (s Settings) timeLeftToStage(grantedAt, now time.Time) bool {
+	return now.Sub(grantedAt) <= s.UpdateTimeout-s.updateBudget()
 }
 
 // TimeLeftToFinalize reports whether a grant from grantedAt still has time

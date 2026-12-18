@@ -88,6 +88,24 @@ type State struct {
 	PreviousRequest string `json:"previousRequest,omitempty"`
 	// RequestedAt is when Request was written, for the status deadlines.
 	RequestedAt time.Time `json:"requestedAt,omitzero"`
+	// Timing fixes the limits for this check through recovery, even if the
+	// Site changes or a new leader takes over.
+	Timing *timing `json:"timing,omitempty"`
+	// Acknowledged remembers valid progress even when the annotation is lost.
+	Acknowledged bool `json:"acknowledged,omitempty"`
+	// WorkloadReadFailed distinguishes a failed drain preparation from a
+	// stage success first observed after the controller came back.
+	WorkloadReadFailed bool `json:"workloadReadFailed,omitempty"`
+	// VerificationUntil bounds a single catch-up window for a successful
+	// commit seen late with incomplete independent health observations.
+	VerificationUntil time.Time `json:"verificationUntil,omitzero"`
+	// RetryAt and CompatibilityRetries stagger protocol retries independently
+	// of failed installation attempts.
+	RetryAt              time.Time `json:"retryAt,omitzero"`
+	CompatibilityRetries int       `json:"compatibilityRetries,omitempty"`
+	// KeepSlot reserves capacity even when the host can serve workloads but
+	// its agent reported an unrecognized commit outcome.
+	KeepSlot bool `json:"keepSlot,omitempty"`
 	// Workloads are the workloads whose pods the drain moved. An Idle or
 	// Held node keeps them, after an update that stopped once its drain
 	// began, until they recover or the recovery deadline passes, and the
@@ -193,7 +211,7 @@ func (s *State) recordWorkloads(workloads []drain.Workload) bool {
 // have recovered; and while it's held with its taint, since it's out of
 // service, drained and kept free of new pods, until a person looks.
 func (s State) UsesSlot() bool {
-	return s.Phase.Updating() || len(s.Workloads) > 0 || s.Tainted()
+	return s.Phase.Updating() || len(s.Workloads) > 0 || s.Tainted() || s.KeepSlot
 }
 
 // Tainted reports whether the node should have the updating taint.
@@ -232,17 +250,19 @@ func (s State) RequestToWrite() *contract.Request {
 // recover before the slot is given back.
 func (s State) idle(now time.Time, reason string) State {
 	return State{
-		Phase:           PhaseIdle,
-		RequestKey:      s.RequestKey,
-		PreviousRequest: s.PreviousRequest,
-		Site:            s.Site,
-		Since:           now,
-		LastCheck:       s.LastCheck,
-		TargetVersion:   s.TargetVersion,
-		Attempts:        s.Attempts,
-		EndGrant:        s.grantToEnd(),
-		Workloads:       s.Workloads,
-		Reason:          reason,
+		Phase:                PhaseIdle,
+		Timing:               s.Timing,
+		CompatibilityRetries: s.CompatibilityRetries,
+		RequestKey:           s.RequestKey,
+		PreviousRequest:      s.PreviousRequest,
+		Site:                 s.Site,
+		Since:                now,
+		LastCheck:            s.LastCheck,
+		TargetVersion:        s.TargetVersion,
+		Attempts:             s.Attempts,
+		EndGrant:             s.grantToEnd(),
+		Workloads:            s.Workloads,
+		Reason:               reason,
 	}
 }
 
@@ -331,6 +351,9 @@ func (s State) failed(now time.Time, reason string) State {
 
 // request returns the state waiting for the agent to carry out request.
 func (s State) request(phase Phase, now time.Time, request contract.Request) State {
+	s.Acknowledged = false
+	s.WorkloadReadFailed = false
+	s.VerificationUntil = time.Time{}
 	s.Phase = phase
 	s.Since = now
 	s.Request = &request

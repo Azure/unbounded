@@ -24,6 +24,10 @@ var (
 		Name: "centerpivot_held_nodes",
 		Help: "Nodes held after a failed update, until a person clears them.",
 	})
+	compatibilityGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "centerpivot_compatibility_backoff_nodes",
+		Help: "Nodes waiting to retry an incompatible stage response, by Site.",
+	}, []string{"site"})
 	blockedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "centerpivot_updates_blocked",
 		Help: "1 when a Site's due nodes can't start updating, by Site and reason: held, while a hold stops their app; " +
@@ -42,7 +46,7 @@ var phaseSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 }, []string{"site", "app", "phase", "next"})
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(nodesGauge, updatingGauge, heldGauge, blockedGauge, phaseSeconds)
+	ctrlmetrics.Registry.MustRegister(nodesGauge, updatingGauge, heldGauge, compatibilityGauge, blockedGauge, phaseSeconds)
 }
 
 // phaseTime returns how long a node spent in the phase of an update it left,

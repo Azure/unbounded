@@ -251,7 +251,8 @@ metadata after `+` doesn't count. When the check is sent for the first time:
 | The check never reached Nebraska's Omaha endpoint: the name didn't resolve, the connection or TLS failed, an HTTP 4xx came back, or a body that's plainly not an Omaha response, such as a web page or JSON | Nothing to end. A `NebraskaUnreachable` Event. | `the update check didn't reach Nebraska: ...` |
 | Any other failure, which may have reached Nebraska, including an empty or unreadable answer, or one longer than 1 MiB, which may be Nebraska's answer cut short | Ends whatever grant the check may have taken. | `the update check failed: ...` |
 
-Whatever the outcome, the node is next due `checkInterval` after this check.
+The node is next due `checkInterval` after this check, or later if a
+[compatibility retry](#newer-agents-and-controller-outages) is pending.
 
 centerpivot records the check and the Node UID before sending it. Before each
 send it verifies the Node UID and the host's `machineId` in `agent-info`.
@@ -506,9 +507,10 @@ too. Give rollouts that should fail independently their own app IDs.
 | The rebuilt Node reports commit `InProgress` at that deadline | App | Kept |
 | The state annotation can't be read | Node | Removed |
 | The commit status is `TargetBootFailed`: the node fell back to its old copy | App | Removed |
-| The commit status is any other failure | App | Removed |
+| The commit status is another recognized failure | App | Removed |
+| The agent reports an incompatible commit outcome | Node, retaining the slot | Kept unless a compatible status reports an unfamiliar code and the same host is Ready at the exact target |
 | Restarting times out without a final commit status: the Node is gone, the status is missing, or it's `InProgress` | App | Kept |
-| The commit succeeded but by `restartDeadline` the Node isn't Ready or `agent-info` doesn't show the new version | App | Removed |
+| The commit succeeded but independent health checks still fail after the confirmation window | App | Removed |
 | The workloads moved off the node haven't recovered by `recoveryDeadline` | App | Removed |
 
 A node keeps its taint when it may start from the new copy at its next
@@ -795,6 +797,12 @@ An example, for a node that's restarting into a new version:
 | `requestKey` | The Node annotation used for this update. Earlier states without a key used the default prefix. |
 | `previousRequest` | Fingerprint of the original Node UID, request key and value to recognize an unfinished replacement or cleanup after a restart. |
 | `requestedAt` | When `request` was written. The agent's deadlines count from then. |
+| `timing` | Deadline inputs captured for the update, so a policy edit cannot extend it. |
+| `acknowledged` | The agent has already answered this operation. Losing that response does not shorten the remaining operation deadline. |
+| `workloadReadFailed` | The controller saw stage success but couldn't establish the workload baseline. |
+| `verificationUntil` | End of a single observation window for independent health evidence following a late commit. |
+| `compatibilityRetries`, `retryAt` | Consecutive incompatible stage outcomes and earliest time to try again. |
+| `keepSlot` | Keep charging the availability budget even if the held Node can serve workloads. |
 | `workloads` | The workloads whose pods the drain moved, with how many of each's pods were available before. |
 | `recoveredAt` | When the moved workloads recovered. The settle time counts from then. |
 | `keepTaint` | A held node keeps its taint. |
@@ -828,10 +836,41 @@ minor version are compatible; requests still use `1.0`. Recognized codes are
 
 An unreadable or mismatched result never authorizes a drain or proves a
 reboot succeeded. Centerpivot reports invalid responses and waits for the
-agent to correct them within the applicable deadline. Until valid progress is
-observed, the initial `statusDeadline` applies. `AlreadyAtTarget` needs independent
+agent to correct them within the applicable deadline. `statusDeadline` applies
+when no valid response has been observed. A first valid response seen after
+failover still counts within the original operation window. `AlreadyAtTarget` needs independent
 confirmation: `agent-info` must identify the original host and exact target,
 including build metadata. After a drain, the Node must also be Ready.
+
+### Newer agents and controller outages
+
+An unfamiliar nonempty result or unsupported major schema with matching IDs
+does not establish that an image failed. If the stage deadline expires with
+that response, centerpivot retracts its request and ends the grant. It goes
+Idle without counting an installation failure. The retry delay starts at 15
+minutes and doubles to four hours, with a floor of `checkInterval`. A stable
+per-Machine spread of up to 25% keeps retries from landing together. Nebraska
+still records an ended grant as a failed update.
+
+An uncertain finalize keeps the Node drained. A valid commit can still
+confirm a reboot even if the earlier finalize result was unfamiliar. At the
+restart deadline, an unfamiliar commit code on a supported schema can let the
+same host serve again if it is Ready and reports the exact target. The Node
+remains held and uses a slot: a running image does not prove the boot order
+was committed. An incompatible major schema cannot release the taint. Check
+the agent and boot state before clearing a hold.
+
+Deadlines limit new disruptions. At or after the cutoff a late stage success
+cannot start a drain, an expired drain cannot authorize a reboot, and a
+controller restart does not reset those clocks. A valid commit for the
+recorded finalize can still establish that an update already finished. If the
+controller finds a successful or incompatible commit response at the restart
+deadline but readiness or version evidence is lagging, it allows one observation window of at most two
+minutes, capped by `statusDeadline`. No new disruption is authorized in this
+window. A persistent health failure still stops the app. The reboot budget
+starts when the controller sees finalize success or a commit response, no later
+than the original finalize deadline. Recovery timing starts when the update is verified. After a hold is
+recorded, late evidence can help end a grant but cannot clear the hold.
 
 centerpivot writes a request only to the Node its update started on, and
 removes it when the node goes back to Idle or is held. The default request
@@ -942,6 +981,7 @@ other reports none of them but a `centerpivot_held_nodes` of 0.
 | `centerpivot_nodes` | Gauge | `site`, `app`, `version` | Managed nodes with an `agent-info`, by Site, app name, and the version their `agent-info` shows. `app` is empty for a node whose app can't be told. |
 | `centerpivot_updating_nodes` | Gauge | `site`, `phase` | Nodes with an update under way, by Site and phase. |
 | `centerpivot_held_nodes` | Gauge | | Held nodes, in Sites that enable centerpivot. |
+| `centerpivot_compatibility_backoff_nodes` | Gauge | `site` | Machines waiting to retry after an unfamiliar stage result or incompatible schema. |
 | `centerpivot_updates_blocked` | Gauge | `site`, `reason` | `1` while a Site's due nodes can't start, by reason: `held`, `unavailable`, `ending_grants`, `configuration_error`, or `invalid_settings`. See [Who gets a free slot](#who-gets-a-free-slot). |
 | `centerpivot_phase_seconds` | Histogram | `site`, `app`, `phase`, `next` | How long nodes spent in each phase of an update, by the phase they left and the one they went to, so a drain that missed its deadline stands apart from one that finished. Buckets from 5 seconds to about 43 minutes. |
 
