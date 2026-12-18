@@ -1359,7 +1359,9 @@ less than 30 days remain and renews the CA when less than one year remains. A
 CA renewal publishes the new and current public CAs to all existing webhook
 and APIService registrations and the node ConfigMap **before** switching the
 serving Secret. The previous public CA remains trusted for at most two hours
-afterward, then is removed on a subsequent reconciliation. Failed writes
+afterward, then is removed on a subsequent reconciliation. Node HTTP and
+WebSocket clients reload mounted CA trust on new requests or connections, so
+they accept the renewed controller certificate without a pod restart. Failed writes
 leave the old serving CA in place and are retried. The HMAC key is preserved so
 outstanding tokens remain valid. An expired or invalid existing CA/key fails
 closed and requires repair rather than silently replacing trust.
