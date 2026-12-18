@@ -399,7 +399,7 @@ impl<O: Opaque> Codec<O> {
             if response_to_head
                 && !self.coding
                 && let Some(value) = head.unique("transfer-encoding")?
-                && !value.eq_ignore_ascii_case(b"chunked")
+                && !trim_ows(value).eq_ignore_ascii_case(b"chunked")
             {
                 return Err(Error::Malformed);
             }
@@ -850,6 +850,32 @@ mod tests {
         let request = b"HEAD /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(
             codec.decode_head_for_request(request, true).err(),
+            Some(Error::Malformed)
+        );
+        for value in [&b" chunked"[..], b"\tchunked\t"] {
+            let mut padded = b"HTTP/1.1 404 X\r\nTransfer-Encoding:".to_vec();
+            padded.extend_from_slice(value);
+            padded.extend_from_slice(b"\r\n\r\n");
+            assert!(
+                codec
+                    .decode_head_for_request(&padded, true)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        for value in [&b"gzip"[..], b"chunked, chunked", b"gzip, chunked"] {
+            let mut bad = b"HTTP/1.1 404 X\r\nTransfer-Encoding:".to_vec();
+            bad.extend_from_slice(value);
+            bad.extend_from_slice(b"\r\n\r\n");
+            assert_eq!(
+                codec.decode_head_for_request(&bad, true).err(),
+                Some(Error::Malformed)
+            );
+        }
+        let duplicate =
+            b"HTTP/1.1 404 X\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            codec.decode_head_for_request(duplicate, true).err(),
             Some(Error::Malformed)
         );
     }
