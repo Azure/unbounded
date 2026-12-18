@@ -4,6 +4,7 @@
 package centerpivot
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -136,6 +137,72 @@ func TestNoEnabledSite(t *testing.T) {
 	}
 
 	assert.True(t, found)
+}
+
+func TestControlRetainsActiveSourceAcrossChanges(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	c := Component{now: func() time.Time { return now }}
+	old := operatorapi.Source{NebraskaURL: "https://old.example.com", AppID: "old"}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: component.DefaultNamespace, Labels: map[string]string{ownerLabel: operatorOwner}}, Data: map[string]string{}}
+	m := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "active", Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Staging","grant":{"server":"https://old.example.com","appId":"old"}}`}}}
+	control := operatorapi.Control{Enabled: true, Allowed: []operatorapi.Source{old}}
+	pass := func() operatorapi.Control {
+		t.Helper()
+
+		data, err := json.Marshal(control)
+		require.NoError(t, err)
+
+		cm.Data[operatorapi.ControlKey] = string(data)
+		plan, _, err := c.Plan(t.Context(), testEnv(t, cm.DeepCopy(), m.DeepCopy()), []unboundedv1alpha3.Site{site("edge", true)})
+		require.NoError(t, err)
+
+		var result operatorapi.Control
+
+		for _, op := range plan.Operations {
+			switch op.Object.GetKind() {
+			case "ClusterRoleBinding":
+				assert.Len(t, op.DependsOn, 8)
+				assert.True(t, op.RevokeOnDependencyFailure)
+			case "ConfigMap":
+				raw, _, err := unstructured.NestedString(op.Object.Object, "data", operatorapi.ControlKey)
+				require.NoError(t, err)
+				result, err = operatorapi.ReadControl(raw)
+				require.NoError(t, err)
+			}
+		}
+
+		return result
+	}
+	control = pass()
+	assert.Contains(t, control.Retained, old)
+	assert.NotContains(t, control.Allowed, old)
+
+	now = now.Add(shutdownFence + time.Second)
+	control = pass()
+	assert.Contains(t, control.Retained, old)
+	delete(m.Annotations, operatorapi.StateAnnotation)
+
+	control = pass()
+	assert.Empty(t, control.Retained)
+}
+
+func TestControlOwnershipAndRepair(t *testing.T) {
+	t.Parallel()
+
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: component.DefaultNamespace}, Data: map[string]string{operatorapi.ControlKey: "{"}}
+	sites := []unboundedv1alpha3.Site{site("edge", true)}
+	plan, result, err := (Component{}).Plan(t.Context(), testEnv(t, cm), sites)
+	require.NoError(t, err)
+	assert.Nil(t, plan)
+	assert.Equal(t, "InstallationConflict", result.Reason)
+
+	cm.Labels = map[string]string{ownerLabel: operatorOwner}
+	plan, result, err = (Component{}).Plan(t.Context(), testEnv(t, cm), sites)
+	require.NoError(t, err)
+	assert.True(t, result.Ready)
+	assert.NotEmpty(t, plan.Operations)
 }
 
 func TestPlanReportsHolds(t *testing.T) {

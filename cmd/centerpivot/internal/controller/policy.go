@@ -82,6 +82,10 @@ func (p *Policies) load(ctx context.Context) (map[string]*group, error) {
 		return nil, err
 	}
 
+	if doc.EmergencyStop {
+		return nil, nil
+	}
+
 	groups := make(map[string]*group, len(doc.Policies))
 	for name, entry := range doc.Policies {
 		slots := &group{settings: entry.Settings, revision: entry.Revision, invalid: entry.Invalid, managed: map[string]Phase{}}
@@ -114,6 +118,36 @@ func (p *Policies) current(ctx context.Context, m *unboundedv1alpha3.Machine, s 
 	}
 
 	return g.settings, nil
+}
+
+// permission checks only an operation already authorized on a Machine.
+// Removing a policy, setting its budget to zero or disabling installation
+// permits that batch to finish. A global stop instead abandons the batch
+// before finalize. An unreadable document never authorizes disruption.
+func (p *Policies) permission(ctx context.Context, s State) (bool, error) {
+	doc, err := p.document(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if doc.EmergencyStop {
+		return true, nil
+	}
+
+	if current := doc.Policies[s.Policy]; current != nil && current.Invalid != nil {
+		return false, current.Invalid
+	}
+
+	control, err := p.control(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if s.Grant == nil || !slices.Contains(control.AdmissionSources(), rollout.Source{NebraskaURL: s.Grant.Server, AppID: s.Grant.AppID}) {
+		return false, errors.New("waiting for permission to use the recorded update source")
+	}
+
+	return false, nil
 }
 
 // The grant and timing already record the server, app ID and deadlines.

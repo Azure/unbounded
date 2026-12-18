@@ -116,6 +116,12 @@ func (s State) heldAppID() string {
 // Check the indexed inventory immediately before a new disruption, including
 // holds recorded by policies that have since been disabled or removed.
 func (r *Reconciler) allowDisruption(ctx context.Context, s State) (State, bool, error) {
+	if stop, err := r.Policies.permission(ctx, s); stop {
+		return s.idle(r.now(), emergencyReason), false, nil
+	} else if err != nil {
+		return s, false, err
+	}
+
 	if s.Request == nil || s.Request.AppID == "" {
 		return s, false, fmt.Errorf("missing application identity for %s", s.Phase)
 	}
@@ -131,7 +137,7 @@ func (r *Reconciler) allowDisruption(ctx context.Context, s State) (State, bool,
 		return s.idle(r.now(), "application held by Machine "+held.Items[0].Name), false, nil
 	}
 
-	if name := r.Writes.recentHold(app); name != "" {
+	for _, name := range r.Writes.recentHolds(app) {
 		// The index may be behind, or a person may have cleared the hold.
 		var machine unboundedv1alpha3.Machine
 		if err := r.Reader.Get(ctx, client.ObjectKey{Name: name}, &machine); client.IgnoreNotFound(err) != nil {
