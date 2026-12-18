@@ -88,6 +88,32 @@ func TestEmergencyStop(t *testing.T) {
 	}
 }
 
+func TestShutdownReleasesOnlySettledLocalHolds(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.runTo(PhaseStaging)
+	h.wait(DefaultStatusDeadline)
+	require.Equal(t, PhaseHeld, h.reconcile().Phase)
+	h.setControl(false, nil)
+	h.restart()
+	require.Nil(t, h.reconcile().EndGrant)
+	state := h.reconcile()
+	assert.Equal(t, PhaseHeld, state.Phase)
+	assert.True(t, state.diagnostic())
+	assert.NotContains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+	assert.NotContains(t, h.node().Annotations, names.ScaleDownDisabledAnnotation)
+	h.setControl(true, nil)
+	h.restart()
+	require.Equal(t, PhaseHeld, h.reconcile().Phase)
+	assert.Contains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+
+	state.HeldApp = "os"
+	require.NoError(t, writeState(t.Context(), h.client, nil, machineOf(t, h.client, "acl-1"), state))
+	h.setControl(false, nil)
+	h.reconcile()
+	assert.Contains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+}
+
 func TestGracefulStopAcrossRestart(t *testing.T) {
 	t.Parallel()
 
