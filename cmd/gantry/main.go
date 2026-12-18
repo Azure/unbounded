@@ -824,10 +824,22 @@ func runAgent(args []string) error {
 			}
 		}
 
-		streamingOrigin := streamingapi.NewOriginClient(urlPolicy, streamingapi.WithOriginTransferMetrics(
-			func(bytes int64) { inst.transfers.bytes.WithLabelValues("origin", "layer").Add(float64(bytes)) },
-			func(delta int) { inst.transfers.active.WithLabelValues("origin", "layer").Add(float64(delta)) },
-		))
+		streamingCreds, err := newStreamingCredentials(c)
+		if err != nil {
+			return fmt.Errorf("artifact streaming credentials: %w", err)
+		}
+
+		streamingOriginOpts := []streamingapi.OriginOption{
+			streamingapi.WithOriginTransferMetrics(
+				func(bytes int64) { inst.transfers.bytes.WithLabelValues("origin", "layer").Add(float64(bytes)) },
+				func(delta int) { inst.transfers.active.WithLabelValues("origin", "layer").Add(float64(delta)) },
+			),
+		}
+		if streamingCreds != nil {
+			streamingOriginOpts = append(streamingOriginOpts, streamingapi.WithOriginCredentials(streamingCreds))
+		}
+
+		streamingOrigin := streamingapi.NewOriginClient(urlPolicy, streamingOriginOpts...)
 
 		artifactStreamingSrv, err = streamingapi.NewServer(cdstore, disco, peerClient, streamingOrigin, streamingOpts)
 		if err != nil {

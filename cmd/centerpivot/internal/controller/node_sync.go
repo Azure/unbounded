@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"maps"
 
@@ -16,8 +17,41 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 )
 
-// syncNode gives the Node the taint and request its state calls for. An Idle
-// or Held node carries no request, so an agent that starts late can't act on
+const defaultRequestKey = names.Prefix + "/update-request"
+
+// A Machine patch can succeed before the Node patch fails. Remember what we
+// actually observed on the original Node, even across a new stage ID. A copied
+// ID on a changed payload or a replacement Node is not proof of ownership.
+func requestFingerprint(node *corev1.Node, key string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(string(node.UID)+"\x00"+key+"\x00"+node.Annotations[key])))
+}
+
+func (s State) matchesCurrent(node *corev1.Node, key string) bool {
+	if s.Request != nil && s.NodeUID != "" && s.NodeUID == node.UID {
+		value, err := s.Request.Marshal()
+		return err == nil && value == node.Annotations[key]
+	}
+
+	return false
+}
+
+func (s State) ownsRequest(node *corev1.Node, key string) bool {
+	return node != nil && node.Annotations[key] != "" && (s.matchesCurrent(node, key) ||
+		s.PreviousRequest != "" && s.PreviousRequest == requestFingerprint(node, key))
+}
+
+func (s State) foreignRequest(node *corev1.Node, key string) bool {
+	if node == nil || key == "" || key == defaultRequestKey {
+		return false
+	}
+
+	_, present := node.Annotations[key]
+
+	return present && (s.RequestKey != key || !s.ownsRequest(node, key))
+}
+
+// syncNode gives the Node the taint and request its state calls for. It clears
+// our request on Idle or Held, so an agent that starts late can't act on
 // an old one, and take a grant nothing ends. Otherwise a request stays until
 // the next: the agent's statuses refer to it. A request goes only to the Node
 // its update started on: a Node rebuilt since may report the update's commit,
@@ -39,6 +73,8 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 	}
 
 	switch request := state.RequestToWrite(); {
+	case state.foreignRequest(node, r.Keys.Request):
+		// A custom key can outlive its previous writer. Never claim it.
 	case request != nil && state.NodeUID != "" && node.UID != state.NodeUID:
 		// Not this Node's update: leave its annotations alone.
 	case request != nil && !writeRequest:
@@ -49,9 +85,9 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 			return err
 		}
 
-		patched.Annotations[Keys.Request] = value
+		patched.Annotations[r.Keys.Request] = value
 	case state.Phase == PhaseIdle || state.Phase == PhaseHeld:
-		delete(patched.Annotations, Keys.Request)
+		delete(patched.Annotations, r.Keys.Request)
 	}
 
 	for _, protection := range autoscalerProtections {

@@ -68,6 +68,7 @@ spec:
               mountPath: /run/gantry-overlaybd
             - name: host-dev
               mountPath: /dev
+              mountPropagation: HostToContainer
         - name: configure
           image: {{ include "gantry.overlaybdConfigImage" . }}
           imagePullPolicy: {{ .Values.overlaybdConfig.image.pullPolicy }}

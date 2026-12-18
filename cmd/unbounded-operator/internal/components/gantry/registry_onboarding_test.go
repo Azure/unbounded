@@ -34,7 +34,7 @@ func TestRegistryAuthPolicyDoesNotModifyGantryConfiguration(t *testing.T) {
 			source.Data["other.yaml"] = "preserve"
 			source.BinaryData = map[string][]byte{"keep": []byte("preserve")}
 			env := testEnv(t, source)
-			hash, op, err := planConfig(t.Context(), env)
+			hash, _, op, err := planConfig(t.Context(), env)
 			require.NoError(t, err)
 			require.Nil(t, op)
 			require.Equal(t, confighash.Sum(source), hash)

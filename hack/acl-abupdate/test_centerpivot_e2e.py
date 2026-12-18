@@ -190,6 +190,10 @@ class SiteTest(unittest.TestCase):
         terms = deployment["spec"]["template"]["spec"]["affinity"]["nodeAffinity"][
             "requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
         self.assertEqual(terms[0]["matchExpressions"][0]["key"], e2e.MANAGED_LABEL)
+        spread, = deployment["spec"]["template"]["spec"]["topologySpreadConstraints"]
+        self.assertEqual(spread["labelSelector"], deployment["spec"]["selector"])
+        self.assertEqual((spread["whenUnsatisfiable"], spread["maxSkew"], spread["nodeTaintsPolicy"]),
+                         ("DoNotSchedule", 1, "Honor"))
         self.assertEqual(budget["spec"], {"minAvailable": 1, "selector": deployment["spec"]["selector"]})
 
 
@@ -260,6 +264,16 @@ class IgnitionTest(unittest.TestCase):
 
 
 class SampleTest(unittest.TestCase):
+    def test_external_protocol_keeps_identity_and_detects_default_writes(self) -> None:
+        worker = node()
+        worker["metadata"]["annotations"].update({e2e.REQUEST_ANNOTATION: "wrong",
+                                                 f"{e2e.EXTERNAL_PREFIX}/update-request": '{"operation":"stage"}'})
+        name = worker["metadata"]["name"]
+        sample = e2e.sample_of([name], {"items": [worker]}, {}, None, trident_prefix=e2e.EXTERNAL_PREFIX)
+        self.assertEqual(e2e.operations_seen([sample], name), {"stage"})
+        self.assertEqual(sample["nodes"][name]["defaultProtocolKeys"], ["update-request"])
+        self.assertEqual(sample["nodes"][name]["version"], "3.0.1")
+
     def test_node_view(self) -> None:
         state = {"phase": "Draining", "reason": "1 pods left to move", "attempts": 1, "grant": {"version": "3.0.2"},
                  "targetVersion": "3.0.2"}
@@ -648,7 +662,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(parser.parse_args(["run", "rolling", "boot-failure"]).scenarios, ["rolling", "boot-failure"])
         self.assertTrue(parser.parse_args(["test", "--keep"]).keep)
         self.assertEqual(list(e2e.SCENARIOS),
-                         ["rolling", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild",
+                         ["rolling", "status-repair", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild",
                           "next-grant"])
         self.assertEqual(parser.parse_args(["run", "rebuild"]).scenarios, ["rebuild"])
         # Through the operator, unless --direct.

@@ -299,6 +299,43 @@ then selects `gantry-overlaybd` again once the replacement serves.
 Containerd restarts when effective configuration changes or when a previous
 activation failed. A pending-activation marker survives apply or restore failures;
 retries clear it only after a successful restart and service health check.
+Host-native nodes use the agent-owned `unbounded-containerd.service` and
+`/etc/unbounded/containerd/config.toml` when that configuration is present.
+Other nodes retain the `containerd` service and its standard configuration.
+Set `GANTRY_CONTAINERD_CONFIG` and `GANTRY_CONTAINERD_SERVICE` together to select
+an explicit runtime; the configurator uses that selection for activation,
+health checks, recovery, and restoration. The persistent drop-in stays under
+the selected configuration directory, so native nodes do not write into the
+distribution containerd configuration directory.
+
+On isolated Flex nodes, loading NBD on the physical host does not expose its
+devices to an already-running node container. The configurator publishes the
+minimum device count as decimal text in
+`/var/lib/gantry/snapshotter-config/host-preparation-request` on the node and
+waits for the host agent to expose the devices. This request path stays fixed
+when `HOST_STATE_DIR` changes the configurator's own state directory.
+A compatible AKSFlex host agent
+consumes that request, applies live device access without restarting the node
+container, and persists the preparation for later starts. The request remains
+during snapshotter recovery and is removed on restoration; removing it does
+not authorize revoking devices from running workloads. Older agents require
+explicit host preparation. A timeout reports missing device exposure rather
+than treating streaming as configured.
+The snapshotter's device mount uses host-to-container propagation so NBD binds
+created after the pod starts become visible inside it.
+When an AKSFlex agent executable is present, the configurator delegates module
+loading to the host agent too. This avoids charging host NBD module allocations
+to the configurator container's memory limit. Other installations retain
+configurator-managed module loading.
+For cold canonical-origin range misses against an HTTPS registry, the Gantry
+agent authenticates using explicit per-registry `credentials_path` entries when
+configured, or the managed ACR `aks-identity-binding` policy from
+`GANTRY_NODE_AUTH_PATH` paired with a projected ServiceAccount token at
+`GANTRY_NODE_AUTH_TOKEN_PATH` (configured automatically by the operator when
+both Artifact Streaming and managed ACR authentication are enabled). Tokens are
+kept in memory only, scoped per repository challenge, and stripped on every
+redirect hop. Pre-signed data URLs and plaintext HTTP mirrors never receive
+registry credentials.
 Unchanged configuration still requires an active containerd service before the
 configurator reports readiness. A second writer
 is never overwritten: if either managed file differs from the recorded bytes,
