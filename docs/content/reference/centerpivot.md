@@ -6,14 +6,14 @@ description: "How centerpivot updates Azure Container Linux nodes from Nebraska:
 
 ## Overview
 
-centerpivot keeps a Site's Azure Container Linux (ACL) nodes up to date. ACL
+centerpivot keeps a policy's Azure Container Linux (ACL) nodes up to date. ACL
 updates with an A/B update: the node writes the new OS into the copy it isn't
 running, restarts into it, and keeps it if it boots. Nebraska, the update
 server ACL uses, says which version each node should run. centerpivot decides
 when each node updates. For each node, it asks Nebraska, as the node, whether a
 newer version is ready. When one is, it moves the node's workloads elsewhere,
 asks the node's `trident-acl-agent` to install the version, and checks that the
-node came back healthy on it. It limits how many of a Site's nodes are out of
+node came back healthy on it. It limits how many of a policy's nodes are out of
 service at once, and it stops when an update goes wrong.
 
 The name comes from center-pivot irrigation, common on Nebraska's farms, which
@@ -61,7 +61,7 @@ flowchart TB
 
 | Who | Decides or does |
 |---|---|
-| centerpivot | When each node updates; how many of each Site's nodes are out of service at once; moving workloads off a node before it restarts; checking that the node came back on the new version; stopping updates after a failure; ending every Nebraska grant it starts. |
+| centerpivot | When each node updates; how many of each policy's nodes are out of service at once; moving workloads off a node before it restarts; checking that the node came back on the new version; stopping updates after a failure; ending every Nebraska grant it starts. |
 | Nebraska | Which version each group of nodes gets, in which order groups get it, how fast the fleet moves across every cluster that uses a group, and turning a group's updates off. |
 | `trident-acl-agent` and Trident | Downloading the image and checking its checksum, writing it into the unused copy, restarting into it, committing it or falling back to the old copy, and reporting progress and the update's end to Nebraska. |
 
@@ -131,7 +131,7 @@ open until Nebraska's timeout, holding a place in the group's limits in every
 cluster, and in safe mode counting toward turning the group off. So centerpivot
 gives a node an [update slot](#update-slots-and-maxunavailable) first, and only
 then sends its check. When Nebraska has nothing new, the node gives the slot
-back at once, so a pass over a Site with no update is a series of quick checks.
+back at once, so a pass over a policy with no update is a series of quick checks.
 
 ### Checking as the node
 
@@ -211,7 +211,7 @@ stateDiagram-v2
 | Phase | What centerpivot does | How it ends | Deadline, and what happens at it |
 |---|---|---|---|
 | Idle | Nothing. After an update that stopped once its drain began, it keeps the node's slot until the workloads the drain moved recover and the settle time passes. | The node is due and gets a slot: Checking. | `recoveryDeadline`, for moved workloads: it gives the slot back anyway, with a `WorkloadsNotRecovered` Event, and no hold. |
-| Checking | First, it records the time, and checks that the node can be checked: an `agent-info` with a version, an app, a track, and a supported architecture. It runs the [drain check](#moving-workloads), and reads the Site's CA. Then it records the check it's about to send, and on its next pass sends it. | A grant of a newer version V: Staging. Anything else gives the slot back: Idle. See [Checking's outcomes](#checkings-outcomes). | None. |
+| Checking | First, it records the time, and checks that the node can be checked: an `agent-info` with a version, an app, a track, and a supported architecture. It runs the [drain check](#moving-workloads), and reads the policy's CA. Then it records the check it's about to send, and on its next pass sends it. | A grant of a newer version V: Staging. Anything else gives the slot back: Idle. See [Checking's outcomes](#checkings-outcomes). | None. |
 | Staging | Writes a `stage` request for V. The agent checks Nebraska itself, finds the same grant, and downloads V into the unused copy while the node keeps running. | `Success`: it records the workloads on the node, then Draining. `AlreadyAtTarget`: Idle, ending the grant. `InvalidRequest`: it repeats the grant's own check and stages a different target only if it's an upgrade, keeping the grant's original time; otherwise it holds the node and ends the grant. Any other final status: Idle, counting an [attempt](#attempts). | No status within `statusDeadline`, or no final status within 20 minutes plus `statusDeadline`: holds the node. |
 | Draining | Taints the node with `centerpivot.unbounded-cloud.io/updating:NoSchedule`. Once the taint is on, it evicts the node's pods, every 10 seconds, until only DaemonSet and static pods are left. A pod of a workload not on the node at the stage has its workload recorded first, before any of its pods are evicted. | All pods moved, and the grant has time left for the finalize and the restart: it writes a `finalize` request, then Finalizing. | `drainDeadline`, or too little of the grant's time left: removes the taint, Idle, counting an attempt, with a `DrainDeadline` Event for a missed deadline. |
 | Finalizing | Waits while the agent sets the node to start from the new copy, and restarts it. | `Success`, or a commit status, if the node restarted before its finalize status was seen: Restarting. `AlreadyAtTarget`: Recovering, ending the grant, since nothing reports this update to Nebraska. `NotStaged` or `OperationFailed`: removes the taint, Idle, counting an attempt. Any other final status: holds the node, keeping the taint. | No status within `statusDeadline`, or no final status within 10 minutes plus `statusDeadline`: holds the node, keeping the taint. |
@@ -245,9 +245,9 @@ metadata after `+` doesn't count. When the check is sent for the first time:
 | Nebraska grants an older, equal, or invalid version | Ends the grant. | `Nebraska didn't offer a newer semver version` |
 | Nebraska has an update in progress for the node, from an update interrupted earlier | Ends it. | `Nebraska had an update in progress for the node, which is ended` |
 | Nebraska accepts the check without offering an update the node can use | Ends whatever grant the check may hold. | `Nebraska's answer to the update check offered no update the node can use, though it may have granted one, which is ended: ...` |
-| The node can't be checked | Nothing to end; no check is recorded. | Why, such as `the node has no centerpivot.unbounded-cloud.io/app label, and the Site has 2 apps` |
+| The node can't be checked | Nothing to end; no check is recorded. | Why, such as `the node has no centerpivot.unbounded-cloud.io/app label, and the policy has 2 apps` |
 | The drain check fails | Nothing to end; no check is recorded. A `DrainBlocked` Event. | `the node can't be drained now: ...` |
-| The Site's CA ConfigMap is missing or holds no certificate | Nothing to end; no check is sent. A `NebraskaCAUnusable` Event, when it's found before the check is recorded. | `Nebraska can't be reached: ...` |
+| The policy's CA ConfigMap is missing or holds no certificate | Nothing to end; no check is sent. A `NebraskaCAUnusable` Event, when it's found before the check is recorded. | `Nebraska can't be reached: ...` |
 | The check never reached Nebraska's Omaha endpoint: the name didn't resolve, the connection or TLS failed, an HTTP 4xx came back, or a body that's plainly not an Omaha response, such as a web page or JSON | Nothing to end. A `NebraskaUnreachable` Event. | `the update check didn't reach Nebraska: ...` |
 | Any other failure, which may have reached Nebraska, including an empty or unreadable answer, or one longer than 1 MiB, which may be Nebraska's answer cut short | Ends whatever grant the check may have taken. | `the update check failed: ...` |
 
@@ -362,7 +362,7 @@ For applications, this means:
 
 ## Update slots and maxUnavailable
 
-Each Site has `maxUnavailable` update slots. A node takes a slot just before its
+Each policy has `maxUnavailable` update slots. A node takes a slot just before its
 update check, and keeps it until its update ends. An update that stops after
 its drain began keeps the slot until the workloads it moved recover and the
 settle time passes, as one that finishes does, so the next node's drain doesn't
@@ -371,34 +371,12 @@ anyway.
 
 ### Which nodes count
 
-1. **A node's Site** is the Site whose slot it took, while the update it started
-   there is under way, has a grant left to end or moved workloads to recover, or
-   is held. Otherwise it's the Node's site label, or else its Machine's. While
-   the Node doesn't exist, as during a rebuild, it's the Machine's own site
-   label, or, for a Machine without one, the site label in the labels kubelet
-   will register its Node with, or else the Site its last update took a slot in.
-   So a node out of service while it's rebuilt still uses a slot in its Site. A
-   node whose Node and Machine name no Site is in none, and isn't updated. A
-   site label is `unbounded-cloud.io/site`, or else the deprecated
-   `net.unbounded-cloud.io/site`, as the host agent reads them.
-2. **A managed node** is one whose Node is labeled
-   `centerpivot.unbounded-cloud.io/managed=true`. While its Node doesn't exist, as
-   during a rebuild, a Machine is managed if the labels kubelet will register its
-   Node with say so: its MachineConfigurationVersion's `nodeLabels`, when its
-   configuration sets them, and otherwise the Machine's own. A node that uses a
-   slot counts until it gives the slot back and loses its updating taint,
-   whatever its labels. If the configuration version isn't found, centerpivot
-   uses the Machine's own labels. Configuration reads share a five-second
-   timeout per pass. If a timeout or other error leaves management uncertain,
-   the Site gets no new slots. If the missing labels could also
-   name the Site, even the last update's Site is only a fallback: the pass
-   stops for all Sites and keeps the last complete scheduler metrics.
-3. **One Machine per Node.** centerpivot doesn't act on a Node that more than
-   one Machine names: it starts no update there, takes no further step in one
-   under way, and doesn't end a grant one left, until the duplicate is
-   corrected. It still counts the managed Node once per Site, including for
-   percentages. If any Machine makes the Node unavailable, even one in a
-   disabled Site, it uses a slot in every Site that counts it.
+The Machine label `centerpivot.unbounded-cloud.io/policy` enrolls a host and
+selects its availability budget. Network labels, Site membership and Node
+registration settings do not select policies. A missing Node still counts.
+A Machine moved during an update counts against both groups until recovery.
+If several Machines name one Node, the controller does not act on it. It
+counts once per affected group. Correct the mapping to resume cleanup.
 
 ### How many slots
 
@@ -406,24 +384,15 @@ anyway.
 |---|---|
 | unset | 1 |
 | A signed 32-bit integer, such as `2` | That many. A negative number gives none. |
-| A whole percentage from `"1%"` to `"100%"`, such as `"25%"` | That share of the Site's managed nodes, rounded down, and at least 1. |
+| A whole percentage from `"1%"` to `"100%"`, such as `"25%"` | That share of the policy's managed nodes, rounded down, and at least 1. |
 | `0` or `"0%"` | None. No new update starts; updates under way finish. |
 
-The API server checks `maxUnavailable` even when centerpivot is off. It rejects
-quoted counts such as `"2"`, percentages with signs or leading zeros, and
-integers outside `-2147483648` to `2147483647`. If an older Site has an invalid
-string, centerpivot gives it no slots and reports `invalid_settings`.
-
-**Before upgrading**, run `kubectl get sites -o json` and check
-`spec.components.centerPivot.maxUnavailable` on every Site. Change `"05%"` or
-`"+5%"` to `"5%"`, choose a valid percentage for values above `"100%"`, and
-replace integers outside the signed 32-bit range. Validation ratcheting can
-leave invalid values in place on unrelated edits. One out-of-range integer
-can prevent typed clients from decoding the entire Site list.
+Use an unquoted integer or a quoted whole percentage. Invalid settings
+prevent reservations in that policy.
 
 ### What counts as unavailable
 
-Every managed node of the Site that's unavailable for any reason uses one slot,
+Every managed node of the policy that's unavailable for any reason uses one slot,
 counted once:
 
 1. its update is under way, from Checking through Recovering;
@@ -439,16 +408,15 @@ counted once:
    until its turn in a selector rollout doesn't count, since it doesn't run
    until the rollout releases it.
 
-The free slots are the Site's slots minus its unavailable nodes. So
+The free slots are the policy's slots minus its unavailable nodes. So
 `maxUnavailable` bounds every node out of service, not just those centerpivot is
-updating: a Site with one slot and one cordoned node starts no update until the
+updating: a policy with one slot and one cordoned node starts no update until the
 node is back. A node held with its taint uses a slot until the hold is cleared,
-so if one failure holds node after node, each Site stops with its slots used,
+so if one failure holds node after node, each policy stops with its slots used,
 rather than drain every node in turn.
 
-Paused nodes, and nodes without an `agent-info`, count toward the Site's managed
-nodes, and so toward a percentage. They use a slot only while they're
-unavailable.
+An enrolled Node without verified identity or without the node-info selector
+uses capacity even before its first update. A paused, healthy Node does not.
 
 ### Who gets a free slot
 
@@ -467,10 +435,11 @@ A due node gets no slot while:
 
 | Situation | `centerpivot_updates_blocked` reason |
 |---|---|
-| A hold stops the node's app, in any Site | `held` |
-| A [grant left to end](#a-nebraska-that-doesnt-answer) blocks the Site's Nebraska URL | `ending_grants` |
-| A configuration read failed and centerpivot can't tell whether a missing Node is managed | `configuration_error` |
-| The Site's settings aren't valid | `invalid_settings` |
+| A hold stops the node's app, in any policy | `held` |
+| A [grant left to end](#a-nebraska-that-doesnt-answer) blocks the policy's Nebraska URL | `ending_grants` |
+| An enrolled Node lacks verified identity or selection | `missing_identity` |
+| A Machine record needs repair | `invalid_state` |
+| The policy's settings aren't valid | `invalid_settings` |
 | Unavailable nodes use every slot | `unavailable`, when none of them is updating |
 
 ## Holds
@@ -482,12 +451,12 @@ the Machine's state, until a person looks. There are two kinds.
 | | Node hold | App hold |
 |---|---|---|
 | Why | The update stopped without evidence that the version is bad. | The node failed to come back healthy after finalize, or its workloads didn't recover, so the version may be bad. |
-| Stops | Only that node. | Every node of the app, in every Site. |
+| Stops | Only that node. | Every node of the app, in every policy. |
 | The state | `heldApp` is empty. | `heldApp` names the app ID. |
 | Condition | Named in `CenterPivotReady`'s message, which stays `True`. | `CenterPivotReady` turns `False`, with reason `UpdatesHeld`. |
 
 An app is its app ID, compared regardless of case, as Nebraska compares it.
-Sites that name one app ID share its holds, even when they name different
+Policies that name one app ID share its holds, even when they name different
 Nebraska URLs, so a bad version found through one server stops at the others
 too. Give rollouts that should fail independently their own app IDs.
 
@@ -515,7 +484,7 @@ too. Give rollouts that should fail independently their own app IDs.
 
 A node keeps its taint when it may start from the new copy at its next
 restart. It stays drained and free of new pods, so it's out of service, and it
-keeps its Site's update slot until the hold is cleared. Any held node that was
+keeps its policy's update slot until the hold is cleared. Any held node that was
 drained keeps its slot until the workloads it moved recover. An app hold after
 the workloads didn't recover gives its slot back at once. Every held node keeps
 the annotations that keep Karpenter and the Cluster Autoscaler from removing it
@@ -535,7 +504,7 @@ So while such a node is held, its state keeps the node as Nebraska would know it
 at the new version, as `lateReport`. Once a commit status answering that
 finalize reports `Success`, centerpivot ends any grant the report took, once,
 with a `LateUpdateEnded` Event. It sends only the failure event, which can't
-take another grant, and gives it the Site's whole `updateTimeout` from then.
+take another grant, and gives it the policy's whole `updateTimeout` from then.
 The node stays held. A node held once its commit status was final, as after a
 failed boot, keeps no `lateReport`: no later commit follows, and the agent
 reports the update's end before its commit status, so ending the update's own
@@ -609,22 +578,18 @@ centerpivot ends a grant when:
 ### A Nebraska that doesn't answer
 
 A grant Nebraska never acknowledges ending, as on a server that's gone, is let
-go once it's older than the Site's `updateTimeout`, with a `GrantNotEnded`
-Warning Event. That's a local cutoff: the Site's `updateTimeout` is no longer
+go once it's older than the policy's `updateTimeout`, with a `GrantNotEnded`
+Warning Event. That's a local cutoff: the policy's `updateTimeout` is no longer
 than the group's update timeout, so Nebraska may count the grant as in progress
 a while longer, until it counts it as timed out at its own timeout. If the
 node's next check reaches the same server first, it finds the update still in
 progress and ends it. So a grant that can't be ended doesn't keep its node, or a
 deleted Machine, waiting for good.
 
-While any node in a Site that enables centerpivot has a grant left to end on a
-Nebraska URL, no node starts an update from that URL, so an outage doesn't
-leave a grant to end on every node in turn. Grants left to end in a Site that
-no longer enables centerpivot don't count (see
-[Turning centerpivot off](#turning-centerpivot-off)). If several Machines name
-the Node, centerpivot can't report the grant. Once it's older than its Site's
-`updateTimeout`, it stops blocking other nodes. The grant and finalizer stay
-on the Machine until the duplicate is corrected and cleanup can resume.
+A pending grant blocks starts using the same Nebraska URL even after the
+original policy is removed. If a duplicate Machine mapping prevents cleanup,
+it stops blocking other Machines after the saved `updateTimeout`. The grant
+and finalizer stay on the Machine until the mapping is corrected.
 If centerpivot hasn't been able to end a grant for 10 minutes,
 `CenterPivotReady` turns `False` with reason `GrantsNotEnded`, naming the
 Machine and the Nebraska's host.
@@ -653,20 +618,29 @@ drain. This matters for two Nebraska features:
 
 ## Settings
 
-centerpivot reads its settings from the Site's `spec.components.centerPivot`.
-It's off unless `enabled` is `true`, and then needs `nebraskaURL` and at least
-one app.
+The administrator owns `centerpivot-config` in the controller namespace.
+Its `policies.yaml` key holds one document with a `policies` list. Each
+entry needs a unique DNS label `name` and the settings below. A malformed
+document stops new reservations. Semantic errors isolate individual policies.
+The operator and installer derive allowed Nebraska URL and app ID pairs
+from the same validated document. The `centerpivot` ConfigMap is separate
+and belongs to the installer. Do not edit it to change rollout budgets.
+
+The Machine records the policy revision when assigned a slot. An edit before
+staging cancels that check and resolves any possible grant. A durable stage
+keeps its CA reference, timing and drain settings through cleanup. A shorter
+update timeout can reduce permission to disrupt. Keep the old CA available.
 
 | Field | Default | Validation | Meaning |
 |---|---|---|---|
-| `enabled` | `false` | | Turns centerpivot on for the Site. |
-| `nebraskaURL` | none | Required when enabled. An `https` URL with a host. | Nebraska's update endpoint, such as `https://nebraska.example.com/v1/update`. |
-| `apps` | none | Required when enabled: at least one, at most 32, with unique names. | The Nebraska applications the Site's nodes run, one for each image flavor, such as ACL with NVIDIA drivers and ACL with AMD drivers. |
+| `name` | none | Required, unique DNS label. | The policy name used on Machines. |
+| `nebraskaURL` | none | Required. An `https` URL with a host. | Nebraska's update endpoint, such as `https://nebraska.example.com/v1/update`. |
+| `apps` | none | Required: at least one, at most 32, with unique names. | The Nebraska applications the policy's nodes run, one for each image flavor, such as ACL with NVIDIA drivers and ACL with AMD drivers. |
 | `apps[].name` | none | Required. Lowercase letters, digits, and `-`, at most 63 characters. | What a node's `centerpivot.unbounded-cloud.io/app` label calls the app. |
 | `apps[].appID` | none | Required, not empty. | The app's Nebraska application ID. |
 | `apps[].defaultTrack` | none | | The Nebraska track of the app's nodes without a `centerpivot.unbounded-cloud.io/track` label. A node with neither isn't updated. |
 | `caConfigMap` | The image's certificates | | A ConfigMap in the namespace Unbounded's components run in, `unbounded-system` by default, whose `ca.crt` key holds the certificates that sign Nebraska's. While the ConfigMap it names, or its `ca.crt`, is missing, no node is checked, so no grant is taken that couldn't be ended. |
-| `maxUnavailable` | `1` | A signed 32-bit integer or a whole percentage from `"0%"` to `"100%"` without leading zeros. | How many of the Site's managed nodes may be updating or unavailable at once. See [How many slots](#how-many-slots). |
+| `maxUnavailable` | `1` | A signed 32-bit integer or a whole percentage from `"0%"` to `"100%"` without leading zeros. | How many of the policy's managed nodes may be updating or unavailable at once. See [How many slots](#how-many-slots). |
 | `checkInterval` | `1h` | A positive duration. | How often each node is checked for an update. |
 | `updateTimeout` | `2h` | A positive duration, long enough for the deadlines below. | No longer than the update timeout of the nodes' Nebraska groups. Every update ends its grant at least 10 minutes before it. |
 | `statusDeadline` | `5m` | A positive duration. | How long the node's agent has to answer a request. It has 20 minutes more to finish a stage, and 10 more to finish a finalize. |
@@ -677,9 +651,8 @@ one app.
 | `deleteEmptyDirData` | `false` | | Lets the drain move pods with `emptyDir` volumes, losing their data, like `kubectl drain --delete-emptydir-data`. |
 | `movePodsWithNoController` | `false` | | Lets the drain delete pods no controller recreates, like `kubectl drain --force`. |
 
-The API server checks the settings in the Validation column. A Site whose
-settings centerpivot finds invalid gets no slots, and `centerpivot_updates_blocked`
-reports `invalid_settings`.
+The controller validates the settings before giving out slots. Check
+`centerpivot_updates_blocked` with reason `invalid_settings` for errors.
 
 ### Fitting the deadlines into updateTimeout
 
@@ -697,8 +670,8 @@ deadline:
 | **Total** | must be no more than `updateTimeout` | 110 minutes, within the default 2 hours |
 
 In other words, `updateTimeout` must be at least 40 minutes, plus twice
-`statusDeadline`, plus `drainDeadline` and `restartDeadline`. The API server
-refuses an enabled Site whose settings don't fit. So every update ends its grant
+`statusDeadline`, plus `drainDeadline` and `restartDeadline`. The controller
+refuses a policy whose settings don't fit. So every update ends its grant
 at least 10 minutes before Nebraska would count it as timed out, as long as
 `updateTimeout` is no longer than the group's update timeout.
 
@@ -718,8 +691,9 @@ can use a different prefix.
 
 | Key | On | Written by | Meaning |
 |---|---|---|---|
-| `centerpivot.unbounded-cloud.io/managed` | Node label | A MachineConfiguration's `nodeLabels`, or the labels the machine joined with | `"true"`: centerpivot updates this node, and the host agent configures `trident-acl-agent` on it. |
-| `centerpivot.unbounded-cloud.io/app` | Node label | A MachineConfiguration's `nodeLabels` | The name of the Site app the node runs. Needed when the Site has more than one. |
+| `centerpivot.unbounded-cloud.io/policy` | Machine label | An administrator or provisioner | Enrolls the Machine in a named policy. |
+| `centerpivot.unbounded-cloud.io/managed` | Node label | Worker owner | `"true"` enables Trident configuration by the Unbounded host agent and selects node-info by default. |
+| `centerpivot.unbounded-cloud.io/app` | Node label | A MachineConfiguration's `nodeLabels` | The name of the policy app the node runs. Needed when the policy has more than one. |
 | `centerpivot.unbounded-cloud.io/track` | Node label | A MachineConfiguration's `nodeLabels` | The node's Nebraska track, instead of its app's `defaultTrack`. |
 | `centerpivot.unbounded-cloud.io/canary` | Node label | A MachineConfiguration's `nodeLabels` | `"true"`: the node goes first among due nodes. |
 | `centerpivot.unbounded-cloud.io/paused` | Node label | An administrator | `"true"`: start no new update on this node. An update under way finishes. |
@@ -748,7 +722,7 @@ An example, for a node that's restarting into a new version:
 ```json
 {
   "phase": "Restarting",
-  "site": "edge",
+  "policy": "edge",
   "since": "2026-11-18T10:31:00Z",
   "lastCheck": "2026-11-18T10:02:00Z",
   "nodeUid": "6f1c0a52-8d3e-4b7a-9c61-2f4e8a9b1d07",
@@ -783,7 +757,7 @@ An example, for a node that's restarting into a new version:
 | Field | Meaning |
 |---|---|
 | `phase` | The node's [phase](#phases). |
-| `site` | The Site whose slot the node took. The update counts against it, and is taken care of, while the Node is gone. |
+| `policy` | The policy whose slot the node took. The update counts against it, and is taken care of, while the Node is gone. |
 | `since` | When the node entered its phase. |
 | `lastCheck` | When the node was last checked for an update. |
 | `nodeUid` | The Node whose check was recorded. Only this Node can receive the update's requests. |
@@ -895,29 +869,16 @@ go run ./hack/cmd/render-manifests --templates-dir deploy/centerpivot \
 
 This sets `tridentAnnotationPrefix: "updates.example.com"` in the controller's
 configuration. The prefix must be a DNS subdomain. The controller reads it at
-startup and uses it for every Site. It writes `updates.example.com/update-request`
+startup and uses it for every policy. It writes `updates.example.com/update-request`
 and reads `updates.example.com/update-status` and `updates.example.com/update-commit-status`.
 It never writes requests or accepts results under other prefixes.
 The `managed` label, `agent-info`, Machine state and scheduling protections keep
 their usual keys.
 
-Use this setting with directly deployed manifests. The operator and Unbounded's
-host agent always specify `centerpivot.unbounded-cloud.io`. A direct installation
-still needs Machines, Sites, the MachineOperation and MachineConfigurationVersion
-CRDs, node-info and the [admission policies](#permissions-and-admission-policies).
-In the rendered `centerpivot-node-restriction` policy, set the `allowedSources` variable before
-applying the manifests. Its empty default refuses every new request. Use one
-pair of compact JSON fragments per allowed Nebraska URL and app ID, for example:
-
-```yaml
-variables:
-  - name: allowedSources
-    expression: >-
-      [['"server":"https://nebraska.example.com/v1/update"', '"appId":"11111111-2222-3333-4444-555555555555"']]
-```
-
-Keep the pairs in sync with the enabled Sites. The policy checks for the
-quoted field names and values together, so do not use bare URLs or IDs.
+The operator and Unbounded host agent default to `centerpivot.unbounded-cloud.io`.
+An independent installation must coordinate the prefix across the controller,
+Node admission and host configuration. Keep source restrictions in sync with
+the validated rollout settings and any outstanding updates.
 
 The controller does not configure the hosts. Check the effective
 `TRIDENT_ACL_AGENT_KUBERNETES_ANNOTATION_PREFIX` on every managed host, including
@@ -929,7 +890,7 @@ request key. Also check the [host prerequisites](#requirements), especially the
 kubelet identity, `IMAGE_VERSION` and the agent's timeouts.
 
 Use one writer per Node. To change prefixes, first pause new updates with
-`maxUnavailable: 0` on every enabled Site. Keep the old controller running until
+`maxUnavailable: 0` on every policy. Keep the old controller running until
 all hosts are accounted for, all updates and grant cleanup have finished, and
 all holds are resolved. Check that no Node carries an outstanding request under
 either prefix. Stop the old controller before switching the hosts, configuration
@@ -952,9 +913,8 @@ For version-specific tracks that include `+` build metadata, set the app's
 
 ### The CenterPivotReady condition
 
-The operator publishes a `CenterPivotReady` condition on every Site. centerpivot
-runs once for the whole cluster, so the condition is the same on every Site. It
-counts holds and grants of Machines in Sites that enable centerpivot.
+The operator publishes the same `CenterPivotReady` condition on all Sites.
+It reports holds and grants across all Machines, regardless of Site labels.
 
 | Status | Reason | Meaning |
 |---|---|---|
@@ -978,12 +938,12 @@ other reports none of them but a `centerpivot_held_nodes` of 0.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `centerpivot_nodes` | Gauge | `site`, `app`, `version` | Managed nodes with an `agent-info`, by Site, app name, and the version their `agent-info` shows. `app` is empty for a node whose app can't be told. |
-| `centerpivot_updating_nodes` | Gauge | `site`, `phase` | Nodes with an update under way, by Site and phase. |
-| `centerpivot_held_nodes` | Gauge | | Held nodes, in Sites that enable centerpivot. |
-| `centerpivot_compatibility_backoff_nodes` | Gauge | `site` | Machines waiting to retry after an unfamiliar stage result or incompatible schema. |
-| `centerpivot_updates_blocked` | Gauge | `site`, `reason` | `1` while a Site's due nodes can't start, by reason: `held`, `unavailable`, `ending_grants`, `configuration_error`, or `invalid_settings`. See [Who gets a free slot](#who-gets-a-free-slot). |
-| `centerpivot_phase_seconds` | Histogram | `site`, `app`, `phase`, `next` | How long nodes spent in each phase of an update, by the phase they left and the one they went to, so a drain that missed its deadline stands apart from one that finished. Buckets from 5 seconds to about 43 minutes. |
+| `centerpivot_nodes` | Gauge | `policy`, `app`, `version` | Managed nodes with an `agent-info`, by policy, app name, and the version their `agent-info` shows. `app` is empty for a node whose app can't be told. |
+| `centerpivot_updating_nodes` | Gauge | `policy`, `phase` | Nodes with an update under way, by policy and phase. |
+| `centerpivot_held_nodes` | Gauge | | All held nodes. |
+| `centerpivot_compatibility_backoff_nodes` | Gauge | `policy` | Machines waiting to retry after an unfamiliar stage result or incompatible schema. |
+| `centerpivot_updates_blocked` | Gauge | `policy`, `reason` | `1` while a policy's due nodes can't start, by reason: `held`, `unavailable`, `ending_grants`, `missing_identity`, `invalid_state`, or `invalid_settings`. See [Who gets a free slot](#who-gets-a-free-slot). |
+| `centerpivot_phase_seconds` | Histogram | `policy`, `app`, `phase`, `next` | How long nodes spent in each phase of an update, by the phase they left and the one they went to, so a drain that missed its deadline stands apart from one that finished. Buckets from 5 seconds to about 43 minutes. |
 
 ### Events
 
@@ -1003,8 +963,8 @@ doesn't exist, from the `centerpivot` controller. A Node's Events are in the
 | `DrainDeadline` | Warning | The drain missed its deadline. |
 | `WorkloadsNotRecovered` | Warning | After an update that stopped, the moved workloads didn't recover in time or centerpivot couldn't verify recovery. The message says whether the node gave its slot back, or keeps it while it keeps its taint. |
 | `NebraskaUnreachable` | Warning | The update check didn't reach Nebraska. |
-| `NebraskaCAUnusable` | Warning | The Site's CA ConfigMap, or its `ca.crt`, is missing or holds no certificate. |
-| `GrantNotEnded` | Warning | A grant couldn't be ended within the Site's `updateTimeout`, so centerpivot let it go. Nebraska counts it as timed out at its own update timeout. |
+| `NebraskaCAUnusable` | Warning | The policy's CA ConfigMap, or its `ca.crt`, is missing or holds no certificate. |
+| `GrantNotEnded` | Warning | A grant couldn't be ended within the policy's `updateTimeout`, so centerpivot let it go. Nebraska counts it as timed out at its own update timeout. |
 
 Each phase change is also logged by the active replica, with the target
 version and the reason.
@@ -1017,11 +977,11 @@ ValidatingAdmissionPolicies narrow what they may write further than RBAC can.
 **`centerpivot`** may:
 
 1. read and patch Nodes and Machines;
-2. read Sites, MachineOperations, and MachineConfigurationVersions;
+2. read MachineOperations when coordination is enabled;
 3. list Pods and evict them, including dry-run evictions, and read the
    DaemonSets, ReplicaSets, Deployments, and StatefulSets that own them;
 4. create Events;
-5. read ConfigMaps, for the Sites' CA, and use a Lease for leader election, in
+5. read ConfigMaps for policies, controls and CAs, and use a Lease for leader election, in
    its own namespace.
 
 **`centerpivot-node-info`** may read and patch Nodes.
@@ -1030,7 +990,7 @@ The admission policies:
 
 | Policy | Applies to | Allows |
 |---|---|---|
-| `centerpivot-node-restriction` | `centerpivot`'s updates of Nodes | Only its own taint, as `NoSchedule` with no value; the `update-request` annotation; and `karpenter.sh/do-not-disrupt` and `cluster-autoscaler.kubernetes.io/scale-down-disabled`, each only together with its own marker: set to `"true"`, with the marker `"true"`, where it isn't set, even if the marker is left from before; or removed, with the marker, where its marker is. One something else set stays. A request must name the Nebraska URL and one of the app IDs of a Site that enables centerpivot. The operator keeps this list in step with the Sites. |
+| `centerpivot-node-restriction` | `centerpivot`'s updates of Nodes | Only its own taint, as `NoSchedule` with no value; the `update-request` annotation; and `karpenter.sh/do-not-disrupt` and `cluster-autoscaler.kubernetes.io/scale-down-disabled`, each only together with its own marker: set to `"true"`, with the marker `"true"`, where it isn't set, even if the marker is left from before; or removed, with the marker, where its marker is. One something else set stays. A request must name the Nebraska URL and one of the app IDs of an allowed rollout source. |
 | `centerpivot-machine-restriction` | `centerpivot`'s updates of Machines | Only the state annotation, and its own finalizer. |
 | `centerpivot-machine-state-protection` | Everyone else's creates and updates of Machines | No one but centerpivot may set or change a Machine's state annotation. Anyone may remove it, which clears a hold. So credentials that can create Machines, as the host agent's can, can't forge a state. |
 | `centerpivot-node-info-restriction` | `centerpivot-node-info`'s updates of Nodes | Only the `agent-info` annotation, and only on the Node its pod's token is bound to, by name and UID. |
@@ -1040,7 +1000,7 @@ which can change only its own Node. It accepts only an `https` Nebraska URL, and
 checks each image against a checksum from Nebraska.
 
 If your Nebraska requires its Omaha secret in the update URL, anyone who can
-read the Site, or a managed Node's annotations, can read the secret.
+read the policy ConfigMap, or a managed Node's annotations, can read the secret.
 `CenterPivotReady` names only the URL's host.
 
 ## Interaction with the rest of Unbounded
@@ -1110,14 +1070,12 @@ The grant an update holds, or has left to end, is recorded in the Machine's
 state, so the `centerpivot.unbounded-cloud.io/grant` finalizer keeps the Machine
 while the state records one. Deleting a Machine ends its update at once,
 and the finalizer goes when the grant is ended, or once the grant
-is older than the Site's `updateTimeout`. If a prefix change or failed Node
+is older than the policy's `updateTimeout`. If a prefix change or failed Node
 patch leaves the Machine's request on its Node during deletion, the finalizer
 stays until the request or Node is gone. Restore the original prefix to let
-centerpivot retract the request. A Machine whose Site no longer enables
-centerpivot isn't kept. One deleted while no Site enables centerpivot keeps its
-finalizer until a person removes it. So does a Machine whose Node another
-Machine also names, since centerpivot doesn't act on it, until the duplicate is
-corrected.
+centerpivot retract the request. If another Machine names the same Node,
+correct the duplicate so that cleanup can continue.
+
 
 ### Leader changes
 
@@ -1135,20 +1093,11 @@ taken unless Nebraska's answer shows none is open (see
 
 ### Turning centerpivot off
 
-When a Site stops enabling centerpivot, centerpivot leaves its nodes as they
-are. An update past its `finalize` finishes on the node. The taint stays on a
-node centerpivot was draining or holding, and the autoscalers' annotations on a
-node that used a slot or was held, until the Site enables centerpivot again or a
-person cleans up. Grants left to end in the Site are set aside: nothing ends
-them until the Site enables centerpivot again, the operator doesn't report
-them, and they don't keep other Sites that use the same Nebraska from updating.
-When no Site enables centerpivot, the operator removes the Deployment, the
-DaemonSet, their RBAC, and the admission policies.
-
-So turn a Site off only when no update is under way and no node has a grant
-left to end, which its state's `endGrant` shows, not merely when every node is
-Idle. The [guide](https://unbounded-cloud.io/guides/centerpivot/#turn-centerpivot-off)
-shows how.
+The Site switch controls installation only. If any Site requests centerpivot,
+all enrolled Machines participate independently of their infrastructure Site.
+Turning off the last switch stops new work and keeps the controller installed
+to resolve outstanding requests, grants and workload recovery. Keep the
+administrator's ConfigMap and CA references available.
 
 ## Requirements
 
@@ -1221,7 +1170,7 @@ This needs:
    and the agent's own check during the stage has to find it. If the URL spread
    checks across Nebraska instances with separate databases, the agent could
    miss the grant, and the node would count twice against the group's limits.
-2. **Each group's update timeout at least the Site's `updateTimeout`.**
+2. **Each group's update timeout at least the policy's `updateTimeout`.**
    Otherwise Nebraska counts updates as timed out, and in safe mode enough
    timeouts turn the group's updates off, in every cluster. A group with a
    60-minute timeout doesn't fit the default deadlines.

@@ -67,7 +67,8 @@ const (
 // Reconciler takes each node with an update slot through its update, one
 // step per pass, without blocking.
 type Reconciler struct {
-	Client client.Client
+	Policies *Policies
+	Client   client.Client
 	// Keys are the three Node annotations shared with trident-acl-agent.
 	Keys contract.Keys
 	// Reader reads CA ConfigMaps straight from the API server, so the
@@ -128,9 +129,10 @@ type pass struct {
 	settings Settings
 	now      time.Time
 	// problem is the bounded diagnostic for invalid evidence in this pass.
-	problem       string
-	incompatible  contract.Operation
-	unknownCommit bool
+	problem          string
+	identitySelected bool
+	incompatible     contract.Operation
+	unknownCommit    bool
 }
 
 // Reconcile takes one step of the node's update.
@@ -172,25 +174,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 	}
 
-	site := siteOf(node, machine, before)
-
-	settings, ok, err := r.settingsFor(ctx, site)
-	if err != nil {
+	if err := before.validate(machine); err != nil {
 		return reconcile.Result{}, err
 	}
 
-	if !ok {
-		// Nothing ends the grant of a Machine whose Site doesn't enable
-		// centerpivot, so it isn't kept from being deleted for it.
-		return reconcile.Result{}, r.releaseDeleted(ctx, machine)
-	}
+	settings := r.rolloutSettings(ctx, before)
 
 	// A controller restarted with a different prefix must never publish a
 	// recorded request a second time or mistake a missing status for failure.
 	// Idle can still owe the Node a cleanup patch under the old key.
 	mismatch := key != r.Keys.Request && (before.Request != nil || before.ownsRequest(node, key))
-
 	p := &pass{node: node, machine: machine, state: before, settings: settings, now: r.now()}
+	p.identitySelected = node != nil && r.Policies.publishesIdentity(node)
 	p.pinTiming()
 
 	// The Node catches up with the state first, in case the last pass ended
@@ -224,6 +219,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		reason := "another request occupies " + r.Keys.Request
 		r.event(p, corev1.EventTypeWarning, "RequestConflict", reason)
 		next = p.state.held(p.now, reason, before.Tainted())
+	case !p.identitySelected && node != nil && (before.Phase == PhaseChecking || before.Phase == PhaseStaging || before.Phase == PhaseDraining):
+		if before.Phase == PhaseChecking && before.Grant != nil && r.unsent.sending(machine.Name, before.Grant.At) {
+			p.state.Grant = nil
+		}
+
+		next = p.state.idle(p.now, "the Node no longer matches the node-info selector")
 	default:
 		p.now = r.now()
 		next, after, advanceErr = r.advance(ctx, p)
@@ -293,7 +294,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	if spent, left := phaseTime(before, next, p.now); changed && left {
-		phaseSeconds.WithLabelValues(site, appName(p), string(before.Phase), string(next.Phase)).Observe(spent.Seconds())
+		phaseSeconds.WithLabelValues(before.Policy, appName(p), string(before.Phase), string(next.Phase)).Observe(spent.Seconds())
 	}
 
 	if before.UsesSlot() && !next.UsesSlot() {
@@ -371,6 +372,20 @@ func (r *Reconciler) advance(ctx context.Context, p *pass) (State, time.Duration
 // no later than Nebraska's. Every outcome but a grant gives the slot back.
 func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duration, error) {
 	s := p.state
+
+	current, err := r.Policies.current(ctx, p.machine, s)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Canceling update check", "policy", s.Policy)
+
+		if s.Grant != nil && r.unsent.sending(p.machine.Name, s.Grant.At) {
+			s.Grant = nil
+		}
+
+		return s.idle(r.now(), "rollout policy changed or is unavailable"), 0, nil
+	}
+
+	p.settings = current
+	p.now = r.now()
 
 	if s.Grant != nil {
 		return r.sendCheck(ctx, p, s)
@@ -468,7 +483,7 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 	if err != nil {
 		if omaha.NoGrant(err) {
 			// The check never reached Nebraska's Omaha endpoint, as when
-			// the Site names a wrong URL, so it took no grant now.
+			// the policy names a wrong URL, so it took no grant now.
 			reason := "the update check didn't reach Nebraska: " + err.Error()
 			r.event(p, corev1.EventTypeWarning, "NebraskaUnreachable", reason)
 
@@ -486,7 +501,7 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 			return s.idle(p.now, "Nebraska didn't offer a newer semver version"), 0, nil
 		}
 
-		return r.grant(p, s, result.Version), 0, nil
+		return r.grant(ctx, p, s, result.Version), 0, nil
 	case omaha.InProgress:
 		// An update that was interrupted, or that started before a hold
 		// was cleared.
@@ -527,7 +542,11 @@ func isUpgrade(checked, running, offered string) bool {
 
 // grant asks the agent to stage an upgrade. A repeat check can change the
 // target, but never the grant's identity or start time.
-func (r *Reconciler) grant(p *pass, s State, version string) State {
+func (r *Reconciler) grant(ctx context.Context, p *pass, s State, version string) State {
+	if _, err := r.Policies.current(ctx, p.machine, s); err != nil {
+		return s.idle(r.now(), "rollout policy changed during the update check")
+	}
+
 	p.now = r.now()
 	if !p.settings.TimeLeftToStage(s.grantedAt(), p.now) {
 		return s.idle(p.now, "too little grant time remains to stage an update")
@@ -634,11 +653,15 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		// Nebraska's channel may have moved on since the grant. Only the
 		// grant's own check repeats it: a check built from today's settings
 		// or labels could take a second grant.
+		if _, err := r.Policies.current(ctx, p.machine, s); err != nil {
+			return s.idle(r.now(), "rollout policy changed before rechecking"), 0, nil
+		}
+
 		if info, err := p.checkedHost(); err == nil && !s.operationExpired(p.now, p.settings) && p.settings.TimeLeftToStage(s.grantedAt(), p.now) {
 			result, err := r.updateCheck(ctx, p, s.Grant.check())
 			if err == nil && result.Kind == omaha.Granted && result.Version != s.TargetVersion &&
 				isUpgrade(s.Grant.Version, info.CurrentVersion, result.Version) {
-				return r.grant(p, s, result.Version), 0, nil
+				return r.grant(ctx, p, s, result.Version), 0, nil
 			}
 		}
 
@@ -827,7 +850,9 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 				s.TargetVersion, commit.Code, commit.Message))), 0, nil
 		}
 
-		if !p.atTarget() {
+		if !p.identitySelected {
+			missing = append(missing, "node-info selection")
+		} else if !p.atTarget() {
 			missing = append(missing, "agent-info showing "+s.TargetVersion)
 		}
 
@@ -863,6 +888,10 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 			if p.now.Before(s.VerificationUntil) {
 				return s, pollInterval, nil
 			}
+		}
+
+		if p.node != nil && !p.identitySelected && ready(p.node) && commit != nil && commit.Code == contract.CodeSuccess {
+			return committed(s.held(p.now, "cannot verify the installed version without node-info selection", true)), 0, nil
 		}
 
 		if incompatibleCommit && healthy {
@@ -1044,7 +1073,7 @@ func (r *Reconciler) afterStop(ctx context.Context, p *pass) (State, time.Durati
 // a node held after its finalize was requested restarted into the new version
 // anyway: the report carries an update check that can take the node's next
 // grant, which nothing would finish. The failure report that ends it is an
-// event, which can't take another. It's dated now, so it has the Site's whole
+// event, which can't take another. It's dated now, so it has the policy's whole
 // update timeout to be acknowledged. The hold stays.
 func (r *Reconciler) lateReport(p *pass, s *State) {
 	if s.Phase != PhaseHeld || s.LateReport == nil {
@@ -1182,29 +1211,9 @@ func (r *Reconciler) deleting(p *pass) State {
 	return s
 }
 
-// releaseDeleted lets a Machine being deleted go, if it has the GrantFinalizer:
-// nothing ends the grant of a Machine whose Site doesn't enable centerpivot.
-func (r *Reconciler) releaseDeleted(ctx context.Context, machine *unboundedv1alpha3.Machine) error {
-	if machine.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(machine, names.GrantFinalizer) {
-		return nil
-	}
-
-	patched := machine.DeepCopy()
-	controllerutil.RemoveFinalizer(patched, names.GrantFinalizer)
-
-	if err := r.Client.Patch(ctx, patched, client.MergeFromWithOptions(machine, client.MergeFromWithOptimisticLock{})); err != nil {
-		return fmt.Errorf("let Machine %s go: %w", machine.Name, err)
-	}
-
-	log.FromContext(ctx).Info("Let a Machine being deleted go without ending its Nebraska grant: its Site doesn't enable centerpivot",
-		"machine", machine.Name)
-
-	return nil
-}
-
 // endGrant ends the grant the state has left to end, by telling Nebraska its
 // update failed, as the node. One that can't be ended is let go once it's
-// older than the Site's update timeout, a local cutoff: the Site's timeout is
+// older than the policy's update timeout, a local cutoff: the policy's timeout is
 // no longer than the Nebraska group's, so Nebraska may still count the grant
 // as in progress until its own timeout, and then counts it as timed out. If
 // the node's next check reaches the same server first, it finds the update
@@ -1227,7 +1236,7 @@ func (r *Reconciler) endGrant(ctx context.Context, p *pass) error {
 	if p.now.Sub(grant.At) > p.settings.UpdateTimeout {
 		p.state.EndGrant = nil
 		r.event(p, corev1.EventTypeWarning, "GrantNotEnded", fmt.Sprintf(
-			"the node's Nebraska grant couldn't be ended within the Site's updateTimeout, so it's let go; "+
+			"the node's Nebraska grant couldn't be ended within the policy's updateTimeout, so it's let go; "+
 				"Nebraska counts it as timed out at its own update timeout: %v", err))
 
 		return nil
@@ -1307,7 +1316,12 @@ func (p *pass) answer(key string, expected contract.Operation) *contract.Status 
 // atTarget checks the physical host as well as the exact image, including
 // build metadata. A new Node may still report the old Node's commit.
 func (p *pass) atTarget() bool {
+	if !p.identitySelected {
+		return false
+	}
+
 	info, err := agentInfoOf(p.node)
+
 	return err == nil && p.state.Grant != nil && info.MachineID == p.state.Grant.MachineID && info.CurrentVersion == p.state.TargetVersion
 }
 

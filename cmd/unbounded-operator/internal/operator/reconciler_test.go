@@ -941,13 +941,7 @@ func TestOverrideKindsMatchWhatComponentsPlan(t *testing.T) {
 				Metalman:       &unboundedv1alpha3.MetalmanComponentSpec{SiteComponentSpec: enabled()},
 				Gantry:         &unboundedv1alpha3.GantryComponentSpec{SiteComponentSpec: enabled()},
 				TokenRefresher: &unboundedv1alpha3.TokenRefresherComponentSpec{SiteComponentSpec: enabled()},
-				CenterPivot: &unboundedv1alpha3.CenterPivotComponentSpec{
-					SiteComponentSpec: enabled(),
-					NebraskaURL:       "https://nebraska.example.com/v1/update",
-					Apps: []unboundedv1alpha3.CenterPivotApp{
-						{Name: "acl", AppID: "11111111-2222-3333-4444-555555555555"},
-					},
-				},
+				CenterPivot:    func() *unboundedv1alpha3.SiteComponentSpec { v := enabled(); return &v }(),
 			},
 		},
 	}}

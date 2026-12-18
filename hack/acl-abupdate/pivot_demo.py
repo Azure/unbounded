@@ -154,12 +154,8 @@ def labels(env: e2e.E2E) -> None:
         print(f"{vm.name}: " + "  ".join(f"{key}={values.get(label, '-')}" for key, label in LABELS.items()))
 
 
-def site_settings(site: dict) -> dict:
-    return site.get("spec", {}).get("components", {}).get("centerPivot") or {}
-
-
 def has_demo_app(spec: dict) -> bool:
-    """Whether the Site names a demo app: not none, nor the placeholder that keeps centerpivot
+    """Whether the policy names a demo app: not none, nor the placeholder that keeps centerpivot
     installed through the operator before a scenario or enable makes one."""
     apps = spec.get("apps") or []
     return bool(apps) and not (len(apps) == 1 and apps[0].get("appID") == e2e.PAUSED_APP_ID)
@@ -170,7 +166,7 @@ def app_for(env: e2e.E2E, spec: dict) -> nebraska.App:
         raise StepError("there's no demo app yet: enable a preset, or walk a scenario")
     apps = spec.get("apps") or []
     if len(apps) != 1 or apps[0]["name"] not in (e2e.APP_NAME, f"{e2e.APP_NAME}-{apps[0]['appID']}"):
-        raise StepError(f"expected the demo Site's single {e2e.APP_NAME} app; check the Site settings")
+        raise StepError(f"expected the demo Site's single {e2e.APP_NAME} app; check the policy settings")
     app_id = apps[0]["appID"]
     app = env.nebraska.request("GET", f"/api/apps/{app_id}")
     groups = [g for g in (app.get("groups") or []) if g["track"] == e2e.TRACK]
@@ -186,38 +182,31 @@ def app_for(env: e2e.E2E, spec: dict) -> nebraska.App:
 
 
 def enable(env: e2e.E2E, preset: str) -> None:
-    spec = site_settings(env.kubectl_json("get", "site", e2e.SITE))
+    spec = env.policy_settings()
     settings = PRESETS[preset]
-    if preset == "paused" and has_demo_app(spec) and spec.get("enabled"):
+    if preset == "paused" and has_demo_app(spec):
         # Only the slots: an update under way keeps the deadlines it started with.
         env.stop_new_updates()
-        print(f"Site {e2e.SITE} paused: no new updates start.")
+        print(f"Policy {e2e.SITE} paused: no new updates start.")
         return
     front = active_front(env)
     if has_demo_app(spec):
         app = app_for(env, spec)
         if not env.operator:
             env.allow_sources(front.update_url, [app.id])
-        env.site(e2e.center_pivot(front.update_url, app.id, settings))
+        env.policy(e2e.center_pivot(front.update_url, app.id, settings))
         if env.operator:
-            # The operator renders the app into the node admission policy from the Site.
+            # The operator renders the app into the node admission policy from the policy.
             env.wait_for_source(front.update_url, app.id)
     else:
         ctx = e2e.Context(env, front, f"demo-{uuid.uuid4().hex[:8]}", run_directory())
         ctx.enable(**settings)
-    print(f"Site {e2e.SITE} enabled: {preset}, maxUnavailable={settings['maxUnavailable']}")
+    print(f"Policy {e2e.SITE} enabled: {preset}, maxUnavailable={settings['maxUnavailable']}")
 
 
 def disable(env: e2e.E2E) -> None:
-    if env.operator:
-        # Through the operator, turning centerpivot off would uninstall it.
-        env.stop_new_updates()
-        print(f"Site {e2e.SITE} paused: no new updates start. Turning centerpivot off would uninstall it.")
-        return
-    patch = {"spec": {"components": {"centerPivot": {"enabled": False}}}}
-    env.kubectl("patch", "site", e2e.SITE, "--type=merge", "-p", json.dumps(patch))
-    env.allow_sources("", [])
-    print(f"Site {e2e.SITE} disabled; its app is kept for re-enabling.")
+    env.stop_new_updates()
+    print(f"Policy {e2e.SITE} paused: no new updates start.")
 
 
 def recover(env: e2e.E2E) -> None:
@@ -226,15 +215,15 @@ def recover(env: e2e.E2E) -> None:
     a new app. The next walk restores the VMs."""
     env.cluster.ensure()
     env.nebraska.start()
-    env.site(env.paused_site() if env.operator else {"enabled": False})
+    env.policy(env.paused_policy())
     print("The cluster and Nebraska are back. Start serve, then walk a scenario, which restores the VMs.")
 
 
 def channel(env: e2e.E2E, target: str) -> None:
     front = active_front(env)
-    spec = site_settings(env.kubectl_json("get", "site", e2e.SITE))
+    spec = env.policy_settings()
     app = app_for(env, spec)
-    if target == "later" and spec.get("enabled") and spec.get("maxUnavailable") != 0:
+    if target == "later" and spec.get("maxUnavailable") != 0:
         # No node can boot the later version: it's the update's COSI under another version.
         raise StepError("pause new slots first, with enable paused: no node can install the later version")
     update = env.record["update"]
@@ -255,7 +244,7 @@ def channel(env: e2e.E2E, target: str) -> None:
 
 def hold_scope(view: dict) -> str:
     if view["phase"] == "Held":
-        return f"app {view['heldApp']} (all Sites)" if view["heldApp"] else "node only"
+        return f"app {view['heldApp']} (all policies)" if view["heldApp"] else "node only"
     return "unknown" if view["phase"] == "Unreadable" else "-"
 
 
@@ -265,8 +254,8 @@ def show_view(env: e2e.E2E) -> None:
     states = {item["metadata"]["name"]: e2e.state_of(item) for item in machines["items"]}
     sample = e2e.sample_of([vm.name for vm in env.vms], env.kubectl_json("get", "nodes"), machines, deployment)
     site = env.kubectl_json("get", "site", e2e.SITE)
-    spec = site_settings(site)
-    print(f"{sample['time']}  Site {e2e.SITE}: {'enabled' if spec.get('enabled') else 'disabled'}  "
+    spec = env.policy_settings()
+    print(f"{sample['time']}  Policy {e2e.SITE}: {'active' if spec.get('maxUnavailable') else 'paused'}  "
           f"available workload replicas: {sample['available'] if deployment else '-'}")
     for name, node in sample["nodes"].items():
         status = ("Ready" if node["ready"] else "NotReady") if node["exists"] else "Node absent"

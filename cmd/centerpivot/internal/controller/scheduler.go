@@ -19,12 +19,12 @@ import (
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
-	"github.com/Azure/unbounded/internal/machineconfigs"
 )
 
 // Scheduler hands out update slots. It is the only writer of the Checking
 // phase; the Reconciler takes the node from there. It runs only on the leader.
 type Scheduler struct {
+	Policies   *Policies
 	Client     client.Client
 	RequestKey string
 	Clock      clock.PassiveClock
@@ -77,24 +77,21 @@ type candidate struct {
 	name    string
 }
 
-// nodeUsage combines all Machines naming one Node, even across Sites.
+// nodeUsage combines all Machines naming one Node, even across policies.
 type nodeUsage struct {
 	machines    int
 	unavailable bool
 }
 
-// A configuration informer may never finish its initial sync. Bound the
-// wait for all missing Nodes together, well within the scheduler interval.
-const configurationTimeout = 5 * time.Second
-
-// site is one Site's slots.
-type site struct {
-	settings Settings
-	// invalid says why the Site's settings give no slots.
+// group tracks one policy budget during a scheduling pass.
+type group struct {
+	settings        Settings
+	revision        string
+	missingIdentity bool
+	stateError      bool
+	// invalid says why the policy's settings give no slots.
 	invalid error
-	// uncertain means a missing Node's registration labels couldn't be read.
-	uncertain bool
-	// managed maps a Node to its update phase in this Site, or "" if idle or held.
+	// managed maps a Node to its update phase in this policy, or "" if idle or held.
 	managed map[string]Phase
 	free    int
 	due     []candidate
@@ -103,12 +100,12 @@ type site struct {
 	backingOff int
 }
 
-// Schedule gives each Site's free slots to its nodes due for a check. A hold
-// after a node restarted into a new version stops that app in every Site.
+// Schedule gives each policy's free slots to its nodes due for a check. A hold
+// after a node restarted into a new version stops that app in every policy.
 func (s *Scheduler) Schedule(ctx context.Context) error {
 	now := s.Clock.Now().UTC().Truncate(time.Second)
 
-	sites, err := s.sites(ctx)
+	groups, err := s.Policies.load(ctx)
 	if err != nil {
 		return err
 	}
@@ -128,8 +125,8 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		return err
 	}
 
-	// A Machine in another Site, even one that's turned off, can still put
-	// the Node out of service. Count that against every Site managing it.
+	// A Machine in another policy, even one that's turned off, can still put
+	// the Node out of service. Count that against every policy managing it.
 	usage := map[string]nodeUsage{}
 
 	for i := range machines.Items {
@@ -160,8 +157,22 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		name := machine.NodeName()
 
 		state := StateOf(machine)
-
 		u := usage[name]
+
+		stateErr := state.validate(machine)
+		if stateErr != nil {
+			log.FromContext(ctx).Error(stateErr, "Isolating a Machine with incompatible update state", "machine", machine.Name)
+
+			u.unavailable = true
+
+			for _, group := range []string{state.Policy, machine.Labels[names.PolicyLabel]} {
+				if affected := groups[group]; affected != nil {
+					affected.countMachine(name, state.Phase)
+					affected.stateError = true
+				}
+			}
+		}
+
 		if state.foreignRequest(nodes[name], s.RequestKey) ||
 			(state.RequestKey != "" && s.RequestKey != "" && state.RequestKey != s.RequestKey && state.ownsRequest(nodes[name], state.RequestKey)) {
 			u.unavailable = true
@@ -173,22 +184,15 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			!machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) || busy[machine.Name]
 		usage[name] = u
 
-		// Unlike availability, grants and holds belong to their original
-		// Site. One turned off doesn't block the others.
-		slots := sites[siteOf(nodes[name], machine, state)]
-		if slots == nil {
-			continue
+		// When cleanup cannot run, stop blocking the server at the grant's
+		// original cutoff. Preserve the record and finalizer for repair.
+		budget := DefaultUpdateTimeout
+		if state.Timing != nil && state.Timing.Update > 0 {
+			budget = state.Timing.Update
 		}
 
-		// With duplicate Machines the reconciler can't even try to end the
-		// grant. Stop waiting at its usual cutoff, leaving the grant and
-		// finalizer for the reconciler once the duplicate is corrected.
-		budget := slots.settings.UpdateTimeout
-		if state.Timing != nil {
-			budget = min(budget, state.Timing.Update)
-		}
-
-		if grant := state.EndGrant; grant != nil && (u.machines == 1 || now.Sub(grant.At) <= budget) {
+		canEnd := u.machines == 1 && stateErr == nil
+		if grant := state.EndGrant; grant != nil && (canEnd || now.Sub(grant.At) <= budget) {
 			ending[grant.Server] = true
 		}
 
@@ -203,32 +207,35 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		}
 	}
 
-	lookupCtx, cancel := context.WithTimeout(ctx, configurationTimeout)
-	defer cancel()
-
 	for i := range machines.Items {
 		machine := &machines.Items[i]
 		name := machine.NodeName()
 		node := nodes[name]
-		state := StateOf(machine)
 
-		slots, err := s.managedSite(lookupCtx, sites, node, machine, state)
-		if err != nil {
-			return err
+		state := StateOf(machine)
+		// Charge both budgets until a reassigned worker is safe again.
+		label := machine.Labels[names.PolicyLabel]
+		if old := groups[state.Policy]; old != nil && state.Policy != label && (state.outstanding() || node != nil && hasTaint(node)) {
+			old.countMachine(name, state.Phase)
 		}
 
+		slots := groups[label]
 		if slots == nil {
 			continue
 		}
 
-		// Conflicting update phases have no authoritative winner. Pick the
-		// first alphabetically for a stable metric independent of list order.
-		phase := slots.managed[name]
-		if state.Phase.Updating() && (phase == "" || state.Phase < phase) {
-			phase = state.Phase
-		}
+		slots.countMachine(name, state.Phase)
 
-		slots.managed[name] = phase
+		if node != nil {
+			if _, err := agentInfoOf(node); err != nil || !s.Policies.publishesIdentity(node) {
+				u := usage[name]
+				u.unavailable = true
+				usage[name] = u
+				slots.missingIdentity = true
+
+				continue
+			}
+		}
 
 		if usage[name].machines > 1 {
 			log.FromContext(ctx).V(1).Info("Not updating a Node that more than one Machine names", "node", name, "machine", machine.Name)
@@ -236,12 +243,12 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			continue
 		}
 
-		// Only the reconciler may release the finalizer. Even after a grant
-		// ends it can still protect a request left under a previous prefix.
 		if now.Before(state.RetryAt) {
 			slots.backingOff++
 		}
 
+		// Only the reconciler may release the finalizer. Even after a grant
+		// ends it can still protect a request left under a previous prefix.
 		if node == nil || usage[name].unavailable || state.Phase != PhaseIdle || state.EndGrant != nil ||
 			slices.Contains(machine.Finalizers, names.GrantFinalizer) ||
 			node.Labels[names.PausedLabel] == "true" || !due(node, state, slots.settings, now) {
@@ -270,34 +277,36 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 	blockedGauge.Reset()
 	compatibilityGauge.Reset()
 
-	for siteName, slots := range sites {
-		compatibilityGauge.WithLabelValues(siteName).Set(float64(slots.backingOff))
-		unavailable, updating := slots.countNodes(siteName, nodes, usage)
+	for policyName, slots := range groups {
+		compatibilityGauge.WithLabelValues(policyName).Set(float64(slots.backingOff))
+		unavailable, updating := slots.countNodes(policyName, nodes, usage, s.Policies)
 
 		if slots.heldBack {
-			blockedGauge.WithLabelValues(siteName, "held").Set(1)
+			blockedGauge.WithLabelValues(policyName, "held").Set(1)
+		}
+
+		if slots.missingIdentity {
+			blockedGauge.WithLabelValues(policyName, "missing_identity").Set(1)
+		}
+
+		if slots.stateError {
+			blockedGauge.WithLabelValues(policyName, "invalid_state").Set(1)
 		}
 
 		if slots.invalid != nil {
-			blockedGauge.WithLabelValues(siteName, "invalid_settings").Set(1)
-			log.FromContext(ctx).Error(slots.invalid, "No update starts in a Site whose settings aren't valid", "site", siteName)
+			blockedGauge.WithLabelValues(policyName, "invalid_settings").Set(1)
+			log.FromContext(ctx).Error(slots.invalid, "No update starts under a policy whose settings aren't valid", "policy", policyName)
 
 			continue
 		}
 
-		if slots.uncertain {
-			blockedGauge.WithLabelValues(siteName, "configuration_error").Set(1)
-
-			continue
-		}
-
-		// A grant left to end on the Site's Nebraska may mean it isn't
+		// A grant left to end on the policy's Nebraska may mean it isn't
 		// answering, as after a check whose answer was lost: no node starts
 		// there until the grant is ended, or let go, so an outage doesn't
 		// leave a grant to end on every node in turn.
 		if ending[slots.settings.Server] {
 			if len(slots.due) > 0 {
-				blockedGauge.WithLabelValues(siteName, "ending_grants").Set(1)
+				blockedGauge.WithLabelValues(policyName, "ending_grants").Set(1)
 			}
 
 			continue
@@ -306,11 +315,11 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		slots.free = slots.settings.Slots(len(slots.managed)) - unavailable
 		// Nodes that aren't updating use every slot, so nothing frees one.
 		if slots.free <= 0 && len(slots.due) > 0 && updating == 0 {
-			blockedGauge.WithLabelValues(siteName, "unavailable").Set(1)
+			blockedGauge.WithLabelValues(policyName, "unavailable").Set(1)
 		}
 	}
 
-	for siteName, slots := range sites {
+	for policyName, slots := range groups {
 		if slots.free <= 0 || len(slots.due) == 0 {
 			continue
 		}
@@ -330,9 +339,11 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		for _, c := range slots.due[:min(slots.free, len(slots.due))] {
 			state := c.state
 			state.Phase = PhaseChecking
-			state.Timing = nil
+			state.Timing = timingFor(slots.settings)
+
+			state.Admission = slots.admission(nodes[c.name])
 			state.RetryAt = time.Time{}
-			state.Site = siteName
+			state.Policy = policyName
 			state.Since = now
 
 			err := writeState(ctx, s.Client, s.Writes, c.machine, state)
@@ -351,49 +362,20 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 	return nil
 }
 
-// managedSite returns the Site that counts the node, or nil for an unmanaged
-// node. A node keeps counting until it releases its slot and loses its taint.
-func (s *Scheduler) managedSite(ctx context.Context, sites map[string]*site, node *corev1.Node, machine *unboundedv1alpha3.Machine, state State) (*site, error) {
-	name := siteOf(node, machine, state)
-	if name != "" && (sites[name] == nil || state.UsesSlot()) {
-		return sites[name], nil
+// Count each Node once. Pick the first active phase alphabetically so the
+// metric stays stable even when multiple Machines name the same Node.
+func (slots *group) countMachine(name string, phase Phase) {
+	current := slots.managed[name]
+	if phase.Updating() && (current == "" || phase < current) {
+		current = phase
 	}
 
-	if node != nil {
-		if node.Labels[names.ManagedLabel] == "true" || hasTaint(node) {
-			return sites[name], nil
-		}
-
-		return nil, nil
-	}
-
-	// While the Node is gone, use one read of its registration labels for
-	// both membership and management. They can override its last update's
-	// Site, so without a known Site a failed read puts every Site in doubt.
-	labels, err := s.nodeLabels(ctx, machine)
-	if err != nil {
-		if name == "" {
-			return nil, fmt.Errorf("can't determine which Site is missing a Node: %w", err)
-		}
-
-		if !sites[name].uncertain {
-			sites[name].uncertain = true
-			log.FromContext(ctx).Error(err, "Can't count managed nodes in the Site", "site", name)
-		}
-
-		return nil, nil
-	}
-
-	if state.UsesSlot() || labels[names.ManagedLabel] == "true" {
-		return sites[cmp.Or(name, siteLabel(labels), state.Site)], nil
-	}
-
-	return nil, nil
+	slots.managed[name] = current
 }
 
-// countNodes publishes the Site's node counts and returns how many are
+// countNodes publishes the policy's node counts and returns how many are
 // unavailable and how many are updating.
-func (slots *site) countNodes(siteName string, nodes map[string]*corev1.Node, usage map[string]nodeUsage) (int, int) {
+func (slots *group) countNodes(policyName string, nodes map[string]*corev1.Node, usage map[string]nodeUsage, policies *Policies) (int, int) {
 	unavailable, updating := 0, 0
 	for name, phase := range slots.managed {
 		if usage[name].unavailable {
@@ -403,11 +385,11 @@ func (slots *site) countNodes(siteName string, nodes map[string]*corev1.Node, us
 		if phase != "" {
 			updating++
 
-			updatingGauge.WithLabelValues(siteName, string(phase)).Inc()
+			updatingGauge.WithLabelValues(policyName, string(phase)).Inc()
 		}
 
 		node := nodes[name]
-		if node == nil {
+		if node == nil || !policies.publishesIdentity(node) {
 			continue
 		}
 
@@ -417,59 +399,11 @@ func (slots *site) countNodes(siteName string, nodes map[string]*corev1.Node, us
 				label = app.Name
 			}
 
-			nodesGauge.WithLabelValues(siteName, label, info.CurrentVersion).Inc()
+			nodesGauge.WithLabelValues(policyName, label, info.CurrentVersion).Inc()
 		}
 	}
 
 	return unavailable, updating
-}
-
-// nodeLabels returns the labels kubelet registers the Machine's Node with, as
-// the host agent works them out: its MachineConfigurationVersion's, when it
-// names a configuration whose template sets them, and otherwise the
-// Machine's own.
-func (s *Scheduler) nodeLabels(ctx context.Context, machine *unboundedv1alpha3.Machine) (map[string]string, error) {
-	var labels map[string]string
-	if machine.Spec.Kubernetes != nil {
-		labels = machine.Spec.Kubernetes.NodeLabels
-	}
-
-	if machine.Spec.ConfigurationRef == nil {
-		return labels, nil
-	}
-
-	version, err := machineconfigs.ResolveVersionFromRef(ctx, s.Client, machine.Spec.ConfigurationRef)
-	if apierrors.IsNotFound(err) {
-		return labels, nil
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("the configuration of Machine %s: %w", machine.Name, err)
-	}
-
-	if template := version.Spec.Template.Kubernetes; template != nil && template.NodeLabels != nil {
-		return template.NodeLabels, nil
-	}
-
-	return labels, nil
-}
-
-// sites returns the slots of every Site that enables centerpivot.
-func (s *Scheduler) sites(ctx context.Context) (map[string]*site, error) {
-	var list unboundedv1alpha3.SiteList
-	if err := s.Client.List(ctx, &list); err != nil {
-		return nil, fmt.Errorf("list Sites: %w", err)
-	}
-
-	sites := map[string]*site{}
-
-	for i := range list.Items {
-		if settings, ok := SettingsFor(&list.Items[i]); ok {
-			sites[list.Items[i].Name] = &site{settings: settings, invalid: settings.Validate(), managed: map[string]Phase{}}
-		}
-	}
-
-	return sites, nil
 }
 
 func (s *Scheduler) nodesByName(ctx context.Context) (map[string]*corev1.Node, error) {
@@ -491,6 +425,10 @@ func (s *Scheduler) nodesByName(ctx context.Context) (map[string]*corev1.Node, e
 // doesn't run until a rollout releases it, and doesn't make other work on its
 // Machine wait.
 func (s *Scheduler) busyMachines(ctx context.Context) (map[string]bool, error) {
+	if !s.Policies.MachineOperations {
+		return nil, nil
+	}
+
 	var list unboundedv1alpha3.MachineOperationList
 	if err := s.Client.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list MachineOperations: %w", err)

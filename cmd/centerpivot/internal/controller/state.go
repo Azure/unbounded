@@ -47,11 +47,12 @@ const maxAttempts = 3
 
 // State is a node's state, kept in its Machine's state annotation.
 type State struct {
-	Phase Phase `json:"phase"`
-	// Site is the Site whose slot the node took. Its update counts against
-	// that Site, and is still taken care of, while its Node, whose label
-	// usually names the Site, is gone, even when its Machine has no label.
-	Site string `json:"site,omitempty"`
+	unreadable bool
+	Phase      Phase `json:"phase"`
+	// Policy pins the original availability budget through recovery and cleanup.
+	Policy string `json:"policy,omitempty"`
+	// Admission identifies the policy revision and recovery settings for an update.
+	Admission *admission `json:"admission,omitempty"`
 	// Since is when the node entered the phase.
 	Since time.Time `json:"since,omitzero"`
 	// LastCheck is when the node was last checked for an update.
@@ -89,7 +90,7 @@ type State struct {
 	// RequestedAt is when Request was written, for the status deadlines.
 	RequestedAt time.Time `json:"requestedAt,omitzero"`
 	// Timing fixes the limits for this check through recovery, even if the
-	// Site changes or a new leader takes over.
+	// Policy changes or a new leader takes over.
 	Timing *timing `json:"timing,omitempty"`
 	// Acknowledged remembers valid progress even when the annotation is lost.
 	Acknowledged bool `json:"acknowledged,omitempty"`
@@ -116,7 +117,7 @@ type State struct {
 	// KeepTaint keeps a held node tainted, because it may start from the new
 	// version at its next restart.
 	KeepTaint bool `json:"keepTaint,omitempty"`
-	// HeldApp is the Nebraska app ID a hold stops in every Site, because the
+	// HeldApp is the Nebraska app ID a hold stops in every policy, because the
 	// node restarted into a version that may be bad. A hold without it holds
 	// only its node.
 	HeldApp string `json:"heldApp,omitempty"`
@@ -184,7 +185,7 @@ func StateOf(machine *unboundedv1alpha3.Machine) State {
 
 	var state State
 	if err := json.Unmarshal([]byte(value), &state); err != nil || state.Phase == "" {
-		return State{Phase: PhaseHeld, Reason: fmt.Sprintf("the state annotation can't be read: %q", value)}
+		return State{Phase: PhaseHeld, unreadable: true, Reason: fmt.Sprintf("the state annotation can't be read: %q", value)}
 	}
 
 	return state
@@ -206,7 +207,7 @@ func (s *State) recordWorkloads(workloads []drain.Workload) bool {
 	return added
 }
 
-// UsesSlot reports whether the node uses one of its Site's update slots: while
+// UsesSlot reports whether the node uses one of its policy's update slots: while
 // its update is under way; afterwards, until the workloads its drain moved
 // have recovered; and while it's held with its taint, since it's out of
 // service, drained and kept free of new pods, until a person looks.
@@ -251,11 +252,12 @@ func (s State) RequestToWrite() *contract.Request {
 func (s State) idle(now time.Time, reason string) State {
 	return State{
 		Phase:                PhaseIdle,
+		Admission:            s.Admission,
 		Timing:               s.Timing,
 		CompatibilityRetries: s.CompatibilityRetries,
 		RequestKey:           s.RequestKey,
 		PreviousRequest:      s.PreviousRequest,
-		Site:                 s.Site,
+		Policy:               s.Policy,
 		Since:                now,
 		LastCheck:            s.LastCheck,
 		TargetVersion:        s.TargetVersion,
@@ -287,7 +289,7 @@ func (s State) held(now time.Time, reason string, keepTaint bool) State {
 	return s
 }
 
-// heldApp holds the node, and stops its app in every Site: the node restarted
+// heldApp holds the node, and stops its app in every policy: the node restarted
 // into the new version, which may be bad.
 func (s State) heldApp(now time.Time, reason string) State {
 	s = s.held(now, reason, false)

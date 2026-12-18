@@ -66,10 +66,10 @@ func TestHoldOfAgreesWithTheController(t *testing.T) {
 		{
 			name: "holding its app",
 			annotations: map[string]string{StateAnnotation: marshal(controller.State{
-				Phase: controller.PhaseHeld, Site: "edge", Reason: "the node didn't boot 3.0.20261106", HeldApp: "acl-app",
+				Phase: controller.PhaseHeld, Policy: "edge", Reason: "the node didn't boot 3.0.20261106", HeldApp: "acl-app",
 			})},
 			wantHeld: true,
-			want:     Hold{Reason: "the node didn't boot 3.0.20261106", App: "acl-app", Site: "edge"},
+			want:     Hold{Reason: "the node didn't boot 3.0.20261106", App: "acl-app", Policy: "edge"},
 		},
 		{name: "unreadable", annotations: map[string]string{StateAnnotation: "not json"}, wantHeld: true, want: Hold{Reason: "its state can't be read"}},
 		{name: "no phase", annotations: map[string]string{StateAnnotation: "{}"}, wantHeld: true, want: Hold{Reason: "its state can't be read"}},
@@ -146,23 +146,23 @@ func TestStatusOfReportsHoldsAndGrantsIndependently(t *testing.T) {
 	}{
 		{
 			name:  "unreadable timestamp does not hide an app hold",
-			state: `{"phase":"Held","heldApp":"acl","site":"edge","endGrant":{},"endingSince":"bad"}`,
-			hold:  &Hold{App: "acl", Site: "edge", EndingGrant: true},
+			state: `{"phase":"Held","heldApp":"acl","policy":"edge","endGrant":{},"endingSince":"bad"}`,
+			hold:  &Hold{App: "acl", Policy: "edge", EndingGrant: true},
 		},
 		{
 			name: "unreadable hold does not hide a grant",
-			state: `{"phase":"Held","reason":false,"site":"edge",` +
+			state: `{"phase":"Held","reason":false,"policy":"edge",` +
 				`"endGrant":{"server":"https://nebraska.example.com/v1/update"},"endingSince":"2026-11-18T10:00:00Z"}`,
 			hold: &Hold{Reason: "its state can't be read"},
 			grant: &GrantToEnd{
-				Site:   "edge",
+				Policy: "edge",
 				Server: "https://nebraska.example.com/v1/update",
 				Since:  time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC),
 			},
 		},
 		{
 			name:  "unreadable site affects both reports",
-			state: `{"phase":"Held","heldApp":"acl","site":false,"endGrant":{}}`,
+			state: `{"phase":"Held","heldApp":"acl","policy":false,"endGrant":{}}`,
 			hold:  &Hold{Reason: "its state can't be read"},
 		},
 		{
@@ -196,6 +196,22 @@ func TestPolicySources(t *testing.T) {
 	sources, err = PolicySources([]byte(valid + "- name: workers\n"))
 	require.ErrorContains(t, err, "duplicate")
 	assert.Nil(t, sources)
+}
+
+func TestRetainOnlyOutstandingAuthorizedSources(t *testing.T) {
+	t.Parallel()
+
+	previous := []Source{{NebraskaURL: "https://one.example.com", AppID: "app"}, {NebraskaURL: "https://two.example.com", AppID: "other"}}
+	current := []Source{{NebraskaURL: "https://new.example.com", AppID: "new"}}
+	machines := []metav1.PartialObjectMetadata{
+		{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{StateAnnotation: `{"phase":"Staging","grant":{"server":"https://one.example.com","appId":"app"}}`}}},
+		{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{StateAnnotation: `{"phase":"Checking","grant":{"server":"https://unknown.example.com","appId":"foreign"}}`}}},
+	}
+	assert.Equal(t, []Source{current[0], previous[0]}, RetainSources(current, previous, machines))
+	assert.Equal(t, current, RetainSources(current, previous, nil))
+
+	machines[0].Annotations[StateAnnotation] = "{"
+	assert.ElementsMatch(t, []Source{current[0], previous[0], previous[1]}, RetainSources(current, previous, machines))
 }
 
 func TestSetAllowedSources(t *testing.T) {

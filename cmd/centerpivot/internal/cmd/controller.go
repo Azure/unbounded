@@ -4,8 +4,11 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -46,7 +49,9 @@ type Config struct {
 	// Workers is how many nodes are reconciled at once.
 	Workers int `yaml:"workers"`
 	// TridentAnnotationPrefix must match trident-acl-agent on every managed host.
-	TridentAnnotationPrefix string `yaml:"tridentAnnotationPrefix"`
+	TridentAnnotationPrefix string            `yaml:"tridentAnnotationPrefix"`
+	MachineOperations       bool              `yaml:"machineOperations"`
+	NodeInfoSelector        map[string]string `yaml:"nodeInfoSelector"`
 }
 
 // defaultWorkers is how many nodes are reconciled at once by default.
@@ -61,8 +66,25 @@ func LoadConfig(path string) (Config, error) {
 		return cfg, fmt.Errorf("read config file: %w", err)
 	}
 
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+
+	if err := decoder.Decode(&cfg); err != nil && err != io.EOF {
 		return cfg, fmt.Errorf("parse config file: %w", err)
+	}
+
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return cfg, errors.New("expected one controller configuration document")
+	}
+
+	if cfg.NodeInfoSelector != nil && len(cfg.NodeInfoSelector) != 1 {
+		return cfg, errors.New("nodeInfoSelector must have one label")
+	}
+
+	for key, value := range cfg.NodeInfoSelector {
+		if len(validation.IsQualifiedName(key)) > 0 || len(validation.IsValidLabelValue(value)) > 0 {
+			return cfg, errors.New("invalid nodeInfoSelector label")
+		}
 	}
 
 	if problems := validation.IsDNS1123Subdomain(cfg.TridentAnnotationPrefix); len(problems) > 0 {
@@ -135,7 +157,9 @@ func runController(ctx context.Context, cfg Config) error {
 	writes := &controller.Writes{}
 	keys := contract.KeysFor(cfg.TridentAnnotationPrefix)
 
+	policies := &controller.Policies{Reader: mgr.GetAPIReader(), Namespace: systemns.Name(), MachineOperations: cfg.MachineOperations, NodeInfoSelector: cfg.NodeInfoSelector}
 	if err := (&controller.Reconciler{
+		Policies:  policies,
 		Client:    mgr.GetClient(),
 		Keys:      keys,
 		Reader:    mgr.GetAPIReader(),
@@ -152,6 +176,7 @@ func runController(ctx context.Context, cfg Config) error {
 	}
 
 	if err := mgr.Add(&controller.Scheduler{
+		Policies:   policies,
 		RequestKey: keys.Request,
 		Client:     mgr.GetClient(), Clock: clock.RealClock{}, Interval: schedulerInterval, Wake: wake, Writes: writes,
 	}); err != nil {

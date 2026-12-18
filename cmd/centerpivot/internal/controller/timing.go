@@ -11,27 +11,46 @@ import (
 // Store durations with the phase timestamps rather than taking new limits
 // from the current policy after every restart.
 type timing struct {
-	Update   time.Duration `json:"update"`
-	Status   time.Duration `json:"status"`
-	Drain    time.Duration `json:"drain"`
-	Restart  time.Duration `json:"restart"`
-	Recovery time.Duration `json:"recovery"`
-	Settle   time.Duration `json:"settle"`
+	// Authorization can shorten the time to disrupt without shortening
+	// the original grant cleanup window.
+	Authorization time.Duration `json:"authorization,omitempty"`
+	CheckInterval time.Duration `json:"checkInterval,omitempty"`
+	Update        time.Duration `json:"update"`
+	Status        time.Duration `json:"status"`
+	Drain         time.Duration `json:"drain"`
+	Restart       time.Duration `json:"restart"`
+	Recovery      time.Duration `json:"recovery"`
+	Settle        time.Duration `json:"settle"`
+}
+
+func timingFor(s Settings) *timing {
+	return &timing{CheckInterval: s.CheckInterval, Update: s.UpdateTimeout, Status: s.StatusDeadline, Drain: s.DrainDeadline, Restart: s.RestartDeadline, Recovery: s.RecoveryDeadline, Settle: s.SettleTime}
 }
 
 func (p *pass) pinTiming() {
 	s := &p.settings
 	if p.state.Timing == nil {
-		if p.state.Phase.Updating() {
-			p.state.Timing = &timing{Update: s.UpdateTimeout, Status: s.StatusDeadline, Drain: s.DrainDeadline, Restart: s.RestartDeadline, Recovery: s.RecoveryDeadline, Settle: s.SettleTime}
-		}
-
 		return
 	}
 
 	t := p.state.Timing
+	if t.CheckInterval > 0 {
+		s.CheckInterval = t.CheckInterval
+	}
 	// A shortened server budget must be honored too.
 	s.UpdateTimeout = min(s.UpdateTimeout, t.Update)
+	if p.state.Admission != nil && (p.state.Phase == PhaseStaging || p.state.Phase == PhaseDraining || p.state.Phase == PhaseFinalizing) {
+		if t.Authorization > 0 {
+			s.UpdateTimeout = min(s.UpdateTimeout, t.Authorization)
+		}
+
+		if s.UpdateTimeout > 0 && s.UpdateTimeout < t.Update && s.UpdateTimeout != t.Authorization {
+			shorter := *t
+			shorter.Authorization = s.UpdateTimeout
+			p.state.Timing = &shorter
+		}
+	}
+
 	s.StatusDeadline = t.Status
 	s.DrainDeadline = t.Drain
 	s.RestartDeadline = t.Restart

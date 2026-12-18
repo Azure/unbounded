@@ -21,6 +21,7 @@ import (
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/identity"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
+	"github.com/Azure/unbounded/cmd/centerpivot/internal/rollout"
 )
 
 // BenchmarkSchedule measures one pass, except for NoUpdate, which measures five
@@ -34,7 +35,7 @@ import (
 func BenchmarkSchedule(b *testing.B) {
 	percent := intstr.FromString("10%")
 	held := &State{Phase: PhaseHeld, HeldApp: aclApp}
-	server := testSite("edge", nil).Spec.Components.CenterPivot.NebraskaURL
+	server := testPolicy("edge", nil).NebraskaURL
 	ending := &State{Phase: PhaseIdle, EndGrant: &Grant{Server: server, AppID: aclApp}}
 
 	for _, size := range []int{100, 1000, 5000, 10000} {
@@ -58,7 +59,7 @@ func BenchmarkSchedule(b *testing.B) {
 		} {
 			b.Run(fmt.Sprintf("%d/%s", size, tc.name), func(b *testing.B) {
 				c := newScheduleCache(b, size, tc.sites, tc.limit, tc.first, tc.missing)
-				s := Scheduler{Client: c, Clock: clocktesting.NewFakePassiveClock(start)}
+				s := Scheduler{Policies: testStore(c), Client: c, Clock: clocktesting.NewFakePassiveClock(start)}
 
 				b.ReportAllocs()
 
@@ -91,7 +92,7 @@ func BenchmarkSchedule(b *testing.B) {
 // merge patch generation. Only the scheduler runs, not the reconciler or Nebraska.
 type scheduleCache struct {
 	client.Client
-	sites         unboundedv1alpha3.SiteList
+	config        map[string]*corev1.ConfigMap
 	nodes         corev1.NodeList
 	machines      unboundedv1alpha3.MachineList
 	index         map[string]int
@@ -100,12 +101,21 @@ type scheduleCache struct {
 	lists, listed int
 }
 
+func (c *scheduleCache) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	cm := c.config[key.Name]
+	if cm == nil {
+		return fmt.Errorf("unexpected get %s", key.Name)
+	}
+
+	cm.DeepCopyInto(obj.(*corev1.ConfigMap))
+
+	return nil
+}
+
 func (c *scheduleCache) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
 	c.lists++
 
 	switch out := list.(type) {
-	case *unboundedv1alpha3.SiteList:
-		c.sites.DeepCopyInto(out)
 	case *corev1.NodeList:
 		c.nodes.DeepCopyInto(out)
 	case *unboundedv1alpha3.MachineList:
@@ -148,11 +158,15 @@ func newScheduleCache(b *testing.B, size, sites int, limit *intstr.IntOrString, 
 	c.machines.Items = make([]unboundedv1alpha3.Machine, size)
 	c.nodes.Items = make([]corev1.Node, 0, size-missing)
 
+	var specs []rollout.Spec
 	for i := range sites {
-		c.sites.Items = append(c.sites.Items, *testSite(fmt.Sprintf("site-%d", i), limit))
+		specs = append(specs, testPolicy(fmt.Sprintf("site-%d", i), limit))
 	}
 
-	recent, err := (State{Phase: PhaseIdle, Site: c.sites.Items[0].Name, LastCheck: start, Since: start}).Marshal()
+	cm := policyConfig(b, specs...)
+	control := testControl(b, true, []rollout.Source{{NebraskaURL: specs[0].NebraskaURL, AppID: aclApp}})
+	c.config = map[string]*corev1.ConfigMap{cm.Name: cm, control.Name: control}
+	recent, err := (State{Phase: PhaseIdle, Policy: specs[0].Name, LastCheck: start, Since: start}).Marshal()
 	require.NoError(b, err)
 
 	c.recent = recent
@@ -160,15 +174,20 @@ func newScheduleCache(b *testing.B, size, sites int, limit *intstr.IntOrString, 
 	// Keep candidate order reproducible without giving the sort ordered input.
 	for i, id := range rand.New(rand.NewPCG(1, 2)).Perm(size) {
 		name := fmt.Sprintf("acl-%05d", id)
-		siteName := c.sites.Items[i%sites].Name
-		labels := map[string]string{names.ManagedLabel: "true", unboundedv1alpha3.MachineSiteLabelKey: siteName}
+		siteName := specs[i%sites].Name
+		labels := map[string]string{names.ManagedLabel: "true", names.PolicyLabel: siteName}
 
 		state := State{Phase: PhaseIdle, LastCheck: start.Add(-2 * time.Hour)}
 		if i == 0 && first != nil {
 			state = *first
 		}
 
-		state.Site = siteName
+		state.Policy = siteName
+		if state.outstanding() {
+			state.Admission = &admission{Revision: "recorded"}
+			state.Timing = timingFor(specs[0].Settings())
+		}
+
 		value, err := state.Marshal()
 		require.NoError(b, err)
 
