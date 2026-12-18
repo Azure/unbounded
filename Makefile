@@ -1697,3 +1697,11 @@ docs-serve: ## Start a local Hugo dev server with live-reload
 		{ echo "error: hugo not found. Install it from:"; \
 		  echo "  https://gohugo.io/installation/"; exit 1; }
 	cd docs && hugo server
+
+CERTIFY_BIN=bin/certify
+CERTIFY_CMD=./cmd/certify
+
+.PHONY: certify-build
+
+certify-build: ## Build the standalone local GPU certification TUI CLI (no lint/test)
+	$(GOBUILD) -trimpath -ldflags '$(STAMP_LDFLAGS)' -o $(CERTIFY_BIN) $(CERTIFY_CMD)
