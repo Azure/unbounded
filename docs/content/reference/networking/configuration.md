@@ -590,6 +590,49 @@ args:
   - --leader-elect-renew-deadline=15s
 ```
 
+### Gateway Failover Time
+
+When a gateway node stops, traffic through it is dropped until the health check
+marks that gateway down and routes move to another gateway in the pool. The
+detection time is `detectMultiplier * max(transmitInterval, receiveInterval)`,
+which is 45s with the defaults (3 x 15s).
+
+For a site node, the session to each gateway uses the `healthCheckSettings` of
+the `SiteGatewayPoolAssignment` that assigns the node's site to that pool.
+`GatewayPool.spec.healthCheckSettings` applies to sessions on the gateway nodes
+themselves, so setting it alone does not shorten failover for site nodes. To
+shorten failover, set the same values on the assignment and on the pool:
+
+```yaml
+apiVersion: net.unbounded-cloud.io/v1alpha1
+kind: SiteGatewayPoolAssignment
+metadata:
+  name: remote-gateways
+spec:
+  sites: ["remote"]
+  gatewayPools: ["main-gateways"]
+  healthCheckSettings:
+    detectMultiplier: 3
+    transmitInterval: 1s
+    receiveInterval: 1s
+```
+
+Example measurement: two sites in different Azure regions (about 65 ms RTT)
+connected through a two-node gateway pool over WireGuard. The VM of the gateway
+carrying the traffic was stopped while a pod pinged across sites every 200 ms.
+
+| Settings | Traffic interruption |
+|----------|----------------------|
+| Defaults (3 x 15s) | 36.2s |
+| 3 x 1s on `GatewayPool` only | 36.2s |
+| 3 x 1s on `SiteGatewayPoolAssignment` and `GatewayPool` | 3.2s |
+| 3 x 300ms on `SiteGatewayPoolAssignment` and `GatewayPool` | 0.8s |
+
+Shorter intervals send more probes and react faster to packet loss. 3 x 300ms
+had no false detections in a short idle test, but on lossy WAN links prefer a
+longer interval or a larger `detectMultiplier`, and check for flapping before
+using it in production.
+
 ### Large Clusters (1000+ nodes)
 
 ```yaml
