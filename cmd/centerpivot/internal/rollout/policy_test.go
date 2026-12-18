@@ -85,6 +85,26 @@ func TestValidationIsolatesPolicies(t *testing.T) {
 	assert.Len(t, sources, 1)
 }
 
+func TestStrictPermissions(t *testing.T) {
+	t.Parallel()
+
+	settings := Spec{NebraskaURL: "https://example.com"}.Settings()
+	settings.StatusDeadline = -time.Hour
+	require.ErrorContains(t, settings.Validate(), "positive")
+
+	_, err := Decode([]byte(policyYAML + "  NebraskaURL: https://example.com\n"))
+	require.ErrorContains(t, err, "NebraskaURL")
+
+	s := Source{NebraskaURL: "https://example.com", AppID: "os"}
+
+	require.NoError(t, ValidateSources(nil))
+	require.NoError(t, ValidateSources([]Source{s}))
+
+	for _, other := range []Source{s, {"https://:443", "os"}, {"https://user@example.com", "os"}, {"https://example.com", " other"}} {
+		require.Error(t, ValidateSources([]Source{s, other}))
+	}
+}
+
 func TestUnavailableBudget(t *testing.T) {
 	t.Parallel()
 

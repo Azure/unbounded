@@ -15,8 +15,8 @@ import (
 	"strings"
 
 	yamlv3 "gopkg.in/yaml.v3"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
+	strictjson "sigs.k8s.io/json"
 	"sigs.k8s.io/yaml"
 )
 
@@ -33,18 +33,18 @@ type Source struct {
 
 func validServer(raw string) bool {
 	server, err := url.Parse(raw)
-	return err == nil && server.Scheme == "https" && server.Hostname() != "" && server.User == nil
+	return err == nil && server.Scheme == "https" && server.Hostname() != "" && server.User == nil && server.Fragment == "" && strings.TrimSpace(raw) == raw
+}
+
+func validID(id string) bool {
+	return id != "" && id == strings.TrimSpace(id) && !strings.ContainsAny(id, "\r\n\t")
 }
 
 // ValidateSources rejects installer settings that can't represent a policy.
 func ValidateSources(sources []Source) error {
-	if len(sources) == 0 {
-		return errors.New("expected at least one allowed source")
-	}
-
 	seen := make(map[Source]bool, len(sources))
 	for _, source := range sources {
-		if !validServer(source.NebraskaURL) || strings.TrimSpace(source.AppID) == "" || seen[source] {
+		if !validServer(source.NebraskaURL) || !validID(source.AppID) || seen[source] {
 			return errors.New("allowedSources requires unique HTTPS URL and app ID pairs without credentials")
 		}
 
@@ -82,7 +82,14 @@ func Decode(data []byte) (*Document, error) {
 	var file struct {
 		Policies []Spec `json:"policies"`
 	}
-	if err := yaml.UnmarshalStrict(data, &file); err != nil {
+
+	raw, err := yaml.YAMLToJSONStrict(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse rollout policies: %w", err)
+	}
+
+	problems, err := strictjson.UnmarshalStrict(raw, &file)
+	if err = errors.Join(err, errors.Join(problems...)); err != nil {
 		return nil, fmt.Errorf("decode rollout policies: %w", err)
 	}
 
@@ -120,17 +127,11 @@ func (spec Spec) validate(settings Settings) error {
 
 	seen := map[string]bool{}
 	for _, app := range spec.Apps {
-		if len(validation.IsDNS1123Label(app.Name)) > 0 || seen[app.Name] || strings.TrimSpace(app.AppID) == "" {
+		if len(validation.IsDNS1123Label(app.Name)) > 0 || seen[app.Name] || !validID(app.AppID) {
 			return fmt.Errorf("invalid or duplicate app %q: require a unique name and nonempty appID", app.Name)
 		}
 
 		seen[app.Name] = true
-	}
-
-	for _, limit := range []*metav1.Duration{spec.CheckInterval, spec.StatusDeadline, spec.DrainDeadline, spec.RestartDeadline, spec.RecoveryDeadline, spec.SettleTime, spec.UpdateTimeout} {
-		if limit != nil && limit.Duration <= 0 {
-			return errors.New("policy durations must be positive")
-		}
 	}
 
 	return settings.Validate()

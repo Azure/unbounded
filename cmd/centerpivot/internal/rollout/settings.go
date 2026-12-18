@@ -167,6 +167,12 @@ func (s Settings) FinalizeDeadline() time.Duration {
 
 // Validate checks the normalized settings before they authorize any work.
 func (s Settings) Validate() error {
+	for _, limit := range []time.Duration{s.CheckInterval, s.StatusDeadline, s.DrainDeadline, s.RestartDeadline, s.RecoveryDeadline, s.SettleTime, s.UpdateTimeout} {
+		if limit <= 0 {
+			return errors.New("policy durations must be positive")
+		}
+	}
+
 	if !validServer(s.Server) {
 		return errors.New("nebraskaURL requires an HTTPS URL with a host and no credentials")
 	}
