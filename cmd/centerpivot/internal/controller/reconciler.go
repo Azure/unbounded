@@ -387,7 +387,7 @@ func (r *Reconciler) checking(ctx context.Context, p *pass) (State, time.Duratio
 		return s.idle(p.now, err.Error()), 0, nil
 	}
 
-	if err := r.Drainer.Check(ctx, p.node.Name, p.settings.Drain); err != nil {
+	if err := r.Drainer.Check(ctx, p.node.Name, drain.Options(p.settings.Drain)); err != nil {
 		reason := "the node can't be drained now: " + err.Error()
 		r.event(p, corev1.EventTypeWarning, "DrainBlocked", reason)
 
@@ -450,7 +450,7 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 		return s.idle(p.now, reason), 0, nil
 	}
 
-	if !p.settings.timeLeftToStage(s.grantedAt(), p.now) {
+	if !p.settings.TimeLeftToStage(s.grantedAt(), p.now) {
 		return notSent("the recorded check no longer has time to update")
 	}
 
@@ -529,7 +529,7 @@ func isUpgrade(checked, running, offered string) bool {
 // target, but never the grant's identity or start time.
 func (r *Reconciler) grant(p *pass, s State, version string) State {
 	p.now = r.now()
-	if !p.settings.timeLeftToStage(s.grantedAt(), p.now) {
+	if !p.settings.TimeLeftToStage(s.grantedAt(), p.now) {
 		return s.idle(p.now, "too little grant time remains to stage an update")
 	}
 
@@ -603,7 +603,7 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 			return s.expiredStage(p.now), 0, nil
 		}
 
-		pods, err := r.Drainer.Pods(ctx, p.node.Name, p.settings.Drain)
+		pods, err := r.Drainer.Pods(ctx, p.node.Name, drain.Options(p.settings.Drain))
 
 		p.now = r.now()
 		if s.operationExpired(p.now, p.settings) {
@@ -634,7 +634,7 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		// Nebraska's channel may have moved on since the grant. Only the
 		// grant's own check repeats it: a check built from today's settings
 		// or labels could take a second grant.
-		if info, err := p.checkedHost(); err == nil && !s.operationExpired(p.now, p.settings) && p.settings.timeLeftToStage(s.grantedAt(), p.now) {
+		if info, err := p.checkedHost(); err == nil && !s.operationExpired(p.now, p.settings) && p.settings.TimeLeftToStage(s.grantedAt(), p.now) {
 			result, err := r.updateCheck(ctx, p, s.Grant.check())
 			if err == nil && result.Kind == omaha.Granted && result.Version != s.TargetVersion &&
 				isUpgrade(s.Grant.Version, info.CurrentVersion, result.Version) {
@@ -677,7 +677,7 @@ func (r *Reconciler) draining(ctx context.Context, p *pass) (State, time.Duratio
 		return s, drainInterval, nil
 	}
 
-	pods, err := r.Drainer.Pods(ctx, p.node.Name, p.settings.Drain)
+	pods, err := r.Drainer.Pods(ctx, p.node.Name, drain.Options(p.settings.Drain))
 	if err != nil {
 		s.Reason = err.Error()
 

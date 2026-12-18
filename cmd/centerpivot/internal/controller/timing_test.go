@@ -218,7 +218,7 @@ func TestBudgetAfterDelayedCheck(t *testing.T) {
 	h := newHarness(t)
 	h.recordCheck()
 	s := h.settings()
-	h.wait(s.UpdateTimeout - s.updateBudget() + time.Second)
+	h.wait(s.UpdateTimeout - s.UpdateBudget() + time.Second)
 	h.restart()
 	next := h.reconcile()
 	assert.Empty(t, h.nebraska.checks)
