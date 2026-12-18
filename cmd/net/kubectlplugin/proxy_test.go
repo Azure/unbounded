@@ -8,11 +8,64 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestOriginCheckedProxy(t *testing.T) {
+	t.Parallel()
+
+	const allowedHost = "127.0.0.1:9999"
+
+	for _, tc := range []struct {
+		name   string
+		host   string
+		origin string
+		want   int
+	}{
+		{name: "same origin websocket", host: allowedHost, origin: "http://" + allowedHost, want: http.StatusSwitchingProtocols},
+		{name: "command line client", host: allowedHost, want: http.StatusSwitchingProtocols},
+		{name: "foreign origin", host: allowedHost, origin: "https://evil.example", want: http.StatusForbidden},
+		{name: "null origin", host: allowedHost, origin: "null", want: http.StatusForbidden},
+		{name: "rebound host", host: "evil.example:9999", origin: "http://evil.example:9999", want: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			handler := originCheckedProxy(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+
+				w.WriteHeader(http.StatusSwitchingProtocols)
+			}), allowedHost)
+			req := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/status/ws", nil)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+			}
+
+			if calls != 0 && tc.want == http.StatusForbidden {
+				t.Fatal("rejected request reached token-injecting proxy")
+			}
+
+			if calls != 1 && tc.want != http.StatusForbidden {
+				t.Fatal("allowed request did not reach proxy")
+			}
+		})
+	}
+}
 
 // TestViewerTokenManagerShouldReuse verifies the proactive-refresh window:
 // the cached token must be reused while less than refreshThreshold (90%) of
