@@ -396,8 +396,8 @@ def bootstrap_token_secret(token_id: str, token_secret: str, expires: str) -> di
 
 
 def workload_manifests(replicas: int) -> list[dict[str, Any]]:
-    """A Deployment on the managed nodes, a pod per node where it can, and a PodDisruptionBudget
-    that keeps one available, which centerpivot's drains have to respect."""
+    """Start with a replica on each worker. Exclude tainted workers from the spread calculation
+    during drain so the other worker can take both replicas under the PodDisruptionBudget."""
     labels = {"app.kubernetes.io/name": WORKLOAD}
     return [
         {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": WORKLOAD_NAMESPACE}},
@@ -410,10 +410,10 @@ def workload_manifests(replicas: int) -> list[dict[str, Any]]:
                  "affinity": {
                      "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
                          {"matchExpressions": [{"key": MANAGED_LABEL, "operator": "In", "values": ["true"]}]}]}},
-                     "podAntiAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [{
-                         "weight": 100, "podAffinityTerm": {"labelSelector": {"matchLabels": labels},
-                                                            "topologyKey": "kubernetes.io/hostname"}}]},
                  },
+                 "topologySpreadConstraints": [{"maxSkew": 1, "topologyKey": "kubernetes.io/hostname",
+                                                "whenUnsatisfiable": "DoNotSchedule", "nodeTaintsPolicy": "Honor",
+                                                "nodeAffinityPolicy": "Honor", "labelSelector": {"matchLabels": labels}}],
                  "containers": [{"name": "sleep", "image": WORKLOAD_IMAGE, "command": ["sleep", "infinity"]}],
              }}}},
         {"apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
@@ -1765,6 +1765,11 @@ class Context:
     def deploy_workload(self, replicas: int = 2) -> None:
         self.e2e.apply(*workload_manifests(replicas))
         self.e2e.kubectl("-n", WORKLOAD_NAMESPACE, "rollout", "status", f"deployment/{WORKLOAD}", "--timeout=300s")
+        if replicas == len(self.e2e.vms):
+            pods = self.e2e.kubectl_json("-n", WORKLOAD_NAMESPACE, "get", "pods", "-l", f"app.kubernetes.io/name={WORKLOAD}")
+            hosts = sorted(p["spec"].get("nodeName", "") for p in pods["items"] if not p["metadata"].get("deletionTimestamp"))
+            if hosts != sorted(vm.name for vm in self.e2e.vms):
+                raise StepError(f"expected one workload replica on each worker before the rollout, found {hosts}")
 
     def enable(self, *, observe_rebuild: bool = False, **settings: Any) -> None:
         """A Nebraska app of the scenario's own, which offers the update, and centerpivot on for it."""
