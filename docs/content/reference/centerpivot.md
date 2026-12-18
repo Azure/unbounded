@@ -616,6 +616,59 @@ drain. This matters for two Nebraska features:
    booted the version. That includes a grant the agent's report took after the
    restart, which Nebraska records as a failed update of the next version.
 
+### Independent installation
+
+Use a cluster with the `unbounded-cloud.io/v1alpha3` Machine CRD, a namespace
+for centerpivot, and a controller image available to both the control plane
+and workers. Each worker needs a Machine with the same name as the Node or
+an explicit `spec.kubernetes.nodeRef.name`. The host owner configures Trident
+and supplies the host files `/run/unbounded/host/machine-id` and
+`/run/host/os-release` to node-info. Use a checkout matching the image.
+Check for an existing `centerpivot` ClusterRole and `centerpivot-node-restriction`
+admission policy first. Both installation paths use the same cluster-wide
+resources, even in different namespaces. Install centerpivot only once.
+
+Use a `policies.yaml` document as in the setup guide. Start with
+`maxUnavailable: 0`. From the repository root, render a fresh directory:
+
+```bash
+go run ./cmd/centerpivot/internal/render --policies policies.yaml \
+  --image "$IMAGE" --namespace unbounded-system \
+  --node-info-selector 'example.com/worker=true' \
+  --trident-prefix updates.example.com --output-dir bin/centerpivot-direct
+kubectl apply -f bin/centerpivot-direct/00-admission.yaml
+```
+
+Check that the policies and bindings are active before granting access. For
+the initial installation only, create the administrator's ConfigMap separately:
+
+```bash
+kubectl -n unbounded-system create configmap centerpivot-config --from-file=policies.yaml
+kubectl apply -f bin/centerpivot-direct/
+kubectl -n unbounded-system rollout status deployment/centerpivot
+```
+
+Set a single Node label for node-info at kubelet registration, including on
+replacement Nodes. The controller runs on other nodes. If selection is lost
+after a successful commit on a Ready Node, centerpivot cannot verify the
+installed version. It holds that Node with its taint and slot after the
+verification window. With the Unbounded host agent, keep the managed label
+to enable Trident even when using a different selector for node-info.
+The defaults are `centerpivot.unbounded-cloud.io/managed=true` and the
+`centerpivot.unbounded-cloud.io` Trident prefix. Omit `--machine-operations`
+unless the cluster provides the MachineOperation API. With that flag, an
+error listing operations prevents new slots. Without it, the host owner
+coordinates other maintenance with updates.
+
+Verify the admission policies and bindings before enrolling Machines. Label
+the Machines, check the reported identities and versions, then increase the
+budget in `centerpivot-config`. Apply budget and track edits there directly.
+To change sources, pause admissions, finish outstanding work and render
+again from the administrator's current document. Apply admission first and
+wait for the controller rollout before resuming. Keep restrictions in place
+until the workloads and service account permissions have been removed.
+Keep the administrator's policy ConfigMap when removing the installation.
+
 ## Settings
 
 The administrator owns `centerpivot-config` in the controller namespace.

@@ -22,7 +22,11 @@ spec:
     spec:
       serviceAccountName: centerpivot-node-info
       nodeSelector:
+{{- if .SelectorKey }}
+        {{ .SelectorKey | quote }}: {{ .SelectorValue | quote }}
+{{- else }}
         centerpivot.unbounded-cloud.io/managed: "true"
+{{- end }}
       tolerations:
         - operator: Exists
       containers:
