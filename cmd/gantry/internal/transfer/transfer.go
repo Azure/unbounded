@@ -61,10 +61,11 @@ const manifestContentTypePrefixSize = 4 * 1024
 
 // Server serves peer-fetch requests from the local content store.
 type Server struct {
-	store     ifaces.LocalContentStore
-	describer Describer
-	logger    *slog.Logger
-	metrics   metricsHooks
+	store              ifaces.LocalContentStore
+	describer          Describer
+	logger             *slog.Logger
+	metrics            metricsHooks
+	firstWriteObserver func(digest.Digest) func()
 	// serveSem, when non-nil, caps concurrent blob-body serves. A full
 	// channel means the server is at capacity and further blob GETs are
 	// shed with 429 so the requester re-discovers another provider.
@@ -133,6 +134,12 @@ func WithByteMetrics(onPeerServeBytes func(kind string, bytes int64)) Option {
 	return func(s *Server) {
 		s.metrics.onPeerServeBytes = onPeerServeBytes
 	}
+}
+
+// WithFirstWriteObserver selects complete local blobs for observation. A non-nil
+// callback runs after the first positive body write of the selected response.
+func WithFirstWriteObserver(selectBlob func(digest.Digest) func()) Option {
+	return func(s *Server) { s.firstWriteObserver = selectBlob }
 }
 
 // WithDescriber registers an optional media-type lookup for cached
@@ -381,7 +388,7 @@ func (s *Server) serveDigest(w http.ResponseWriter, r *http.Request, d digest.Di
 			return
 		}
 
-		written, err := streamcopy.CopyN(w, contentReader, size)
+		written, err := streamcopy.CopyN(s.bodyWriter(w, kind, d), contentReader, size)
 		s.bumpServeBytes(kind, written)
 
 		if err != nil {
@@ -434,7 +441,7 @@ func (s *Server) serveDigest(w http.ResponseWriter, r *http.Request, d digest.Di
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	w.WriteHeader(http.StatusPartialContent)
 
-	written, err := streamcopy.CopyN(w, contentReader, length)
+	written, err := streamcopy.CopyN(s.bodyWriter(w, kind, d), contentReader, length)
 	s.bumpServeBytes(kind, written)
 
 	if err != nil {
@@ -448,6 +455,31 @@ func (s *Server) bumpServe() {
 	if s.metrics.onPeerServe != nil {
 		s.metrics.onPeerServe()
 	}
+}
+
+func (s *Server) bodyWriter(w io.Writer, kind ifaces.OriginRefKind, d digest.Digest) io.Writer {
+	if s.firstWriteObserver != nil && kind == ifaces.KindBlob {
+		if notify := s.firstWriteObserver(d); notify != nil {
+			return &firstWriteObserver{Writer: w, notify: notify}
+		}
+	}
+
+	return w
+}
+
+type firstWriteObserver struct {
+	io.Writer
+	notify func()
+}
+
+func (w *firstWriteObserver) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if n > 0 && w.notify != nil {
+		w.notify()
+		w.notify = nil
+	}
+
+	return n, err
 }
 
 // serveCachedRange answers an exact Range request from partially-held content.
