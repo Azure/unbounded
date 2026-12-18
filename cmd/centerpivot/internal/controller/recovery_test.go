@@ -198,7 +198,7 @@ func TestRecoveryReadErrorsDontExtendTheDeadline(t *testing.T) {
 
 			readErr := errors.New("private workload read details")
 			h.drainer.recoveredErr = readErr
-			h.wait(DefaultRecoveryDeadline)
+			h.wait(DefaultRecoveryDeadline - time.Second)
 			require.ErrorIs(t, h.tryReconcile(), readErr)
 			machine := machineOf(t, h.client, "acl-1")
 			want.EndGrant, want.EndingSince = nil, time.Time{}

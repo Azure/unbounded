@@ -2030,6 +2030,38 @@ def rolling(ctx: Context) -> None:
     ctx.check_ready("True", "Reconciled", "CenterPivotReady is True, with no node held", excludes="held")
 
 
+@scenario("status-repair", "A broken status cannot authorize a drain; the agent repairs it on the same request")
+def status_repair(ctx: Context) -> None:
+    ctx.step("Pause node 2, deploy a workload and stop node 1's agent before it sees the request.")
+    ctx.label(ctx.b, PAUSED_LABEL)
+    ctx.deploy_workload()
+    ctx.a.stop_agent()
+    ctx.step("Inject malformed JSON during stage. Restart the agent as soon as centerpivot diagnoses it.")
+    with Monitor(ctx.e2e) as ctx.monitor:
+        ctx.enable()
+        name = ctx.a.name
+        issued = ctx.wait("the original stage request", lambda s: caught_staging(name, s, ctx.target))
+        request = issued["nodes"][name]["request"]
+        key = f"{ctx.e2e.trident_prefix}/update-status"
+        ctx.e2e.kubectl("annotate", "node", name, "--overwrite", key + "={")
+        observed = ctx.wait("the invalid status diagnostic",
+                            lambda s: "Invalid Trident status" in s["nodes"][name]["reason"], 90)
+        before = observed["nodes"][name]
+        ctx.expect(before["phase"] == "Staging" and not before["tainted"] and before["request"] == request,
+                   "the invalid status left the host serving on the original request", str(before))
+        ctx.a.start_agent()
+        ctx.wait("the agent to repair status and complete the update", ctx.updated(ctx.a))
+    ctx.step("Inspect the repaired update, its request IDs, and Nebraska's record.")
+    samples = ctx.monitor.all()
+    requests = {s["nodes"][name]["request"] for s in samples} - {""}
+    ctx.expect(len(requests) == 2 and {update_id(r) for r in requests} == {update_id(request)}
+               and operations_seen(samples, name) == {"stage", "finalize"},
+               "one stage and one finalize completed the same update", str(len(requests)))
+    ctx.check_rollout(samples, [ctx.a])
+    ctx.check_updated(ctx.a)
+    ctx.check_one_instance_each([ctx.a])
+
+
 @scenario("silent-agent", "A node whose agent doesn't answer is held on its own, and the other node updates")
 def silent_agent(ctx: Context) -> None:
     ctx.step("Mark node 1 as the canary and stop its Trident agent with a runtime mask. No one will answer stage.")

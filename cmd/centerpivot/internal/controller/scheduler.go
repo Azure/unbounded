@@ -318,6 +318,8 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		for _, c := range slots.due[:min(slots.free, len(slots.due))] {
 			state := c.state
 			state.Phase = PhaseChecking
+			state.Timing = nil
+			state.RetryAt = time.Time{}
 			state.Site = siteName
 			state.Since = now
 
@@ -497,7 +499,7 @@ func (s *Scheduler) busyMachines(ctx context.Context) (map[string]bool, error) {
 // due reports whether the node is due for a check: checked longer ago than the
 // check interval, with a version to check from.
 func due(node *corev1.Node, state State, settings Settings, now time.Time) bool {
-	if !state.LastCheck.IsZero() && now.Sub(state.LastCheck) < settings.CheckInterval {
+	if now.Before(state.RetryAt) || (!state.LastCheck.IsZero() && now.Sub(state.LastCheck) < settings.CheckInterval) {
 		return false
 	}
 

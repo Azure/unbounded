@@ -210,6 +210,9 @@ var statusVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 // new outcome. Neither is proof the operation finished.
 var ErrIncompatible = errors.New("incompatible Trident response")
 
+// ErrUnknownCode identifies a new code on a compatible status envelope.
+var ErrUnknownCode = fmt.Errorf("%w: unknown result code", ErrIncompatible)
+
 // ParseStatus accepts additive changes within the first major version. For
 // well-formed JSON the caller can still correlate rejected responses by ID.
 func ParseStatus(value string) (Status, error) {
@@ -239,7 +242,7 @@ func ParseStatus(value string) (Status, error) {
 	case status.Code == "":
 		return status, errors.New("missing result code")
 	case !status.Code.Final() && status.Code != CodeInProgress:
-		return status, fmt.Errorf("%w: result code %.64q", ErrIncompatible, status.Code)
+		return status, fmt.Errorf("%w %.64q", ErrUnknownCode, status.Code)
 	}
 
 	return status, nil

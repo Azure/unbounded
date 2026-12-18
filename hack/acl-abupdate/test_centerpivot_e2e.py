@@ -658,7 +658,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(parser.parse_args(["run", "rolling", "boot-failure"]).scenarios, ["rolling", "boot-failure"])
         self.assertTrue(parser.parse_args(["test", "--keep"]).keep)
         self.assertEqual(list(e2e.SCENARIOS),
-                         ["rolling", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild",
+                         ["rolling", "status-repair", "silent-agent", "blocked-drain", "finalize-hold", "boot-failure", "rebuild",
                           "next-grant"])
         self.assertEqual(parser.parse_args(["run", "rebuild"]).scenarios, ["rebuild"])
         # Through the operator, unless --direct.
