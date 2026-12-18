@@ -498,6 +498,7 @@ def node_view(node: dict[str, Any] | None, machine: dict[str, Any] | None, *, bu
         "endGrant": state.get("endGrant") is not None,
         "workloads": len(state.get("workloads") or []),
         "keepTaint": state.get("keepTaint", False),
+        "keepSlot": state.get("keepSlot", False),
         "busy": busy,
         "deleting": bool((machine or {}).get("metadata", {}).get("deletionTimestamp")),
         "uid": (node or {}).get("metadata", {}).get("uid", ""),
@@ -641,7 +642,7 @@ def unavailable(view: dict[str, Any]) -> bool:
     """A node uses at most one slot, even if several reasons apply. A stopped update can
     still have workloads recovering, and a held node may still be drained."""
     return (view["phase"] in UPDATING_PHASES or view["workloads"] > 0 or view["tainted"]
-            or (view["phase"] == "Held" and view["keepTaint"]) or not view["ready"]
+            or (view["phase"] == "Held" and (view["keepTaint"] or view.get("keepSlot"))) or not view["ready"]
             or view["cordoned"] or view["deleting"] or view["busy"])
 
 

@@ -129,7 +129,7 @@ type pass struct {
 	now      time.Time
 	// problem is the bounded diagnostic for invalid evidence in this pass.
 	problem       string
-	incompatible  bool
+	incompatible  contract.Operation
 	unknownCommit bool
 }
 
@@ -450,7 +450,7 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 		return s.idle(p.now, reason), 0, nil
 	}
 
-	if !p.settings.TimeLeftToFinalize(s.grantedAt(), p.now) {
+	if !p.settings.timeLeftToStage(s.grantedAt(), p.now) {
 		return notSent("the recorded check no longer has time to update")
 	}
 
@@ -529,7 +529,7 @@ func isUpgrade(checked, running, offered string) bool {
 // target, but never the grant's identity or start time.
 func (r *Reconciler) grant(p *pass, s State, version string) State {
 	p.now = r.now()
-	if !p.settings.TimeLeftToFinalize(s.grantedAt(), p.now) {
+	if !p.settings.timeLeftToStage(s.grantedAt(), p.now) {
 		return s.idle(p.now, "too little grant time remains to stage an update")
 	}
 
@@ -584,7 +584,7 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 	}
 
 	status := p.answer(r.Keys.Status, contract.OperationStage)
-	if status == nil && !s.Acknowledged && !p.incompatible {
+	if status == nil && !s.Acknowledged && p.incompatible == "" {
 		if err := r.checkStageWrite(p); err != nil {
 			return s.idle(p.now, err.Error()), 0, nil
 		}
@@ -595,25 +595,22 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 	}
 
 	s.CompatibilityRetries = 0
-	if s.operationExpired(p.now, p.settings) && (status.Code == contract.CodeSuccess || status.Code == contract.CodeInvalidRequest) {
-		if s.WorkloadReadFailed {
-			return s.failed(p.now, "the workloads on the node couldn't be listed by the stage deadline"), 0, nil
-		}
-
-		return s.idle(p.now, "stage authorization expired before drain"), 0, nil
-	}
+	s.Acknowledged = true
 
 	switch status.Code {
 	case contract.CodeSuccess:
+		if s.operationExpired(p.now, p.settings) {
+			return s.expiredStage(p.now), 0, nil
+		}
+
 		pods, err := r.Drainer.Pods(ctx, p.node.Name, p.settings.Drain)
 
 		p.now = r.now()
 		if s.operationExpired(p.now, p.settings) {
-			return s.idle(p.now, "stage authorization expired before drain"), 0, nil
+			return s.expiredStage(p.now), 0, nil
 		}
 
 		if err != nil {
-			s.Acknowledged = true
 			s.WorkloadReadFailed = true
 
 			return s, 0, err
@@ -637,7 +634,7 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		// Nebraska's channel may have moved on since the grant. Only the
 		// grant's own check repeats it: a check built from today's settings
 		// or labels could take a second grant.
-		if info, err := p.checkedHost(); err == nil {
+		if info, err := p.checkedHost(); err == nil && !s.operationExpired(p.now, p.settings) && p.settings.timeLeftToStage(s.grantedAt(), p.now) {
 			result, err := r.updateCheck(ctx, p, s.Grant.check())
 			if err == nil && result.Kind == omaha.Granted && result.Version != s.TargetVersion &&
 				isUpgrade(s.Grant.Version, info.CurrentVersion, result.Version) {
@@ -737,7 +734,7 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 	// The host may already be restarting. A rebuilt Node can report the
 	// commit, but InProgress alone mustn't restart the deadline.
 	commit := p.answer(r.Keys.CommitStatus, contract.OperationCommit)
-	if p.node.UID != s.NodeUID && (commit == nil || !commit.Code.Final()) {
+	if p.node.UID != s.NodeUID && p.incompatible != contract.OperationCommit && (commit == nil || !commit.Code.Final()) {
 		if p.now.Sub(s.RequestedAt) < p.settings.FinalizeDeadline()+p.settings.RestartDeadline {
 			return s, pollInterval, nil
 		}
@@ -752,11 +749,8 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 	}
 
 	// The node may restart before its finalize status is seen.
-	if commit != nil || p.unknownCommit {
-		s.Phase = PhaseRestarting
-		s.Since = s.RequestedAt
-
-		return s, 0, nil
+	if commit != nil || p.incompatible == contract.OperationCommit {
+		return p.startRestart(), 0, nil
 	}
 
 	status := p.answer(r.Keys.Status, contract.OperationFinalize)
@@ -766,10 +760,7 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 
 	switch status.Code {
 	case contract.CodeSuccess:
-		s.Phase = PhaseRestarting
-		s.Since = s.RequestedAt
-
-		return s, 0, nil
+		return p.startRestart(), 0, nil
 	case contract.CodeAlreadyAtTarget:
 		if !p.atTarget() || !ready(p.node) {
 			return waitForTarget(p, p.settings.FinalizeDeadline(), true), pollInterval, nil
@@ -859,7 +850,10 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	}
 
 	if p.now.Sub(s.Since) >= p.settings.RestartDeadline {
-		if commit != nil && commit.Code == contract.CodeSuccess {
+		incompatibleCommit := p.incompatible == contract.OperationCommit
+
+		healthy := p.node != nil && p.atTarget() && ready(p.node)
+		if (commit != nil && commit.Code == contract.CodeSuccess) || (incompatibleCommit && !healthy) {
 			// A late commit can precede the first fresh kubelet or node-info
 			// observation after failover. Wait once, without authorizing work.
 			if s.VerificationUntil.IsZero() {
@@ -871,10 +865,10 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 			}
 		}
 
-		if commit == nil && p.incompatible {
+		if incompatibleCommit && healthy {
 			// A Ready host running the exact image can serve workloads, but
 			// an unfamiliar commit code does not prove a permanent commit.
-			serve := p.unknownCommit && p.atTarget() && ready(p.node)
+			serve := p.unknownCommit
 			held := s.held(p.now, "cannot verify commitment; retaining the update slot", !serve)
 			held.KeepSlot = true
 
@@ -1156,12 +1150,13 @@ func rebuilt(p *pass) (State, time.Duration, error) {
 // keeps crashing writes it again each time it starts.
 func waitForStatus(p *pass, status *contract.Status, keepTaint bool) State {
 	s := p.state
+
+	s.Acknowledged = s.Acknowledged || status != nil
 	if !s.operationExpired(p.now, p.settings) {
-		s.Acknowledged = s.Acknowledged || status != nil
 		return s
 	}
 
-	if p.incompatible && !keepTaint {
+	if p.incompatible == contract.OperationStage && !keepTaint {
 		return p.retryCompatibility()
 	}
 
@@ -1276,6 +1271,14 @@ func (p *pass) answer(key string, expected contract.Operation) *contract.Status 
 		return nil
 	}
 
+	if err != nil && status.Operation == "" {
+		if p.problem == "" {
+			p.problem = fmt.Sprintf("invalid %s status: %v", expected, err)
+		}
+
+		return nil
+	}
+
 	if status.Operation != expected || (expected == contract.OperationCommit && request.Operation != contract.OperationFinalize) {
 		if p.problem == "" {
 			p.problem = fmt.Sprintf("expected %s on %s, got %.32q", expected, key, status.Operation)
@@ -1288,7 +1291,11 @@ func (p *pass) answer(key string, expected contract.Operation) *contract.Status 
 		if p.problem == "" {
 			p.problem = fmt.Sprintf("invalid %s status: %v", expected, err)
 		}
-		p.incompatible = p.incompatible || errors.Is(err, contract.ErrIncompatible)
+
+		if p.incompatible == "" && errors.Is(err, contract.ErrIncompatible) {
+			p.incompatible = expected
+		}
+
 		p.unknownCommit = p.unknownCommit || expected == contract.OperationCommit && errors.Is(err, contract.ErrUnknownCode)
 
 		return nil

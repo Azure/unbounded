@@ -99,7 +99,8 @@ type site struct {
 	free    int
 	due     []candidate
 	// heldBack is set when a due node waits for a hold on its app.
-	heldBack bool
+	heldBack   bool
+	backingOff int
 }
 
 // Schedule gives each Site's free slots to its nodes due for a check. A hold
@@ -182,7 +183,12 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		// With duplicate Machines the reconciler can't even try to end the
 		// grant. Stop waiting at its usual cutoff, leaving the grant and
 		// finalizer for the reconciler once the duplicate is corrected.
-		if grant := state.EndGrant; grant != nil && (u.machines == 1 || now.Sub(grant.At) <= slots.settings.UpdateTimeout) {
+		budget := slots.settings.UpdateTimeout
+		if state.Timing != nil {
+			budget = min(budget, state.Timing.Update)
+		}
+
+		if grant := state.EndGrant; grant != nil && (u.machines == 1 || now.Sub(grant.At) <= budget) {
 			ending[grant.Server] = true
 		}
 
@@ -232,6 +238,10 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 
 		// Only the reconciler may release the finalizer. Even after a grant
 		// ends it can still protect a request left under a previous prefix.
+		if now.Before(state.RetryAt) {
+			slots.backingOff++
+		}
+
 		if node == nil || usage[name].unavailable || state.Phase != PhaseIdle || state.EndGrant != nil ||
 			slices.Contains(machine.Finalizers, names.GrantFinalizer) ||
 			node.Labels[names.PausedLabel] == "true" || !due(node, state, slots.settings, now) {
@@ -258,8 +268,10 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 	nodesGauge.Reset()
 	updatingGauge.Reset()
 	blockedGauge.Reset()
+	compatibilityGauge.Reset()
 
 	for siteName, slots := range sites {
+		compatibilityGauge.WithLabelValues(siteName).Set(float64(slots.backingOff))
 		unavailable, updating := slots.countNodes(siteName, nodes, usage)
 
 		if slots.heldBack {

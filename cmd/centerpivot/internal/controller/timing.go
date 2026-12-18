@@ -39,6 +39,28 @@ func (p *pass) pinTiming() {
 	s.SettleTime = t.Settle
 }
 
+func (s State) expiredStage(now time.Time) State {
+	if s.WorkloadReadFailed {
+		return s.failed(now, "the workloads on the node couldn't be listed by the stage deadline")
+	}
+
+	return s.idle(now, "stage authorization expired before drain")
+}
+
+// Give a slow finalize its own window. An outage cannot move the start
+// of the reboot budget past the original finalize deadline.
+func (p *pass) startRestart() State {
+	s := p.state
+	s.Phase = PhaseRestarting
+
+	s.Since = p.now
+	if limit := s.RequestedAt.Add(p.settings.FinalizeDeadline()); limit.Before(s.Since) {
+		s.Since = limit
+	}
+
+	return s
+}
+
 // A new stage on the same grant cannot borrow the time reserved for
 // finalization and reboot. Missing initial progress has its own cutoff.
 func (s State) operationExpired(now time.Time, settings Settings) bool {
