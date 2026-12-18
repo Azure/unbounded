@@ -29,8 +29,6 @@ type stateEvent struct {
 // (flaps) are counted for backoff calculation.
 const flapWindowDuration = 5 * time.Minute
 
-const maxOutstandingProbes = 16
-
 // session tracks the health state of a single remote peer.
 // It sends periodic probes and monitors for replies to determine
 // if the peer is up.
@@ -424,20 +422,6 @@ func (s *session) sendProbe() {
 		if now.Sub(sentAt) > s.detectTimeout() {
 			delete(s.pendingProbes, existing)
 		}
-	}
-
-	for len(s.pendingProbes) >= maxOutstandingProbes {
-		var (
-			oldest     uint64
-			oldestTime time.Time
-		)
-		for pending, sentAt := range s.pendingProbes {
-			if oldestTime.IsZero() || sentAt.Before(oldestTime) {
-				oldest, oldestTime = pending, sentAt
-			}
-		}
-
-		delete(s.pendingProbes, oldest)
 	}
 
 	var seq uint64

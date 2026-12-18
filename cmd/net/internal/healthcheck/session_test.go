@@ -266,6 +266,61 @@ func TestSessionRejectsUnsolicitedAndReplayedReplies(t *testing.T) {
 	}
 }
 
+func TestSessionKeepsOutstandingProbesUntilDetectionTimeout(t *testing.T) {
+	remote, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = remote.Close() }()
+
+	sender, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sender.Close() }()
+
+	s := newSession(sessionConfig{
+		peerHostname: "peer-a", overlayIP: net.ParseIP("127.0.0.1"),
+		port: remote.LocalAddr().(*net.UDPAddr).Port, localHostname: "local",
+		settings: HealthCheckSettings{TransmitInterval: 100 * time.Millisecond, ReceiveInterval: 5 * time.Second, DetectMultiplier: 3},
+		conn:     sender,
+	})
+	if err := s.settings.validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	s.sendProbe()
+
+	if err := remote.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, maxPacketSize)
+
+	n, _, err := remote.ReadFrom(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first := &pb.HealthCheckPacket{}
+	if err := proto.Unmarshal(buf[:n], first); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 17 {
+		s.sendProbe()
+	}
+
+	s.receiveReply(&pb.HealthCheckPacket{
+		SourceHostname: "peer-a", DestinationHostname: "local",
+		SequenceNumber: first.SequenceNumber, TimestampNs: time.Now().UnixNano(), Type: pb.PacketType_REPLY,
+	})
+
+	if status := s.status(); status.PacketsReceived != 1 {
+		t.Fatalf("valid earlier probe was evicted: %+v", status)
+	}
+}
+
 func TestSessionGoesDownOnTimeout(t *testing.T) {
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
