@@ -154,7 +154,7 @@ func (h tridentACLAgentHost) checkPaths() error {
 		return err
 	}
 
-	if err == nil && string(pending) != h.dropIn && (len(pending) != 0 || h.dir != configDir || filepath.Base(h.dropIn) != dropInName) {
+	if err == nil && string(pending) != h.dropIn && (len(pending) != 0 || !h.defaultPaths()) {
 		return fmt.Errorf("another Trident drop-in has pending changes in %s", h.dir)
 	}
 
@@ -162,8 +162,14 @@ func (h tridentACLAgentHost) checkPaths() error {
 
 	data, err := os.ReadFile(h.dropIn)
 	if errors.Is(err, os.ErrNotExist) {
-		if _, err := os.Stat(h.kubeconfig()); !reloading && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("refusing to adopt existing kubeconfig %s", h.kubeconfig())
+		// A previous release could stop after writing the default kubeconfig
+		// but before writing its drop-in or a pending marker.
+		if !reloading && !h.defaultPaths() {
+			for _, path := range []string{h.kubeconfig(), h.enabledMarker()} {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("refusing to adopt existing file %s", path)
+				}
+			}
 		}
 
 		return nil
@@ -179,6 +185,10 @@ func (h tridentACLAgentHost) checkPaths() error {
 	}
 
 	return nil
+}
+
+func (h tridentACLAgentHost) defaultPaths() bool {
+	return h.dir == configDir && filepath.Base(h.dropIn) == dropInName
 }
 
 // Reconcile configures the installed agent with the active worker's kubelet
@@ -327,7 +337,13 @@ func (h tridentACLAgentHost) configure(ctx context.Context, gs *goalstates.NodeS
 func (h tridentACLAgentHost) remove(ctx context.Context) error {
 	if _, err := os.Stat(h.dropIn); errors.Is(err, os.ErrNotExist) {
 		if _, err := os.Stat(h.pending()); errors.Is(err, os.ErrNotExist) {
-			return nil
+			if _, err := os.Stat(h.kubeconfig()); !h.defaultPaths() || errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+
+			if err := fsutil.WriteFileAtomic(h.pending(), []byte(h.dropIn), 0o600); err != nil {
+				return err
+			}
 		}
 	} else if err != nil {
 		return err

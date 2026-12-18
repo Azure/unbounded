@@ -36,6 +36,23 @@ func TestCustomKeyConflictBlocksScheduling(t *testing.T) {
 	assert.Equal(t, []string{"acl-1"}, checking(t, h.client, "acl-1", "acl-2"))
 }
 
+func TestCleanupSurvivesRepeatedConflicts(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.r.Keys = contract.KeysFor("updates.example.com")
+	h.runTo(PhaseStaging)
+	h.agentAnswers(h.r.Keys.Status, contract.CodeOperationFailed)
+	h.patchErr = nodeConflict
+	require.Equal(t, PhaseIdle, h.reconcile().Phase)
+	require.Nil(t, h.reconcile().EndGrant)
+	require.Contains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
+	h.restart()
+	h.patchErr = nil
+	h.reconcile()
+	assert.NotContains(t, h.node().Annotations, h.r.Keys.Request)
+	assert.NotContains(t, machineOf(t, h.client, "acl-1").Finalizers, names.GrantFinalizer)
+}
+
 func TestForeignRequestHoldsActiveUpdate(t *testing.T) {
 	t.Parallel()
 

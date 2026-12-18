@@ -94,6 +94,10 @@ type Reconciler struct {
 // again within retryMax, so its deadlines still hold inside the grant's
 // margin.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Keys.Request == "" || r.Keys.Status == "" || r.Keys.CommitStatus == "" {
+		return errors.New("missing Trident annotation keys")
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("centerpivot").
 		For(&corev1.Node{}).
@@ -152,7 +156,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if before.Phase.Updating() && before.foreignRequest(node, r.Keys.Request) {
 		node = &corev1.Node{}
 		if err := r.Reader.Get(ctx, req.NamespacedName, node); err != nil {
-			return reconcile.Result{}, err
+			if !apierrors.IsNotFound(err) {
+				return reconcile.Result{}, err
+			}
+
+			node = nil
 		}
 	}
 
@@ -212,6 +220,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		next, after, advanceErr = r.advance(ctx, p)
 	}
 
+	// A Machine event can arrive before the watch has seen the matching
+	// Node write. Before forgetting the request, identify the value that
+	// actually needs cleanup, not a stale stage from the Node cache.
+	if key != defaultRequestKey && before.Request != nil && next.Request == nil {
+		live := &corev1.Node{}
+		if err := r.Reader.Get(ctx, req.NamespacedName, live); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return reconcile.Result{}, err
+			}
+
+			live = nil
+		}
+
+		p.node = live
+	}
+
 	if before.Request != next.Request && before.ownsRequest(p.node, key) {
 		next.PreviousRequest = requestFingerprint(p.node, key)
 	}
@@ -241,7 +265,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	finalized := controllerutil.ContainsFinalizer(machine, names.GrantFinalizer)
 
 	keep := next.holdsGrant()
-	if finalized && !keep && (mismatch || !machine.DeletionTimestamp.IsZero()) && p.node != nil {
+	if finalized && !keep && (mismatch || !machine.DeletionTimestamp.IsZero() || next.Phase == PhaseIdle || next.Phase == PhaseHeld) && p.node != nil {
 		keep = before.ownsRequest(p.node, key)
 	}
 

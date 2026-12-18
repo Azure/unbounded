@@ -161,7 +161,8 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 		state := StateOf(machine)
 
 		u := usage[name]
-		if state.foreignRequest(nodes[name], s.RequestKey) {
+		if state.foreignRequest(nodes[name], s.RequestKey) ||
+			(state.RequestKey != "" && s.RequestKey != "" && state.RequestKey != s.RequestKey && state.ownsRequest(nodes[name], state.RequestKey)) {
 			u.unavailable = true
 
 			log.FromContext(ctx).V(1).Info("Skipping a Node with an unrecognized update request", "node", name, "key", s.RequestKey)
