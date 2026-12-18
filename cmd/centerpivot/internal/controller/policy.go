@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -24,6 +25,9 @@ type Policies struct {
 	Namespace         string
 	MachineOperations bool
 	NodeInfoSelector  map[string]string
+	// Shared across diagnostic holds. The scheduler refreshes the flag even
+	// when the installation has stopped handing out slots.
+	releaseDiagnostics atomic.Bool
 }
 
 func (p *Policies) publishesIdentity(node *corev1.Node) bool {
@@ -55,7 +59,10 @@ func (p *Policies) control(ctx context.Context) (rollout.Control, error) {
 		return rollout.Control{}, err
 	}
 
-	return rollout.ReadControl(raw)
+	control, err := rollout.ReadControl(raw)
+	p.releaseDiagnostics.Store(err == nil && control.ReleaseDiagnostics)
+
+	return control, err
 }
 
 func (p *Policies) document(ctx context.Context) (*rollout.Document, error) {
