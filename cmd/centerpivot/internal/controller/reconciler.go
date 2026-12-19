@@ -364,6 +364,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, endErr
 	}
 
+	// Revisit local holds on shutdown without watching all ConfigMaps or
+	// queuing every Machine when the installation switch changes.
+	if next.diagnostic() && after == 0 {
+		after = pollInterval
+	}
+
 	return reconcile.Result{RequeueAfter: after}, nil
 }
 

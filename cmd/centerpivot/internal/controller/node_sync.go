@@ -90,11 +90,16 @@ func (r *Reconciler) syncNode(ctx context.Context, node *corev1.Node, state Stat
 		delete(patched.Annotations, r.Keys.Request)
 	}
 
+	protect := state.DoNotDisrupt()
+	if state.diagnostic() && r.Policies.releaseDiagnostics.Load() {
+		protect = false
+	}
+
 	for _, protection := range autoscalerProtections {
 		_, set := patched.Annotations[protection.annotation]
 		_, ours := patched.Annotations[protection.marker]
 
-		switch keep := state.DoNotDisrupt(); {
+		switch keep := protect; {
 		case keep && !set:
 			patched.Annotations[protection.annotation] = "true"
 			patched.Annotations[protection.marker] = "true"

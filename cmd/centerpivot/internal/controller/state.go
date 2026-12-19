@@ -241,6 +241,12 @@ func (s State) DoNotDisrupt() bool {
 	return s.UsesSlot() || s.Phase == PhaseHeld
 }
 
+// A settled local diagnostic may survive shutdown on its Machine without
+// keeping a Node protected indefinitely. App holds must survive scale-down.
+func (s State) diagnostic() bool {
+	return s.Phase == PhaseHeld && s.HeldApp == "" && s.LateReport == nil && !s.holdsGrant() && !s.UsesSlot()
+}
+
 // RequestToWrite returns the request the node should carry, if its phase
 // writes one.
 func (s State) RequestToWrite() *contract.Request {

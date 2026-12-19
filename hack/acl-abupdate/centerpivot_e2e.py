@@ -1713,7 +1713,10 @@ class Monitor:
         started = time.monotonic()
         deployment = self.e2e.kubectl("-n", WORKLOAD_NAMESPACE, "get", "deployment", WORKLOAD, "-o", "json",
                                       "--ignore-not-found").stdout
-        sample = sample_of(self.names, self.e2e.kubectl_json("get", "nodes"), self.e2e.kubectl_json("get", "machines"),
+        # Read durable decisions before their Node effects. A retry can start
+        # draining between the two reads while protections span both attempts.
+        machines = self.e2e.kubectl_json("get", "machines")
+        sample = sample_of(self.names, self.e2e.kubectl_json("get", "nodes"), machines,
                            json.loads(deployment) if deployment.strip() else None,
                            self.e2e.kubectl_json("get", "machineoperations"), self.e2e.trident_prefix)
         with self._lock:
@@ -2085,6 +2088,27 @@ def rolling(ctx: Context) -> None:
                        f"{vm.name} kept both Trident statuses and cleared the completed request", str(list(annotations)))
     ctx.check_one_instance_each([ctx.a, ctx.b])
     ctx.check_ready("True", "Reconciled", "CenterPivotReady is True, with no node held", excludes="held")
+    if ctx.e2e.operator:
+        ctx.step("Disable the last Site, verify ordered removal, then restore the same installation.")
+        env = ctx.e2e
+        env.stop_new_updates()
+        before = env.kubectl_json("-n", NAMESPACE, "get", "configmap", "centerpivot-config")
+        env.apply(site_manifest(env.spec, {"enabled": False}))
+        if not poll(480, lambda: not env.kubectl("-n", NAMESPACE, "get", "configmap", "centerpivot",
+                                                 "--ignore-not-found").stdout):
+            raise StepError("installation remained after a settled shutdown")
+        after = env.kubectl_json("-n", NAMESPACE, "get", "configmap", "centerpivot-config")
+        ctx.expect(before["data"] == after["data"] and before["metadata"]["uid"] == after["metadata"]["uid"],
+                   "shutdown preserved the administrator's rollout document", "")
+        env.kubectl("get", "validatingadmissionpolicy/centerpivot-machine-state-protection",
+                    "validatingadmissionpolicybinding/centerpivot-machine-state-protection")
+        remaining = env.kubectl("-n", NAMESPACE, "get", "deployment/centerpivot", "daemonset/centerpivot-node-info",
+                                "clusterrolebinding/centerpivot", "--ignore-not-found", "-o", "name").stdout
+        ctx.expect(not remaining, "workloads and update rights were removed before the installation ConfigMap", remaining)
+        env.apply(site_manifest(env.spec, {"enabled": True}))
+        env.wait_for_workload("deployment", "centerpivot")
+        env.wait_for_workload("daemonset", "centerpivot-node-info")
+        ctx.check_ready("True", "Reconciled", "re-enabling restored the paused installation")
 
 
 @scenario("status-repair", "A broken status cannot authorize a drain; the agent repairs it on the same request")
