@@ -98,6 +98,7 @@ func (s State) operationExpired(now time.Time, settings Settings) bool {
 // failover. Never retry faster than the policy's ordinary check interval.
 func (p *pass) retryCompatibility() State {
 	s := p.state.idle(p.now, p.problem)
+	s.ProbeFailedAt = p.now
 	s.CompatibilityRetries = min(s.CompatibilityRetries+1, 6)
 	base := max(p.settings.CheckInterval, min(4*time.Hour, 15*time.Minute<<uint(s.CompatibilityRetries-1)))
 	h := fnv.New32a()

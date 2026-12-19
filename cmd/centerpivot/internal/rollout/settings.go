@@ -19,6 +19,7 @@ import (
 
 // The defaults of the policy settings.
 const (
+	DefaultStartsPerMinute  = 30
 	DefaultCheckInterval    = time.Hour
 	DefaultUpdateTimeout    = 2 * time.Hour
 	DefaultStatusDeadline   = 5 * time.Minute
@@ -34,6 +35,7 @@ const GrantMargin = 10 * time.Minute
 
 // Spec is a named availability budget and its Nebraska configuration.
 type Spec struct {
+	MaxStartsPerMinute       *int32              `json:"maxStartsPerMinute,omitempty"`
 	Name                     string              `json:"name"`
 	NebraskaURL              string              `json:"nebraskaURL,omitempty"`
 	Apps                     []App               `json:"apps,omitempty"`
@@ -63,9 +65,11 @@ type DrainOptions struct {
 
 // Settings contains a policy's rollout parameters with defaults filled in.
 type Settings struct {
-	Server      string
-	Apps        []App
-	CAConfigMap string
+	// A rate edit does not invalidate checks already reserved.
+	MaxStartsPerMinute int `json:"-"`
+	Server             string
+	Apps               []App
+	CAConfigMap        string
 
 	MaxUnavailable   intstr.IntOrString
 	CheckInterval    time.Duration
@@ -98,6 +102,11 @@ func (spec Spec) Settings() Settings {
 	}
 	if spec.MaxUnavailable != nil {
 		settings.MaxUnavailable = *spec.MaxUnavailable
+	}
+
+	settings.MaxStartsPerMinute = DefaultStartsPerMinute
+	if spec.MaxStartsPerMinute != nil {
+		settings.MaxStartsPerMinute = int(*spec.MaxStartsPerMinute)
 	}
 
 	settings.Apps = spec.Apps
@@ -167,6 +176,10 @@ func (s Settings) FinalizeDeadline() time.Duration {
 
 // Validate checks the normalized settings before they authorize any work.
 func (s Settings) Validate() error {
+	if s.MaxStartsPerMinute <= 0 {
+		return errors.New("maxStartsPerMinute must be positive")
+	}
+
 	for _, limit := range []time.Duration{s.CheckInterval, s.StatusDeadline, s.DrainDeadline, s.RestartDeadline, s.RecoveryDeadline, s.SettleTime, s.UpdateTimeout} {
 		if limit <= 0 {
 			return errors.New("policy durations must be positive")

@@ -71,6 +71,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 
 // candidate is a node due for a check.
 type candidate struct {
+	app     string
 	machine *unboundedv1alpha3.Machine
 	state   State
 	canary  bool
@@ -85,6 +86,7 @@ type nodeUsage struct {
 
 // group tracks one policy budget during a scheduling pass.
 type group struct {
+	fleet           fleet
 	settings        Settings
 	revision        string
 	missingIdentity bool
@@ -180,9 +182,28 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			log.FromContext(ctx).V(1).Info("Skipping a Node with an unrecognized update request", "node", name, "key", s.RequestKey)
 		}
 
+		stale := s.Writes.Stale(machine)
 		u.unavailable = u.unavailable || state.UsesSlot() ||
-			!machine.DeletionTimestamp.IsZero() || s.Writes.Stale(machine) || busy[machine.Name]
+			!machine.DeletionTimestamp.IsZero() || stale || busy[machine.Name]
 		usage[name] = u
+
+		// Disabled groups still protect others using the same app or server.
+		slots := groups[machine.Labels[names.PolicyLabel]]
+
+		group := groups[state.Policy]
+		if state.Policy == "" || stale {
+			group = slots
+		}
+
+		if group != nil {
+			if stale && state.Phase == PhaseIdle && nodes[name] != nil {
+				if app, err := group.settings.AppFor(nodes[name].Labels); err == nil {
+					state.ReservedApp = strings.ToLower(app.AppID)
+				}
+			}
+
+			group.fleet.observe(state, stale, now)
+		}
 
 		// When cleanup cannot run, stop blocking the server at the grant's
 		// original cutoff. Preserve the record and finalizer for repair.
@@ -202,8 +223,8 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 
 		held[name] = true
 
-		if state.HeldApp != "" {
-			heldApps[strings.ToLower(state.HeldApp)] = machine.Name
+		if app := state.heldAppID(); app != "" {
+			heldApps[app] = machine.Name
 		}
 	}
 
@@ -257,13 +278,18 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 
 		// A node without an app gets its slot, and Checking says why it
 		// can't be checked.
-		if app, err := slots.settings.AppFor(node.Labels); err == nil && heldApps[strings.ToLower(app.AppID)] != "" {
-			slots.heldBack = true
-
-			continue
+		var id string
+		if app, err := slots.settings.AppFor(node.Labels); err == nil {
+			id = strings.ToLower(app.AppID)
+			// A cleared hold may delay a new reservation for one cache
+			// grace period. Existing updates verify recent holds directly.
+			if heldApps[id] != "" || s.Writes.recentHold(id) != "" {
+				slots.heldBack = true
+				continue
+			}
 		}
 
-		slots.due = append(slots.due, candidate{machine: machine, state: state, canary: node.Labels[names.CanaryLabel] == "true", name: node.Name})
+		slots.due = append(slots.due, candidate{app: id, machine: machine, state: state, canary: node.Labels[names.CanaryLabel] == "true", name: node.Name})
 	}
 
 	for app, machine := range heldApps {
@@ -336,9 +362,32 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 			return cmp.Or(a.state.LastCheck.Compare(b.state.LastCheck), cmp.Compare(a.name, b.name))
 		})
 
-		for _, c := range slots.due[:min(slots.free, len(slots.due))] {
+		remaining := slots.settings.MaxStartsPerMinute - slots.fleet.starts
+		if remaining <= 0 {
+			blockedGauge.WithLabelValues(policyName, "rate_limit").Set(1)
+			continue
+		}
+
+		limits := slots.fleet.probeLimits()
+		for _, c := range slots.due {
+			if slots.free <= 0 || remaining <= 0 {
+				break
+			}
+
+			if n, limited := limits[c.app]; limited && n <= 0 {
+				blockedGauge.WithLabelValues(policyName, "probing").Set(1)
+				continue
+			}
+
 			state := c.state
+			if state.Policy != policyName || state.ReservedApp != c.app {
+				state.ProbeFailedAt = time.Time{}
+				state.ProbeSucceededAt = time.Time{}
+			}
+
+			state.ReservedApp = c.app
 			state.Phase = PhaseChecking
+			state.ReservedAt = now
 			state.Timing = timingFor(slots.settings)
 
 			state.Admission = slots.admission(nodes[c.name])
@@ -353,6 +402,13 @@ func (s *Scheduler) Schedule(ctx context.Context) error {
 
 			if err != nil {
 				return err
+			}
+
+			slots.free--
+			remaining--
+
+			if _, limited := limits[c.app]; limited {
+				limits[c.app]--
 			}
 
 			log.FromContext(ctx).Info("Gave an update slot", "node", c.name)
@@ -449,7 +505,7 @@ func (s *Scheduler) busyMachines(ctx context.Context) (map[string]bool, error) {
 // due reports whether the node is due for a check: checked longer ago than the
 // check interval, with a version to check from.
 func due(node *corev1.Node, state State, settings Settings, now time.Time) bool {
-	if now.Before(state.RetryAt) || (!state.LastCheck.IsZero() && now.Sub(state.LastCheck) < settings.CheckInterval) {
+	if now.Sub(state.ReservedAt) < time.Minute || now.Before(state.RetryAt) || (!state.LastCheck.IsZero() && now.Sub(state.LastCheck) < settings.CheckInterval) {
 		return false
 	}
 

@@ -57,6 +57,11 @@ type State struct {
 	Since time.Time `json:"since,omitzero"`
 	// LastCheck is when the node was last checked for an update.
 	LastCheck time.Time `json:"lastCheck,omitzero"`
+	// Keep fleet history across a return to Idle and controller restarts.
+	ReservedAt       time.Time `json:"reservedAt,omitzero"`
+	ReservedApp      string    `json:"reservedApp,omitempty"`
+	ProbeFailedAt    time.Time `json:"probeFailedAt,omitzero"`
+	ProbeSucceededAt time.Time `json:"probeSucceededAt,omitzero"`
 	// NodeUID identifies the Node whose check was recorded. Only that Node
 	// can receive the update's requests.
 	NodeUID types.UID `json:"nodeUid,omitempty"`
@@ -260,6 +265,10 @@ func (s State) idle(now time.Time, reason string) State {
 		Policy:               s.Policy,
 		Since:                now,
 		LastCheck:            s.LastCheck,
+		ReservedAt:           s.ReservedAt,
+		ReservedApp:          s.ReservedApp,
+		ProbeFailedAt:        s.ProbeFailedAt,
+		ProbeSucceededAt:     s.ProbeSucceededAt,
 		TargetVersion:        s.TargetVersion,
 		Attempts:             s.Attempts,
 		EndGrant:             s.grantToEnd(),
@@ -435,6 +444,7 @@ func patchState(ctx context.Context, c client.Client, writes *Writes, machine *u
 		return fmt.Errorf("write the state of Machine %s: %w", machine.Name, err)
 	}
 
+	writes.held(state.heldAppID(), machine.Name)
 	writes.wrote(machine.Name, machine.ResourceVersion)
 
 	machine.Annotations = patched.Annotations

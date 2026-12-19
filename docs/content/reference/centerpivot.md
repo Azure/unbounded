@@ -431,6 +431,26 @@ order:
 
 centerpivot gives out slots every 30 seconds, and as soon as one frees.
 
+Each policy allows 30 reservations per rolling minute by default.
+A ConfigMap policy can set `maxStartsPerMinute` to a positive
+integer (default 30). Editing only this rate leaves existing checks intact.
+Each Machine can reserve only once a minute.
+The Machine records the reservation, so returning a slot, waking the
+scheduler or electing a new leader doesn't refill the budget. Deleting the
+Machine or clearing its state removes its history.
+
+Within a policy, each application has its own probe limit. An
+unresolved incompatible stage response or an unanswered stage counts as a
+probe failure. When at least three Machines are affected and failures make
+up at least 20% of recent outcomes, the app slows to one check or stage at
+a time and one new check per minute. Count at most one such failure and
+one successful stage per Machine over the last hour.
+Each Machine with a successful stage after the latest failure adds one
+to both limits until the normal start rate returns. A new failure resets
+this recovery. Evidence expires after an hour. These limits only affect
+new reservations. Check agent configuration and annotation prefixes when
+the group enters probe mode.
+
 A due node gets no slot while:
 
 | Situation | `centerpivot_updates_blocked` reason |
@@ -441,6 +461,8 @@ A due node gets no slot while:
 | A Machine record needs repair | `invalid_state` |
 | The policy's settings aren't valid | `invalid_settings` |
 | Unavailable nodes use every slot | `unavailable`, when none of them is updating |
+| New checks would exceed the rate limit | `rate_limit` |
+| Repeated incompatible or unanswered requests limit new checks | `probing` |
 
 ## Holds
 
@@ -459,6 +481,15 @@ An app is its app ID, compared regardless of case, as Nebraska compares it.
 Policies that name one app ID share its holds, even when they name different
 Nebraska URLs, so a bad version found through one server stops at the others
 too. Give rollouts that should fail independently their own app IDs.
+
+Removing a policy does not clear a recorded hold.
+centerpivot checks for app holds again before draining, evicting pods and
+authorizing finalize. A hold stops that work, ends the grant and lets moved
+workloads recover without counting an installation attempt. Nebraska still
+records a failed grant. Once finalize
+is recorded, the host may already be rebooting. centerpivot continues to
+watch it. Stopping the controller prevents further evictions and requests,
+but cannot cancel a request already published to a Node.
 
 ### Why a node is held
 
@@ -995,7 +1026,7 @@ other reports none of them but a `centerpivot_held_nodes` of 0.
 | `centerpivot_updating_nodes` | Gauge | `policy`, `phase` | Nodes with an update under way, by policy and phase. |
 | `centerpivot_held_nodes` | Gauge | | All held nodes. |
 | `centerpivot_compatibility_backoff_nodes` | Gauge | `policy` | Machines waiting to retry after an unfamiliar stage result or incompatible schema. |
-| `centerpivot_updates_blocked` | Gauge | `policy`, `reason` | `1` while a policy's due nodes can't start, by reason: `held`, `unavailable`, `ending_grants`, `missing_identity`, `invalid_state`, or `invalid_settings`. See [Who gets a free slot](#who-gets-a-free-slot). |
+| `centerpivot_updates_blocked` | Gauge | `policy`, `reason` | `1` while a policy's due nodes can't start, by reason: `held`, `unavailable`, `ending_grants`, `missing_identity`, `invalid_state`, `rate_limit`, `probing` or `invalid_settings`. See [Who gets a free slot](#who-gets-a-free-slot). |
 | `centerpivot_phase_seconds` | Histogram | `policy`, `app`, `phase`, `next` | How long nodes spent in each phase of an update, by the phase they left and the one they went to, so a drain that missed its deadline stands apart from one that finished. Buckets from 5 seconds to about 43 minutes. |
 
 ### Events

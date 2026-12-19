@@ -41,24 +41,24 @@ func BenchmarkSchedule(b *testing.B) {
 	for _, size := range []int{100, 1000, 5000, 10000} {
 		for _, tc := range []struct {
 			name        string
-			sites       int
+			groups      int
 			limit       *intstr.IntOrString
 			first       *State
 			missing     int
 			passes      int
 			wantPatches int
 		}{
-			{name: "OneSlot", sites: 1, passes: 1, wantPatches: 1},
-			{name: "TenPercent", sites: 1, limit: &percent, passes: 1, wantPatches: size / 10},
-			{name: "TenSites/OneSlot", sites: 10, passes: 1, wantPatches: 10},
-			{name: "TenSites/TenPercent", sites: 10, limit: &percent, passes: 1, wantPatches: size / 10},
-			{name: "TenSites/HeldApp", sites: 10, first: held, passes: 1},
-			{name: "TenSites/EndingGrant", sites: 10, first: ending, passes: 1},
-			{name: "MissingNodes", sites: 1, limit: &percent, missing: size / 20, passes: 1, wantPatches: size / 20},
-			{name: "NoUpdate/5Passes", sites: 1, passes: 5, wantPatches: 5},
+			{name: "OneSlot", groups: 1, passes: 1, wantPatches: 1},
+			{name: "TenPercent", groups: 1, limit: &percent, passes: 1, wantPatches: min(size/10, rollout.DefaultStartsPerMinute)},
+			{name: "TenPolicies/OneSlot", groups: 10, passes: 1, wantPatches: 10},
+			{name: "TenPolicies/TenPercent", groups: 10, limit: &percent, passes: 1, wantPatches: min(size/10, 10*rollout.DefaultStartsPerMinute)},
+			{name: "TenPolicies/HeldApp", groups: 10, first: held, passes: 1},
+			{name: "TenPolicies/EndingGrant", groups: 10, first: ending, passes: 1},
+			{name: "MissingNodes", groups: 1, limit: &percent, missing: size / 20, passes: 1, wantPatches: min(size/20, rollout.DefaultStartsPerMinute)},
+			{name: "NoUpdate/5Passes", groups: 1, passes: 5, wantPatches: 5},
 		} {
 			b.Run(fmt.Sprintf("%d/%s", size, tc.name), func(b *testing.B) {
-				c := newScheduleCache(b, size, tc.sites, tc.limit, tc.first, tc.missing)
+				c := newScheduleCache(b, size, tc.groups, tc.limit, tc.first, tc.missing)
 				s := Scheduler{Policies: testStore(c), Client: c, Clock: clocktesting.NewFakePassiveClock(start)}
 
 				b.ReportAllocs()
@@ -151,7 +151,7 @@ func (c *scheduleCache) Patch(_ context.Context, obj client.Object, patch client
 	return nil
 }
 
-func newScheduleCache(b *testing.B, size, sites int, limit *intstr.IntOrString, first *State, missing int) *scheduleCache {
+func newScheduleCache(b testing.TB, size, groups int, limit *intstr.IntOrString, first *State, missing int) *scheduleCache {
 	b.Helper()
 
 	c := &scheduleCache{index: make(map[string]int, size)}
@@ -159,8 +159,8 @@ func newScheduleCache(b *testing.B, size, sites int, limit *intstr.IntOrString, 
 	c.nodes.Items = make([]corev1.Node, 0, size-missing)
 
 	var specs []rollout.Spec
-	for i := range sites {
-		specs = append(specs, testPolicy(fmt.Sprintf("site-%d", i), limit))
+	for i := range groups {
+		specs = append(specs, testPolicy(fmt.Sprintf("policy-%d", i), limit))
 	}
 
 	cm := policyConfig(b, specs...)
@@ -174,15 +174,15 @@ func newScheduleCache(b *testing.B, size, sites int, limit *intstr.IntOrString, 
 	// Keep candidate order reproducible without giving the sort ordered input.
 	for i, id := range rand.New(rand.NewPCG(1, 2)).Perm(size) {
 		name := fmt.Sprintf("acl-%05d", id)
-		siteName := specs[i%sites].Name
-		labels := map[string]string{names.ManagedLabel: "true", names.PolicyLabel: siteName}
+		policyName := specs[i%groups].Name
+		labels := map[string]string{names.ManagedLabel: "true", names.PolicyLabel: policyName}
 
 		state := State{Phase: PhaseIdle, LastCheck: start.Add(-2 * time.Hour)}
 		if i == 0 && first != nil {
 			state = *first
 		}
 
-		state.Policy = siteName
+		state.Policy = policyName
 		if state.outstanding() {
 			state.Admission = &admission{Revision: "recorded"}
 			state.Timing = timingFor(specs[0].Settings())

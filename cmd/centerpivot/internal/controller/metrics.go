@@ -35,7 +35,8 @@ var (
 			"to end that blocks the policy's Nebraska; invalid_settings, while the policy's settings aren't valid; " +
 
 			"missing_identity, while a policy cannot verify an enrolled host; " +
-			"invalid_state, while a Machine has unreadable or incomplete state.",
+			"invalid_state, while a Machine has unreadable or incomplete state; " +
+			"rate_limit, while the start budget is exhausted; probing, while verifying agent compatibility.",
 	}, []string{"policy", "reason"})
 )
 
