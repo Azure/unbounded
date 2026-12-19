@@ -134,6 +134,27 @@ def test_resolve(exchange, method, pin, cdn):
         assert sorted(lines[1:-2]) == sorted(allowed)
 
 
+def test_upstream_etag_whitespace(exchange):
+    head, body, _ = exchange(request(), HEAD.replace(b'ETag: "v1"', b'ETag:\t  "v1" \t'))
+    assert head.status == 200 and not body and head.get("ETag") == '"v1"'
+
+
+def test_upstream_page_whitespace(exchange):
+    raw = request("GET", pin='"v1"', span=TAIL)
+    hop = reply(302, f"Location:\t https://{CDN}{TARGET} \t", "Content-Length:  0 ")
+    data = reply(206, "Content-Length:\t3\t", 'ETag:  "v1"  ', f"Content-Range: \t{PART}\t ",
+                 "Content-Encoding:\tidentity ", body=b"xyz")
+    head, body, seen = exchange(raw, hop, data)
+    assert head.status == 206 and body == b"xyz"
+    assert head.get("ETag") == '"v1"' and head.get("Content-Range") == PART
+    assert seen[1][0] == f"GET {TARGET} HTTP/1.1"
+
+
+def test_racer_whitespace_stays_strict(exchange):
+    head, body, seen = exchange(request(pin='\t"v1" '))
+    assert head.status == 400 and not body and not seen
+
+
 @pytest.mark.parametrize("location", [
     "http://huggingface.co/a", "https://huggingface.co.example.org/a",
     "https://us.aws.cdn.hf.co.example.org/a", "https://other.us.aws.cdn.hf.co/a",
@@ -208,6 +229,28 @@ def test_bootstrap_and_empty_object(exchange):
     assert exchange(raw, reply(200, "Content-Length: 0", 'ETag: "empty"'))[0].status == 200
 
 
+def test_empty_object_redirect_budget_per_method(exchange):
+    raw = request("GET", span=f"bytes=0-{PAGE - 1}")
+    hops = [redirect(f"/{n}") for n in range(4)] + [redirect("https://" + CDN + TARGET)]
+    empty = reply(416, "Content-Range: bytes */0", "Content-Length: 0")
+    confirmed = reply(200, "Content-Length: 0", 'ETag: "empty"')
+    head, body, seen = exchange(raw, *hops, empty, *hops, confirmed)
+    assert head.status == 200 and not body and head.get("Content-Length") == "0"
+    assert head.get("ETag") == '"empty"' and len(seen) == 12
+    for get, check in zip(seen[:6], seen[6:]):
+        assert get[0].startswith("GET ") and check[0] == "HEAD " + get[0][4:]
+        assert get[1] == check[1] and f"Range: bytes=0-{PAGE - 1}" in get
+        assert not any(line.startswith("Range:") for line in check)
+
+
+def test_empty_object_head_is_bounded(exchange):
+    raw = request("GET", span=f"bytes=0-{PAGE - 1}")
+    empty = reply(416, "Content-Range: bytes */0", "Content-Length: 0")
+    for hops in ([empty], [redirect("/loop")] * 2, [redirect(f"/{n}") for n in range(6)]):
+        head, body, seen = exchange(raw, empty, *hops)
+        assert head.status == 502 and not body and len(seen) == 1 + len(hops)
+
+
 def test_signed_target_is_scoped_to_one_hop(exchange):
     head, body, seen = exchange(request(), *CHAIN, redirect("other", 303), HEAD)
     assert head.status == 200 and not body
@@ -250,6 +293,20 @@ def test_pinned_first_page_after_head(exchange):
     # A CDN may ignore If-Match. Reject the changed version before reading its body.
     head, body, _ = exchange(raw, *CHAIN, reply(206, *fields, 'ETag: "v2"'))
     assert head.status == 412 and not body
+
+
+@pytest.mark.parametrize("status,control", [(404, b"\x00"), (302, b"\x7f"), (302, b"\x1f")])
+def test_invalid_reason_before_status_or_redirect(exchange, status, control):
+    bad = reply(status, "Location: /next", "Content-Length: 0").replace(b"Test", b"Bad" + control + b"Reason")
+    head, body, seen = exchange(request(), bad, HEAD)
+    assert head.status == 502 and head.get("Content-Length") == "0" and not body
+    assert len(seen) == 1
+
+
+def test_valid_reason_phrase(exchange):
+    missing = b"HTTP/1.0 404 Not\tFound \x80\xff\r\nContent-Length: 0\r\n\r\n"
+    head, body, seen = exchange(request(), missing)
+    assert head.status == 404 and not body and len(seen) == 1
 
 
 @pytest.mark.parametrize("bad", [

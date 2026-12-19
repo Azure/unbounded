@@ -93,7 +93,7 @@ async def read_head(reader, *, upstream=False):
             continue
         if key in headers:
             raise Failure(error_status)
-        value = value.removeprefix(b" ")
+        value = value.strip(b" \t") if upstream else value.removeprefix(b" ")
         if not upstream and key == "authorization":
             # Opaque bytes are valid, but never retain or forward this field.
             if not 0 < len(value) <= wire.MAX_FIELD_BYTES or value.strip() != value or b"\t" in value:
@@ -101,7 +101,7 @@ async def read_head(reader, *, upstream=False):
             headers[key] = None
         else:
             headers[key] = value.decode("latin1")
-    return start.decode("ascii"), headers
+    return start.decode("latin1" if upstream else "ascii"), headers
 
 
 def response(status, fields=None, body=b""):
@@ -165,8 +165,9 @@ class Origin:
         initial_path = path
         bootstrap = first == 0 and not pin
         method = "HEAD" if first is None else "GET"
-        for _ in range(MAX_REDIRECTS + 1):
-            target = (method, host, path)
+        # Each method gets its initial request plus at most MAX_REDIRECTS hops.
+        while len(seen) <= MAX_REDIRECTS:
+            target = (host, path)
             if target in seen:
                 raise Failure()
             seen.add(target)
@@ -184,7 +185,7 @@ class Origin:
                 writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
                 await writer.drain()
                 start, fields = await read_head(reader, upstream=True)
-                status = re.fullmatch(r"HTTP/1\.[01] ([1-5][0-9]{2})(?: [^\r\n]*)?", start)
+                status = re.fullmatch(r"HTTP/1\.[01] ([1-5][0-9]{2})(?: [\t\x20-\x7e\x80-\xff]*)?", start)
                 if not status:
                     raise Failure()
                 code = int(status[1])
@@ -203,8 +204,9 @@ class Origin:
                     raise Failure(503)
                 # A zero-length object can answer the bootstrap range with 416.
                 # Confirm with HEAD, never infer its version from the error.
-                if code == 416 and first == 0 and not pin and fields.get("content-range") == "bytes */0":
+                if code == 416 and bootstrap and method == "GET" and fields.get("content-range") == "bytes */0":
                     method, first, host, path = "HEAD", None, HUB, initial_path
+                    seen.clear()
                     continue
                 if bootstrap and code == 200 and fields.get("content-length") == 0:
                     first = None

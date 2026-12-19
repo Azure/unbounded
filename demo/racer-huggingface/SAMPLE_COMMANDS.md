@@ -70,7 +70,9 @@ every eligible owner. Prefer a commit hash over `main` for repeatable loads.
   allows only these exact hosts: `huggingface.co`, `cas-bridge.xethub.hf.co`,
   `us.aws.cdn.hf.co`, `cdn-lfs.huggingface.co`, `cdn-lfs.hf.co`,
   `cdn-lfs-us-1.hf.co` and `cdn-lfs-eu-1.hf.co`. Redirect URLs cannot include
-  user information or an explicit port. At most five redirects are allowed.
+  user information or an explicit port. Each GET or HEAD allows up to five
+  redirects. If an unpinned first-page GET returns 416 with `Content-Range: bytes */0`,
+  one HEAD starts at the original URL to confirm the object is empty.
   Any Content-Length must be a canonical decimal, even on redirects and errors.
   Final responses must have a strong ETag and fixed length. Page reads require
   exact single-range 206 responses. Redirect metadata is not a substitute for
