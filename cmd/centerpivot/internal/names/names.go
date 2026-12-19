@@ -11,6 +11,9 @@ package names
 // separate trident-acl-agent annotation contract.
 const Prefix = "centerpivot.unbounded-cloud.io"
 
+// PolicyLabel enrolls a Machine in a named ConfigMap rollout policy.
+const PolicyLabel = Prefix + "/policy"
+
 // Node labels, set through a MachineConfiguration's nodeLabels so they survive
 // a rebuild, except paused, which an administrator sets.
 const (

@@ -65,7 +65,8 @@ class DemoTest(unittest.TestCase):
             "id": "app", "groups": [{"id": "g", "channel_id": "c", "track": "e2e"}],
             "channels": [{"id": "c", "name": "demo", "package_id": "p", "package": {"version": version}}]}
         spec = e2e.center_pivot("https://bridge/v1/update", "app", e2e.SETTINGS)
-        self.env.kubectl_json.return_value = {"spec": {"components": {"centerPivot": spec}}}
+        self.env.kubectl_json.return_value = {"data": {"policies.yaml": json.dumps({"policies": [spec]})}}
+        self.env.policy_settings = mock.Mock(return_value=spec)
         return spec
 
     def held_machine(self, **fields):
@@ -104,7 +105,7 @@ class DemoTest(unittest.TestCase):
         self.env.kubectl.assert_not_called()
 
     def test_menu_runs_the_selected_command_and_returns(self):
-        with mock.patch("builtins.input", side_effect=["invalid", "Site and nodes", "label", self.b, "track", "e2e", "0"]):
+        with mock.patch("builtins.input", side_effect=["invalid", "Policy and nodes", "label", self.b, "track", "e2e", "0"]):
             self.assertEqual(pivot.main([]), 0)
         self.assertIn("Choose one of", self.stdout.getvalue())
         self.env.kubectl.assert_called_once_with("label", "node", self.b, "--overwrite", f"{e2e.PREFIX}/track=e2e")
@@ -184,12 +185,12 @@ class DemoTest(unittest.TestCase):
         self.assertEqual(pivot.main(["omaha"]), 1)
 
     def test_presets_enable_and_reuse_app(self):
-        self.env.kubectl_json.return_value = {}
+        self.env.policy_settings = mock.Mock(return_value={})
         self.env.nebraska.create_app.return_value = nebraska.App("app", "demo", "e2e", "g", "c", "p", "3.0.2")
         self.assertEqual(pivot.main(["enable", "rolling"]), 1, "a front must be running")
         self.env.nebraska.create_app.assert_not_called()
         with demo.serving(self.env) as front:
-            apply = self.patch(self.env, "site")
+            apply = self.patch(self.env, "policy")
             allow = self.patch(self.env, "allow_sources")
             self.assertEqual(pivot.main(["enable", "rolling"]), 0)
             self.app()
@@ -203,20 +204,18 @@ class DemoTest(unittest.TestCase):
             applied = apply.call_count
             self.assertEqual(pivot.main(["enable", "paused"]), 0)
             self.assertEqual(apply.call_count, applied)
-            self.assertEqual(json.loads(self.env.kubectl.call_args.args[-1]),
-                             {"spec": {"components": {"centerPivot": {"maxUnavailable": 0}}}})
+            self.assertEqual(json.loads(json.loads(self.env.kubectl.call_args.args[-1])["data"]["policies.yaml"])["policies"][0]["maxUnavailable"], 0)
             self.env.nebraska.create_app.assert_called_once()
             self.env.nebraska.start.assert_not_called()
             allow.assert_called_with(front.update_url, ["app"])
             self.assertEqual(pivot.main(["disable"]), 0)
-            self.assertEqual(json.loads(self.env.kubectl.call_args.args[-1]), {"spec": {"components": {"centerPivot": {"enabled": False}}}})
-            allow.assert_called_with("", [])
+            self.assertEqual(json.loads(json.loads(self.env.kubectl.call_args.args[-1])["data"]["policies.yaml"])["policies"][0]["maxUnavailable"], 0)
+            allow.assert_called_with(front.update_url, ["app"])
 
     def test_pausing_needs_no_serve(self):
         self.app()
         self.assertEqual(pivot.main(["enable", "paused"]), 0)
-        self.assertEqual(json.loads(self.env.kubectl.call_args.args[-1]),
-                         {"spec": {"components": {"centerPivot": {"maxUnavailable": 0}}}})
+        self.assertEqual(json.loads(json.loads(self.env.kubectl.call_args.args[-1])["data"]["policies.yaml"])["policies"][0]["maxUnavailable"], 0)
         self.assertEqual(pivot.main(["enable", "rolling"]), 1, "a new source needs serve")
         self.assertIn("serve", self.stderr.getvalue())
 
@@ -250,7 +249,7 @@ class DemoTest(unittest.TestCase):
         self.patch(pivot.sys.stdin, "isatty", return_value=True)
         with mock.patch("builtins.input", return_value="no"):
             self.assertEqual(pivot.main(["clear-hold", "1"]), 1)
-        self.assertIn("app app across Sites", self.stdout.getvalue())
+        self.assertIn("app app across policies", self.stdout.getvalue())
         self.env.kubectl.assert_not_called()
         self.assertEqual(pivot.main(["clear-hold", "1", "--yes"]), 0)
         args = self.env.kubectl.call_args.args
@@ -286,10 +285,10 @@ class DemoTest(unittest.TestCase):
         objects = {("get", "nodes"): {"items": [node]}, ("get", "machines"): {"items": [machine]}, ("get", "site", e2e.SITE): site}
         self.env.kubectl_json.side_effect = lambda *args: objects.get(args)
         self.env.nebraska.instances.return_value = [{"id": "id-a", "application": {"version": "3.0.1", "status": nebraska.STATUS_ERROR}}]
-        metrics = self.patch(self.env, "metrics", return_value=['centerpivot_updates_blocked{site="e2e",reason="held"} 1'])
+        metrics = self.patch(self.env, "metrics", return_value=['centerpivot_updates_blocked{policy="e2e",reason="held"} 1'])
         self.assertEqual(pivot.main(["view"]), 0)
         output = self.stdout.getvalue()
-        for expected in ("Held", "fallback", "updating taint: True", "app app (all Sites)", "grant: endGrant", request,
+        for expected in ("Held", "fallback", "updating taint: True", "app app (all policies)", "grant: endGrant", request,
                          "Node absent", "False UpdatesHeld", "held=1", "id-a acl-e2e-1  Error", "3.0.1"):
             self.assertIn(expected, output)
         site.pop("status")
@@ -431,11 +430,11 @@ class DemoTest(unittest.TestCase):
         self.env.record["install"] = e2e.INSTALL_OPERATOR
         self.env.nebraska.create_app.return_value = nebraska.App("app", "demo", "e2e", "g", "c", "p", "3.0.2")
         with demo.serving(self.env) as front:
-            apply = self.patch(self.env, "site")
+            apply = self.patch(self.env, "policy")
             allow = self.patch(self.env, "allow_sources")
             wait = self.patch(self.env, "wait_for_source")
             # After up, the Site names the placeholder app, so enable makes the demo app.
-            self.env.kubectl_json.return_value = {"spec": {"components": {"centerPivot": self.env.paused_site()}}}
+            self.env.policy_settings = mock.Mock(return_value=self.env.paused_policy())
             self.assertEqual(pivot.main(["enable", "paused"]), 0)
             self.env.nebraska.create_app.assert_called_once()
             wait.assert_called_with(front.update_url, "app")
@@ -447,14 +446,14 @@ class DemoTest(unittest.TestCase):
             self.env.nebraska.create_app.assert_called_once()
             # Turning centerpivot off would uninstall it.
             self.assertEqual(pivot.main(["disable"]), 0)
-            self.assertEqual(json.loads(self.env.kubectl.call_args.args[-1]),
-                             {"spec": {"components": {"centerPivot": {"maxUnavailable": 0}}}})
-            self.assertIn("would uninstall it", self.stdout.getvalue())
+            self.assertEqual(json.loads(json.loads(self.env.kubectl.call_args.args[-1])["data"]["policies.yaml"])["policies"][0]["maxUnavailable"], 0)
+            self.assertIn("paused", self.stdout.getvalue())
         allow.assert_not_called()
 
     def test_without_a_demo_app(self):
         self.env.record["install"] = e2e.INSTALL_OPERATOR
-        site = {"spec": {"components": {"centerPivot": self.env.paused_site()}}}
+        self.env.policy_settings = mock.Mock(return_value=self.env.paused_policy())
+        site = {"spec": {"components": {"centerPivot": {"enabled": True}}}}
         objects = {("get", "nodes"): {"items": []}, ("get", "machines"): {"items": []}, ("get", "site", e2e.SITE): site}
         self.env.kubectl_json.side_effect = lambda *args: objects.get(args)
         self.patch(self.env, "metrics", return_value=[])
@@ -468,14 +467,14 @@ class DemoTest(unittest.TestCase):
 
     def test_recover_brings_back_the_cluster_and_an_empty_nebraska(self):
         self.env.record["install"] = e2e.INSTALL_OPERATOR
-        apply = self.patch(self.env, "site")
+        apply = self.patch(self.env, "policy")
         self.patch(pivot.sys.stdin, "isatty", return_value=False)
         self.assertEqual(pivot.main(["recover"]), 1, "it asks first")
         self.env.nebraska.start.assert_not_called()
         self.assertEqual(pivot.main(["recover", "--yes"]), 0)
         self.env.cluster.ensure.assert_called_once()
         self.env.nebraska.start.assert_called_once_with()
-        apply.assert_called_once_with(self.env.paused_site())
+        apply.assert_called_once_with(self.env.paused_policy())
 
     def tmux(self, *, running: bool = False) -> list[list[str]]:
         """Fake tmux, recording its commands: each new pane gets the next ID."""

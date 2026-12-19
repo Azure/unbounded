@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
@@ -63,10 +62,9 @@ func TestLateStageCannotAuthorizeDrain(t *testing.T) {
 			require.True(t, h.reconcile().Acknowledged)
 			limit := h.settings().StageDeadline()
 
-			var site unboundedv1alpha3.Site
-			require.NoError(t, h.client.Get(t.Context(), client.ObjectKey{Name: "edge"}, &site))
-			site.Spec.Components.CenterPivot.StatusDeadline = &metav1.Duration{Duration: 8 * time.Minute}
-			require.NoError(t, h.client.Update(t.Context(), &site))
+			spec := testPolicy("edge", nil)
+			spec.StatusDeadline = &metav1.Duration{Duration: 8 * time.Minute}
+			h.setPolicy(spec)
 			h.restart()
 			h.wait(limit + delta)
 			h.agentAnswers(Keys.Status, contract.CodeSuccess)

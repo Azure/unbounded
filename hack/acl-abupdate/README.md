@@ -156,7 +156,7 @@ which `trident-acl-agent` reads each COSI's checksum from. It runs with
 `-auth-mode=noop`, so it listens on the host's loopback only. The VMs and
 centerpivot reach it through the harness's one HTTPS port, on the bridge, which
 also serves the COSI. That port's CA is made once; the VMs trust it in their
-system store, and centerpivot through the Site's `caConfigMap`.
+system store, and centerpivot through the policy's `caConfigMap`.
 
 ### How `up` works
 
@@ -203,7 +203,7 @@ environment's record keeps which, for `run`.
    new ones. The managed label then leaves the Machines' own `nodeLabels`, so a
    Machine whose Node is gone counts as managed only through its configuration.
 8. It installs centerpivot. Through the operator, it turns centerpivot on for
-   the Site, paused: with no slots, and an app no node checks, so the operator
+   the Site, labels both Machines and creates a paused policy: with no slots, and an app no node checks, so the operator
    installs it. With `--direct`, it applies its rendered manifests, as the
    operator applies them. centerpivot's image is imported into each node's
    containerd, for the node-info DaemonSet.
@@ -230,11 +230,11 @@ environment's record keeps which, for `run`.
    and the original Node remains, reset clears the intent and keeps its UID.
 2. It makes a Nebraska app of the scenario's own, which offers the update COSI
    at its `IMAGE_VERSION`, on track `e2e`. The group's update timeout is 120
-   minutes, longer than the Site's `updateTimeout`, and safe mode is off
+   minutes, longer than the policy's `updateTimeout`, and safe mode is off
    (designs/centerpivot.md, section 5.3).
-3. It turns centerpivot on in the Site for the app, and waits for the operator
+3. It sets the rollout policy for the app, and waits for the operator
    to allow the app in centerpivot's node admission policy, which it renders
-   from the Sites. With `--direct`, it sets the policy's allowed sources
+   from the policy ConfigMap. With `--direct`, it sets the policy's allowed sources
    itself. The settings are:
 
    | Setting | Value |
@@ -283,11 +283,11 @@ app. With `--direct`, nothing writes it, so they don't.
 
 | Scenario | What happens | What it checks |
 |---|---|---|
-| `rolling` | Both nodes update, with a Deployment of two pods on them and a PodDisruptionBudget that keeps one available. The first node has a held MachineOperation, as a selector rollout makes, and the second an unfinished one, until it's deleted. | While the unfinished operation makes the second node unavailable, it uses the Site's one slot: no node updates, and `centerpivot_updates_blocked` says why. Once it's deleted, no more than one node updates at once; the Deployment stays available; each node stages, drains, finalizes, restarts, and recovers, boots the new version, and ends with no taint and no grant; Nebraska has the update `Complete`, after the agent reported its download and install; each node is one Nebraska instance, the ID its `agent-info` shows; centerpivot's `centerpivot_phase_seconds` counts each phase of both updates. The held operation doesn't keep the first node from updating, and never runs. |
+| `rolling` | Both nodes update, with a Deployment of two pods on them and a PodDisruptionBudget that keeps one available. The first node has a held MachineOperation, as a selector rollout makes, and the second an unfinished one, until it's deleted. | While the unfinished operation makes the second node unavailable, it uses the policy's one slot: no node updates, and `centerpivot_updates_blocked` says why. Once it's deleted, no more than one node updates at once; the Deployment stays available; each node stages, drains, finalizes, restarts, and recovers, boots the new version, and ends with no taint and no grant; Nebraska has the update `Complete`, after the agent reported its download and install; each node is one Nebraska instance, the ID its `agent-info` shows; centerpivot's `centerpivot_phase_seconds` counts each phase of both updates. The held operation doesn't keep the first node from updating, and never runs. |
 | `status-repair` | With the agent stopped, write malformed JSON to the stage status, wait for the controller to reject it, then restart the agent. | The node keeps serving while the status is invalid. The agent repairs it and completes the original update with a single stage and finalize pair. |
 | `silent-agent` | The canary node's `trident-acl-agent` is stopped. | The canary is held because its agent didn't answer, alone, without its app; its grant is ended, and Nebraska has its update as failed; the other node waited for the canary, then updates. |
 | `blocked-drain` | Once the node stages, its PodDisruptionBudget lets no pod go. The other node is paused. | The drain misses its deadline, which fails the attempt, removes the taint, and ends the grant, which Nebraska has as failed; once the budget lets a pod go again, the next attempt updates the node; the paused node gets no slot. |
-| `finalize-hold` | Once the canary stages, its PodDisruptionBudget holds the drain up while its `trident-acl-agent` is stopped, then lets it go, so the finalize goes unanswered. Once the workloads the canary's drain moved recover, the hold is cleared, as a person would. | The canary is held, alone, keeping its taint, without a request, and its grant is ended; held with its taint, it uses the Site's one slot, so the other node gets none, and `centerpivot_updates_blocked` says the Site's nodes are unavailable; once the hold is cleared, both nodes update; the Deployment stays available. |
+| `finalize-hold` | Once the canary stages, its PodDisruptionBudget holds the drain up while its `trident-acl-agent` is stopped, then lets it go, so the finalize goes unanswered. Once the workloads the canary's drain moved recover, the hold is cleared, as a person would. | The canary is held, alone, keeping its taint, without a request, and its grant is ended; held with its taint, it uses the policy's one slot, so the other node gets none, and `centerpivot_updates_blocked` says the Site's nodes are unavailable; once the hold is cleared, both nodes update; the Deployment stays available. |
 | `boot-failure` | The canary node's first boot of the new version fails, with `abupdate.py fail-next-boot`, and the firmware falls back to the old one. | The canary is held, which stops its app; it runs the old version; the other node gets no slot. |
 | `rebuild` | A new version of the nodes' MachineConfiguration differs in one label. The other node is assigned it, and its Node deleted, before centerpivot is on; the canary is assigned it, and its Node deleted, while it stages. Each repaves into a new nspawn machine. | While the other node's Machine has no Node, the canary gets no slot; the canary's update ends when its Node is rebuilt, its grant is ended, and its new Node never gets the old request; both nodes then update from their new machines, and `trident-acl-agent` reads each new machine's kubelet certificate. |
 | `next-grant` | While the first node finalizes, Nebraska's channel moves to a later version, with a package no node installs, and the node is paused so it doesn't update again. The other node is paused. | The agent's report that the node updated takes a grant of the later version, after Nebraska has the update `Complete`; centerpivot's check after the restart finds it and ends it, which Nebraska has as failed, with an Event on the node; the node runs the update and has no grant left; the paused node gets no slot. |
@@ -376,7 +376,7 @@ environment per machine.
 | Menu | What to try |
 |---|---|
 | **Environment** | `status`, `up`, `serve`, `recover`, `down`. Quitting stops a serve the menu started. `down` removes the VMs and their snapshots, kind, and Nebraska; saved runs stay. |
-| **Site and nodes** | `site` prints the settings. `enable rolling` gives one slot, with the test's deadlines; `enable rebuild` allows a longer restart; `enable paused` gives no slots, but keeps centerpivot running, and an update under way keeps its deadlines. `disable` stops new updates: it pauses centerpivot, since turning it off for the Site would have the operator uninstall it, or, in an environment up with `--direct`, turns it off. `labels` and `label` show or set the managed, canary, paused, app, and track labels on the live Nodes; a MachineConfiguration's labels don't change, and each walk, and each scenario `run`, starts from the labels the nodes joined with. |
+| **Policy and nodes** | `policy` prints the settings. `enable rolling` gives one slot, with the test's deadlines; `enable rebuild` allows a longer restart; `enable paused` gives no slots, but keeps centerpivot running, and an update under way keeps its deadlines. `disable` stops new updates: it sets the policy budget to zero. `labels` and `label` show or set the managed, canary, paused, app, and track labels on the live Nodes; a MachineConfiguration's labels don't change, and each walk, and each scenario `run`, starts from the labels the nodes joined with. |
 | **Observe** | `view` takes one sample; `watch` repeats it until `Ctrl-C`. Each node's phase and reason, its updating taint, request, grant, and hold, the moved workloads' availability, the Site's `CenterPivotReady`, which the operator writes, the blocked-updates metric, and the app's Nebraska instances. `omaha` shows the last five Omaha requests and answers, of the running serve or a saved run. |
 | **Walkthroughs** | Any of the [seven scenarios](#scenarios). At each step, `Enter` takes it, `v` shows the rollout, `o` the Omaha requests, and `q` stops there. A wait for a short phase and the injection that needs it run together. centerpivot keeps running while the walk waits. A walk leaves the Site and any holds as they are, for a look. |
 | **Recovery** | `agent 1 stop` silences a node's `trident-acl-agent`, as `silent-agent` does, and `agent 1 start` starts it again; `budget block` and `budget release` close and open the demo workload's PodDisruptionBudget. Once its cause is fixed, `clear-hold 1` shows a hold's reason and reach, then removes it. `channel later` offers the same COSI as a later version, as `next-grant` does; no node can install it, so it needs new slots paused first. `channel update` offers the update again. |

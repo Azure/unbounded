@@ -36,7 +36,7 @@ const NodePolicyName = "centerpivot-node-restriction"
 type Hold struct {
 	// Reason says why the node is held.
 	Reason string
-	// App is the Nebraska app ID the hold stops in every Site, because the
+	// App is the Nebraska app ID the hold stops in every policy, because the
 	// node restarted into a version that may be bad. It is empty when the
 	// hold keeps only its node from updating.
 	App string
@@ -47,15 +47,15 @@ type Hold struct {
 	EndingGrant bool
 	// Recovering is set while the workloads the node's drain moved haven't
 	// recovered, which the state records too. Until then the node keeps its
-	// Site's update slot; clearing the hold before then gives it back early.
+	// policy's update slot; clearing the hold before then gives it back early.
 	Recovering bool
 	// Tainted is set while the node keeps its taint, because it may start from
-	// the new version at its next restart. It keeps its Site's update slot
+	// the new version at its next restart. It keeps its policy's update slot
 	// until the hold is cleared.
 	Tainted bool
-	// Site is the Site whose update slot the node took, which the state
+	// Policy is the policy whose update slot the node took, which the state
 	// records, or "" if it doesn't.
-	Site string
+	Policy string
 }
 
 // GrantToEnd is a Nebraska grant centerpivot is still trying to end for a node.
@@ -67,14 +67,14 @@ type GrantToEnd struct {
 	// Since is when centerpivot began trying to end it, or zero if its state
 	// doesn't say.
 	Since time.Time
-	// Site is the Site whose update slot the node took, or "" if the state
+	// Policy is the policy whose update slot the node took, or "" if the state
 	// doesn't say.
-	Site string
+	Policy string
 }
 
 // Keep the grant details raw so a malformed grant can't hide an app hold.
 type grantFields struct {
-	Site        string           `json:"site"`
+	Policy      string           `json:"policy"`
 	EndGrant    *json.RawMessage `json:"endGrant"`
 	EndingSince json.RawMessage  `json:"endingSince"`
 }
@@ -125,7 +125,7 @@ func StatusOf(annotations map[string]string) (*Hold, *GrantToEnd) {
 		EndingGrant: state.EndGrant != nil,
 		Recovering:  len(state.Workloads) > 0,
 		Tainted:     state.KeepTaint,
-		Site:        state.Site,
+		Policy:      state.Policy,
 	}, grant
 }
 
@@ -146,7 +146,7 @@ func (g grantFields) grantToEnd() *GrantToEnd {
 		return nil
 	}
 
-	return &GrantToEnd{Server: grant.Server, Since: since, Site: g.Site}
+	return &GrantToEnd{Server: grant.Server, Since: since, Policy: g.Policy}
 }
 
 // Source is the exact server and application pair allowed on a Node.

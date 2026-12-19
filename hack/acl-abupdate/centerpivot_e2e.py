@@ -140,7 +140,7 @@ UPDATING_PHASES = frozenset({"Checking", "Staging", "Draining", "Finalizing", "R
 UPDATE_PATH = (("Checking", "Staging"), ("Staging", "Draining"), ("Draining", "Finalizing"),
                ("Finalizing", "Restarting"), ("Restarting", "Recovering"), ("Recovering", "Idle"))
 
-# The Site's centerPivot timings: short enough for a test, and within its CRD's budget.
+# Rollout policy timings: short enough for a test, and within its CRD's budget.
 SETTINGS: dict[str, Any] = {
     "maxUnavailable": 1,
     "checkInterval": "2m",
@@ -238,7 +238,7 @@ def parse_duration(text: str) -> int:
 
 
 def budget_problem(settings: dict[str, Any]) -> str:
-    """Why the settings break the Site CRD's rule, or "": every update ends its Nebraska grant 10m
+    """Why the settings break the rollout budget, or "": every update ends its Nebraska grant 10m
     before updateTimeout, so the agent's 20m stage and 10m finalize, each with statusDeadline, the
     drain, and the restart must fit in it (designs/centerpivot.md, section 4.8)."""
     status = parse_duration(settings["statusDeadline"])
@@ -375,7 +375,7 @@ def later_version(version: str) -> str:
 
 
 def center_pivot(server: str, app_id: str, settings: dict[str, Any]) -> dict[str, Any]:
-    return {"enabled": True, "nebraskaURL": server, "caConfigMap": CA_CONFIGMAP,
+    return {"name": SITE, "nebraskaURL": server, "caConfigMap": CA_CONFIGMAP,
             "apps": [{"name": APP_NAME, "appID": app_id, "defaultTrack": TRACK}], **settings}
 
 
@@ -555,7 +555,7 @@ def phase_counts(text: str, site: str) -> dict[tuple[str, str], float]:
             continue
         labels_text, _, value = line[len(prefix):].rpartition("} ")
         labels = dict(re.findall(r'(\w+)="([^"]*)"', labels_text))
-        if labels.get("site") == site:
+        if labels.get("policy") == site:
             key = (labels.get("phase", ""), labels.get("next", ""))
             counts[key] = counts.get(key, 0) + float(value)
     return counts
@@ -571,7 +571,7 @@ def blocked_reasons(text: str, site: str) -> set[str]:
             continue
         labels_text, _, value = line[len(prefix):].rpartition("} ")
         labels = dict(re.findall(r'(\w+)="([^"]*)"', labels_text))
-        if labels.get("site") == site and float(value) > 0:
+        if labels.get("policy") == site and float(value) > 0:
             reasons.add(labels.get("reason", ""))
     return reasons
 
@@ -586,7 +586,7 @@ def blocked_canary(text: str, app_name: str, version: str) -> bool:
         if line.startswith("centerpivot_nodes{"):
             fields, _, count = line.rpartition("} ")
             labels = dict(re.findall(r'(\w+)="([^"]*)"', fields))
-            if labels.get("site") == SITE and float(count) > 0:
+            if labels.get("policy") == SITE and float(count) > 0:
                 counts.append((labels.get("app"), labels.get("version"), float(count)))
     return counts == [(app_name, version, 1)]
 
@@ -889,7 +889,7 @@ class E2E:
         """The Omaha endpoint the scenarios' front serves on the bridge, known before it starts."""
         return f"https://{serve.url_host(self.spec.gateway)}:{FRONT_PORT}{serve.UPDATE_PATH}"
 
-    def paused_site(self) -> dict[str, Any]:
+    def paused_policy(self) -> dict[str, Any]:
         """The Site's centerpivot between scenarios, through the operator: on, so the operator keeps
         it installed, with no slots, and an app no node checks."""
         return center_pivot(self.update_url, PAUSED_APP_ID, {**SETTINGS, "maxUnavailable": 0})
@@ -1041,10 +1041,13 @@ class E2E:
         self.apply({"apiVersion": "v1", "kind": "ConfigMap",
                     "metadata": {"name": CA_CONFIGMAP, "namespace": NAMESPACE}, "data": {"ca.crt": ca}})
         if self.operator:
-            self.site(self.paused_site())
+            self.apply(site_manifest(self.spec, {"enabled": True}))
         else:
-            for name in ("01-rbac.yaml", "02-configmap.yaml", "03-deployment.yaml", "04-node-info.yaml", "05-admission.yaml"):
+            for name in ("05-admission.yaml", "01-rbac.yaml", "02-configmap.yaml", "03-deployment.yaml", "04-node-info.yaml"):
                 self.kubectl("apply", "-f", str(self.manifest("centerpivot", name)))
+        self.policy(self.paused_policy())
+        for vm in self.vms:
+            self.kubectl("label", "machine", vm.name, f"{PREFIX}/policy={SITE}")
         self.wait_for_workload("deployment", "centerpivot")
         self.wait_for_workload("daemonset", "centerpivot-node-info")
         log("centerpivot is installed")
@@ -1162,18 +1165,25 @@ class E2E:
         return total
 
     def blocked(self) -> set[str]:
-        """Why centerpivot says Site e2e's updates aren't starting."""
+        """Why centerpivot says policy e2e's updates aren't starting."""
         return set().union(*(blocked_reasons(text, SITE) for text in self.metrics()))
 
-    def site(self, center_pivot_spec: dict[str, Any]) -> None:
-        self.apply(site_manifest(self.spec, center_pivot_spec))
+    def policy(self, spec: dict[str, Any]) -> None:
+        self.apply({"apiVersion": "v1", "kind": "ConfigMap",
+                    "metadata": {"name": "centerpivot-config", "namespace": NAMESPACE},
+                    "data": {"policies.yaml": json.dumps({"policies": [spec]})}})
+
+    def policy_settings(self) -> dict[str, Any]:
+        cm = self.kubectl_json("-n", NAMESPACE, "get", "configmap", "centerpivot-config")
+        return json.loads(cm["data"]["policies.yaml"])["policies"][0]
 
     def stop_new_updates(self) -> None:
-        """Give no new update slots, leaving the rest of the Site's settings to an update under way:
-        another app would have the node admission policy refuse its next request, and shorter
-        deadlines could hold it."""
-        patch = {"spec": {"components": {"centerPivot": {"maxUnavailable": 0}}}}
-        self.kubectl("patch", "site", SITE, "--type=merge", "--request-timeout=30s", "-p", json.dumps(patch))
+        """Pause reservations without changing sources, grants or deadlines."""
+        cm = self.kubectl_json("-n", NAMESPACE, "get", "configmap", "centerpivot-config")
+        doc = json.loads(cm["data"]["policies.yaml"])
+        doc["policies"][0]["maxUnavailable"] = 0
+        patch = {"data": {"policies.yaml": json.dumps(doc)}}
+        self.kubectl("-n", NAMESPACE, "patch", "configmap", "centerpivot-config", "--type=merge", "-p", json.dumps(patch))
 
     def drain_budget(self, *, block: bool) -> None:
         spec = {"minAvailable": None, "maxUnavailable": 0} if block else {"maxUnavailable": None, "minAvailable": 1}
@@ -1187,7 +1197,7 @@ class E2E:
         if any(state.get(key) is not None for key in ("grant", "confirm", "endGrant")) or state.get("workloads"):
             raise StepError(f"wait for {name}'s outstanding grant or workload recovery before clearing its hold")
         if confirm:
-            scope = f"app {state['heldApp']} across Sites" if state.get("heldApp") else "this node only"
+            scope = f"app {state['heldApp']} across policies" if state.get("heldApp") else "this node only"
             confirm(f"Remove the hold on {name} ({scope}): {state.get('reason')}. Updates may resume.")
         # Don't erase a different state if the Machine changes during the prompt. A status
         # heartbeat alone doesn't invalidate what the user confirmed.
@@ -1203,6 +1213,10 @@ class E2E:
                   "value": [{"name": "allowedSources", "expression": allowed_sources(server, app_ids)}]}]
         self.kubectl("patch", "validatingadmissionpolicy", "centerpivot-node-restriction", "--type=json",
                      "-p", json.dumps(patch))
+
+        control = {"enabled": True, "allowedSources": [{"nebraskaURL": server, "appID": app} for app in app_ids]}
+        self.kubectl("-n", NAMESPACE, "patch", "configmap", "centerpivot", "--type=merge", "-p",
+                     json.dumps({"data": {"control.json": json.dumps(control)}}))
 
     def wait_for_source(self, server: str, app_id: str, timeout: float = 120) -> None:
         """Wait for the operator to let update requests name server and app_id."""
@@ -1728,7 +1742,7 @@ class Context:
         up installed it straight from its manifests, off. Turning it off through the operator would
         uninstall it."""
         e2e = self.e2e
-        e2e.site(e2e.paused_site() if e2e.operator else {"enabled": False})
+        e2e.policy(e2e.paused_policy())
         e2e.kubectl("delete", "namespace", WORKLOAD_NAMESPACE, "--ignore-not-found", "--wait=false")
         e2e.kubectl("delete", "machineoperations", "-l", f"{E2E_LABEL}=true", "--ignore-not-found")
         # A rebuild leaves its node assigned a later version of the configuration, which the
@@ -1785,13 +1799,13 @@ class Context:
             self.e2e.allow_sources(self.front.update_url, [self.app.id])
         spec = center_pivot(self.front.update_url, self.app.id, values)
         if observe_rebuild:
-            # The scheduler labels its node count with the Site's app name, not the Nebraska ID.
+            # The scheduler labels its node count with the policy's app name, not the Nebraska ID.
             spec["apps"][0]["name"] = f"{APP_NAME}-{self.app.id}"
-        self.e2e.site(spec)
+        self.e2e.policy(spec)
         if observe_rebuild:
             self.check_missing_slot(time.monotonic())
         elif self.e2e.operator:
-            # The operator renders the Site's app into the node admission policy, which otherwise
+            # The operator renders the policy's app into the node admission policy, which otherwise
             # refuses the first update request.
             self.e2e.wait_for_source(self.front.update_url, self.app.id)
         log(f"centerpivot is on for app {self.app.id}")
@@ -1975,14 +1989,14 @@ def scenario(name: str, description: str) -> Callable[[Scenario], Scenario]:
 
 
 @scenario("rolling", "Both nodes update, one at a time, a workload with a PodDisruptionBudget stays available, and "
-                     "an unfinished MachineOperation uses the Site's slot, but a held one doesn't")
+                     "an unfinished MachineOperation uses the policy's slot, but a held one doesn't")
 def rolling(ctx: Context) -> None:
     ctx.step("Deploy two replicas with a budget that keeps one available. Give node 1 a suspended operation and "
              "node 2 an unfinished one. Only the unfinished operation should consume a slot.")
     ctx.deploy_workload()
     # A selector rollout holds the operations whose turn hasn't come, and nothing runs them, so one
     # doesn't keep its node from updating. One that's released and unfinished makes its node
-    # unavailable, which uses the Site's one slot: nothing here runs HostPowerOn, which only a
+    # unavailable, which uses the policy's one slot: nothing here runs HostPowerOn, which only a
     # provider's controller does.
     held, unfinished = "centerpivot-e2e-held", "centerpivot-e2e-unfinished"
     ctx.e2e.apply(machine_operation(held, ctx.a.name, "NodeReboot", suspend=True),
@@ -2144,13 +2158,13 @@ def blocked_drain(ctx: Context) -> None:
 
 
 @scenario("finalize-hold", "A node whose agent stops answering after it stages is held with its taint, which keeps "
-                           "the Site's slot, so the other node waits until the hold is cleared; then both update")
+                           "the policy's slot, so the other node waits until the hold is cleared; then both update")
 def finalize_hold(ctx: Context) -> None:
     ctx.step("Make node 1 the canary and deploy the workload so its drain can be held open.")
     ctx.label(ctx.a, CANARY_LABEL)
     ctx.deploy_workload()
     ctx.step("Enable the rollout. At Staging, close the budget; at Draining, stop the agent and reopen the budget. "
-             "Watch finalize go unanswered. The held canary keeps its taint and the Site's slot.")
+             "Watch finalize go unanswered. The held canary keeps its taint and the policy's slot.")
     with Monitor(ctx.e2e) as ctx.monitor:
         ctx.enable()
         # The budget holds the drain up until the agent is stopped, so the agent can't finalize first.
@@ -2190,7 +2204,7 @@ def finalize_hold(ctx: Context) -> None:
                str(holding[-1:]))
     ctx.check_grant_ended(ctx.a, "when it was held")
     ctx.expect(not any(s["nodes"][ctx.b.name]["phase"] in UPDATING_PHASES for s in while_held) and "unavailable" in blocked,
-               f"{ctx.b.name} got no slot while {ctx.a.name} was held with its taint, which uses the Site's one slot",
+               f"{ctx.b.name} got no slot while {ctx.a.name} was held with its taint, which uses the policy's one slot",
                f"{ctx.b.name}'s phases {phases_seen(while_held, ctx.b.name)}; updates blocked by {sorted(blocked)}")
     ctx.check_rollout(samples, [ctx.a, ctx.b])
     ctx.check_updated(ctx.a)
@@ -2398,7 +2412,7 @@ def run_held(e2e: E2E, names: list[str]) -> int:
                 results.extend(ctx.results)
         # Turning centerpivot off through the operator would uninstall it.
         try:
-            e2e.site(e2e.paused_site() if e2e.operator else {"enabled": False})
+            e2e.policy(e2e.paused_policy())
             paused = True
         except StepError as error:
             log(f"error: centerpivot is still on: {error}")

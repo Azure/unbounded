@@ -31,8 +31,8 @@ GROUPS = {
         "recover": "After the machine restarts: bring kind and Nebraska back, with an empty database.",
         "down": "Remove the VMs, snapshots, cluster, bridge and Nebraska. Keep the run artifacts.",
     },
-    "Site and nodes": {
-        "site": "Show the Site's current centerPivot configuration.",
+    "Policy and nodes": {
+        "policy": "Show the current rollout policy.",
         "enable": "Allow the demo app and enable updates with a settings preset.",
         "disable": "Stop new updates: pauses centerpivot through the operator, or turns it off with --direct.",
         "labels": "Show managed, canary, paused, app and track on both Nodes.",
@@ -54,7 +54,7 @@ GROUPS = {
 PRESET_HELP = {"rolling": "One slot, normal test deadlines.", "rebuild": "One slot, extended restart deadline for a repave.",
                "paused": "Zero new slots; updates already under way continue."}
 LABEL_HELP = {"managed": "Include this Node in updates.", "canary": "Prefer this Node among those due.",
-              "paused": "Start no new update here.", "app": "Site app name (acl in the demo).",
+              "paused": "Start no new update here.", "app": "Policy app name (acl in the demo).",
               "track": "Override the default Nebraska track (e2e in the demo)."}
 DEMO_HELP = ("Open the demo in a tmux session: the menu, or a walkthrough, beside the live view, with the front "
              "below. Again to return to it.")
@@ -307,8 +307,8 @@ class Session:
                 except KeyboardInterrupt:
                     # Ctrl-C is how serve stops: the front shuts down as the command returns.
                     pass
-        elif command == "site":
-            print(json.dumps(demo.site_settings(env.kubectl_json("get", "site", e2e.SITE)), indent=2))
+        elif command == "policy":
+            print(json.dumps(env.policy_settings(), indent=2))
         elif command == "view":
             demo.show_view(env)
         elif command == "watch":
@@ -366,7 +366,7 @@ def menu_arguments(command: str) -> list[str] | None:
         options = {key: description for key, (description, _) in e2e.SCENARIOS.items()}
         choice = choose("Choose a walkthrough", options)
     elif command == "enable":
-        choice = choose("Choose Site settings", PRESET_HELP)
+        choice = choose("Choose rollout settings", PRESET_HELP)
     elif command == "channel":
         choice = choose("Choose the version to offer", {"update": "The real update image.",
                         "later": "The same COSI with a later version; pause new slots first, as in next-grant."})
