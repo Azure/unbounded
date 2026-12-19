@@ -181,6 +181,23 @@ func TestStatusOfReportsHoldsAndGrantsIndependently(t *testing.T) {
 	}
 }
 
+func TestPolicySources(t *testing.T) {
+	t.Parallel()
+
+	const valid = `policies:
+- name: workers
+  nebraskaURL: https://example.com
+  apps: [{name: os, appID: com.example.os}]
+`
+
+	sources, err := PolicySources([]byte(valid + "- name: broken\n"))
+	require.ErrorContains(t, err, "broken")
+	assert.Equal(t, []Source{{NebraskaURL: "https://example.com", AppID: "com.example.os"}}, sources)
+	sources, err = PolicySources([]byte(valid + "- name: workers\n"))
+	require.ErrorContains(t, err, "duplicate")
+	assert.Nil(t, sources)
+}
+
 func TestSetAllowedSources(t *testing.T) {
 	t.Parallel()
 
