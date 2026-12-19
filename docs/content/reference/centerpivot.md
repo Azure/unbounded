@@ -33,7 +33,7 @@ For step-by-step setup, see the
 
 The Unbounded operator installs `centerpivot`, `centerpivot-node-info`, their
 RBAC, and their admission policies while at least one Site enables centerpivot,
-and removes them when none does.
+and keeps them available for cleanup during shutdown.
 
 ```mermaid
 flowchart TB
@@ -694,11 +694,39 @@ coordinates other maintenance with updates.
 Verify the admission policies and bindings before enrolling Machines. Label
 the Machines, check the reported identities and versions, then increase the
 budget in `centerpivot-config`. Apply budget and track edits there directly.
-To change sources, pause admissions, finish outstanding work and render
-again from the administrator's current document. Apply admission first and
-wait for the controller rollout before resuming. Keep restrictions in place
+To change sources, pause admissions and render again from the current
+administrator document. If updates remain, save the current permissions and
+pass `--retain-sources-from previous-control.json` when rendering:
+
+```bash
+kubectl -n unbounded-system get configmap centerpivot -o jsonpath='{.data.control\.json}' >previous-control.json
+```
+
+The previous pairs allow outstanding work only. Render without that flag
+once cleanup is complete. The renderer rejects invalid entries. Apply
+admission first, then the rest. Source changes take effect live. Keep restrictions in place
 until the workloads and service account permissions have been removed.
 Keep the administrator's policy ConfigMap when removing the installation.
+
+## Pausing and emergency stops
+
+Set `maxUnavailable: 0` on one policy to stop new reservations and checks.
+Removing the policy or its Machine label, or disabling the last enabling
+Site, has the same cutoff. A stage already recorded on the Machine may
+finish, including drain and reboot. The controller cannot replace it with
+a new stage. The operator retains admission permissions for the old source
+while outstanding work needs them. Independent installers must do the same.
+
+For an incident, set `emergencyStop: true` at the root of `policies.yaml`,
+alongside `policies`. This applies to every worker, including work from a
+removed policy. It prevents new stage requests, drains, eviction rounds and
+finalize authorizations. The controller ends interrupted grants and lets
+moved workloads recover. A recorded finalize may already have reached the
+host; observation and recovery continue. Clearing the switch does not clear
+holds. An unreadable document blocks new disruption within the existing
+deadlines. A valid document with `policies: []` instead allows staged work
+to finish. Changes take effect when the controller reads them and cannot
+undo an operation already in progress.
 
 ## Settings
 
@@ -718,6 +746,7 @@ update timeout can reduce permission to disrupt. Keep the old CA available.
 | Field | Default | Validation | Meaning |
 |---|---|---|---|
 | `name` | none | Required, unique DNS label. | The policy name used on Machines. |
+| `maxStartsPerMinute` | `30` | Positive integer. | Maximum reservations per rolling minute across all applications in this policy. |
 | `nebraskaURL` | none | Required. An `https` URL with a host. | Nebraska's update endpoint, such as `https://nebraska.example.com/v1/update`. |
 | `apps` | none | Required: at least one, at most 32, with unique names. | The Nebraska applications the policy's nodes run, one for each image flavor, such as ACL with NVIDIA drivers and ACL with AMD drivers. |
 | `apps[].name` | none | Required. Lowercase letters, digits, and `-`, at most 63 characters. | What a node's `centerpivot.unbounded-cloud.io/app` label calls the app. |
@@ -946,9 +975,9 @@ If the hosts already watch a different prefix, set `CENTERPIVOT_IMAGE` to the
 controller image and render the controller and Node admission policy together:
 
 ```sh
-go run ./hack/cmd/render-manifests --templates-dir deploy/centerpivot \
-  --output-dir bin/centerpivot-direct --set TridentAnnotationPrefix=updates.example.com \
-  --set Image="$CENTERPIVOT_IMAGE"
+go run ./cmd/centerpivot/internal/render --policies policies.yaml \
+  --output-dir bin/centerpivot-direct --trident-prefix updates.example.com \
+  --image "$CENTERPIVOT_IMAGE"
 ```
 
 This sets `tridentAnnotationPrefix: "updates.example.com"` in the controller's

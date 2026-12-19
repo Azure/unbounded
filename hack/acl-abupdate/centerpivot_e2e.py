@@ -1037,8 +1037,13 @@ class E2E:
         source.write_text(json.dumps({"policies": [policy]}))
         output = BUILD / "manifests" / "policy"
         shutil.rmtree(output, ignore_errors=True)
+        installed = self.kubectl_json("-n", NAMESPACE, "get", "configmap", "centerpivot", "--ignore-not-found")
+        previous = BUILD / "previous-control.json"
+        if installed:
+            previous.write_text(installed["data"]["control.json"])
         must(["go", "run", "./cmd/centerpivot/internal/render", "--policies", str(source), "--output-dir", str(output),
               "--image", CENTERPIVOT_IMAGE, "--trident-prefix", self.trident_prefix, "--node-info-selector", POLICY_SELECTOR,
+              *(["--retain-sources-from", str(previous)] if installed else []),
               *(["--machine-operations"] if operations else [])], cwd=REPO, timeout=600)
         for path in sorted(output.glob("*.yaml")):
             manifest = path.read_text().replace("imagePullPolicy: Always", "imagePullPolicy: IfNotPresent")
@@ -1776,7 +1781,7 @@ class Context:
         up installed it straight from its manifests, off. Turning it off through the operator would
         uninstall it."""
         e2e = self.e2e
-        e2e.policy(e2e.paused_policy())
+        e2e.activate(e2e.paused_policy())
         e2e.kubectl("delete", "namespace", WORKLOAD_NAMESPACE, "--ignore-not-found", "--wait=false")
         e2e.kubectl("delete", "machineoperations", "-l", f"{E2E_LABEL}=true", "--ignore-not-found")
         # A rebuild leaves its node assigned a later version of the configuration, which the
@@ -2444,7 +2449,7 @@ def run_held(e2e: E2E, names: list[str]) -> int:
                 results.extend(ctx.results)
         # Turning centerpivot off through the operator would uninstall it.
         try:
-            e2e.policy(e2e.paused_policy())
+            e2e.activate(e2e.paused_policy())
             paused = True
         except StepError as error:
             log(f"error: centerpivot is still on: {error}")

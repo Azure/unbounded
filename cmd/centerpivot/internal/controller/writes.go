@@ -31,12 +31,7 @@ type Writes struct {
 	// replaced, and when.
 	written map[string][]written
 	// A hold may already be durable before it appears in the app index.
-	holds map[string]pendingHold
-}
-
-type pendingHold struct {
-	machine string
-	at      time.Time
+	holds map[string]map[string]time.Time
 }
 
 func (w *Writes) held(app, machine string) {
@@ -48,32 +43,46 @@ func (w *Writes) held(app, machine string) {
 	defer w.mu.Unlock()
 
 	if w.holds == nil {
-		w.holds = map[string]pendingHold{}
+		w.holds = map[string]map[string]time.Time{}
 	}
 
 	now := w.now()
-	for key, hold := range w.holds {
-		if now.Sub(hold.at) >= staleFor {
+	for key, hosts := range w.holds {
+		for host, at := range hosts {
+			if now.Sub(at) >= staleFor {
+				delete(hosts, host)
+			}
+		}
+
+		if len(hosts) == 0 {
 			delete(w.holds, key)
 		}
 	}
 
-	w.holds[app] = pendingHold{machine: machine, at: now}
+	if w.holds[app] == nil {
+		w.holds[app] = map[string]time.Time{}
+	}
+
+	w.holds[app][machine] = now
 }
 
-func (w *Writes) recentHold(app string) string {
+func (w *Writes) recentHolds(app string) []string {
 	if w == nil {
-		return ""
+		return nil
 	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if hold, ok := w.holds[app]; ok && w.now().Sub(hold.at) < staleFor {
-		return hold.machine
+	var hosts []string
+
+	for machine, at := range w.holds[app] {
+		if w.now().Sub(at) < staleFor {
+			hosts = append(hosts, machine)
+		}
 	}
 
-	return ""
+	return hosts
 }
 
 // written is a Machine's resourceVersion before a write, and when it was

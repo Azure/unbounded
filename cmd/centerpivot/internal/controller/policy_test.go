@@ -207,9 +207,11 @@ func TestPolicyRemovalDoesNotStrandStagedWork(t *testing.T) {
 	h, cm, s := newPolicyHarness(t)
 	require.NoError(t, s.Schedule(t.Context()))
 	h.runTo(PhaseStaging)
-	require.NoError(t, h.client.Delete(t.Context(), cm))
+
+	cm.Data[rollout.PolicyKey] = "policies: []"
+	require.NoError(t, h.client.Update(t.Context(), cm))
 	h.restart()
-	require.Error(t, s.Schedule(t.Context()))
+	require.NoError(t, s.Schedule(t.Context()))
 	h.runTo(PhaseRecovering)
 	h.drainer.recovered = true
 	h.reconcile()
@@ -310,7 +312,9 @@ func TestShorterPolicyAuthorizationSurvivesRemoval(t *testing.T) {
 	staged := h.reconcile()
 	require.Equal(t, 110*time.Minute, staged.Timing.Authorization)
 	assert.Equal(t, DefaultUpdateTimeout, staged.Timing.Update, "grant cleanup still has the full budget")
-	require.NoError(t, h.client.Delete(t.Context(), cm))
+
+	cm.Data[rollout.PolicyKey] = "policies: []"
+	require.NoError(t, h.client.Update(t.Context(), cm))
 	h.restart()
 	assert.Equal(t, staged.Timing, h.reconcile().Timing)
 }

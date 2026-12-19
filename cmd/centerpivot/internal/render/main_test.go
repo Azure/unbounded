@@ -88,6 +88,26 @@ func TestIndependentInstallation(t *testing.T) {
 	}
 
 	require.Error(t, o.render(templates, filepath.Join(templates, "rendered"), []byte(policies)))
+	o.previous = filepath.Join(t.TempDir(), "previous.json")
+	require.NoError(t, os.WriteFile(o.previous, []byte(`{"enabled":true,"allowedSources":[{"nebraskaURL":"https://previous.example.com","appID":"old"}]}`), 0o600))
+	out := t.TempDir()
+	require.NoError(t, o.render(templates, out, []byte(policies)))
+	data, err := os.ReadFile(filepath.Join(out, "02-configmap.yaml"))
+	require.NoError(t, err)
+
+	var cm corev1.ConfigMap
+	require.NoError(t, yaml.Unmarshal(data, &cm))
+	ctl, err := operatorapi.ReadControl(cm.Data[operatorapi.ControlKey])
+	require.NoError(t, err)
+	require.Len(t, ctl.Retained, 1)
+	assert.Equal(t, "old", ctl.Retained[0].AppID)
+	require.Len(t, ctl.Allowed, 1)
+	assert.Equal(t, "com.example.os", ctl.Allowed[0].AppID)
+
+	data, err = os.ReadFile(filepath.Join(out, "00-admission.yaml"))
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "previous.example.com")
+
 	o.selector = "not a selector"
 	require.Error(t, o.render(templates, t.TempDir(), []byte(policies)))
 }

@@ -47,6 +47,7 @@ type Drainer interface {
 }
 
 const (
+	emergencyReason = "cluster-wide emergency stop before finalize"
 	// pollInterval is how often a node waiting on its agent or its
 	// workloads is looked at again. Changes to its Node are seen at once.
 	pollInterval = 30 * time.Second
@@ -225,6 +226,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		}
 
 		next = p.state.idle(p.now, "the Node no longer matches the node-info selector")
+	case before.Phase == PhaseStaging || before.Phase == PhaseDraining:
+		stop, readErr := r.Policies.permission(ctx, p.state)
+		p.now = r.now()
+
+		switch {
+		case stop:
+			next = p.state.idle(p.now, emergencyReason)
+		case readErr != nil:
+			// A repair may resume this operation only within its original deadline.
+			expired := before.Phase == PhaseStaging && p.state.operationExpired(p.now, p.settings) || before.Phase == PhaseDraining && (p.now.Sub(before.Since) >= p.settings.DrainDeadline || !p.settings.TimeLeftToFinalize(before.grantedAt(), p.now))
+			if expired {
+				next = p.state.idle(p.now, "authorization expired while waiting for rollout settings")
+			} else {
+				next = p.state
+				advanceErr = readErr
+			}
+		default:
+			next, after, advanceErr = r.advance(ctx, p)
+		}
 	default:
 		p.now = r.now()
 		next, after, advanceErr = r.advance(ctx, p)
@@ -311,6 +331,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// again to apply the timeout or recognize already-completed work.
 	if next.RequestToWrite() != nil && next.operationExpired(r.now(), p.settings) {
 		return reconcile.Result{RequeueAfter: conflictRetry}, endErr
+	}
+
+	if next.Phase == PhaseStaging && p.node != nil && !next.matchesCurrent(p.node, r.Keys.Request) {
+		stop, err := r.Policies.permission(ctx, next)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+
+		if stop || next.operationExpired(r.now(), p.settings) {
+			return reconcile.Result{RequeueAfter: conflictRetry}, endErr
+		}
 	}
 
 	if err := r.syncNode(ctx, p.node, next, true); err != nil {

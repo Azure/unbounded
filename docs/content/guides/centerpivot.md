@@ -538,6 +538,16 @@ and checks the node again as soon as a slot is free, starting its attempts
 from zero. Only centerpivot may set or change the state annotation; you can only
 remove it.
 
+## Emergency stop
+
+Edit `centerpivot-config` in the controller namespace. In `policies.yaml`,
+set `emergencyStop: true` at the top level, alongside the existing `policies`
+list. This stops new disruptions cluster-wide. Keep the controller running:
+it must recover displaced workloads, finish grant cleanup and observe any
+reboot already authorized. After investigating, set `emergencyStop: false`
+to resume. Resolve holds separately. To pause only one policy gracefully,
+use `maxUnavailable: 0` instead.
+
 ## Turn centerpivot off
 
 Pause one rollout by setting `maxUnavailable: 0` on its policy. Removing the

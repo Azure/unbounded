@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,6 +24,7 @@ import (
 )
 
 type options struct {
+	previous                           string
 	namespace, image, prefix, selector string
 	operations                         bool
 }
@@ -33,6 +35,7 @@ func main() {
 		file, output string
 	)
 	flag.StringVar(&file, "policies", "", "rollout policy document (required)")
+	flag.StringVar(&opts.previous, "retain-sources-from", "", "previous control.json while updates are still outstanding")
 	flag.StringVar(&output, "output-dir", "bin/centerpivot-direct", "directory for direct installation manifests")
 	flag.StringVar(&opts.namespace, "namespace", "unbounded-system", "controller namespace")
 	flag.StringVar(&opts.image, "image", "", "controller image (required)")
@@ -71,16 +74,36 @@ func (o options) render(templates, output string, data []byte) error {
 		return err
 	}
 
-	if len(sources) == 0 {
+	control := operatorapi.Control{Enabled: true, Allowed: sources}
+
+	if o.previous != "" {
+		data, err := os.ReadFile(o.previous)
+		if err != nil {
+			return err
+		}
+
+		old, err := operatorapi.ReadControl(string(data))
+		if err != nil {
+			return err
+		}
+
+		for _, source := range old.AdmissionSources() {
+			if !slices.Contains(sources, source) {
+				control.Retained = append(control.Retained, source)
+			}
+		}
+	}
+
+	if len(control.AdmissionSources()) == 0 {
 		return errors.New("at least one rollout policy is required")
 	}
 
-	expr, err := operatorapi.AllowedSourcesExpression(sources)
+	expr, err := operatorapi.AllowedSourcesExpression(control.AdmissionSources())
 	if err != nil {
 		return err
 	}
 
-	raw, err := json.Marshal(operatorapi.Control{Enabled: true, Allowed: sources})
+	raw, err := json.Marshal(control)
 	if err != nil {
 		return err
 	}
