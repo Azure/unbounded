@@ -526,7 +526,7 @@ class ObservationTest(unittest.TestCase):
     def test_missing_slot_needs_a_fresh_blocked_pass_with_the_canary_due(self) -> None:
         self.ctx.update.update(filename="update", size=1, sha384=SHA384)
         self.env.nebraska.create_app = unittest.mock.Mock(return_value=unittest.mock.Mock(id="fresh"))
-        self.env.allow_sources = unittest.mock.Mock()
+        self.env.install_policy = unittest.mock.Mock()
         self.env.policy = unittest.mock.Mock()
         self.env.wait_for_source = unittest.mock.Mock()
         fresh = 'centerpivot_nodes{app="acl-fresh",policy="e2e",version="3.0.1"} 1\n'
@@ -558,11 +558,11 @@ class ObservationTest(unittest.TestCase):
                 self.ctx.monitor.all.return_value = samples
                 self.ctx.enable(observe_rebuild=True, **e2e.REBUILD_SETTINGS)
                 self.assertEqual(self.ctx.results[-1]["ok"], ok)
-        enabled = self.env.policy.call_args.args[0]
+        enabled = self.env.install_policy.call_args.args[0]
         self.assertEqual(enabled["maxUnavailable"], 1)
         self.assertEqual(enabled["apps"][0]["name"], "acl-fresh")
         self.env.wait_for_source.assert_not_called()
-        self.env.allow_sources.assert_called_with(self.ctx.front.update_url, ["fresh"])
+        self.env.install_policy.assert_called_with(enabled,operations=True)
 
     def test_rebuild_observes_the_missing_node_while_admission_is_pending(self) -> None:
         self.env.record["install"] = e2e.INSTALL_OPERATOR

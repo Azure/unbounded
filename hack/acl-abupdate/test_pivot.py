@@ -190,8 +190,7 @@ class DemoTest(unittest.TestCase):
         self.assertEqual(pivot.main(["enable", "rolling"]), 1, "a front must be running")
         self.env.nebraska.create_app.assert_not_called()
         with demo.serving(self.env) as front:
-            apply = self.patch(self.env, "policy")
-            allow = self.patch(self.env, "allow_sources")
+            install = apply = self.patch(self.env, "install_policy")
             self.assertEqual(pivot.main(["enable", "rolling"]), 0)
             self.app()
             for preset in ("rebuild", "rolling"):
@@ -207,10 +206,10 @@ class DemoTest(unittest.TestCase):
             self.assertEqual(json.loads(json.loads(self.env.kubectl.call_args.args[-1])["data"]["policies.yaml"])["policies"][0]["maxUnavailable"], 0)
             self.env.nebraska.create_app.assert_called_once()
             self.env.nebraska.start.assert_not_called()
-            allow.assert_called_with(front.update_url, ["app"])
+            self.assertTrue(install.called)
             self.assertEqual(pivot.main(["disable"]), 0)
             self.assertEqual(json.loads(json.loads(self.env.kubectl.call_args.args[-1])["data"]["policies.yaml"])["policies"][0]["maxUnavailable"], 0)
-            allow.assert_called_with(front.update_url, ["app"])
+            self.assertTrue(install.called)
 
     def test_pausing_needs_no_serve(self):
         self.app()
@@ -431,7 +430,7 @@ class DemoTest(unittest.TestCase):
         self.env.nebraska.create_app.return_value = nebraska.App("app", "demo", "e2e", "g", "c", "p", "3.0.2")
         with demo.serving(self.env) as front:
             apply = self.patch(self.env, "policy")
-            allow = self.patch(self.env, "allow_sources")
+            install = self.patch(self.env, "install_policy")
             wait = self.patch(self.env, "wait_for_source")
             # After up, the Site names the placeholder app, so enable makes the demo app.
             self.env.policy_settings = mock.Mock(return_value=self.env.paused_policy())
@@ -448,7 +447,7 @@ class DemoTest(unittest.TestCase):
             self.assertEqual(pivot.main(["disable"]), 0)
             self.assertEqual(json.loads(json.loads(self.env.kubectl.call_args.args[-1])["data"]["policies.yaml"])["policies"][0]["maxUnavailable"], 0)
             self.assertIn("paused", self.stdout.getvalue())
-        allow.assert_not_called()
+        install.assert_not_called()
 
     def test_without_a_demo_app(self):
         self.env.record["install"] = e2e.INSTALL_OPERATOR

@@ -192,9 +192,7 @@ def enable(env: e2e.E2E, preset: str) -> None:
     front = active_front(env)
     if has_demo_app(spec):
         app = app_for(env, spec)
-        if not env.operator:
-            env.allow_sources(front.update_url, [app.id])
-        env.policy(e2e.center_pivot(front.update_url, app.id, settings))
+        env.activate(e2e.center_pivot(front.update_url, app.id, settings))
         if env.operator:
             # The operator renders the app into the node admission policy from the policy.
             env.wait_for_source(front.update_url, app.id)

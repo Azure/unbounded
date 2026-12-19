@@ -93,6 +93,10 @@ hack/acl-abupdate/centerpivot_e2e.py test                 # up, every scenario, 
 hack/acl-abupdate/centerpivot_e2e.py test --external-trident  # rolling with a host-selected prefix
 ```
 
+Direct installation first verifies inventory and admission with only the Machine CRD.
+The harness then installs the provisioning APIs the test workers need and enables
+MachineOperation coordination. Workers register a separate node-info selector.
+
 `--external-trident` installs directly from rendered manifests. Before the
 workers join, the hosts select `updates.example.com` in a systemd drop-in.
 The controller and admission policy use the same prefix. The rolling test

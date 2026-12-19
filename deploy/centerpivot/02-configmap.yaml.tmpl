@@ -15,7 +15,11 @@ data:
     probeAddr: ":8081"
     enableLeaderElection: true
     tridentAnnotationPrefix: {{ $prefix | quote }}
-    machineOperations: true
+    machineOperations: {{ ne .MachineOperations "false" }}
     nodeInfoSelector:
+{{- if .SelectorKey }}
+      {{ .SelectorKey | quote }}: {{ .SelectorValue | quote }}
+{{- else }}
       centerpivot.unbounded-cloud.io/managed: "true"
-  control.json: '{"enabled":false,"allowedSources":[]}'
+{{- end }}
+  control.json: {{ default `{"enabled":false,"allowedSources":[]}` .Control | quote }}

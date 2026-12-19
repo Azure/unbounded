@@ -23,9 +23,11 @@ rules:
   - apiGroups: ["unbounded-cloud.io"]
     resources: ["machines"]
     verbs: ["get", "list", "watch", "patch"]
+{{- if ne .MachineOperations "false" }}
   - apiGroups: ["unbounded-cloud.io"]
     resources: ["machineoperations"]
     verbs: ["get", "list", "watch"]
+{{- end }}
   # The drain, with kubectl drain's rules.
   - apiGroups: [""]
     resources: ["pods"]

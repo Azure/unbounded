@@ -14,6 +14,10 @@ spec:
       app.kubernetes.io/name: centerpivot
   template:
     metadata:
+{{- if .SelectorKey }}
+      annotations:
+        unbounded-cloud.io/centerpivot-config-hash: {{ list .MachineOperations .SelectorKey .SelectorValue .TridentAnnotationPrefix | toJson | sha256sum | quote }}
+{{- end }}
       labels:
         app.kubernetes.io/name: centerpivot
     spec:
@@ -23,9 +27,15 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
             nodeSelectorTerms:
               - matchExpressions:
+{{- if .SelectorKey }}
+                  - key: {{ .SelectorKey | quote }}
+                    operator: NotIn
+                    values: [{{ .SelectorValue | quote }}]
+{{- else }}
                   - key: centerpivot.unbounded-cloud.io/managed
                     operator: NotIn
                     values: ["true"]
+{{- end }}
       containers:
         - name: centerpivot
           image: {{ default "ghcr.io/azure/centerpivot:dev" .Image }}
@@ -34,7 +44,7 @@ spec:
             - controller
             - --config=/etc/centerpivot/config.yaml
           env:
-            # The namespace of the Sites' CA ConfigMaps and the leader lease.
+            # The namespace of policy and CA ConfigMaps and the leader lease.
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

@@ -37,6 +37,7 @@ reads it at the agent's `goalstates.HostMachineIDPath`.
 | `internal/controller` | The scheduler that hands out update slots, and the node reconciler, which takes one step for one node per pass. |
 | `internal/drain` | `kubectl drain`'s rules, a step at a time, and whether the workloads moved off a node have recovered. |
 | `internal/omaha` | Nebraska's update check, and the reports of an update's end, failed or finished, all shaped like trident-acl-agent's own. |
+| `internal/render` | Source-tree tool for independent installations. |
 | `internal/rollout` | Policy decoding, validation, defaults and update budgets shared with installers. |
 | `internal/identity` | The agent's Nebraska instance ID, os-release parsing, and the `agent-info` annotation. |
 | `internal/nodeinfo` | The node-info DaemonSet, which publishes `agent-info` until Trident does. |

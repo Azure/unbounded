@@ -105,6 +105,7 @@ SNAPSHOT = "joined"
 
 PREFIX = "centerpivot.unbounded-cloud.io"
 MANAGED_LABEL = f"{PREFIX}/managed"
+POLICY_SELECTOR = "example.com/worker=acl"
 CANARY_LABEL = f"{PREFIX}/canary"
 PAUSED_LABEL = f"{PREFIX}/paused"
 APP_LABEL = f"{PREFIX}/app"
@@ -920,8 +921,6 @@ class E2E:
         else:
             self.render("machina", {"Namespace": NAMESPACE, "ControllerImage": MACHINA_IMAGE,
                                     "APIServerEndpoint": self.api_server, "ExperimentalContainerIsolation": "false"})
-            self.render("centerpivot", {"Namespace": NAMESPACE, "Image": CENTERPIVOT_IMAGE,
-                                        "TridentAnnotationPrefix": self.trident_prefix})
         self.nebraska.build()
 
     def build_operator(self) -> None:
@@ -1032,6 +1031,43 @@ class E2E:
             raise StepError(f"{kind} {NAMESPACE}/{name} wasn't created")
         self.kubectl("-n", NAMESPACE, "rollout", "status", f"{kind}/{name}", f"--timeout={int(timeout)}s")
 
+    def install_policy(self, spec: dict[str, Any], *, operations: bool) -> None:
+        policy = {"name": SITE, **spec}
+        source = BUILD / "policies.yaml"
+        source.write_text(json.dumps({"policies": [policy]}))
+        output = BUILD / "manifests" / "policy"
+        shutil.rmtree(output, ignore_errors=True)
+        must(["go", "run", "./cmd/centerpivot/internal/render", "--policies", str(source), "--output-dir", str(output),
+              "--image", CENTERPIVOT_IMAGE, "--trident-prefix", self.trident_prefix, "--node-info-selector", POLICY_SELECTOR,
+              *(["--machine-operations"] if operations else [])], cwd=REPO, timeout=600)
+        for path in sorted(output.glob("*.yaml")):
+            manifest = path.read_text().replace("imagePullPolicy: Always", "imagePullPolicy: IfNotPresent")
+            self.kubectl("apply", "-f", "-", input=manifest)
+        self.wait_for_workload("deployment", "centerpivot")
+        self.policy(spec)
+
+    def check_machine_only(self) -> None:
+        """Before installing the APIs needed to provision workers, exercise the reduced installation."""
+        self.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE}})
+        self.kubectl("apply", "-f", str(REPO / "deploy/machina/crd/unbounded-cloud.io_machines.yaml"))
+        self.kubectl("wait", "--for=condition=Established", "crd/machines.unbounded-cloud.io", "--timeout=120s")
+        node = self.spec.node_container
+        self.apply({"apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "Machine",
+                    "metadata": {"name": node, "labels": {f"{PREFIX}/policy": SITE}}})
+        self.install_policy(self.paused_policy(), operations=False)
+        if not poll(120, lambda: "missing_identity" in self.blocked()):
+            raise StepError("the Machine-only scheduler didn't account for a Node without worker identity")
+        for app in (PAUSED_APP_ID, "unconfigured"):
+            request = json.dumps({"server": self.update_url, "appId": app}, separators=(",", ":"))
+            result = self.kubectl("annotate", "node", node, f"{self.trident_prefix}/update-request={request}",
+                                  "--dry-run=server", f"--as=system:serviceaccount:{NAMESPACE}:centerpivot", check=False)
+            if app == PAUSED_APP_ID and result.returncode or app != PAUSED_APP_ID and (
+                    not result.returncode or "centerpivot-node-restriction" not in result.stderr):
+                raise StepError(f"unexpected admission decision for {app}: {result.stderr}")
+        self.kubectl("delete", "machine", node)
+        self.kubectl("-n", NAMESPACE, "delete", "daemonset/centerpivot-node-info", "deployment/centerpivot")
+        log("Machine-only inventory and admission checks passed before provisioning")
+
     def install_centerpivot(self, ca: str) -> None:
         """centerpivot, with its image loaded into kind and imported into each VM's containerd, for
         node-info: through the operator, by turning it on, paused, for the Site, or from its
@@ -1041,11 +1077,10 @@ class E2E:
         self.apply({"apiVersion": "v1", "kind": "ConfigMap",
                     "metadata": {"name": CA_CONFIGMAP, "namespace": NAMESPACE}, "data": {"ca.crt": ca}})
         if self.operator:
+            self.policy(self.paused_policy())
             self.apply(site_manifest(self.spec, {"enabled": True}))
         else:
-            for name in ("05-admission.yaml", "01-rbac.yaml", "02-configmap.yaml", "03-deployment.yaml", "04-node-info.yaml"):
-                self.kubectl("apply", "-f", str(self.manifest("centerpivot", name)))
-        self.policy(self.paused_policy())
+            self.install_policy(self.paused_policy(), operations=True)
         for vm in self.vms:
             self.kubectl("label", "machine", vm.name, f"{PREFIX}/policy={SITE}")
         self.wait_for_workload("deployment", "centerpivot")
@@ -1208,15 +1243,11 @@ class E2E:
                  {"op": "remove", "path": path}]
         self.kubectl("patch", "machine", name, "--type=json", "-p", json.dumps(patch))
 
-    def allow_sources(self, server: str, app_ids: list[str]) -> None:
-        patch = [{"op": "replace", "path": "/spec/variables",
-                  "value": [{"name": "allowedSources", "expression": allowed_sources(server, app_ids)}]}]
-        self.kubectl("patch", "validatingadmissionpolicy", "centerpivot-node-restriction", "--type=json",
-                     "-p", json.dumps(patch))
-
-        control = {"enabled": True, "allowedSources": [{"nebraskaURL": server, "appID": app} for app in app_ids]}
-        self.kubectl("-n", NAMESPACE, "patch", "configmap", "centerpivot", "--type=merge", "-p",
-                     json.dumps({"data": {"control.json": json.dumps(control)}}))
+    def activate(self, spec: dict[str, Any]) -> None:
+        if self.operator:
+            self.policy(spec)
+        else:
+            self.install_policy(spec, operations=True)
 
     def wait_for_source(self, server: str, app_id: str, timeout: float = 120) -> None:
         """Wait for the operator to let update requests name server and app_id."""
@@ -1333,6 +1364,7 @@ class E2E:
         doc = json.loads(must([str(BUILD / "bin" / "kubectl-unbounded"), "machine", "manual-bootstrap", vm.name,
                                "--site", SITE, "--variant", "ignition", "--agent-url", AGENT_URL,
                                "--agent-sha256", digest, "--node-label", f"{MANAGED_LABEL}=true",
+                               *(["--node-label", POLICY_SELECTOR] if not self.operator else []),
                                "--node-ip", vm.address], env=env, timeout=120))
         local = self.kubectl("config", "view", "--minify", "--raw", "-o",
                              "jsonpath={.clusters[0].cluster.server}").stdout.strip()
@@ -1537,6 +1569,8 @@ def up(e2e: E2E) -> None:
     e2e.cluster.load_image(CENTERPIVOT_IMAGE)
     if e2e.operator:
         e2e.cluster.load_image(OPERATOR_IMAGE)
+    if not e2e.operator:
+        e2e.check_machine_only()
     e2e.install_control_plane()
     tls = serve.make_tls(TLS_DIR, [f"IP:{e2e.spec.gateway}"], run=host_run, log=log)
     ca = tls.ca_cert.read_text()
@@ -1795,13 +1829,11 @@ class Context:
         problem = budget_problem(values)
         if problem:
             raise StepError(problem)
-        if not self.e2e.operator:
-            self.e2e.allow_sources(self.front.update_url, [self.app.id])
         spec = center_pivot(self.front.update_url, self.app.id, values)
         if observe_rebuild:
             # The scheduler labels its node count with the policy's app name, not the Nebraska ID.
             spec["apps"][0]["name"] = f"{APP_NAME}-{self.app.id}"
-        self.e2e.policy(spec)
+        self.e2e.activate(spec)
         if observe_rebuild:
             self.check_missing_slot(time.monotonic())
         elif self.e2e.operator:
