@@ -73,6 +73,7 @@ pub struct PrimaryView {
 
 /// Shared runtime state.
 pub struct Shared {
+    pub prefills: Arc<crate::prefill::Prefills>,
     pub config: Config,
     pub cluster: RefCell<String>,
     /// Lease renewals and small named reads.
@@ -231,6 +232,7 @@ pub(crate) mod tests {
             rotation: Default::default(),
         };
         Rc::new(Shared {
+            prefills: Default::default(),
             identity: "p1/00".into(),
             nonce: "00".into(),
             config,

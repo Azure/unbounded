@@ -23,6 +23,10 @@ const CLUSTER_SENTINEL: &str = "cluster";
 
 /// Embedded authority service as seen by dataplane startup.
 pub trait ClusterControl: Send + Sync + 'static {
+    fn prefills(&self) -> std::sync::Arc<racer_authority::prefill::Prefills> {
+        Default::default()
+    }
+
     /// Wait up to `timeout` for durable cluster state; return cluster and device selector.
     fn bootstrap(&self, timeout: Duration) -> std::result::Result<Bootstrapped, BootstrapError>;
 
@@ -125,6 +129,7 @@ fn start_with(
     };
     let reporter = control.clone();
     let managed = Managed {
+        prefills: control.prefills(),
         endpoints: control.endpoints(),
         report: std::sync::Arc::new(move |capacity, rails| reporter.report(capacity, rails)),
     };
@@ -275,6 +280,7 @@ mod tests {
 
     fn managed() -> Managed {
         Managed {
+            prefills: Default::default(),
             endpoints: Default::default(),
             report: std::sync::Arc::new(|_, _| {}),
         }

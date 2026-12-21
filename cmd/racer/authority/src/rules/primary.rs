@@ -398,7 +398,7 @@ impl Contend {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{entropy::Failing, rules::state::Term};
     use racer_core::rng::SplitMix64;
@@ -487,6 +487,28 @@ mod tests {
 
     fn seeded(inv: &Inventory, prev: Option<(&StateRecord, &Image)>, seed: u64) -> PassPlan {
         pass(inv, prev, None, &mut SplitMix64::new(seed)).unwrap()
+    }
+
+    pub(crate) fn prefill_pool() -> (Inventory, Ownership, Image) {
+        let mut inv = inventory(3);
+        for (i, pod) in inv.pods.values_mut().enumerate() {
+            pod.annotations.insert(
+                annotations::REPORT.into(),
+                json!({"rdma_nics": [], "capacity_bytes": (i+1)*100}).to_string(),
+            );
+        }
+        label(&mut inv, 1, "gpu", "yes");
+        label(&mut inv, 2, "gpu", "yes");
+        add_cache(
+            &mut inv,
+            1,
+            json!({
+                "nodeSelector": {"matchLabels": {"gpu": "yes"}},
+                "origin": {"azure": {"containerURL": "https://account.blob.core.windows.net/models"}}
+            }),
+        );
+        let image = seeded(&inv, None, 1).image.unwrap();
+        (inv, ownership(), image)
     }
 
     fn members(p: PassPlan) -> usize {

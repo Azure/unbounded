@@ -29,6 +29,10 @@ fn main() -> std::process::ExitCode {
 struct Embedded(racer_authority::Handle);
 
 impl ClusterControl for Embedded {
+    fn prefills(&self) -> std::sync::Arc<racer_authority::prefill::Prefills> {
+        self.0.prefills()
+    }
+
     fn bootstrap(&self, timeout: Duration) -> Result<Bootstrapped, BootstrapError> {
         match self.0.bootstrap(timeout) {
             Ok(bootstrap) => Ok(Bootstrapped {

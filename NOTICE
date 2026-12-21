@@ -1004,6 +1004,13 @@ notices:
         link: https://docs.rs/crate/prometheus-client/0.23.1/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/prometheus-client/0.23.1/source/LICENSE-MIT
+  - dependency: quick-xml
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2016 Johann Tuffe
+    license:
+      - name: MIT License
+        link: https://docs.rs/crate/quick-xml/0.42.0/source/LICENSE-MIT.md
   - dependency: rcgen
     ecosystem: cargo
     copyright:

@@ -51,6 +51,7 @@ pub struct Diagnostics {
 
 /// State shared with other threads.
 struct Outer {
+    prefills: Arc<crate::prefill::Prefills>,
     bootstrap: Mutex<Option<Result<Bootstrap, Error>>>,
     bootstrapped: Condvar,
     report: Mutex<Option<Report>>,
@@ -211,6 +212,7 @@ impl Authority {
             rng.fill(&mut nonce).map_err(|_| Error::Io)?;
             let nonce: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
             let shared = Rc::new(Shared {
+                prefills: outer.prefills.clone(),
                 identity: format!("{}/{nonce}", config.pod_name),
                 nonce,
                 config,
@@ -236,6 +238,8 @@ impl Authority {
             });
             let primary_changed = Rc::new(RefCell::new((String::new(), None)));
             rt::spawn(bootstrap(shared.clone(), outer.clone()))?;
+            rt::spawn(crate::prefill::watch(shared.clone()))?;
+            rt::spawn(crate::prefill::report(shared.clone()))?;
             rt::spawn(seat::discovery(
                 shared.clone(),
                 endpoints.clone(),
@@ -380,6 +384,7 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 impl Outer {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            prefills: Default::default(),
             bootstrap: Mutex::new(None),
             bootstrapped: Condvar::new(),
             report: Mutex::new(None),
@@ -574,6 +579,10 @@ async fn reporter(shared: Rc<Shared>, outer: Arc<Outer>, signal: Signal) {
 }
 
 impl Handle {
+    pub fn prefills(&self) -> Arc<crate::prefill::Prefills> {
+        self.outer.prefills.clone()
+    }
+
     /// Wait for the cluster ID and block device pattern. Does not wait for
     /// dataplane enrollment.
     pub fn bootstrap(&self, timeout: Duration) -> Result<Bootstrap, Error> {

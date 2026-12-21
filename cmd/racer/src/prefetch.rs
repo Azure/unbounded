@@ -9,6 +9,7 @@ use crate::error::{Error, Result};
 
 pub mod api;
 pub mod metrics;
+pub(crate) mod prefill;
 pub mod registry;
 pub mod service;
 #[cfg(test)]

@@ -18,6 +18,7 @@ use crate::model::VersionMetadata;
 use crate::model::WorkerId;
 use crate::peer::forwarding::VerifiedRequest;
 use crate::peer::protocol::PeerResponse;
+use crate::peer::protocol::PrefillPin;
 use crate::peer::server::LocalPageService;
 use crate::runtime::Cancellation;
 use crate::runtime::RequestScope;
@@ -134,7 +135,7 @@ enum Work {
         ChargedOriginContext,
     ),
     /// Whether this worker's disk index holds the page.
-    Probe(PageId),
+    Probe(PageId, Option<PrefillPin>),
     Cached(PageId),
     Resolve(
         MetadataSelector,
@@ -418,15 +419,20 @@ impl WorkerDirectory {
     }
 
     /// Whether the page's owning worker has it on disk.
-    pub(crate) async fn probe_page(&self, page: PageId, scope: &RequestScope) -> Result<bool> {
+    pub(crate) async fn probe_page(
+        &self,
+        page: PageId,
+        pin: Option<&PrefillPin>,
+        scope: &RequestScope,
+    ) -> Result<bool> {
         let owner = self.page_owner(&page)?;
         let local_page = page.clone();
         self.dispatch(
             owner,
             scope,
             None,
-            || Ok(Work::Probe(page)),
-            move |local, _| Box::pin(async move { probe(&local, &local_page) }),
+            || Ok(Work::Probe(page, pin.cloned())),
+            move |local, _| Box::pin(async move { probe(&local, &local_page, pin, scope).await }),
             |value| match value {
                 Value::Resident(resident) => Ok(resident),
                 _ => Err(Error::StaleFlight),
@@ -827,14 +833,30 @@ impl mailbox::executor::Handler<Work, Value, AcquisitionBudget, RequestScope> fo
 }
 
 /// Whether this worker's disk index holds `page`.
-fn probe(local: &Coordinator, page: &PageId) -> Result<bool> {
-    Ok(local
-        .fill
-        .dependencies
-        .writer
-        .index()
-        .lookup(page)?
-        .is_some())
+async fn probe(
+    local: &Coordinator,
+    page: &PageId,
+    pin: Option<&PrefillPin>,
+    scope: &RequestScope,
+) -> Result<bool> {
+    let index = local.fill.dependencies.writer.index();
+    let Some(pin) = pin else {
+        return Ok(index.lookup(page)?.is_some());
+    };
+    let validated = if index.needs_pin_validation(page) {
+        let Some(token) = local
+            .fill
+            .verified_disk_copy(page, scope)
+            .await?
+            .and_then(|copy| copy.disk_token)
+        else {
+            return Ok(false);
+        };
+        Some(token)
+    } else {
+        None
+    };
+    index.pin(page, &pin.uid, pin.sequence, validated.as_ref())
 }
 
 async fn execute(
@@ -851,9 +873,11 @@ async fn execute(
             )))
         }
         Work::WarmLocal(page) => local.fill.warm_local(&page, scope).await.map(Value::Page),
-        Work::Probe(page) => probe(local, &page).map(Value::Resident),
+        Work::Probe(page, pin) => probe(local, &page, pin.as_ref(), scope)
+            .await
+            .map(Value::Resident),
         Work::PrefetchFill(page, metadata, membership, envelope) => {
-            if probe(local, &page)? {
+            if probe(local, &page, None, scope).await? {
                 return Ok(Value::Prefetched(
                     racer_core::prefetch::PageResult::Resident,
                 ));

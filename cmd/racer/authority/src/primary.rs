@@ -712,6 +712,13 @@ async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
                     }
                     install_record(shared, *record, confirmed)?;
                     install_image(shared, image);
+                    if ready && let Some(image) = shared.image() {
+                        shared.prefills.assign(
+                            &image.publication,
+                            &t.inventory.borrow(),
+                            &ownership,
+                        );
+                    }
                 }
                 update_discovery(t, &live, desired, eligible);
                 return Ok(());

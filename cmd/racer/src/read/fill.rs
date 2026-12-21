@@ -1512,15 +1512,8 @@ impl Fill {
             }
             // Copy-only forbids new acquisition, not reclamation of idle local
             // buffers. Disk staging needs the same headroom as an acquire read.
-            match self.local_disk_copy(page, scope).await {
-                Ok(Some(UnverifiedPage { copy, .. })) => {
-                    return Ok(Some((copy.metadata, copy.ciphertext)));
-                }
-                Err(Error::CorruptRecord) => {
-                    self.metrics.record(Event::CorruptMiss, 1);
-                }
-                Ok(None) | Err(Error::MissingKey | Error::Io | Error::Os(_)) => {}
-                Err(error) => return Err(error),
+            if let Some(UnverifiedPage { copy, .. }) = self.verified_disk_copy(page, scope).await? {
+                return Ok(Some((copy.metadata, copy.ciphertext)));
             }
             if !join {
                 return Ok(None);
@@ -1545,6 +1538,21 @@ impl Fill {
                 }
             }
         })
+    }
+
+    pub(super) async fn verified_disk_copy(
+        &self,
+        page: &PageId,
+        scope: &RequestScope,
+    ) -> Result<Option<UnverifiedPage>> {
+        match self.local_disk_copy(page, scope).await {
+            Err(Error::CorruptRecord) => {
+                self.metrics.record(Event::CorruptMiss, 1);
+                Ok(None)
+            }
+            Err(Error::MissingKey | Error::Io | Error::Os(_)) => Ok(None),
+            result => result,
+        }
     }
 
     /// Coalesce only local disk work, with no origin context or election rights.

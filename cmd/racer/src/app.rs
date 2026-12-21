@@ -582,6 +582,9 @@ impl Application {
             ctx.clone(),
         )?;
         node.workers.prefetch.configure(Default::default())?;
+        if let Some(managed) = &config.managed_control {
+            let _ = node.workers.prefetch.prefills.set(managed.prefills.clone());
+        }
         node.inventory.update(discovered_nics.clone())?;
         if config.enable_rdma {
             node.native.place(&plan)?;
@@ -1087,6 +1090,7 @@ pub struct WorkerApplication {
     ingress_peers: futures::stream::FuturesUnordered<Operation<'static, ()>>,
 
     next_health: std::time::Instant,
+    prefills: Option<crate::prefetch::prefill::Worker>,
 
     /// Next ciphertext holder sample (`racer_ciphertext_holder_bytes`).
     next_holder_sample: std::time::Instant,
@@ -1658,6 +1662,9 @@ impl WorkerApplication {
             local: config.node.clone(),
             cache_preparing_generation: 0,
             next_health: started,
+            prefills: config.managed_control.as_ref().map(|managed| {
+                crate::prefetch::prefill::Worker::new(managed.prefills.clone(), started)
+            }),
             next_holder_sample: started,
             pressure: WorkerPressure::new(
                 config.memory_pressure,
@@ -2030,6 +2037,29 @@ impl WorkerApplication {
         }
         let now = self.ctx().now();
         if now >= self.next_health {
+            if !self.stopping
+                && let Some(prefills) = &mut self.prefills
+                && prefills.due(now)
+                && let Ok(snapshot) = self.snapshots.current()
+            {
+                self.store.writer.index().retain_pins(|uid| {
+                    let (cache, floor) = prefills.pin_floor(uid, snapshot.sequence.0)?;
+                    prefill_pin_floor(&snapshot, &cache, floor)
+                });
+                if self.worker == self.node.control_worker {
+                    prefills.run(
+                        &snapshot,
+                        &self.coordinator,
+                        &self.node.azure,
+                        &self.runtime.reactor,
+                    );
+                }
+                prefills.handoff(
+                    snapshot.sequence.0,
+                    self.store.writer.index(),
+                    &self.coordinator,
+                );
+            }
             self.observe_memory(now);
             self.sample_ciphertext_holders(now);
             self.reclaim_cache_under_pressure();
@@ -2724,6 +2754,16 @@ fn prefetch_keeps(
     cache: &racer_wire::control::CacheId,
 ) -> bool {
     snapshot.caches.contains(cache) && snapshot.membership.serves(cache, local)
+}
+
+/// A selector change can leave the only resident copy outside the pool.
+/// Keep its pins until the replacement owners advance the ready sequence.
+fn prefill_pin_floor(
+    snapshot: &Snapshot,
+    cache: &racer_wire::control::CacheId,
+    floor: u64,
+) -> Option<u64> {
+    snapshot.caches.contains(cache).then_some(floor)
 }
 
 impl WorkerApplication {

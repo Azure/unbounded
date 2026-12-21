@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Azure/unbounded/cmd/gantry/gantrytest"
 )
 
 const (
@@ -101,12 +103,32 @@ metadata:
 	t.Logf("fetching %s@%s and blob %s through Gantry on %s", gantryRepo, manifestDigest, blobDigest, node)
 
 	h.mirrorFetch(node, "manifests", manifestDigest, manifest.mediaType)
-	h.mirrorFetch(node, "blobs", blobDigest, "")
 
 	originGets := h.gantryMetricSum(node, pods, "gantry_racer_origin_requests_total", `method="GET"`)
 	if originGets == 0 {
 		t.Fatal("Gantry made no upstream GET for a cold Racer read")
 	}
+
+	// A static prefill uses the same key and metadata as Gantry's first mirror read.
+	request, err := gantrytest.BlobRequest(upstreamRegistry, gantryRepo, blobDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.apply(fmt.Sprintf(`apiVersion: racer.unbounded-cloud.io/v1alpha1
+kind: ClusterCachePrefill
+metadata:
+  name: gantry-layer
+spec:
+  cacheName: %s
+  keys:
+    - key: %q
+      metadata: %q
+`, gantryCacheName, request.Key.String(), request.Metadata))
+	t.Cleanup(func() { h.kubectl("delete", "clustercacheprefill/gantry-layer") })
+	h.kubectl("wait", "--for=condition=Ready", "clustercacheprefill/gantry-layer", "--timeout=2m")
+	originGets = h.gantryMetricSum(node, pods, "gantry_racer_origin_requests_total", `method="GET"`)
+	h.mirrorFetch(node, "blobs", blobDigest, "")
 
 	served := h.gantryMetricSum(node, pods, "gantry_racer_mirror_requests_total", `status="200"`)
 

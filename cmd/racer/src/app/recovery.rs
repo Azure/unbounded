@@ -663,6 +663,7 @@ mod tests {
         old.shards[0].index.entries.push((
             page.clone(),
             IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 location: RecordLocation {
                     segment: append.0.id(),
@@ -811,6 +812,7 @@ mod tests {
                 number: PageNumber(0),
             },
             IndexedPage {
+                pins: vec![],
                 page_size: racer_wire::object::PageSize::DEFAULT,
                 location: RecordLocation {
                     segment: append.0.id(),

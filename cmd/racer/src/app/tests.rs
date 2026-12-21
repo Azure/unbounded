@@ -4475,6 +4475,27 @@ mod cache_publication {
         removed.caches = Arc::default();
         assert!(!crate::app::prefetch_keeps(&removed, &local, &narrow.id));
     }
+
+    #[test]
+    fn selector_change_keeps_prefill_pins_until_replacement_owners_are_ready() {
+        use crate::topology::tests::pool_tests::{NARROW, pooled};
+        let mut narrow = definition();
+        narrow.id = CacheId(NARROW.into());
+        let local = crate::topology::tests::fixtures::member(0, 4).node;
+        let inside = pooled(1, 4, vec![0, 1, 2], None);
+        assert!(inside.serves(&narrow.id, &local));
+        let left = pooled(2, 4, vec![1, 2], Some(&inside));
+        let mut snapshot = Snapshot::membership_fixture(Arc::new(left));
+        snapshot.sequence = wire::PublicationSequence(2);
+        snapshot.caches = Arc::new(vec![narrow.clone()].into());
+        assert!(!prefetch_keeps(&snapshot, &local, &narrow.id));
+
+        assert_eq!(prefill_pin_floor(&snapshot, &narrow.id, 0), Some(0));
+        let ready = snapshot.sequence.0;
+        assert_eq!(prefill_pin_floor(&snapshot, &narrow.id, ready), Some(2));
+        snapshot.caches = Arc::default();
+        assert_eq!(prefill_pin_floor(&snapshot, &narrow.id, 0), None);
+    }
 }
 
 mod lifecycle {
