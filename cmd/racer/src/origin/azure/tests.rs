@@ -67,6 +67,26 @@ impl AzureTransport for Rc<Fake> {
     fn retain(&self, live: &[&OriginDefinition]) {
         self.retained.borrow_mut().push(live.len());
     }
+
+    fn exchange_small<'a>(
+        &'a self,
+        url: &'a AzureContainerUrl,
+        head: MessageHead,
+        limit: usize,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, (MessageHead, Vec<u8>)> {
+        Box::pin(async move {
+            scope.check()?;
+            assert_eq!(url.container(), "models");
+            self.sent.borrow_mut().push(head);
+            let next = self.script.borrow_mut().pop_front().ok_or(Error::Io)?;
+            if next.body.len() > limit {
+                return Err(Error::BadGateway);
+            }
+            self.read.set(self.read.get() + 1);
+            Ok((next.head, next.body))
+        })
+    }
 }
 
 impl AzureExchange for FakeExchange {

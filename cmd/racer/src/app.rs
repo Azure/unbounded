@@ -1160,6 +1160,10 @@ pub struct WorkerApplication {
 
     snapshot_sequence: Option<racer_wire::control::PublicationSequence>,
 
+    membership_version: Option<racer_wire::control::MembershipVersion>,
+
+    prefill: Option<Rc<crate::prefill::Service>>,
+
     memory: Rc<MemoryCache>,
 
     caches: Vec<racer_wire::control::CacheDefinition>,
@@ -1236,6 +1240,9 @@ struct Tasks {
 
     /// Key delivery turns (control worker only).
     keyring: Turn,
+
+    /// CachePrefill snapshot and pin coordination turns (control worker only).
+    prefill: Turn,
 
     /// The peer listener (control worker only).
     peer: Option<Operation<'static, ()>>,
@@ -1604,6 +1611,17 @@ impl WorkerApplication {
             health: node.observations.health.clone(),
             ..Telemetry::default()
         };
+        let prefill = (worker == node.control_worker).then(|| {
+            Rc::new(crate::prefill::Service::new(
+                config.node.clone(),
+                coordinator.clone(),
+                runtime.reactor.clone(),
+                config
+                    .managed_control
+                    .as_ref()
+                    .and_then(|managed| managed.prefill_report.clone()),
+            ))
+        });
         Ok(Self {
             ingress_peers: futures::stream::FuturesUnordered::new(),
             #[cfg(test)]
@@ -1650,6 +1668,8 @@ impl WorkerApplication {
             started: false,
             stopping: false,
             snapshot_sequence: None,
+            membership_version: None,
+            prefill,
             memory,
             caches: Vec::new(),
             slab_directory: config.slab_directory.clone(),
@@ -1985,6 +2005,35 @@ impl WorkerApplication {
             .workers
             .prefetch
             .retain_caches(|cache| prefetch_keeps(&snapshot, &self.local, cache));
+        let active_prefills: std::collections::HashSet<racer_wire::control::PrefillId> = snapshot
+            .prefills
+            .iter()
+            .filter(|def| prefetch_keeps(&snapshot, &self.local, &def.cache))
+            .map(|def| def.id.clone())
+            .collect();
+        self.store.writer.retain_prefills(&active_prefills);
+        if self
+            .membership_version
+            .is_some_and(|prev| prev != snapshot.membership.version)
+        {
+            let membership = snapshot.membership.clone();
+            let local = self.local.clone();
+            self.store.writer.retain_owned_pins(|page| {
+                crate::topology::Placement::primary_owner(
+                    &membership,
+                    &page.version.object,
+                    page.number,
+                )
+                .as_ref()
+                    == Some(&local)
+            });
+        }
+        if let Some(prefill) = &self.prefill {
+            prefill.reconcile(&snapshot);
+            if prefill.is_sleeping() {
+                let _ = self.tasks.prefill.stop();
+            }
+        }
         current_scope.check()?;
         // Priority changes apply live: memory shares are recomputed now, disk
         // shares on the next ranking pass.
@@ -1993,6 +2042,7 @@ impl WorkerApplication {
             admission.reweigh();
         }
         self.caches = snapshot.caches.to_vec();
+        self.membership_version = Some(snapshot.membership.version);
         self.snapshot_sequence = Some(snapshot.sequence);
         Ok(())
     }
@@ -2027,6 +2077,7 @@ impl WorkerApplication {
             let refreshed = scope(&self.ctx().clock, self.timeout)
                 .and_then(|turn| self.refresh_snapshot(&turn));
             stage_result(worker, "snapshot-refresh", refreshed)?;
+            stage_result(worker, "prefill", self.poll_prefill(cx))?;
         }
         let now = self.ctx().now();
         if now >= self.next_health {
@@ -2348,6 +2399,24 @@ impl WorkerApplication {
         Ok(())
     }
 
+    /// Drive active `CachePrefill` listing, pinning, and status reporting when due.
+    fn poll_prefill(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        self.tasks.prefill.poll(cx)?;
+        if let Some(prefill) = &self.prefill
+            && prefill.needs_turn()
+        {
+            let prefill = prefill.clone();
+            let clock = self.ctx().clock.clone();
+            let timeout = self.timeout.max(Duration::from_secs(60));
+            self.tasks.prefill.restart(
+                || scope(&clock, timeout),
+                |turn| Box::pin(async move { prefill.run(turn).await }),
+            )?;
+            self.tasks.prefill.poll(cx)?;
+        }
+        Ok(())
+    }
+
     /// Finish teardown after drain: stop profiling and control, uninstall the
     /// endpoint, and mark the worker stopped. Runs before the ownership fence,
     /// so any I/O it starts is fenced.
@@ -2355,6 +2424,7 @@ impl WorkerApplication {
         Box::pin(async move {
             self.tasks.control.abandon();
             self.tasks.keyring.abandon();
+            self.tasks.prefill.abandon();
             if let Some(control) = &self.control {
                 control.shutdown(shutdown_scope).await?;
             }
@@ -2510,6 +2580,7 @@ impl crate::lifecycle::Service for WorkerApplication {
         }
         self.tasks.control.abandon();
         self.tasks.keyring.stop()?;
+        self.tasks.prefill.stop()?;
         Ok(())
     }
 

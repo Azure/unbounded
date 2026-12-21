@@ -66,6 +66,7 @@ pub(crate) fn publication(
 ) -> wire::Publication {
     wire::Publication {
         pools: Vec::new(),
+        prefills: Vec::new(),
         schema_version: racer_wire::control::SCHEMA_VERSION,
         cluster: config.cluster.clone(),
         sequence: wire::PublicationSequence(sequence),

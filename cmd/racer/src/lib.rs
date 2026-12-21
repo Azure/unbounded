@@ -31,6 +31,7 @@ pub mod model;
 pub mod origin;
 pub mod peer;
 pub mod prefetch;
+pub mod prefill;
 pub mod priority;
 pub mod rdma;
 pub mod read;

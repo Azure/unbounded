@@ -7,7 +7,10 @@ use crate::{
     limits,
     pki::DynamicClientVerifier,
     rt::{self, Executor, Listener, Notifier, Signal},
-    rules::rails::{self, Report},
+    rules::{
+        prefills::PrefillStatusReport,
+        rails::{self, Report},
+    },
     seat, server,
     shared::{Serving, Shared},
 };
@@ -55,6 +58,8 @@ struct Outer {
     bootstrapped: Condvar,
     report: Mutex<Option<Report>>,
     report_generation: AtomicU64,
+    prefill_statuses: Mutex<Vec<PrefillStatusReport>>,
+    prefill_generation: AtomicU64,
     stop: AtomicBool,
     diagnostics: Mutex<Diagnostics>,
 }
@@ -161,6 +166,8 @@ struct Ctl {
     endpoints: DiscoveredEndpoints,
     report_signal: Signal,
     seen_report: u64,
+    prefill_signal: Signal,
+    seen_prefills: u64,
     stop_at: Option<Instant>,
     done: bool,
 }
@@ -194,6 +201,7 @@ impl Authority {
     ) -> Result<Self, Error> {
         let endpoints: DiscoveredEndpoints = Default::default();
         let report_signal = Signal::default();
+        let prefill_signal = Signal::default();
         let shared = executor.enter(|| -> Result<Rc<Shared>, Error> {
             let kube = KubeConfig {
                 server: config.api_server.clone(),
@@ -248,6 +256,11 @@ impl Authority {
                 outer.clone(),
                 report_signal.clone(),
             ))?;
+            rt::spawn(prefill_reporter(
+                shared.clone(),
+                outer.clone(),
+                prefill_signal.clone(),
+            ))?;
             Ok(shared)
         })?;
         Ok(Self {
@@ -258,6 +271,8 @@ impl Authority {
                 endpoints,
                 report_signal,
                 seen_report: 0,
+                prefill_signal,
+                seen_prefills: 0,
                 stop_at: None,
                 done: false,
             },
@@ -331,6 +346,12 @@ impl Authority {
         Ok(())
     }
 
+    /// Publish coordinator-owned CachePrefill `/status` snapshots.
+    pub fn set_prefill_statuses(&self, statuses: Vec<PrefillStatusReport>) {
+        self.ctl.outer.set_prefill_statuses(statuses);
+        self.executor.notifier().notify();
+    }
+
     /// Point-in-time state, as of this call.
     pub fn diagnostics(&self) -> Diagnostics {
         self.executor
@@ -356,6 +377,11 @@ impl Ctl {
         if g != self.seen_report {
             self.seen_report = g;
             self.report_signal.notify();
+        }
+        let pg = outer.prefill_generation.load(Ordering::SeqCst);
+        if pg != self.seen_prefills {
+            self.seen_prefills = pg;
+            self.prefill_signal.notify();
         }
         update_diagnostics(shared, outer);
         if outer.stop.load(Ordering::SeqCst) {
@@ -384,6 +410,8 @@ impl Outer {
             bootstrapped: Condvar::new(),
             report: Mutex::new(None),
             report_generation: AtomicU64::new(0),
+            prefill_statuses: Mutex::new(Vec::new()),
+            prefill_generation: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             diagnostics: Mutex::new(Diagnostics::default()),
         })
@@ -402,6 +430,17 @@ impl Outer {
         *self.report.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
         self.report_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn set_prefill_statuses(&self, statuses: Vec<PrefillStatusReport>) {
+        let mut guard = self
+            .prefill_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard != statuses {
+            *guard = statuses;
+            self.prefill_generation.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     fn diagnostics(&self) -> Diagnostics {
@@ -573,6 +612,50 @@ async fn reporter(shared: Rc<Shared>, outer: Arc<Outer>, signal: Signal) {
     }
 }
 
+/// Write coordinator-owned CachePrefill `/status` updates as they change.
+async fn prefill_reporter(shared: Rc<Shared>, outer: Arc<Outer>, signal: Signal) {
+    let mut written: std::collections::BTreeMap<String, PrefillStatusReport> = Default::default();
+    let mut backoff = 1u64;
+    while !shared.stopping.get() {
+        let generation = signal.generation();
+        let wanted = outer
+            .prefill_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        written.retain(|uid, _| wanted.iter().any(|r| &r.id.0 == uid));
+        let mut retry = false;
+        for report in wanted {
+            if shared.stopping.get() {
+                return;
+            }
+            if written.get(&report.id.0) == Some(&report) {
+                continue;
+            }
+            match rt::timeout(
+                limits::API_TIMEOUT,
+                crate::primary::put_prefill_status(&shared.api, &report),
+            )
+            .await
+            {
+                Ok(Ok(true)) => {
+                    written.insert(report.id.0.clone(), report);
+                }
+                Ok(Ok(false)) | Ok(Err(_)) | Err(_) => {
+                    retry = true;
+                }
+            }
+        }
+        if retry {
+            rt::sleep(Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(30);
+            continue;
+        }
+        backoff = 1;
+        signal.changed(generation).await;
+    }
+}
+
 impl Handle {
     /// Wait for the cluster ID and block device pattern. Does not wait for
     /// dataplane enrollment.
@@ -618,6 +701,12 @@ impl Handle {
         self.outer.set_report(capacity_bytes, rdma_nics)?;
         self.notifier.notify();
         Ok(())
+    }
+
+    /// Publish coordinator-owned CachePrefill `/status` snapshots.
+    pub fn set_prefill_statuses(&self, statuses: Vec<PrefillStatusReport>) {
+        self.outer.set_prefill_statuses(statuses);
+        self.notifier.notify();
     }
 
     pub fn diagnostics(&self) -> Diagnostics {

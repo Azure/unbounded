@@ -621,6 +621,14 @@ pub mod paths {
 
     pub const CACHES: &str = "/apis/racer.unbounded-cloud.io/v1alpha1/clustercaches";
 
+    pub const PREFILLS: &str = "/apis/racer.unbounded-cloud.io/v1alpha1/cacheprefills";
+
+    pub fn prefill_status(ns: &str, name: &str) -> String {
+        format!(
+            "/apis/racer.unbounded-cloud.io/v1alpha1/namespaces/{ns}/cacheprefills/{name}/status"
+        )
+    }
+
     pub fn daemonset(ns: &str, name: &str) -> String {
         format!("/apis/apps/v1/namespaces/{ns}/daemonsets/{name}")
     }

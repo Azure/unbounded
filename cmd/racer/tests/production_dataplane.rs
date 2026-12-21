@@ -923,6 +923,7 @@ fn fixture_publication() -> Publication {
     let (client_socket, origin_socket) = canonical_socket_paths("production-fixture").unwrap();
     Publication {
         pools: Vec::new(),
+        prefills: Vec::new(),
         schema_version: racer_wire::control::SCHEMA_VERSION,
         cluster: ClusterId(CLUSTER.into()),
         sequence: PublicationSequence(1),

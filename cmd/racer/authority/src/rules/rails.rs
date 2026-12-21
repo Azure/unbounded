@@ -54,6 +54,7 @@ pub fn encode_nics(nics: &[RailMapping]) -> Result<Value, wire::Error> {
         }],
         caches: vec![],
         pools: vec![],
+        prefills: vec![],
     };
     let bytes = wire::encode_publication(&p)?;
     let mut v: Value = serde_json::from_slice(&bytes).map_err(|_| wire::Error::InvalidRequest)?;

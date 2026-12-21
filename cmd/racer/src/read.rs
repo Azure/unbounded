@@ -353,6 +353,11 @@ impl Coordinator {
         self.streams.directory()
     }
 
+    /// The node's origin adapter router.
+    pub(crate) fn origin(&self) -> &std::rc::Rc<dyn crate::origin::Origin> {
+        &self.fill.dependencies.origin
+    }
+
     /// The current membership, if a snapshot is published.
     pub(crate) fn current_membership(&self) -> Option<std::sync::Arc<crate::topology::Membership>> {
         self.snapshots

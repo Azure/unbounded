@@ -5485,3 +5485,106 @@ fn ciphertext_held_reports_staging_exclusive_and_writer_only_pins() {
     drop(reader);
     assert!(!f.store.writer.pins_only_writer(&id, &shared.ciphertext));
 }
+
+#[test]
+fn prefill_pins_pack_dedicated_segment_survive_churn_refcount_and_enforce_cap() {
+    use racer_wire::control::PrefillId;
+    use std::collections::HashSet;
+
+    let simulation = racer_io::sim::SimOs::new();
+    let env = racer_io::Env::sim(&simulation, racer_io::WorkerCtx::host());
+    let f = Fixture::new(&env);
+    let _ = futures::executor::block_on(f.store.open()).unwrap();
+    f.reactor.init().unwrap();
+    let index = f.store.writer.index();
+
+    let p1 = PrefillId("11111111-1111-4111-8111-111111111111".into());
+    let p2 = PrefillId("22222222-2222-4222-8222-222222222222".into());
+
+    // First write page 1 as an ordinary unpinned page in the evictable stream.
+    let unpinned_first = f.copy(1, 256);
+    let id1 = unpinned_first.ciphertext.envelope().page.clone();
+    f.enqueue(unpinned_first).unwrap();
+    drive(&f.reactor, f.store.writer.progress(1, &scope(&env))).unwrap();
+    assert!(!index.has_pinned_resident(&id1).unwrap());
+    assert_eq!(index.pinned_segments(), 0);
+
+    // Pinning page 1 re-appends it into the dedicated pinned segment so the
+    // unpinned segment stays evictable; pages 2..=4 pack into the same pinned segment.
+    let mut pinned_ids = Vec::new();
+    for number in 1..=4u8 {
+        let copy = f.copy(number, 256);
+        let id = copy.ciphertext.envelope().page.clone();
+        drive(
+            &f.reactor,
+            f.store.writer.persist_pinned(&p1, copy, &scope(&env)),
+        )
+        .unwrap();
+        assert!(index.has_pinned_resident(&id).unwrap());
+        assert!(index.has_prefill_resident(&p1, &id).unwrap());
+        pinned_ids.push(id);
+    }
+    assert_eq!(index.pinned_segments(), 1);
+
+    // Overlapping prefill p2 shares page 1 and page 2 without extra disk writes,
+    // and pins pages 5..=8 (hitting the 50% page cap of 8 out of 16).
+    for number in [1u8, 2, 5, 6, 7, 8] {
+        let copy = f.copy(number, 256);
+        let id = copy.ciphertext.envelope().page.clone();
+        drive(
+            &f.reactor,
+            f.store.writer.persist_pinned(&p2, copy, &scope(&env)),
+        )
+        .unwrap();
+        assert!(index.has_prefill_resident(&p2, &id).unwrap());
+        if number >= 5 {
+            pinned_ids.push(id);
+        }
+    }
+    assert_eq!(index.pinned_segments(), 1);
+
+    // A 9th distinct pinned page exceeds the 50% page budget and fails cleanly
+    // with InsufficientPinCapacity while leaving all 8 pinned pages intact.
+    let over = f.copy(9, 256);
+    let over_id = over.ciphertext.envelope().page.clone();
+    assert_eq!(
+        drive(
+            &f.reactor,
+            f.store.writer.persist_pinned(&p2, over, &scope(&env)),
+        ),
+        Err(Error::InsufficientPinCapacity)
+    );
+    assert!(!index.has_pinned_resident(&over_id).unwrap());
+
+    // Heavy unpinned write churn (32 distinct pages through an arena of capacity 16
+    // and only 1 remaining evictable segment) never evicts any of the 8 pinned pages.
+    for number in 20..52u8 {
+        let copy = f.copy(number, 256);
+        f.enqueue(copy).unwrap();
+        drive(&f.reactor, f.store.writer.progress(1, &scope(&env))).unwrap();
+    }
+    for id in &pinned_ids {
+        assert!(index.has_pinned_resident(id).unwrap());
+        let read = drive(&f.reactor, f.store.reader.read(id, &scope(&env)))
+            .unwrap()
+            .expect("pinned page must remain readable on disk");
+        assert_eq!(read.ciphertext.envelope().page, *id);
+    }
+
+    // Deleting p1 unpins pages 3..=4, while shared pages 1..=2 and p2's 5..=8
+    // stay guaranteed in cache.
+    let active_p2: HashSet<PrefillId> = [p2.clone()].into_iter().collect();
+    index.retain_prefills(&active_p2);
+    assert!(index.has_pinned_resident(&pinned_ids[0]).unwrap());
+    assert!(index.has_pinned_resident(&pinned_ids[1]).unwrap());
+    assert!(!index.has_pinned_resident(&pinned_ids[2]).unwrap());
+    assert!(!index.has_pinned_resident(&pinned_ids[3]).unwrap());
+    assert_eq!(index.pinned_segments(), 1);
+
+    // Deleting p2 releases the remaining pins, freeing the pinned segment for eviction.
+    index.retain_prefills(&HashSet::new());
+    assert_eq!(index.pinned_segments(), 0);
+    for id in &pinned_ids {
+        assert!(!index.has_pinned_resident(id).unwrap());
+    }
+}

@@ -590,6 +590,15 @@ impl StoreWriter {
     pub fn index(&self) -> &Rc<PageTable> {
         &self.index
     }
+    pub fn retain_prefills<S: std::hash::BuildHasher>(
+        &self,
+        active: &std::collections::HashSet<racer_wire::control::PrefillId, S>,
+    ) {
+        self.index.retain_prefills(active);
+    }
+    pub fn retain_owned_pins(&self, keep: impl FnMut(&PageId) -> bool) {
+        self.index.retain_owned_pins(keep);
+    }
     pub fn lease(&self, location: &RecordLocation) -> Result<SegmentLease> {
         self.segments
             .validate(location.segment, location.generation, &location.extent)?;
@@ -665,6 +674,67 @@ impl StoreWriter {
             scope.check()?;
             // A write superseded or discarded under pressure is not admitted.
             self.index.lookup(&id)?.ok_or(Error::Unavailable)?;
+            Ok(())
+        })
+    }
+
+    pub fn persist_pinned<'a>(
+        &'a self,
+        prefill: &'a racer_wire::control::PrefillId,
+        page: CiphertextCopy,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, ()> {
+        Box::pin(async move {
+            scope.check()?;
+            logical_length(&page)?;
+            let id = page.ciphertext.envelope().page.clone();
+            if let Some(entry) = self.index.lookup(&id)?
+                && !entry.metadata.compatible(&page.metadata.immutable())
+            {
+                return Err(Error::CorruptRecord);
+            }
+            let disk_bytes = record_length(&page, self.slabs.alignment()?)?;
+            let guard = match self.index.reserve_pin(prefill, &id, disk_bytes)? {
+                page_table::PinReservation::Resident => return Ok(()),
+                page_table::PinReservation::Guard(guard) => guard,
+            };
+            let waiter = WriterWaiter::new(self)?;
+            let dirty = self.admission.reserve_completion(
+                Some(&id.version.object.cache),
+                ResourceClass::DirtyCiphertext,
+                page.ciphertext.bytes().len(),
+            )?;
+            let ticket = self.enqueue(page, dirty)?;
+            if ticket != 0 {
+                loop {
+                    waiter.ready().await;
+                    if let Err(error) = scope.check() {
+                        self.remove_queued_ticket(&id, ticket);
+                        self.slabs.fence_writes().await?;
+                        return Err(error);
+                    }
+                    if self
+                        .pending
+                        .borrow()
+                        .get(&id)
+                        .is_none_or(|dirty| dirty.ticket != ticket)
+                    {
+                        break;
+                    }
+                    waiter.ready().await;
+                    if let Err(error) = self.progress(8, scope).await {
+                        self.remove_queued_ticket(&id, ticket);
+                        self.slabs.fence_writes().await?;
+                        return Err(error);
+                    }
+                }
+            }
+            self.slabs.fence_writes().await?;
+            scope.check()?;
+            if !self.index.has_prefill_resident(prefill, &id)? {
+                return Err(Error::Unavailable);
+            }
+            guard.commit();
             Ok(())
         })
     }
@@ -748,8 +818,11 @@ impl StoreWriter {
         {
             return Err(Error::CorruptRecord);
         }
-        // Zero denotes already durable: no pending ticket or second append.
-        if self.index.lookup(&id)?.is_some() {
+        // Zero denotes already durable: no pending ticket or second append,
+        // unless a new prefill pin must copy an unpinned record into a pinned segment.
+        if self.index.lookup(&id)?.is_some()
+            && (!self.index.is_pinned(&id) || self.index.has_pinned_resident(&id)?)
+        {
             return Ok(0);
         }
         let mut pending = self.pending.borrow_mut();
@@ -967,6 +1040,9 @@ impl StoreWriter {
         id: &PageId,
         ciphertext: &crate::memory::CiphertextPage,
     ) -> usize {
+        if self.index.is_pinned(id) {
+            return 0;
+        }
         let mut queue = self.queue.borrow_mut();
         let Some(position) = queued_position(&queue, id) else {
             return 0;
@@ -996,7 +1072,10 @@ impl StoreWriter {
         let candidates: Vec<_> = queue
             .iter()
             .take(QUEUE_RECLAIM_CANDIDATES)
-            .filter(|id| cache.is_none_or(|cache| cache == &id.version.object.cache))
+            .filter(|id| {
+                !self.index.is_pinned(id)
+                    && cache.is_none_or(|cache| cache == &id.version.object.cache)
+            })
             .cloned()
             .collect();
         let (mut released, mut removed) = (0usize, 0usize);
@@ -1136,7 +1215,9 @@ impl StoreWriter {
         cause: &Cell<Option<WriteFailure>>,
     ) -> Result<()> {
         // Recovery or another publisher may have installed the mapping since enqueue.
-        if self.index.lookup(id)?.is_some() {
+        if self.index.lookup(id)?.is_some()
+            && (!self.index.is_pinned(id) || self.index.has_pinned_resident(id)?)
+        {
             return Ok(());
         }
         let index_full = |error: Error| {

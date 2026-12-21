@@ -34,6 +34,7 @@ pub const MAX_CACHES: usize = 4096;
 const NIL: u32 = u32::MAX;
 const STORED: u8 = 1;
 const INFLIGHT: u8 = 2;
+const PINNED: u8 = 4;
 
 /// Per-worker interned page identity.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -220,6 +221,10 @@ impl Entry {
         self.flags & INFLIGHT != 0
     }
 
+    fn pinned(&self) -> bool {
+        self.flags & PINNED != 0
+    }
+
     fn location(&self) -> RecordLocation {
         RecordLocation {
             segment: SegmentId(u64::from(self.segment)),
@@ -243,6 +248,8 @@ struct SegmentMeta {
     bytes: u64,
 
     writes: u32,
+
+    pinned: u32,
 
     heat: u32,
 }
@@ -295,6 +302,8 @@ pub struct Slots {
 
     occupied: usize,
 
+    pinned_segments: usize,
+
     segments: Vec<SegmentMeta>,
 
     caches: Vec<CacheMeta>,
@@ -320,6 +329,7 @@ impl Slots {
             entries: vec![Entry::EMPTY; slots as usize],
             capacity,
             occupied: 0,
+            pinned_segments: 0,
             segments: vec![
                 SegmentMeta {
                     head: NIL,
@@ -441,11 +451,18 @@ impl Slots {
                 cache: CacheIdx(entry.cache),
                 location: entry.location(),
             };
-            entry.flags &= !STORED;
+            let was_pinned = entry.pinned();
+            entry.flags &= !(STORED | PINNED);
             let length = u64::from(entry.length);
             let segment = &mut this.segments[entry.segment as usize];
             segment.entries -= 1;
             segment.bytes -= length;
+            if was_pinned {
+                segment.pinned -= 1;
+                if segment.pinned == 0 {
+                    this.pinned_segments -= 1;
+                }
+            }
             let meta = &mut this.caches[usize::from(entry.cache)];
             meta.entries -= 1;
             meta.bytes -= length;
@@ -697,18 +714,37 @@ impl Slots {
 
     /// Reserve disk space for `ticket`'s record. The returned lease must stay
     /// alive until the write completes; the segment is not evicted meanwhile.
+    #[cfg(test)]
     pub fn append(
         &mut self,
         segments: &Segments,
         ticket: SlotTicket,
         length: usize,
     ) -> std::result::Result<(SegmentLease, Writing), (SlotTicket, Error)> {
+        self.append_mode(segments, ticket, length, false)
+    }
+
+    /// Like [`Self::append`], packing into [`Segments::append_pinned`] when
+    /// `pinned` is true so pinned records never share a segment with evictable
+    /// traffic.
+    pub fn append_mode(
+        &mut self,
+        segments: &Segments,
+        ticket: SlotTicket,
+        length: usize,
+        pinned: bool,
+    ) -> std::result::Result<(SegmentLease, Writing), (SlotTicket, Error)> {
         // Check before appending: a lease dropped on this error path would
         // strand its extent until the segment is recycled.
         if segments.count() > self.segments.len() {
             return Err((ticket, Error::InvalidConfiguration));
         }
-        let (lease, extent) = match segments.append(length) {
+        let appended = if pinned {
+            segments.append_pinned(length)
+        } else {
+            segments.append(length)
+        };
+        let (lease, extent) = match appended {
             Ok(appended) => appended,
             Err(error) => return Err((ticket, error)),
         };
@@ -838,9 +874,52 @@ impl Slots {
             .is_some_and(|meta| meta.writes == 0)
     }
 
-    /// Whether `segment` may be evicted: no write is in flight.
+    /// Whether `slot` is stored and marked pinned against segment eviction.
+    pub fn is_pinned(&self, slot: PageSlot) -> bool {
+        self.entry(slot)
+            .is_ok_and(|entry| entry.stored() && entry.pinned())
+    }
+
+    /// Number of segments currently holding at least one pinned stored record.
+    pub fn pinned_segments(&self) -> usize {
+        self.pinned_segments
+    }
+
+    /// Mark or clear eviction protection on stored `slot`. Returns whether the
+    /// pin state changed.
+    pub fn set_pinned(&mut self, slot: PageSlot, pinned: bool) -> Result<bool> {
+        let current = *self.entry(slot)?;
+        if !current.stored() {
+            return Err(Error::Stale);
+        }
+        if current.pinned() == pinned {
+            return Ok(false);
+        }
+        let seg = current.segment as usize;
+        if pinned {
+            self.entries[slot.0 as usize].flags |= PINNED;
+            let meta = &mut self.segments[seg];
+            meta.pinned += 1;
+            if meta.pinned == 1 {
+                self.pinned_segments += 1;
+            }
+        } else {
+            self.entries[slot.0 as usize].flags &= !PINNED;
+            let meta = &mut self.segments[seg];
+            meta.pinned -= 1;
+            if meta.pinned == 0 {
+                self.pinned_segments -= 1;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `segment` may be evicted: no write is in flight and no stored
+    /// record in the segment is pinned.
     pub fn can_evict(&self, segment: SegmentId) -> bool {
-        self.can_reclaim(segment)
+        self.segments
+            .get(segment.0 as usize)
+            .is_some_and(|meta| meta.writes == 0 && meta.pinned == 0)
     }
 
     /// Stored entries in `segment`, most recently stored first. Callers bound
@@ -959,22 +1038,26 @@ impl Slots {
     #[cfg(test)]
     pub(crate) fn check_invariants(&self) {
         let mut occupied = 0;
-        let mut segments = vec![(0u32, 0u64); self.segments.len()];
+        let mut segments = vec![(0u32, 0u64, 0u32); self.segments.len()];
         let mut caches = vec![(0u32, 0u64); self.caches.len()];
         for entry in &self.entries {
             occupied += usize::from(entry.flags != 0);
+            assert!(!entry.pinned() || entry.stored());
             if entry.stored() {
                 let s = &mut segments[entry.segment as usize];
                 s.0 += 1;
                 s.1 += u64::from(entry.length);
+                s.2 += u32::from(entry.pinned());
                 let c = &mut caches[usize::from(entry.cache)];
                 c.0 += 1;
                 c.1 += u64::from(entry.length);
             }
         }
         assert_eq!(occupied, self.occupied);
+        let mut pinned_segments = 0;
         for (index, meta) in self.segments.iter().enumerate() {
-            assert_eq!((meta.entries, meta.bytes), segments[index]);
+            assert_eq!((meta.entries, meta.bytes, meta.pinned), segments[index]);
+            pinned_segments += usize::from(meta.pinned != 0);
             let mut walked = 0;
             let mut cursor = meta.head;
             while cursor != NIL {
@@ -984,6 +1067,7 @@ impl Slots {
             }
             assert_eq!(walked, meta.entries);
         }
+        assert_eq!(pinned_segments, self.pinned_segments);
         for (index, meta) in self.caches.iter().enumerate() {
             assert_eq!((meta.entries, meta.bytes), caches[index]);
             let mut walked = 0;

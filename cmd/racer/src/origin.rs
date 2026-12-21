@@ -68,6 +68,18 @@ pub trait Origin {
     fn page_size(&self) -> Result<PageSize> {
         Ok(PageSize::DEFAULT)
     }
+
+    /// List up to one upstream page of objects matching `prefix` in `cache`.
+    /// Supported only for caches published with an in-process object origin.
+    fn list_prefix<'a>(
+        &'a self,
+        _cache: &'a racer_wire::control::CacheId,
+        _prefix: &'a str,
+        _marker: Option<&'a str>,
+        _scope: &'a RequestScope,
+    ) -> Operation<'a, crate::origin::azure::list::ListedPage> {
+        Box::pin(async { Err(Error::InvalidConfiguration) })
+    }
 }
 type NodeIdKey = racer_wire::control::NodeId;
 /// Bound on cached health keys; the cache is cleared when it fills.

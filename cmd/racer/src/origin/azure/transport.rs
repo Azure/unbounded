@@ -285,6 +285,89 @@ impl AzureTransport for PoolTransport {
             })
         })
     }
+
+    fn exchange_small<'a>(
+        &'a self,
+        url: &'a AzureContainerUrl,
+        head: MessageHead,
+        limit: usize,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, (MessageHead, Vec<u8>)> {
+        Box::pin(async move {
+            scope.check()?;
+            let Endpoint::Remote(remote) = self.endpoint(url)? else {
+                return Err(Error::Internal);
+            };
+            remote.resolve(&*self.resolver, scope).await?;
+            let endpoint = Endpoint::Remote(remote.clone());
+            let wire = zeroize::Zeroizing::new(
+                http1::Codec::<()>::new(MAX_RESPONSE_HEAD)
+                    .encode_head(&head)
+                    .map_err(|_| Error::BadGateway)?,
+            );
+            for attempt in 0..2 {
+                let lease = self.checkout(&remote, &endpoint, false, scope).await?;
+                let mut parse = |bytes: &[u8]| small_list_plan(bytes, limit);
+                match self
+                    .io
+                    .exchange_small(lease, &wire, MAX_RESPONSE_HEAD, &mut parse, scope)
+                    .await
+                {
+                    Ok(exchanged) => {
+                        return Ok((exchanged.value, exchanged.body.as_slice().to_vec()));
+                    }
+                    Err(Error::Io) if attempt == 0 => {
+                        self.pool.discard_idle_class(&endpoint, false);
+                    }
+                    Err(Error::InvalidRequest | Error::HeaderTooLarge) => {
+                        return Err(Error::BadGateway);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(Error::Io)
+        })
+    }
+}
+
+fn small_list_plan(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<Option<http1::small_exchange::Plan<Error, MessageHead>>> {
+    use racer_wire::http::{Codec, small};
+    let codec = Codec::<()>::new(MAX_RESPONSE_HEAD)
+        .trim_ows()
+        .transfer_coding();
+    let (wire_head, end) = match codec.decode_head(bytes) {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(Error::BadGateway),
+    };
+    let racer_wire::http::StartLine::Response { status } = wire_head.start else {
+        return Err(Error::BadGateway);
+    };
+    if (100..200).contains(&status) {
+        return Err(Error::BadGateway);
+    }
+    let framing = small::Framing::from_response(&wire_head).map_err(|_| Error::BadGateway)?;
+    let framing = match framing {
+        small::Framing::Close if status == 204 || status == 304 => small::Framing::Length(0),
+        framing => framing,
+    };
+    let close = wire_head
+        .closes_connection()
+        .map_err(|_| Error::BadGateway)?;
+    Ok(Some(http1::small_exchange::Plan {
+        head_length: end,
+        framing,
+        limits: small::Limits {
+            body: limit,
+            ..small::Limits::default()
+        },
+        close,
+        body_error: |_| Error::BadGateway,
+        value: wire_head,
+    }))
 }
 
 /// One pooled response.

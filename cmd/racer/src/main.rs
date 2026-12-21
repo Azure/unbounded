@@ -53,6 +53,10 @@ impl ClusterControl for Embedded {
             eprintln!("racer: stage=cluster-report error={error}");
         }
     }
+
+    fn report_prefill_statuses(&self, statuses: Vec<racer_authority::PrefillStatusReport>) {
+        self.0.set_prefill_statuses(statuses);
+    }
 }
 
 fn run() -> std::result::Result<(), (&'static str, Error)> {

@@ -58,6 +58,7 @@ pub enum FailCode {
     OriginError = 4,
     Overloaded = 5,
     Unavailable = 6,
+    InsufficientCapacity = 7,
 }
 
 impl FailCode {
@@ -70,6 +71,7 @@ impl FailCode {
             4 => Self::OriginError,
             5 => Self::Overloaded,
             6 => Self::Unavailable,
+            7 => Self::InsufficientCapacity,
             _ => return None,
         })
     }
@@ -468,16 +470,17 @@ mod tests {
             },
             PageResult::Failed(FailCode::Unavailable),
             PageResult::Failed(FailCode::NotResident),
+            PageResult::Failed(FailCode::InsufficientCapacity),
         ];
         let bytes = encode_results(&results);
-        assert_eq!(bytes.len(), 25);
+        assert_eq!(bytes.len(), 30);
         assert_eq!(&bytes[10..15], &[2, 0, 0, 0, 250]);
         assert_eq!(decode_results(&bytes).unwrap(), results);
         for bad in [
             vec![4, 0, 0, 0, 0],
             vec![0, 0, 0, 0, 1],
             vec![1, 0, 0, 0, 1],
-            vec![3, 0, 0, 0, 7],
+            vec![3, 0, 0, 0, 8],
             vec![0, 0, 0, 0],
             vec![],
         ] {

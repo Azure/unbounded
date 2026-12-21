@@ -73,6 +73,7 @@ mod tls;
 pub use config::{Config, Rotation, SeatPolicy};
 pub use control::{Authority, Bootstrap, Diagnostics, Handle, Role, start};
 pub use racer_io::exec::Next;
+pub use rules::prefills::PrefillStatusReport;
 pub use shared::PrimaryView;
 
 /// Threads started by [`start`]. The dataplane counts this against its budget.

@@ -28,6 +28,7 @@ mod passthrough;
 mod peer_copies;
 mod persist_policy;
 mod prefetch;
+mod prefill;
 mod remote;
 
 pub(crate) fn page(byte: u8) -> crate::memory::PageResult {

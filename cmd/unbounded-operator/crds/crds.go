@@ -33,4 +33,5 @@ var Names = [...]string{
 	"sitepeerings.net.unbounded-cloud.io",
 	"gatewaypoolpeerings.net.unbounded-cloud.io",
 	"clustercaches.racer.unbounded-cloud.io",
+	"cacheprefills.racer.unbounded-cloud.io",
 }

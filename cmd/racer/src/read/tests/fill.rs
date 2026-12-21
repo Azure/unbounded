@@ -363,6 +363,7 @@ fn ready_memory_precedes_cold_ownership_scoring_and_preserves_one_interest() {
     );
     let mut publication = racer_wire::control::Publication {
         pools: Vec::new(),
+        prefills: Vec::new(),
         schema_version: racer_wire::control::SCHEMA_VERSION,
         cluster: f.keys.cluster().clone(),
         sequence: racer_wire::control::PublicationSequence(1),
@@ -2530,6 +2531,9 @@ pub(super) struct TestOrigin {
     pub(super) started_pages: RefCell<Vec<u64>>,
     /// Answer metadata refreshes with `metadata` instead of panicking.
     pub(super) serve_metadata: Cell<bool>,
+    pub(super) listed_objects: RefCell<std::collections::BTreeMap<CacheKey, ObjectMetadata>>,
+    pub(super) list_responses:
+        RefCell<std::collections::VecDeque<Result<crate::origin::azure::list::ListedPage>>>,
 }
 impl Origin for TestOrigin {
     fn metadata<'a>(
@@ -2592,7 +2596,13 @@ impl Origin for TestOrigin {
             if self.version_unavailable.get() {
                 return Err(Error::VersionUnavailable);
             }
-            let length = self.metadata.immutable().page_length(page)? as usize;
+            let metadata = self
+                .listed_objects
+                .borrow()
+                .get(&page.version.object.key)
+                .cloned()
+                .unwrap_or_else(|| self.metadata.clone());
+            let length = metadata.immutable().page_length(page)? as usize;
             let mut plaintext = self.buffers.plaintext(reservation, length)?;
             if length == 3 {
                 plaintext.bytes_mut()?.copy_from_slice(b"abc");
@@ -2601,9 +2611,24 @@ impl Origin for TestOrigin {
             }
             Ok(OriginPage {
                 page_size: racer_wire::object::PageSize::DEFAULT,
-                metadata: self.metadata.clone(),
+                metadata,
                 plaintext,
             })
+        })
+    }
+    fn list_prefix<'a>(
+        &'a self,
+        _cache: &'a CacheId,
+        _prefix: &'a str,
+        _marker: Option<&'a str>,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, crate::origin::azure::list::ListedPage> {
+        Box::pin(async move {
+            scope.check()?;
+            self.list_responses
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Err(Error::InvalidConfiguration))
         })
     }
 }
@@ -2719,6 +2744,7 @@ impl Fixture {
             racer_wire::control::canonical_socket_paths(settings.name).unwrap();
         let publication = Publication {
             pools: Vec::new(),
+            prefills: Vec::new(),
             schema_version: SCHEMA_VERSION,
             cluster: self.keys.cluster().clone(),
             sequence: PublicationSequence(1),
@@ -2954,6 +2980,8 @@ fn fixture_with_flight_clock(
         blocked_pages: RefCell::new(Default::default()),
         serve_metadata: Cell::new(false),
         started_pages: RefCell::new(Vec::new()),
+        listed_objects: RefCell::new(Default::default()),
+        list_responses: RefCell::new(Default::default()),
     });
     let (port, engine) = security::pair(worker, 0, config.limits.queue_entries);
     let crypto = Rc::new(CryptoClient::new(port));
@@ -3086,6 +3114,7 @@ pub(super) fn adapter_client(
         .apply(
             Publication {
                 pools: Vec::new(),
+                prefills: Vec::new(),
                 schema_version: SCHEMA_VERSION,
                 cluster: f.keys.cluster().clone(),
                 sequence: PublicationSequence(1),

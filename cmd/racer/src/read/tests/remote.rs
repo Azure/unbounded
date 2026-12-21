@@ -298,6 +298,7 @@ fn remote_candidate_with_churn(
     );
     let mut publication = Publication {
         pools: Vec::new(),
+        prefills: Vec::new(),
         schema_version: racer_wire::control::SCHEMA_VERSION,
         cluster: ClusterId(CLUSTER.into()),
         sequence: PublicationSequence(1),
@@ -887,6 +888,7 @@ fn metadata_coordinator_with_newer_publication(
     ));
     let mut publication = Publication {
         pools: Vec::new(),
+        prefills: Vec::new(),
         schema_version: SCHEMA_VERSION,
         cluster: ClusterId(CLUSTER.into()),
         sequence: PublicationSequence(1),

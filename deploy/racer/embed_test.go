@@ -170,7 +170,8 @@ func TestRBACGrantsExactly(t *testing.T) {
 	clusterRole := convert[rbacv1.ClusterRole](t, objects[0])
 	require.Equal(t, []rbacv1.PolicyRule{
 		{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list", "watch"}},
-		{APIGroups: []string{"racer.unbounded-cloud.io"}, Resources: []string{"clustercaches"}, Verbs: []string{"get", "list", "watch"}},
+		{APIGroups: []string{"racer.unbounded-cloud.io"}, Resources: []string{"clustercaches", "cacheprefills"}, Verbs: []string{"get", "list", "watch"}},
+		{APIGroups: []string{"racer.unbounded-cloud.io"}, Resources: []string{"cacheprefills/status"}, Verbs: []string{"update"}},
 		{APIGroups: []string{"authentication.k8s.io"}, Resources: []string{"tokenreviews"}, Verbs: []string{"create"}},
 	}, clusterRole.Rules)
 
@@ -198,7 +199,7 @@ func TestRBACGrantsExactly(t *testing.T) {
 
 func TestPoliciesBindEachPolicy(t *testing.T) {
 	objects := documents(t, "policies.yaml")
-	require.Len(t, objects, 6)
+	require.Len(t, objects, 8)
 
 	for i := 0; i < len(objects); i += 2 {
 		policy := convert[admissionregistrationv1.ValidatingAdmissionPolicy](t, objects[i])
