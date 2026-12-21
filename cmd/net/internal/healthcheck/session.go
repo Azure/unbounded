@@ -5,10 +5,11 @@ package healthcheck
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -52,7 +53,7 @@ type session struct {
 	packetsReceived    uint64
 	consecutiveReplies int
 	flapTimestamps     []time.Time
-	seqNum             atomic.Uint64
+	pendingProbes      map[uint64]time.Time
 	onStateChange      StateChangeFunc
 
 	conn             net.PacketConn
@@ -95,6 +96,7 @@ func newSession(cfg sessionConfig) *session {
 		settings:         cfg.settings,
 		state:            StateDown,
 		stateSince:       now,
+		pendingProbes:    make(map[uint64]time.Time),
 		onStateChange:    cfg.onChange,
 		conn:             cfg.conn,
 		callbackCh:       make(chan stateEvent, 8),
@@ -140,12 +142,30 @@ func (s *session) stop() {
 func (s *session) receiveReply(pkt *pb.HealthCheckPacket) {
 	now := time.Now()
 
+	remoteHostname := s.remoteHostname
+	if remoteHostname == "" {
+		remoteHostname = s.peerHostname
+	}
+
+	if pkt.Type != pb.PacketType_REPLY || pkt.SourceHostname != remoteHostname || pkt.DestinationHostname != s.localHost {
+		return
+	}
+
 	rtt := time.Duration(now.UnixNano()-pkt.TimestampNs) * time.Nanosecond
 	if rtt < 0 {
 		rtt = 0
 	}
 
 	s.mu.Lock()
+
+	sentAt, ok := s.pendingProbes[pkt.SequenceNumber]
+	if !ok || now.Sub(sentAt) > s.detectTimeout() {
+		s.mu.Unlock()
+		return
+	}
+
+	delete(s.pendingProbes, pkt.SequenceNumber)
+
 	s.lastReceived = now
 	s.detectGraceUntil = time.Time{}
 	s.lastRTT = rtt
@@ -395,7 +415,38 @@ func (s *session) detectTimeout() time.Duration {
 }
 
 func (s *session) sendProbe() {
-	seq := s.seqNum.Add(1)
+	now := time.Now()
+
+	s.mu.Lock()
+	for existing, sentAt := range s.pendingProbes {
+		if now.Sub(sentAt) > s.detectTimeout() {
+			delete(s.pendingProbes, existing)
+		}
+	}
+
+	var seq uint64
+
+	for {
+		var challenge [8]byte
+		if _, err := rand.Read(challenge[:]); err != nil {
+			s.mu.Unlock()
+			klog.Errorf("healthcheck: failed to generate probe challenge for %s: %v", s.peerHostname, err)
+
+			return
+		}
+
+		seq = binary.BigEndian.Uint64(challenge[:])
+		if seq == 0 {
+			continue
+		}
+
+		if _, exists := s.pendingProbes[seq]; !exists {
+			break
+		}
+	}
+
+	s.pendingProbes[seq] = now
+	s.mu.Unlock()
 
 	destination := s.remoteHostname
 	if destination == "" {
@@ -412,7 +463,11 @@ func (s *session) sendProbe() {
 
 	data, err := proto.Marshal(pkt)
 	if err != nil {
+		s.mu.Lock()
+		delete(s.pendingProbes, seq)
+		s.mu.Unlock()
 		klog.Errorf("healthcheck: failed to marshal probe for %s: %v", s.peerHostname, err)
+
 		return
 	}
 
@@ -421,6 +476,9 @@ func (s *session) sendProbe() {
 	s.mu.Unlock()
 
 	if _, err := s.conn.WriteTo(data, addr); err != nil {
+		s.mu.Lock()
+		delete(s.pendingProbes, seq)
+		s.mu.Unlock()
 		klog.V(4).Infof("healthcheck: failed to send probe to %s (%s): %v",
 			s.peerHostname, addr, err)
 

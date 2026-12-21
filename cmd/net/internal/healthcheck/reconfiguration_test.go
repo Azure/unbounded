@@ -65,7 +65,7 @@ func TestManagerLiveSettingsPreserveHealthySession(t *testing.T) {
 		synctest.Wait()
 
 		for range 3 {
-			s.receiveReply(&pb.HealthCheckPacket{TimestampNs: time.Now().Add(-17 * time.Millisecond).UnixNano()})
+			receiveReplyForTest(s, &pb.HealthCheckPacket{TimestampNs: time.Now().Add(-17 * time.Millisecond).UnixNano()})
 		}
 
 		synctest.Wait()

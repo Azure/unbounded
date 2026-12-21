@@ -277,7 +277,7 @@ func TestShortenedIntervalsAllowFirstProbeNominalTimeout(t *testing.T) {
 				}
 
 				if reply {
-					s.receiveReply(&pb.HealthCheckPacket{TimestampNs: time.Now().UnixNano()})
+					receiveReplyForTest(s, &pb.HealthCheckPacket{TimestampNs: time.Now().UnixNano()})
 					synctest.Wait()
 
 					if !s.detectGraceUntil.IsZero() {
@@ -360,7 +360,7 @@ func TestTimeoutTransitionRechecksFreshReply(t *testing.T) {
 		t.Fatal("test requires expired old snapshot")
 	}
 
-	s.receiveReply(&pb.HealthCheckPacket{TimestampNs: time.Now().UnixNano()})
+	receiveReplyForTest(s, &pb.HealthCheckPacket{TimestampNs: time.Now().UnixNano()})
 
 	if s.setStateIf(StateDown, func() bool { return s.state == StateUp && s.replyTimedOut(time.Now()) }) {
 		t.Fatal("stale timeout snapshot overrode a fresh reply")
