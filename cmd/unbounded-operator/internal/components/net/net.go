@@ -71,6 +71,16 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		return nil, component.Result{}, err
 	}
 
+	legacyController, err := legacyControllerMayWrite(ctx, env)
+	if err != nil {
+		return nil, component.Result{}, err
+	}
+
+	operatorOwned, _, err := servingCAOwnership(ctx, env)
+	if err != nil {
+		return nil, component.Result{}, err
+	}
+
 	// Read the backend the registrations point at before deciding what to
 	// plan. This is the same shape as planConfig: a live read whose answer
 	// changes what the pass emits, and whose value is stamped into objects the
@@ -103,6 +113,9 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		dependsOn = []component.ObjectRef{configOp.Ref()}
 	}
 
+	caOp := planServingCA(env)
+	plan.Add(caOp)
+
 	for _, obj := range objects {
 		op := component.Operation{
 			Kind:      component.OpApply,
@@ -112,7 +125,23 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 
 		if isManagedWorkload(obj) {
 			op.Overridable = true
-			op.DependsOn = dependsOn
+
+			op.DependsOn = append([]component.ObjectRef{caOp.Ref()}, dependsOn...)
+		}
+
+		if obj.GetName() == controllerName && (obj.GetKind() == "Role" || obj.GetKind() == "ClusterRole") && legacyController && !operatorOwned {
+			if err := appendLegacyCARules(obj); err != nil {
+				return nil, component.Result{}, err
+			}
+		}
+
+		if isBackendRegistration(obj) {
+			op.Kind = component.OpRun
+			desired := obj.DeepCopy()
+			op.Run = func(ctx context.Context) error {
+				return applyRegistrationWithCurrentCA(ctx, env, desired)
+			}
+			op.DependsOn = append(op.DependsOn, caOp.Ref())
 		}
 
 		if obj.GetKind() == "Role" && obj.GetNamespace() == env.Namespace {
@@ -167,7 +196,7 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 // with the error attached rather than discarding the work.
 func registrationVerdict(ctx context.Context, env *component.Env, backend backendState) component.Result {
 	if backend.ready {
-		return component.Reconciled()
+		return component.ReconciledAfter("serving CA renewal is checked periodically", servingCAPoll)
 	}
 
 	if backend.readErr != nil {
@@ -203,7 +232,7 @@ func isManagedWorkload(obj *unstructured.Unstructured) bool {
 // create/delete/generation changes of its managed workloads.
 func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 	// The serving CA is watched alongside the config because the registration
-	// gate cannot proceed without it: when the controller publishes it the
+	// gate cannot proceed without it: when the operator publishes it the
 	// operator should stamp and register straight away rather than wait out a
 	// poll interval. That matters most on a rotation, where the registrations
 	// are already in place and the pass would otherwise be sleeping for

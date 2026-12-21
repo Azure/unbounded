@@ -71,29 +71,6 @@ rules:
   - apiGroups: ["authorization.k8s.io"]
     resources: ["subjectaccessreviews"]
     verbs: ["create"]
-  # ValidatingWebhookConfigurations: inject caBundle on startup.
-  #
-  # The operator now stamps the caBundle when it creates these. On a fresh
-  # install the controller's own injection therefore finds nothing at all,
-  # because the operator withholds the registrations until the controller is
-  # serving; on every start after that it finds the CA already correct and
-  # changes nothing. It is kept for two cases: a controller running under an
-  # operator too old to stamp still has to inject its own CA, and it is the only
-  # writer of the rotated value.
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["validatingwebhookconfigurations"]
-    resourceNames: ["unbounded-net-validating-webhook"]
-    verbs: ["get", "update"]
-  # MutatingWebhookConfigurations: inject caBundle on startup, as above.
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["mutatingwebhookconfigurations"]
-    resourceNames: ["unbounded-net-mutating-webhook"]
-    verbs: ["get", "update"]
-  # APIServices: inject caBundle on startup, as above.
-  - apiGroups: ["apiregistration.k8s.io"]
-    resources: ["apiservices"]
-    resourceNames: ["v1alpha1.status.net.unbounded-cloud.io"]
-    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -163,25 +140,12 @@ rules:
     resources: ["endpoints"]
     resourceNames: ["unbounded-net-controller"]
     verbs: ["get", "update", "delete"]
-  # Secrets: store serving certificate TLS material.
-  # Create cannot be constrained by resourceNames in RBAC, so split create from named-object ops.
-  # The create verb below allows creating arbitrary secrets in the namespace; RBAC cannot scope
-  # create to specific resourceNames. Named-object ops are scoped separately below.
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["create"]
+  # Read the operator-owned CA key to sign node CSRs, and the TLS/HMAC material
+  # to serve connections. The controller never writes this Secret.
   - apiGroups: [""]
     resources: ["secrets"]
     resourceNames: ["unbounded-net-serving-cert"]
-    verbs: ["get", "update", "patch"]
-  # ConfigMaps: publish serving CA certificate for node agent TLS verification.
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["create"]
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    resourceNames: ["unbounded-net-serving-ca"]
-    verbs: ["get", "update", "patch"]
+    verbs: ["get"]
   # Services: read controller service ClusterIP for certificate IP SANs.
   - apiGroups: [""]
     resources: ["services"]

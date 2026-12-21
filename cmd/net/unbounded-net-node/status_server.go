@@ -353,8 +353,15 @@ func newHMACTokenManager(nodeName string) *hmacTokenManager {
 		nodeName:    nodeName,
 		saTokenPath: serviceAccountTokenPath,
 		tokenURLs:   tokenURLs,
-		client:      newStatusPushHTTPClient(10 * time.Second),
+		client:      newTokenExchangeHTTPClient(),
 	}
+}
+
+func newTokenExchangeHTTPClient() *http.Client {
+	client := newStatusPushHTTPClient(10 * time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	return client
 }
 
 // getToken returns the current HMAC token, requesting a new one if needed.
@@ -618,46 +625,78 @@ func startStatusPublishers(ctx context.Context, cfg *config, healthState *nodeHe
 	return wg
 }
 
-// newStatusPushHTTPClient creates an HTTP client for controller connections.
-// The client must trust two CAs: the controller's self-signed CA (for direct
-// HTTPS connections) and the cluster CA (for API server fallback connections).
-// Both are loaded into a single CA pool.
+// newStatusPushHTTPClient trusts the mounted controller CA for direct HTTPS
+// and the service account CA for API server fallback. Kubernetes replaces the
+// projected CA file during rotation, so each new TLS request checks the mount.
 func newStatusPushHTTPClient(timeout time.Duration) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck
-	tlsConfig := &tls.Config{
-		MinVersion: tls.VersionTLS12,
+	return newStatusPushHTTPClientWithCAPaths(timeout, nodeServingCAPath, serviceAccountCACertPath)
+}
+
+func newStatusPushHTTPClientWithCAPaths(timeout time.Duration, controllerCAPath, clusterCAPath string) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &mountedCATransport{
+			plain:            http.DefaultTransport.(*http.Transport).Clone(), //nolint:errcheck
+			controllerCAPath: controllerCAPath,
+			clusterCAPath:    clusterCAPath,
+		},
+	}
+}
+
+type mountedCATransport struct {
+	mu               sync.Mutex
+	plain            *http.Transport
+	secure           *http.Transport
+	controllerCAPath string
+	clusterCAPath    string
+	controllerCA     []byte
+	clusterCA        []byte
+}
+
+func (t *mountedCATransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme != "https" {
+		return t.plain.RoundTrip(req)
 	}
 
-	pool := x509.NewCertPool()
-	loaded := false
+	controllerCA, err := os.ReadFile(t.controllerCAPath)
+	if err != nil {
+		return nil, fmt.Errorf("read mounted controller CA: %w", err)
+	}
 
-	// Load the controller's self-signed CA for direct connections.
-	if data, err := os.ReadFile("/var/run/secrets/unbounded-net/ca.crt"); err == nil {
-		if pool.AppendCertsFromPEM(data) {
-			klog.V(2).Info("Loaded controller CA from /var/run/secrets/unbounded-net/ca.crt")
+	clusterCA, err := os.ReadFile(t.clusterCAPath)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read service account CA: %w", err)
+	}
 
-			loaded = true
+	t.mu.Lock()
+	if t.secure == nil || !bytes.Equal(t.controllerCA, controllerCA) || !bytes.Equal(t.clusterCA, clusterCA) {
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(controllerCA) {
+			t.mu.Unlock()
+			return nil, fmt.Errorf("invalid mounted controller CA")
 		}
-	}
 
-	// Also load the cluster CA for API server fallback connections.
-	if data, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"); err == nil {
-		if pool.AppendCertsFromPEM(data) {
-			klog.V(2).Info("Loaded cluster CA from service account ca.crt")
-
-			loaded = true
+		if len(clusterCA) > 0 && !roots.AppendCertsFromPEM(clusterCA) {
+			t.mu.Unlock()
+			return nil, fmt.Errorf("invalid service account CA")
 		}
+
+		secure := t.plain.Clone()
+
+		secure.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
+		if t.secure != nil {
+			t.secure.CloseIdleConnections()
+		}
+
+		t.secure = secure
+		t.controllerCA = controllerCA
+		t.clusterCA = clusterCA
 	}
 
-	if loaded {
-		tlsConfig.RootCAs = pool
-	} else {
-		klog.Warningf("No CA certificates found for TLS verification")
-	}
+	secure := t.secure
+	t.mu.Unlock()
 
-	transport.TLSClientConfig = tlsConfig
-
-	return &http.Client{Timeout: timeout, Transport: transport}
+	return secure.RoundTrip(req)
 }
 
 func expandKubernetesServiceHost(rawURL string) string {
