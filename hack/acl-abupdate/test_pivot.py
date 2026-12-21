@@ -384,6 +384,8 @@ class DemoTest(unittest.TestCase):
                 ctx.a.name, ctx.b.name, ctx.target = self.a, self.b, "3.0.2"
                 ctx.e2e.record = {"configuration": {}}
                 ctx.wait.return_value = {"nodes": {self.a: {"request": '{"nodeUpdateId":"stage"}', "machineId": "ma"}}}
+                if name == "status-repair":
+                    ctx.wait.return_value["nodes"][self.a].update(phase="Staging", tainted=False)
                 ctx.a.popen_abupdate.return_value.communicate.return_value = ("", None)
                 with self.assertRaisesRegex(pivot.Canceled, "pause"):
                     run(ctx)
@@ -394,6 +396,10 @@ class DemoTest(unittest.TestCase):
                     self.assertTrue(held["spec"]["suspend"])
                     self.assertEqual(unfinished["spec"]["operationKind"], "HostPowerOn")
                     ctx.e2e.kubectl.assert_not_called()
+                elif name == "status-repair":
+                    ctx.a.stop_agent.assert_called_once()
+                    ctx.a.start_agent.assert_called_once()
+                    self.assertTrue(ctx.e2e.kubectl.call_args.args[-1].endswith("/update-status={"))
                 elif name == "silent-agent":
                     ctx.a.stop_agent.assert_called_once()
                     ctx.label.assert_called_once_with(ctx.a, e2e.CANARY_LABEL)

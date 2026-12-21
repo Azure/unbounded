@@ -40,28 +40,17 @@ import (
 // putting it on the interface would make every implementation and every test
 // fake carry a value none of them use.
 //
-// TestComponentImagesCoversRegistry keeps it honest, failing if a component is
-// added or removed without a matching edit here, and rejecting an empty list so
-// the check cannot be silenced by registering a component with no images.
-//
-// What it does not cover is an existing component growing an ADDITIONAL image.
-// The registry cross-check compares component names, not the lists under them,
-// so extending net.go's workload gate with a third repository leaves this table
-// stale and every test in this file green. Nothing ties these values back to
-// the cfg.Image call sites they mirror. The same is true of a repository name
-// that is merely wrong.
-//
-// Both of those are only caught at deploy time, by the ImagePullBackOff guard
-// in hack/release/wait-rollouts.sh, and then only for the workloads that gate
-// passes over. That list covers the three cluster components and, on the
-// release path, every Site that enables metalman.
+// TestComponentImagesCoversRegistry checks membership and rejects empty lists.
+// TestComponentImagesMatchRenderedWorkloads checks the values against enabled
+// component plans and Racer's injected sidecar. Workflow and BOM checks consume
+// that verified, rendered inventory rather than trusting this table alone.
 //
 // Images pinned to a fixed public reference are not operator-managed and do not
 // belong here, such as the busybox init container in gantry's DaemonSet.
 var componentImages = map[string][]string{
 	"net":             {"unbounded-net-controller", "unbounded-net-node"},
 	"machina":         {"machina"},
-	"gantry":          {"gantry", "unbounded-operator"},
+	"gantry":          {"gantry", "gantry-node-config"},
 	"metalman":        {"metalman"},
 	"token-refresher": {"token-refresher"},
 	"racer":           {"racer", "racer-object"},
@@ -76,8 +65,7 @@ var imagelessComponents = map[string]struct{}{
 
 // releaseBOMSource is the tool whose hardcoded image list feeds the signed
 // release BOM. It legitimately carries images the operator does not manage
-// (netboot and orca), so it is checked for containment. The operator image also
-// runs the Gantry node-auth helper and is covered by componentImages.
+// (netboot, orca and the operator itself), so it is checked for containment.
 const releaseBOMSource = "hack/cmd/release-bom/main.go"
 
 // releaseBOMVar is the variable in that file holding the image list.
@@ -133,11 +121,13 @@ type workflow struct {
 	} `yaml:"jobs"`
 }
 
-// allComponentImages returns every declared repository, sorted and deduplicated.
-func allComponentImages() []string {
+// allComponentImages returns every verified repository, sorted and deduplicated.
+func allComponentImages(t *testing.T) []string {
+	t.Helper()
+
 	seen := map[string]struct{}{}
 
-	for _, repositories := range componentImages {
+	for _, repositories := range renderedComponentImages(t) {
 		for _, repository := range repositories {
 			seen[repository] = struct{}{}
 		}
@@ -410,13 +400,14 @@ func TestComponentImagesCoversRegistry(t *testing.T) {
 // caught the gantry omission at review time.
 func TestDeployWorkflowsBuildEveryComponentImage(t *testing.T) {
 	root := repoRoot(t)
+	rendered := renderedComponentImages(t)
 
 	for _, relative := range deployWorkflows {
 		t.Run(filepath.Base(relative), func(t *testing.T) {
 			built := workflowImages(t, filepath.Join(root, relative))
 
 			for _, component := range sortedComponents() {
-				for _, repository := range componentImages[component] {
+				for _, repository := range rendered[component] {
 					if _, ok := built[repository]; !ok {
 						t.Errorf(
 							"operator component %q manages image repository %q, which %s does not build.\n"+
@@ -438,7 +429,7 @@ func TestReleaseBOMCoversEveryComponentImage(t *testing.T) {
 	root := repoRoot(t)
 	images := releaseBOMImages(t, filepath.Join(root, releaseBOMSource))
 
-	for _, repository := range allComponentImages() {
+	for _, repository := range allComponentImages(t) {
 		if _, ok := images[repository]; !ok {
 			t.Errorf(
 				"operator component image %q is missing from %s in %s.\n"+

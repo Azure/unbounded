@@ -95,7 +95,7 @@ func TestOperatorStreamingUsesNodeNetwork(t *testing.T) {
 
 			before := object.DeepCopy()
 			if enabled {
-				if err := applyArtifactStreamingMode(object); err != nil {
+				if err := applyArtifactStreamingMode(object, artifactStreamingConfig{Enabled: true}); err != nil {
 					t.Fatal(err)
 				}
 
@@ -108,5 +108,108 @@ func TestOperatorStreamingUsesNodeNetwork(t *testing.T) {
 		if !found {
 			t.Fatal("agent DaemonSet missing")
 		}
+	}
+}
+
+func TestOperatorStreamingProjectsIdentityBindingToken(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		streaming bool
+		audience  string
+		wantMount bool
+	}{
+		{name: "streaming with identity binding", streaming: true, audience: "api://AKSIdentityBinding", wantMount: true},
+		{name: "streaming with external auth", streaming: true, audience: "", wantMount: false},
+		{name: "streaming disabled", streaming: false, audience: "api://AKSIdentityBinding", wantMount: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := artifactStreamingConfig{
+				Enabled:               tc.streaming,
+				NodeSelector:          map[string]string{"pool": "streaming"},
+				IdentityTokenAudience: tc.audience,
+			}
+
+			objects, err := decodeManifests(testEnv(t), applyMutator("gantry:test", "gantry-node-config:test", "hash", cfg, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var agentObj *appsv1.DaemonSet
+
+			for _, object := range objects {
+				if object.GetKind() != "DaemonSet" || object.GetName() != daemonSetName {
+					continue
+				}
+
+				var ds appsv1.DaemonSet
+				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, &ds); err != nil {
+					t.Fatal(err)
+				}
+
+				agentObj = &ds
+
+				if tc.wantMount {
+					before := object.DeepCopy()
+					if err := applyArtifactStreamingMode(object, cfg); err != nil {
+						t.Fatal(err)
+					}
+
+					if !reflect.DeepEqual(before.Object, object.Object) {
+						t.Fatal("identity-binding streaming mutation is not idempotent")
+					}
+				}
+			}
+
+			if agentObj == nil {
+				t.Fatal("agent DaemonSet missing")
+			}
+
+			var hasVol, hasMount bool
+
+			for _, vol := range agentObj.Spec.Template.Spec.Volumes {
+				if vol.Name == identityTokenVolumeName {
+					hasVol = true
+
+					if vol.Projected == nil || len(vol.Projected.Sources) != 1 || vol.Projected.Sources[0].ServiceAccountToken == nil {
+						t.Fatalf("unexpected volume %+v", vol)
+					}
+
+					sat := vol.Projected.Sources[0].ServiceAccountToken
+					if sat.Audience != tc.audience || sat.Path != identityTokenFileName {
+						t.Fatalf("serviceAccountToken = %+v", sat)
+					}
+				}
+			}
+
+			env := map[string]string{}
+
+			for _, c := range agentObj.Spec.Template.Spec.Containers {
+				if c.Name != agentContainerName {
+					continue
+				}
+
+				for _, m := range c.VolumeMounts {
+					if m.Name == identityTokenVolumeName && m.MountPath == identityTokenMountPath && m.ReadOnly {
+						hasMount = true
+					}
+				}
+
+				for _, e := range c.Env {
+					env[e.Name] = e.Value
+				}
+			}
+
+			if hasVol != tc.wantMount || hasMount != tc.wantMount {
+				t.Fatalf("hasVol=%v hasMount=%v, want %v", hasVol, hasMount, tc.wantMount)
+			}
+
+			if tc.wantMount {
+				if env[nodeAuthPathEnv] != nodeAuthConfigPath || env[nodeAuthTokenPathEnv] != identityTokenFilePath {
+					t.Fatalf("env = %v", env)
+				}
+			} else if env[nodeAuthPathEnv] != "" || env[nodeAuthTokenPathEnv] != "" {
+				t.Fatalf("unexpected node-auth env vars: %v", env)
+			}
+		})
 	}
 }

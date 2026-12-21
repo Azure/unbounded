@@ -1,9 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // SPDX-License-Identifier: Apache-2.0
 
+// Package controller is centerpivot's controller: a scheduler that hands out
+// update slots, and a node reconciler that takes each node with a slot
+// through its update, one step per pass.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -31,6 +35,7 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/identity"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/omaha"
+	"github.com/Azure/unbounded/internal/helpers/statusmsg"
 )
 
 // Drainer drains nodes; *drain.Drainer is the real one.
@@ -63,6 +68,8 @@ const (
 // step per pass, without blocking.
 type Reconciler struct {
 	Client client.Client
+	// Keys are the three Node annotations shared with trident-acl-agent.
+	Keys contract.Keys
 	// Reader reads CA ConfigMaps straight from the API server, so the
 	// namespace's ConfigMaps aren't cached.
 	Reader    client.Reader
@@ -88,6 +95,10 @@ type Reconciler struct {
 // again within retryMax, so its deadlines still hold inside the grant's
 // margin.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.Keys.Request == "" || r.Keys.Status == "" || r.Keys.CommitStatus == "" {
+		return errors.New("missing Trident annotation keys")
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("centerpivot").
 		For(&corev1.Node{}).
@@ -116,6 +127,10 @@ type pass struct {
 	state    State
 	settings Settings
 	now      time.Time
+	// problem is the bounded diagnostic for invalid evidence in this pass.
+	problem       string
+	incompatible  contract.Operation
+	unknownCommit bool
 }
 
 // Reconcile takes one step of the node's update.
@@ -141,6 +156,22 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	before := StateOf(machine)
+	// A Machine event can precede the matching Node event. Confirm missing,
+	// previous or foreign requests before acting, not after a Nebraska call
+	// whose outcome must be persisted even if a later read fails.
+	key := cmp.Or(before.RequestKey, defaultRequestKey)
+	if before.Phase.Updating() && ((key != defaultRequestKey && before.Request != nil && (node == nil || !before.matchesCurrent(node, key))) ||
+		before.foreignRequest(node, r.Keys.Request)) {
+		node = &corev1.Node{}
+		if err := r.Reader.Get(ctx, req.NamespacedName, node); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return reconcile.Result{}, err
+			}
+
+			node = nil
+		}
+	}
+
 	site := siteOf(node, machine, before)
 
 	settings, ok, err := r.settingsFor(ctx, site)
@@ -154,15 +185,23 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, r.releaseDeleted(ctx, machine)
 	}
 
+	// A controller restarted with a different prefix must never publish a
+	// recorded request a second time or mistake a missing status for failure.
+	// Idle can still owe the Node a cleanup patch under the old key.
+	mismatch := key != r.Keys.Request && (before.Request != nil || before.ownsRequest(node, key))
+
 	p := &pass{node: node, machine: machine, state: before, settings: settings, now: r.now()}
+	p.pinTiming()
 
 	// The Node catches up with the state first, in case the last pass ended
 	// before it did. A failure doesn't stop the pass, so the deadlines still
 	// apply: a request the Node refuses is then held like one the agent never
 	// answered. The end of the pass tries again. A request isn't written yet,
 	// in case its deadline has passed since the pass that recorded it.
-	if err := r.syncNode(ctx, p.node, p.state, false); err != nil {
-		logNodeWriteFailure(ctx, err, "Bringing the Node up to date failed; trying again after this pass")
+	if !mismatch {
+		if err := r.syncNode(ctx, p.node, p.state, false); err != nil {
+			logNodeWriteFailure(ctx, err, "Bringing the Node up to date failed; trying again after this pass")
+		}
 	}
 
 	// A grant left to end is ended first, and again at each pass until
@@ -175,10 +214,45 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		advanceErr error
 	)
 
-	if machine.DeletionTimestamp.IsZero() {
-		next, after, advanceErr = r.advance(ctx, p)
-	} else {
+	switch {
+	case !machine.DeletionTimestamp.IsZero():
 		next = r.deleting(p)
+	case mismatch:
+		// Save any grant cleanup, without advancing the operation.
+		next = p.state
+	case before.Phase.Updating() && before.foreignRequest(node, r.Keys.Request):
+		reason := "another request occupies " + r.Keys.Request
+		r.event(p, corev1.EventTypeWarning, "RequestConflict", reason)
+		next = p.state.held(p.now, reason, before.Tainted())
+	default:
+		p.now = r.now()
+		next, after, advanceErr = r.advance(ctx, p)
+	}
+
+	if before.Request != next.Request && before.ownsRequest(p.node, key) {
+		next.PreviousRequest = requestFingerprint(p.node, key)
+	}
+
+	if before.Phase != next.Phase && next.PreviousRequest != "" && (p.node == nil || next.PreviousRequest != requestFingerprint(p.node, key)) {
+		next.PreviousRequest = ""
+	}
+
+	if mismatch {
+		advanceErr = fmt.Errorf("unfinished Trident request under %s: restore the previous annotation prefix before continuing", key)
+	}
+	// Persist changes only. An invalid annotation can survive many passes;
+	// don't flood Events or leave the warning behind after a correction.
+	const invalid = "Invalid Trident status: "
+
+	if !mismatch && (before.Phase == PhaseStaging || before.Phase == PhaseFinalizing || before.Phase == PhaseRestarting) {
+		switch {
+		case p.problem != "" && next.Phase == before.Phase:
+			next.Reason = invalid + p.problem
+		case p.problem != "" && next.Phase == PhaseHeld:
+			next.Reason += "; " + p.problem
+		case strings.HasPrefix(next.Reason, invalid):
+			next.Reason = ""
+		}
 	}
 
 	next.endingSince(before, p.now)
@@ -193,10 +267,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		return reconcile.Result{}, err
 	}
 
-	// A Machine never given a slot keeps having no state. writeState also
-	// keeps the Machine's finalizer in step, when the state is unchanged.
-	if changed || before.holdsGrant() != controllerutil.ContainsFinalizer(machine, names.GrantFinalizer) {
-		if err := writeState(ctx, r.Client, r.Writes, machine, next); err != nil {
+	// Ending a grant doesn't retract a request. Keep the existing finalizer
+	// if a prefix change or a failed cleanup patch leaves that request live.
+	finalized := controllerutil.ContainsFinalizer(machine, names.GrantFinalizer)
+
+	keep := next.holdsGrant()
+	if finalized && !keep && (mismatch || !machine.DeletionTimestamp.IsZero() || next.Phase == PhaseIdle || next.Phase == PhaseHeld) && p.node != nil {
+		keep = before.ownsRequest(p.node, key)
+	}
+
+	// A Machine never given a slot keeps having no state.
+	if changed || keep != finalized {
+		if err := patchState(ctx, r.Client, r.Writes, machine, next, keep); err != nil {
 			return reconcile.Result{}, err
 		}
 
@@ -206,6 +288,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	}
 
 	// After the write, so a pass that's tried again doesn't count twice.
+	if next.Reason != before.Reason && strings.HasPrefix(next.Reason, invalid) {
+		r.event(p, corev1.EventTypeWarning, "InvalidUpdateStatus", next.Reason)
+	}
+
 	if spent, left := phaseTime(before, next, p.now); changed && left {
 		phaseSeconds.WithLabelValues(site, appName(p), string(before.Phase), string(next.Phase)).Observe(spent.Seconds())
 	}
@@ -218,6 +304,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	// a successful confirmation could take another grant.
 	if advanceErr != nil {
 		return reconcile.Result{}, errors.Join(advanceErr, endErr)
+	}
+
+	// A slow Machine patch must not publish an expired request. Reconcile
+	// again to apply the timeout or recognize already-completed work.
+	if next.RequestToWrite() != nil && next.operationExpired(r.now(), p.settings) {
+		return reconcile.Result{RequeueAfter: conflictRetry}, endErr
 	}
 
 	if err := r.syncNode(ctx, p.node, next, true); err != nil {
@@ -358,6 +450,10 @@ func (r *Reconciler) sendCheck(ctx context.Context, p *pass, s State) (State, ti
 		return s.idle(p.now, reason), 0, nil
 	}
 
+	if !p.settings.timeLeftToStage(s.grantedAt(), p.now) {
+		return notSent("the recorded check no longer has time to update")
+	}
+
 	info, err := p.checkedHost()
 	if err != nil {
 		return notSent(err.Error())
@@ -432,11 +528,17 @@ func isUpgrade(checked, running, offered string) bool {
 // grant asks the agent to stage an upgrade. A repeat check can change the
 // target, but never the grant's identity or start time.
 func (r *Reconciler) grant(p *pass, s State, version string) State {
+	p.now = r.now()
+	if !p.settings.timeLeftToStage(s.grantedAt(), p.now) {
+		return s.idle(p.now, "too little grant time remains to stage an update")
+	}
+
 	if version != s.TargetVersion {
 		s.Attempts = 0
 	}
 
 	s.TargetVersion = version
+	s.RequestKey = r.Keys.Request
 	s.Workloads = nil
 	s.RecoveredAt = time.Time{}
 	s.KeepTaint = false
@@ -450,14 +552,14 @@ func (r *Reconciler) grant(p *pass, s State, version string) State {
 
 // checkStageWrite revalidates a stage that may not have reached the Node,
 // as after a patch conflict. A matching request is already in the agent's hands.
-func (p *pass) checkStageWrite() error {
+func (r *Reconciler) checkStageWrite(p *pass) error {
 	s := p.state
 	if s.Request == nil {
 		return errors.New("the stage request is missing")
 	}
 
 	value, err := s.Request.Marshal()
-	if err != nil || p.node.Annotations[Keys.Request] == value {
+	if err != nil || p.node.Annotations[r.Keys.Request] == value {
 		return err
 	}
 
@@ -481,35 +583,50 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		return rebuilt(p)
 	}
 
-	status := answer(p.node, Keys.Status, s.Request)
-	if status == nil {
-		if err := p.checkStageWrite(); err != nil {
+	status := p.answer(r.Keys.Status, contract.OperationStage)
+	if status == nil && !s.Acknowledged && p.incompatible == "" {
+		if err := r.checkStageWrite(p); err != nil {
 			return s.idle(p.now, err.Error()), 0, nil
 		}
 	}
 
 	if status == nil || !status.Code.Final() {
-		return waitForStatus(p, status, p.settings.StageDeadline(), false), pollInterval, nil
+		return waitForStatus(p, status, false), pollInterval, nil
 	}
+
+	s.CompatibilityRetries = 0
+	s.Acknowledged = true
 
 	switch status.Code {
 	case contract.CodeSuccess:
+		if s.operationExpired(p.now, p.settings) {
+			return s.expiredStage(p.now), 0, nil
+		}
+
 		pods, err := r.Drainer.Pods(ctx, p.node.Name, p.settings.Drain)
+
+		p.now = r.now()
+		if s.operationExpired(p.now, p.settings) {
+			return s.expiredStage(p.now), 0, nil
+		}
+
 		if err != nil {
-			// The grant is held meanwhile, so this can't wait past the stage.
-			if p.now.Sub(s.RequestedAt) >= p.settings.StageDeadline() {
-				return s.failed(p.now, "the workloads on the node couldn't be listed: "+err.Error()), 0, nil
-			}
+			s.WorkloadReadFailed = true
 
 			return s, 0, err
 		}
 
 		s.Phase = PhaseDraining
+		s.Reason = ""
 		s.Since = p.now
 		s.Workloads = pods.Workloads
 
 		return s, 0, nil
 	case contract.CodeAlreadyAtTarget:
+		if !p.atTarget() {
+			return waitForTarget(p, p.settings.StageDeadline(), false), pollInterval, nil
+		}
+
 		s.Attempts = 0
 
 		return s.idle(p.now, "the node already runs "+s.TargetVersion), 0, nil
@@ -517,7 +634,7 @@ func (r *Reconciler) staging(ctx context.Context, p *pass) (State, time.Duration
 		// Nebraska's channel may have moved on since the grant. Only the
 		// grant's own check repeats it: a check built from today's settings
 		// or labels could take a second grant.
-		if info, err := p.checkedHost(); err == nil {
+		if info, err := p.checkedHost(); err == nil && !s.operationExpired(p.now, p.settings) && p.settings.timeLeftToStage(s.grantedAt(), p.now) {
 			result, err := r.updateCheck(ctx, p, s.Grant.check())
 			if err == nil && result.Kind == omaha.Granted && result.Version != s.TargetVersion &&
 				isUpgrade(s.Grant.Version, info.CurrentVersion, result.Version) {
@@ -540,7 +657,7 @@ func (r *Reconciler) draining(ctx context.Context, p *pass) (State, time.Duratio
 		return rebuilt(p)
 	}
 
-	if p.now.Sub(s.Since) > p.settings.DrainDeadline {
+	if p.now.Sub(s.Since) >= p.settings.DrainDeadline {
 		reason := "the drain missed its deadline: " + s.Reason
 		r.event(p, corev1.EventTypeWarning, "DrainDeadline", reason)
 
@@ -577,6 +694,10 @@ func (r *Reconciler) draining(ctx context.Context, p *pass) (State, time.Duratio
 		return s, 0, nil
 	}
 
+	if now := r.now(); now.Sub(s.Since) >= p.settings.DrainDeadline || !p.settings.TimeLeftToFinalize(s.grantedAt(), now) {
+		return s.failed(now, "authorization expired before eviction"), 0, nil
+	}
+
 	left, err := r.Drainer.Evict(ctx, pods)
 	if err != nil {
 		s.Reason = err.Error()
@@ -588,6 +709,11 @@ func (r *Reconciler) draining(ctx context.Context, p *pass) (State, time.Duratio
 		s.Reason = fmt.Sprintf("%d pods left to move", left)
 
 		return s, drainInterval, nil
+	}
+
+	p.now = r.now()
+	if p.now.Sub(s.Since) >= p.settings.DrainDeadline || !p.settings.TimeLeftToFinalize(s.grantedAt(), p.now) {
+		return s.failed(p.now, "authorization expired before finalize"), 0, nil
 	}
 
 	s.Reason = ""
@@ -607,8 +733,8 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 
 	// The host may already be restarting. A rebuilt Node can report the
 	// commit, but InProgress alone mustn't restart the deadline.
-	commit := answer(p.node, Keys.CommitStatus, s.Request)
-	if p.node.UID != s.NodeUID && (commit == nil || !commit.Code.Final()) {
+	commit := p.answer(r.Keys.CommitStatus, contract.OperationCommit)
+	if p.node.UID != s.NodeUID && p.incompatible != contract.OperationCommit && (commit == nil || !commit.Code.Final()) {
 		if p.now.Sub(s.RequestedAt) < p.settings.FinalizeDeadline()+p.settings.RestartDeadline {
 			return s, pollInterval, nil
 		}
@@ -623,27 +749,25 @@ func (r *Reconciler) finalizing(_ context.Context, p *pass) (State, time.Duratio
 	}
 
 	// The node may restart before its finalize status is seen.
-	if commit != nil {
-		s.Phase = PhaseRestarting
-		s.Since = p.now
-
-		return s, 0, nil
+	if commit != nil || p.incompatible == contract.OperationCommit {
+		return p.startRestart(), 0, nil
 	}
 
-	status := answer(p.node, Keys.Status, s.Request)
+	status := p.answer(r.Keys.Status, contract.OperationFinalize)
 	if status == nil || !status.Code.Final() {
-		return waitForStatus(p, status, p.settings.FinalizeDeadline(), true), pollInterval, nil
+		return waitForStatus(p, status, true), pollInterval, nil
 	}
 
 	switch status.Code {
 	case contract.CodeSuccess:
-		s.Phase = PhaseRestarting
-		s.Since = p.now
-
-		return s, 0, nil
+		return p.startRestart(), 0, nil
 	case contract.CodeAlreadyAtTarget:
+		if !p.atTarget() || !ready(p.node) {
+			return waitForTarget(p, p.settings.FinalizeDeadline(), true), pollInterval, nil
+		}
 		// The node already runs the version, so no restart or commit
 		// follows, and nothing reports the update to Nebraska.
+		s.Reason = ""
 		r.event(p, corev1.EventTypeNormal, "Updated", "the node already runs "+s.TargetVersion)
 
 		s.Phase = PhaseRecovering
@@ -680,13 +804,13 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 	if p.node == nil {
 		missing = append(missing, "the Node")
 	} else {
-		commit = answer(p.node, Keys.CommitStatus, s.Request)
+		commit = p.answer(r.Keys.CommitStatus, contract.OperationCommit)
 
 		// The agent reports the finalize a success before it restarts the
 		// node, and replaces that with a failure if the restart fails. The
 		// node may then start from the new version at its next restart, so
 		// it's held, keeping its taint; nothing says the version is bad.
-		if status := answer(p.node, Keys.Status, s.Request); commit == nil && status != nil &&
+		if status := p.answer(r.Keys.Status, contract.OperationFinalize); commit == nil && status != nil &&
 			status.Code.Final() && status.Code != contract.CodeSuccess {
 			return s.held(p.now, fmt.Sprintf("the node didn't restart into %s after its finalize: %s: %s",
 				s.TargetVersion, status.Code, status.Message), true), 0, nil
@@ -703,7 +827,7 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 				s.TargetVersion, commit.Code, commit.Message))), 0, nil
 		}
 
-		if info, err := agentInfoOf(p.node); err != nil || info.CurrentVersion != s.TargetVersion {
+		if !p.atTarget() {
 			missing = append(missing, "agent-info showing "+s.TargetVersion)
 		}
 
@@ -725,7 +849,32 @@ func (r *Reconciler) restarting(p *pass) (State, time.Duration, error) {
 		return s, 0, nil
 	}
 
-	if p.now.Sub(s.Since) > p.settings.RestartDeadline {
+	if p.now.Sub(s.Since) >= p.settings.RestartDeadline {
+		incompatibleCommit := p.incompatible == contract.OperationCommit
+
+		healthy := p.node != nil && p.atTarget() && ready(p.node)
+		if (commit != nil && commit.Code == contract.CodeSuccess) || (incompatibleCommit && !healthy) {
+			// A late commit can precede the first fresh kubelet or node-info
+			// observation after failover. Wait once, without authorizing work.
+			if s.VerificationUntil.IsZero() {
+				s.VerificationUntil = p.now.Add(min(p.settings.StatusDeadline, 2*time.Minute))
+			}
+
+			if p.now.Before(s.VerificationUntil) {
+				return s, pollInterval, nil
+			}
+		}
+
+		if incompatibleCommit && healthy {
+			// A Ready host running the exact image can serve workloads, but
+			// an unfamiliar commit code does not prove a permanent commit.
+			serve := p.unknownCommit
+			held := s.held(p.now, "cannot verify commitment; retaining the update slot", !serve)
+			held.KeepSlot = true
+
+			return held, 0, nil
+		}
+
 		return s.restartTimeout(p.now, "the node didn't come back in time, without "+strings.Join(missing, ", "), commit), 0, nil
 	}
 
@@ -902,7 +1051,7 @@ func (r *Reconciler) lateReport(p *pass, s *State) {
 		return
 	}
 
-	commit := answer(p.node, Keys.CommitStatus, s.Request)
+	commit := p.answer(r.Keys.CommitStatus, contract.OperationCommit)
 	if commit == nil || commit.Code != contract.CodeSuccess {
 		return
 	}
@@ -951,7 +1100,7 @@ func (outcome settleOutcome) failureReason() string {
 func (r *Reconciler) settle(ctx context.Context, p *pass, s *State) (settleOutcome, time.Duration, error) {
 	if s.RecoveredAt.IsZero() {
 		recovered, err := r.Drainer.Recovered(ctx, s.Workloads)
-		if (err != nil || !recovered) && p.now.Sub(s.Since) > p.settings.RecoveryDeadline {
+		if (err != nil || !recovered) && p.now.Sub(s.Since) >= p.settings.RecoveryDeadline {
 			if err != nil {
 				log.FromContext(ctx).Error(err, "Couldn't verify workload recovery by the deadline")
 
@@ -987,7 +1136,7 @@ func rebuilt(p *pass) (State, time.Duration, error) {
 		return p.state.idle(p.now, "the Node was rebuilt during the update"), 0, nil
 	}
 
-	if p.now.Sub(p.state.Since) > p.settings.RestartDeadline {
+	if p.now.Sub(p.state.Since) >= p.settings.RestartDeadline {
 		return p.state.held(p.now, "the Node is gone, and didn't come back in time", p.state.Phase == PhaseFinalizing), 0, nil
 	}
 
@@ -999,18 +1148,23 @@ func rebuilt(p *pass) (State, time.Duration, error) {
 // operation's deadline. An agent that misses either isn't working, so the node
 // is held. InProgress alone doesn't prove the agent is working: one that
 // keeps crashing writes it again each time it starts.
-func waitForStatus(p *pass, status *contract.Status, deadline time.Duration, keepTaint bool) State {
+func waitForStatus(p *pass, status *contract.Status, keepTaint bool) State {
 	s := p.state
-	waited := p.now.Sub(s.RequestedAt)
 
-	switch {
-	case status == nil && waited >= p.settings.StatusDeadline:
-		return s.held(p.now, fmt.Sprintf("the agent didn't answer the %s request within %s", s.Request.Operation, p.settings.StatusDeadline), keepTaint)
-	case waited >= deadline:
-		return s.held(p.now, fmt.Sprintf("the agent didn't finish the %s request within %s", s.Request.Operation, deadline), keepTaint)
-	default:
+	s.Acknowledged = s.Acknowledged || status != nil
+	if !s.operationExpired(p.now, p.settings) {
 		return s
 	}
+
+	if p.incompatible == contract.OperationStage && !keepTaint {
+		return p.retryCompatibility()
+	}
+
+	if !s.Acknowledged {
+		return s.held(p.now, fmt.Sprintf("the agent didn't answer the %s request within %s", s.Request.Operation, p.settings.StatusDeadline), keepTaint)
+	}
+
+	return s.held(p.now, fmt.Sprintf("the agent didn't finish the %s request before the deadline", s.Request.Operation), keepTaint)
 }
 
 // deleting ends the update of a Machine being deleted: the node is going, and
@@ -1092,11 +1246,13 @@ func (r *Reconciler) event(p *pass, eventType, reason, note string) {
 		regarding = p.node
 	}
 
-	r.Recorder.Eventf(regarding, nil, eventType, reason, "Update", "%s", note)
+	r.Recorder.Eventf(regarding, nil, eventType, reason, "Update", "%s", statusmsg.Truncate(note, 1024))
 }
 
-// answer returns the node's status under key if it answers the request.
-func answer(node *corev1.Node, key string, request *contract.Request) *contract.Status {
+// answer ignores stale results. Finalize and commit share both IDs, so only
+// the operation tells a pre-reboot reply from post-reboot evidence.
+func (p *pass) answer(key string, expected contract.Operation) *contract.Status {
+	node, request := p.node, p.state.Request
 	if node == nil || request == nil {
 		return nil
 	}
@@ -1107,11 +1263,64 @@ func answer(node *corev1.Node, key string, request *contract.Request) *contract.
 	}
 
 	status, err := contract.ParseStatus(value)
-	if err != nil || !status.Answers(*request) {
+	if !status.Answers(*request) {
+		if err != nil && status.NodeUpdateID == "" && status.OperationID == "" && p.problem == "" {
+			p.problem = "unreadable status on " + key
+		}
+
+		return nil
+	}
+
+	if err != nil && status.Operation == "" {
+		if p.problem == "" {
+			p.problem = fmt.Sprintf("invalid %s status: %v", expected, err)
+		}
+
+		return nil
+	}
+
+	if status.Operation != expected || (expected == contract.OperationCommit && request.Operation != contract.OperationFinalize) {
+		if p.problem == "" {
+			p.problem = fmt.Sprintf("expected %s on %s, got %.32q", expected, key, status.Operation)
+		}
+
+		return nil
+	}
+
+	if err != nil {
+		if p.problem == "" {
+			p.problem = fmt.Sprintf("invalid %s status: %v", expected, err)
+		}
+
+		if p.incompatible == "" && errors.Is(err, contract.ErrIncompatible) {
+			p.incompatible = expected
+		}
+
+		p.unknownCommit = p.unknownCommit || expected == contract.OperationCommit && errors.Is(err, contract.ErrUnknownCode)
+
 		return nil
 	}
 
 	return &status
+}
+
+// atTarget checks the physical host as well as the exact image, including
+// build metadata. A new Node may still report the old Node's commit.
+func (p *pass) atTarget() bool {
+	info, err := agentInfoOf(p.node)
+	return err == nil && p.state.Grant != nil && info.MachineID == p.state.Grant.MachineID && info.CurrentVersion == p.state.TargetVersion
+}
+
+func waitForTarget(p *pass, deadline time.Duration, drained bool) State {
+	s := p.state
+	s.Acknowledged = true
+
+	s.Reason = "waiting for the host to confirm AlreadyAtTarget"
+	if p.now.Sub(s.RequestedAt) >= deadline {
+		return s.held(p.now, "the host did not confirm AlreadyAtTarget before the deadline", drained)
+	}
+
+	return s
 }
 
 // agentInfoOf returns the node's agent-info, which must have a version.

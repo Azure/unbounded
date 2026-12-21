@@ -16,6 +16,7 @@ import (
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
+	"github.com/Azure/unbounded/pkg/agent/aclupdate"
 )
 
 // The defaults of the Site's centerPivot settings.
@@ -145,13 +146,13 @@ func (s Settings) Slots(managed int) int {
 // StageDeadline is how long the agent has to stage a version: its own timeout
 // for the download, and the status deadline for the rest.
 func (s Settings) StageDeadline() time.Duration {
-	return names.AgentStageTimeout + s.StatusDeadline
+	return aclupdate.StageTimeout + s.StatusDeadline
 }
 
 // FinalizeDeadline is how long the agent has to finalize: its own timeout,
 // and the status deadline for the rest.
 func (s Settings) FinalizeDeadline() time.Duration {
-	return names.AgentFinalizeTimeout + s.StatusDeadline
+	return aclupdate.FinalizeTimeout + s.StatusDeadline
 }
 
 // Validate checks the Nebraska URL, maxUnavailable and deadlines even for
@@ -165,11 +166,20 @@ func (s Settings) Validate() error {
 		return errors.New("maxUnavailable must be a signed 32-bit integer or a whole percentage from 0% to 100% without leading zeros")
 	}
 
-	if need := s.StageDeadline() + s.DrainDeadline + s.FinalizeDeadline() + s.RestartDeadline + grantMargin; need > s.UpdateTimeout {
+	if need := s.updateBudget(); need > s.UpdateTimeout {
 		return fmt.Errorf("updateTimeout %s is shorter than the %s an update may hold its grant, with %s to spare", s.UpdateTimeout, need-grantMargin, grantMargin)
 	}
 
 	return nil
+}
+
+func (s Settings) updateBudget() time.Duration {
+	return s.StageDeadline() + s.DrainDeadline + s.FinalizeDeadline() + s.RestartDeadline + grantMargin
+}
+
+// A retried check may be spending a grant taken on the first send.
+func (s Settings) timeLeftToStage(grantedAt, now time.Time) bool {
+	return now.Sub(grantedAt) <= s.UpdateTimeout-s.updateBudget()
 }
 
 // TimeLeftToFinalize reports whether a grant from grantedAt still has time

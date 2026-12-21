@@ -54,6 +54,23 @@ func serve(t *testing.T, status int, body string, received *[]byte) *httptest.Se
 	return server
 }
 
+func TestProductIDAndPinnedTrack(t *testing.T) {
+	t.Parallel()
+
+	var received []byte
+
+	server := serve(t, http.StatusOK, nebraskaResponse(`<app appid="com.example.os.updates" status="ok"><updatecheck status="noupdate"/></app>`), &received)
+	client := &Client{HTTP: server.Client()}
+	c := check(server.URL)
+	c.AppID = "com.example.os.updates"
+	c.Track = "pin-202610.30.0+gpu"
+	result, err := client.UpdateCheck(t.Context(), c)
+	require.NoError(t, err)
+	assert.True(t, result.NoGrantOpen())
+	assert.Contains(t, string(received), `appid="com.example.os.updates"`)
+	assert.Contains(t, string(received), `track="pin-202610.30.0+gpu"`)
+}
+
 func TestUpdateCheckSendsWhatTheAgentSends(t *testing.T) {
 	t.Parallel()
 
