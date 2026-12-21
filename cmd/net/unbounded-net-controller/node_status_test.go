@@ -5,7 +5,13 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +21,13 @@ import (
 	"testing"
 	"time"
 )
+
+func testNodeStatusAuth(ts *httptest.Server) nodeStatusAuth {
+	return nodeStatusAuth{
+		ca:    pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw}),
+		token: "controller-token",
+	}
+}
 
 // TestNodeStatusCacheOperations tests NodeStatusCacheOperations.
 func TestNodeStatusCacheOperations(t *testing.T) {
@@ -124,14 +137,18 @@ func TestNodeStatusCacheUpdateSource(t *testing.T) {
 // TestFetchNodeStatus tests FetchNodeStatus.
 func TestFetchNodeStatus(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer controller-token" {
+				t.Error("authenticated pull missing controller bearer token")
+			}
+
 			_ = json.NewEncoder(w).Encode(NodeStatusResponse{NodeInfo: NodeInfo{Name: "node-a"}})
 		}))
 		defer ts.Close()
 
 		host, port := mustHostPort(t, ts.URL)
 
-		status, err := fetchNodeStatus(context.Background(), host, port)
+		status, err := fetchNodeStatus(context.Background(), host, port, testNodeStatusAuth(ts))
 		if err != nil {
 			t.Fatalf("fetchNodeStatus error: %v", err)
 		}
@@ -142,32 +159,87 @@ func TestFetchNodeStatus(t *testing.T) {
 	})
 
 	t.Run("non-200", func(t *testing.T) {
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "nope", http.StatusServiceUnavailable)
 		}))
 		defer ts.Close()
 
 		host, port := mustHostPort(t, ts.URL)
 
-		_, err := fetchNodeStatus(context.Background(), host, port)
+		_, err := fetchNodeStatus(context.Background(), host, port, testNodeStatusAuth(ts))
 		if err == nil || !strings.Contains(err.Error(), "unexpected status code") {
 			t.Fatalf("expected status code error, got %v", err)
 		}
 	})
 
 	t.Run("bad json", func(t *testing.T) {
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte("{bad json"))
 		}))
 		defer ts.Close()
 
 		host, port := mustHostPort(t, ts.URL)
 
-		_, err := fetchNodeStatus(context.Background(), host, port)
+		_, err := fetchNodeStatus(context.Background(), host, port, testNodeStatusAuth(ts))
 		if err == nil || !strings.Contains(err.Error(), "failed to decode response") {
 			t.Fatalf("expected decode error, got %v", err)
 		}
 	})
+}
+
+func TestFetchNodeStatusTLSAndRedirect(t *testing.T) {
+	var leaked bool
+
+	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked = r.Header.Get("Authorization") != ""
+	}))
+	defer receiver.Close()
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, receiver.URL+"/status/json", http.StatusFound)
+	}))
+	defer server.Close()
+
+	host, port := mustHostPort(t, server.URL)
+	auth := testNodeStatusAuth(server)
+
+	_, err := fetchNodeStatus(context.Background(), host, port, auth)
+	if err == nil || !strings.Contains(err.Error(), "unexpected status code: 302") || leaked {
+		t.Fatalf("redirect must not carry credentials: err=%v leaked=%t", err, leaked)
+	}
+
+	key, keyErr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if keyErr != nil {
+		t.Fatal(keyErr)
+	}
+
+	der, certErr := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute),
+		NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign,
+	}, &x509.Certificate{
+		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute),
+		NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign,
+	}, key.Public(), key)
+	if certErr != nil {
+		t.Fatal(certErr)
+	}
+
+	auth.ca = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+
+	_, err = fetchNodeStatus(context.Background(), host, port, auth)
+	if err == nil || !strings.Contains(err.Error(), "request failed") {
+		t.Fatalf("untrusted server accepted: %v", err)
+	}
+
+	auth = testNodeStatusAuth(server)
+	auth.nodeName = "other-node"
+
+	_, err = fetchNodeStatus(context.Background(), host, port, auth)
+	if err == nil || !strings.Contains(err.Error(), "identity mismatch") {
+		t.Fatalf("incorrect node certificate identity accepted: %v", err)
+	}
 }
 
 func mustHostPort(t *testing.T, rawURL string) (string, int) {

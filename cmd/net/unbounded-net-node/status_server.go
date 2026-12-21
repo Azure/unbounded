@@ -567,7 +567,7 @@ func startHealthServer(port int, healthState *nodeHealthState) {
 
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           httpMiddleware.Wrap("all", newHealthMux(healthState)),
+		Handler:           httpMiddleware.Wrap("all", localStatusOnly(newHealthMux(healthState))),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {

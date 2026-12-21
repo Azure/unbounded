@@ -5,11 +5,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +20,7 @@ import (
 
 	"k8s.io/klog/v2"
 
+	"github.com/Azure/unbounded/cmd/net/internal/certmanager"
 	statuspkg "github.com/Azure/unbounded/cmd/net/internal/status"
 	statusproto "github.com/Azure/unbounded/cmd/net/internal/status/proto"
 	statusv1alpha1 "github.com/Azure/unbounded/cmd/net/internal/status/v1alpha1"
@@ -588,24 +592,91 @@ func (c *NodeStatusCache) CleanupStaleEntries(validNodes map[string]bool) {
 	}
 }
 
-func fetchNodeStatus(ctx context.Context, nodeIP string, port int) (*NodeStatusResponse, error) {
+type nodeStatusAuth struct {
+	ca       []byte
+	token    string
+	nodeName string
+}
+
+func controllerNodeStatusAuth(name string, manager *certmanager.CertManager) (nodeStatusAuth, error) {
+	if manager == nil {
+		return nodeStatusAuth{}, fmt.Errorf("node serving CA is unavailable")
+	}
+
+	caBundle := manager.NodeCABundle()
+	if len(caBundle) == 0 {
+		return nodeStatusAuth{}, fmt.Errorf("node serving CA is unavailable")
+	}
+
+	token, err := os.ReadFile(controllerServiceAccountTokenPath)
+	if err != nil {
+		return nodeStatusAuth{}, fmt.Errorf("read controller token: %w", err)
+	}
+
+	if strings.TrimSpace(string(token)) == "" {
+		return nodeStatusAuth{}, fmt.Errorf("controller token is empty")
+	}
+
+	return nodeStatusAuth{ca: caBundle, token: strings.TrimSpace(string(token)), nodeName: name}, nil
+}
+
+func (h *healthState) statusAuth(name string) (nodeStatusAuth, error) {
+	if h.nodeStatusCredentials != nil {
+		return h.nodeStatusCredentials(name)
+	}
+
+	return controllerNodeStatusAuth(name, h.nodeServingCA)
+}
+
+func fetchNodeStatus(ctx context.Context, nodeIP string, port int, auth nodeStatusAuth) (*NodeStatusResponse, error) {
 	var status NodeStatusResponse
-	if err := fetchNodeJSON(ctx, nodeIP, port, "/status/json", &status); err != nil {
+	if err := fetchNodeJSON(ctx, nodeIP, port, "/status/json", &status, auth); err != nil {
 		return nil, err
 	}
 
 	return &status, nil
 }
 
-func fetchNodeJSON(ctx context.Context, nodeIP string, port int, path string, result any) error {
-	client := &http.Client{Timeout: 5 * time.Second}
+func fetchNodeJSON(ctx context.Context, nodeIP string, port int, path string, result any, auth nodeStatusAuth) error {
+	pool := x509.NewCertPool()
+	if auth.token == "" || !pool.AppendCertsFromPEM(auth.ca) {
+		return fmt.Errorf("node status TLS credentials are unavailable")
+	}
 
-	url := "http://" + net.JoinHostPort(strings.Trim(nodeIP, "[]"), strconv.Itoa(port)) + path
+	defaultTransport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return fmt.Errorf("default HTTP transport is unavailable")
+	}
+
+	transport := defaultTransport.Clone()
+
+	transport.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if auth.nodeName != "" && (len(state.PeerCertificates) == 0 ||
+				state.PeerCertificates[0].Subject.CommonName != "unbounded-net-node:"+auth.nodeName) {
+				return fmt.Errorf("node serving certificate identity mismatch")
+			}
+
+			return nil
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout: 5 * time.Second, Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	url := "https://" + net.JoinHostPort(strings.Trim(nodeIP, "[]"), strconv.Itoa(port)) + path
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
+
+	req.Header.Set("Authorization", "Bearer "+auth.token)
 
 	resp, err := client.Do(req)
 	if err != nil {

@@ -108,7 +108,11 @@ func TestBackgroundPullUsesSummaryOnly(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			var summaryCalls, fullCalls atomic.Int32
 
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer controller-token" {
+					t.Error("summary pull missing controller token")
+				}
+
 				if r.URL.Path != "/status/summary" {
 					fullCalls.Add(1)
 					http.Error(w, "full pull forbidden", http.StatusBadRequest)
@@ -158,7 +162,7 @@ func TestBackgroundPullUsesSummaryOnly(t *testing.T) {
 			}))
 			defer server.Close()
 
-			host, portText, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+			host, portText, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "https://"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -168,7 +172,11 @@ func TestBackgroundPullUsesSummaryOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			health := retentionHealth(t, host, port)
+			health := retentionHealth(t, host, port-1000)
+
+			health.nodeStatusCredentials = func(string) (nodeStatusAuth, error) {
+				return testNodeStatusAuth(server), nil
+			}
 			if _, err := health.statusCache.StoreOverview("node", statusv1alpha1.NodeStatusOverview{
 				NodeInfo: NodeInfo{Name: "node"}, PeerCount: 7, HealthyPeers: 7,
 			}, "ws"); err != nil {

@@ -75,7 +75,12 @@ func (h *healthState) startDetailRequests(ctx context.Context, nodeInformer cach
 					host = "[" + host + "]"
 				}
 
-				return fetchNodeStatus(ctx, host, h.nodeAgentHealthPort)
+				auth, err := h.statusAuth(name)
+				if err != nil {
+					return nil, err
+				}
+
+				return fetchNodeStatus(ctx, host, h.nodeAgentHealthPort+1000, auth)
 			}
 
 			return nil, fmt.Errorf("node %q has no valid InternalIP", name)

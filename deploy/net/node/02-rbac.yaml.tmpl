@@ -10,6 +10,10 @@ metadata:
     app.kubernetes.io/name: unbounded-net-node
     app.kubernetes.io/component: node
 rules:
+  # Authenticate controller service account tokens on the TLS status listener.
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
   # Nodes: read access to watch for podCIDR assignments, patch to add WireGuard pubkey annotation
   - apiGroups: [""]
     resources: ["nodes"]

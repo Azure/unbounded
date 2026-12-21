@@ -228,7 +228,7 @@ unless another Node or pending assignment still owns the CIDR.
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--health-port` | int | `9999` | Port for health check HTTP server (0 to disable). |
-| `--node-agent-health-port` | int | `9998` | Port where node agents serve their health/status endpoints. Used for dashboard links. |
+| `--node-agent-health-port` | int | `9998` | Node HTTP probe/metrics port; status is loopback-only on this port and served to the controller over authenticated TLS on this port plus 1000. |
 | `--status-stale-threshold` | duration | `40s` | Duration after which a node's pushed status is considered stale (~4x the default 10s push interval). |
 | `--status-ws-keepalive-interval` | duration | `10s` | Interval between controller websocket keepalive pings for node status streams (`0s` disables pings). |
 | `--status-ws-keepalive-failure-count` | int | `2` | Sequential websocket keepalive ping failures before the controller closes a node status websocket. |
