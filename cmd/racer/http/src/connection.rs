@@ -2495,15 +2495,10 @@ impl WireFraming {
             StartLine::Response { status } => (None, Some(*status)),
         };
         let response_to_head = request_is_head && matches!(head.start, StartLine::Response { .. });
-        let length = if response_to_head {
-            head.declared_content_length()?
+        let (length, transfer_coding) = if response_to_head {
+            response_to_head_framing(head)?
         } else {
-            head.content_length()?
-        };
-        let transfer_coding = if response_to_head {
-            accepts_chunked_transfer_coding(head)?
-        } else {
-            false
+            (head.content_length()?, false)
         };
         Ok(Self {
             request_is_head: head_is_head,
@@ -2534,6 +2529,18 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
     value
 }
 
+/// Validate a response to HEAD with either a declared length or chunked transfer coding, never both.
+fn response_to_head_framing(
+    head: &MessageHead,
+) -> std::result::Result<(Option<u64>, bool), Error> {
+    let length = head.declared_content_length()?;
+    let chunked = accepts_chunked_transfer_coding(head)?;
+    if chunked && length.is_some() {
+        return Err(Error::Malformed);
+    }
+    Ok((length, chunked))
+}
+
 /// Accept only a unique, single `chunked` transfer coding on a response to HEAD.
 fn accepts_chunked_transfer_coding(head: &MessageHead) -> std::result::Result<bool, Error> {
     match head.unique("transfer-encoding")? {
@@ -2551,8 +2558,7 @@ fn framing(
 ) -> std::result::Result<u64, Error> {
     let response_to_head = request_is_head && matches!(head.start, StartLine::Response { .. });
     let length = if response_to_head {
-        accepts_chunked_transfer_coding(head)?;
-        head.declared_content_length()?
+        response_to_head_framing(head)?.0
     } else {
         head.content_length()?
     };
@@ -3061,6 +3067,19 @@ mod tests {
         assert_eq!(framing(&duplicate, true, 8), Err(Error::Malformed));
         assert!(matches!(
             WireFraming::new(&duplicate, true),
+            Err(Error::Malformed)
+        ));
+        let both = MessageHead {
+            start: StartLine::Response { status: 404 },
+            headers: vec![
+                crate::Header::new("Transfer-Encoding", b"chunked"),
+                crate::Header::new("Content-Length", b"0"),
+            ],
+        };
+        assert_eq!(framing(&both, true, 8), Err(Error::Malformed));
+        assert_eq!(framing(&both, false, 8), Err(Error::Malformed));
+        assert!(matches!(
+            WireFraming::new(&both, true),
             Err(Error::Malformed)
         ));
     }

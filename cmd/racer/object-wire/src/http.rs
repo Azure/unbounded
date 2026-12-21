@@ -395,13 +395,14 @@ impl<O: Opaque> Codec<O> {
         }
         let response_to_head = request_is_head && matches!(head.start, StartLine::Response { .. });
         if self.coding || response_to_head {
-            head.unique("content-length")?.map(decimal).transpose()?;
-            if response_to_head
-                && !self.coding
-                && let Some(value) = head.unique("transfer-encoding")?
-                && !trim_ows(value).eq_ignore_ascii_case(b"chunked")
-            {
-                return Err(Error::Malformed);
+            let content_length = head.unique("content-length")?.map(decimal).transpose()?;
+            if response_to_head && let Some(value) = head.unique("transfer-encoding")? {
+                if !self.coding && !trim_ows(value).eq_ignore_ascii_case(b"chunked") {
+                    return Err(Error::Malformed);
+                }
+                if content_length.is_some() {
+                    return Err(Error::Malformed);
+                }
             }
         } else {
             head.content_length()?;
@@ -876,6 +877,11 @@ mod tests {
             b"HTTP/1.1 404 X\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(
             codec.decode_head_for_request(duplicate, true).err(),
+            Some(Error::Malformed)
+        );
+        let both = b"HTTP/1.1 404 X\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(
+            codec.decode_head_for_request(both, true).err(),
             Some(Error::Malformed)
         );
     }
