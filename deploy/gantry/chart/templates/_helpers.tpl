@@ -60,6 +60,10 @@ app.kubernetes.io/name: gantry
 {{ include "gantry.managerLabel" . }}
 {{- end }}
 
+{{- define "gantry.priorityClassName" -}}
+{{- with .Values.priorityClass }}{{ .name }}{{ else }}gantry-low{{ end -}}
+{{- end }}
+
 {{- define "gantry.nodeConfigDefaultHosts" -}}
 # Managed by the Gantry Helm chart.
 [host."http://127.0.0.1:5000"]

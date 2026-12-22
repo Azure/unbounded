@@ -109,6 +109,22 @@ metricsService:
 
 ## Agent rollout
 
+The standalone chart assigns Gantry pods to `gantry-low` (priority `-1000`) by
+default. To give them a different scheduling priority, choose an unused name and
+set the value. For example:
+
+```yaml
+priorityClass:
+  name: gantry-agent
+  value: 10
+```
+
+Helm creates `gantry-agent` and points the agent, node-config, and optional
+OverlayBD DaemonSets at it. `gantry-low` stays in place as the installation
+ownership marker. Kubernetes does not let you change a PriorityClass value in
+place; use a new name again if you change the value later. Running pods keep
+their priority until replaced. For OverlayBD, replace pods only on drained nodes.
+
 `updateStrategy.rollingUpdate.maxUnavailable` sets the agent DaemonSet's
 rolling-update step as a positive count or percentage. The default `50%`
 replaces half of the agents at once; lower it on large clusters to bound how
