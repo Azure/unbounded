@@ -173,6 +173,27 @@ func TestPeerServeByteMetrics(t *testing.T) {
 	}
 }
 
+func TestFirstWriteObserverCountsOnlyAcceptedBodyBytes(t *testing.T) {
+	var calls int
+
+	reader, writer := io.Pipe()
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &firstWriteObserver{Writer: writer, notify: func() { calls++ }}
+	if n, err := w.Write([]byte("x")); n != 0 || err == nil || calls != 0 {
+		t.Fatalf("failed write: n=%d err=%v notifications=%d", n, err, calls)
+	}
+
+	w.Writer = io.Discard
+	for i := range 2 {
+		if n, err := w.Write([]byte("x")); n != 1 || err != nil || calls != 1 {
+			t.Fatalf("write %d: n=%d err=%v notifications=%d", i, n, err, calls)
+		}
+	}
+}
+
 func TestMiss404(t *testing.T) {
 	ts, _, _ := newTestServer(t)
 	d := digest.MustParse("sha256:" + strings.Repeat("a", 64))

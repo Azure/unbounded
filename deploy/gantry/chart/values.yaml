@@ -111,6 +111,7 @@ resources:
 
 gantry:
   config: ""
+  layerHandoffDigests: []
   pprofListen: ""
   chairCount: 64
   chairSeedCount: 8

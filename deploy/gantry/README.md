@@ -90,6 +90,27 @@ Do not combine these stages in one Helm upgrade. A new pod can create a
 higher-numbered Lease while old pods are still running, which makes the old
 pods reject their next chair snapshot.
 
+## Measuring when workers start helping peers
+
+For a cold-pull experiment, set `gantry.layerHandoffDigests` to the compressed
+layer digests from the image manifest, not the image digest or uncompressed
+DiffIDs. If you supply a custom `gantry.config`, set `layer_handoff_digests`
+in that config instead. The empty default disables these logs.
+
+The containerd backend emits each event at info level once per selected digest
+per agent process. Both include `digest` and the sender's `peer_id`.
+
+- `layer_advertised`: Gantry successfully published a provider record for a
+  complete local blob. It does not mean every peer has discovered it.
+- `layer_first_served`: Gantry's peer HTTP handler first wrote body bytes from
+  the complete blob, including a range request. It does not mean the recipient
+  finished downloading. HEAD, rejected requests and partial-cache reads do not count.
+
+Enable the setting before the pull. A restart resets the observations, and
+startup reconciliation can advertise already-cached layers. To identify known
+origin seeds, match `please_pull served` on agent and digest in the same pull.
+Neither event measures filesystem unpacking.
+
 ## Metrics
 
 Each agent serves Prometheus metrics on port `9095` (`/metrics`). Set
