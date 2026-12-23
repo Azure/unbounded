@@ -4,6 +4,7 @@
 package main
 
 import (
+	"net"
 	"sync"
 	"time"
 
@@ -15,6 +16,24 @@ import (
 	unboundednetnetlink "github.com/Azure/unbounded/cmd/net/internal/netlink"
 	statusv1alpha1 "github.com/Azure/unbounded/cmd/net/internal/status/v1alpha1"
 )
+
+type peerHealthManager interface {
+	AddScopedPeer(string, string, net.IP, healthcheck.HealthCheckSettings) error
+	RemovePeer(string) error
+	GetPeerStatus(string) (*healthcheck.PeerStatus, error)
+	GetAllPeerStatuses() map[string]*healthcheck.PeerStatus
+	WithdrawnPeers() map[string]bool
+	Stop()
+}
+
+type nodeTunnelMap interface {
+	Attached() bool
+	AttachToInterface(string) error
+	Reconcile(map[string]ebpfpkg.TunnelEndpoint) error
+	RefreshNativeNexthops() error
+	SetPeerHealth(string, bool) int
+	Close() error
+}
 
 // wireGuardState tracks the current WireGuard configuration state
 type wireGuardState struct {
@@ -58,7 +77,7 @@ type wireGuardState struct {
 	reconcileCount int
 
 	// Healthcheck manager -- UDP-based health monitoring for peers.
-	healthCheckManager *healthcheck.Manager
+	healthCheckManager peerHealthManager
 
 	healthState *nodeHealthState
 
@@ -118,8 +137,10 @@ type wireGuardState struct {
 
 	// tunnelMap is the eBPF LPM trie on unbounded0 that holds per-CIDR
 	// tunnel endpoint entries for every peer (GENEVE/VXLAN/IPIP/WG/None).
-	tunnelMap           *ebpfpkg.TunnelMap
-	assignmentTunnelMap *ebpfpkg.TunnelMap
+	tunnelMap           nodeTunnelMap
+	assignmentTunnelMap nodeTunnelMap
+	// Serialize map publication, removal and full rebuilds with health callbacks.
+	bpfHealthMu sync.Mutex
 
 	// pendingBPFEntries accumulates BPF map entries across GENEVE, VXLAN,
 	// and WG config phases. A single Reconcile is done after all entries

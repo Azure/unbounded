@@ -48,6 +48,148 @@ func TestGatewayBPFRouteDistances(t *testing.T) {
 	}
 }
 
+type rebuildHealthManager struct {
+	*healthcheck.Manager
+	states map[string]healthcheck.SessionState
+}
+
+func (m *rebuildHealthManager) WithdrawnPeers() map[string]bool {
+	withdrawn := make(map[string]bool)
+
+	for id, status := range m.states {
+		if status == healthcheck.StateDown {
+			withdrawn[id] = true
+		}
+	}
+
+	return withdrawn
+}
+
+type recordingTunnelMap struct {
+	*ebpfpkg.TunnelMap
+	entries map[string]ebpfpkg.TunnelEndpoint
+	err     error
+}
+
+func (tm *recordingTunnelMap) Reconcile(entries map[string]ebpfpkg.TunnelEndpoint) error {
+	tm.entries = entries
+	return tm.err
+}
+
+func (tm *recordingTunnelMap) SetPeerHealth(peer string, healthy bool) int {
+	updated := 0
+
+	for _, ep := range tm.entries {
+		for i, nh := range ep.Nexthops {
+			if nh.PeerName == peer {
+				ep.Nexthops[i].Healthy = healthy
+				updated++
+			}
+		}
+	}
+
+	return updated
+}
+
+func TestGatewayWithdrawalSurvivesRouteRebuild(t *testing.T) {
+	t.Parallel()
+
+	const (
+		gateway  = "a/transit/pool"
+		downlink = "worker/assignment/pool"
+		remote   = "203.0.113.0/25"
+		added    = "203.0.113.128/25"
+		local    = "198.51.100.128/26"
+	)
+
+	health := &rebuildHealthManager{states: make(map[string]healthcheck.SessionState)}
+	primary := &recordingTunnelMap{}
+	// Stop after the return map write, before the node inspects kernel interfaces.
+	returns := &recordingTunnelMap{err: errors.New("return map recorded")}
+	state := &wireGuardState{healthCheckManager: health, tunnelMap: primary, assignmentTunnelMap: returns}
+	rebuild := func(prefixes ...string) {
+		t.Helper()
+
+		entries := make(map[string]ebpfpkg.TunnelEndpoint)
+		direct := make(map[string]ebpfpkg.TunnelEndpoint)
+		assignment := make(map[string]ebpfpkg.TunnelEndpoint)
+
+		for i, gw := range []gatewayPeerInfo{
+			{Name: gateway, PodCIDRs: []string{"198.51.100.0/26"}, InternalIPs: []string{"192.0.2.1"}},
+			{Name: "b/transit/pool", PodCIDRs: []string{"198.51.100.64/26"}, InternalIPs: []string{"192.0.2.2"}},
+		} {
+			gw.RoutedCidrs = prefixes
+			addGatewayBPFEntries(entries, gatewayBPFPrefixes(gw, nil), gw, net.ParseIP(gw.InternalIPs[0]), 0, uint32(7+i), ebpfpkg.TunnelProtoWireGuard)
+		}
+
+		worker := meshPeerInfo{Name: "worker", PodCIDRs: []string{local}}
+		addMeshPeerBPFEntries(entries, direct, assignment, worker, net.ParseIP("192.0.2.3"), 0, 9, ebpfpkg.TunnelProtoWireGuard)
+		worker.Name, worker.TransitPoolName = downlink, "pool"
+		addMeshPeerBPFEntries(entries, direct, assignment, worker, net.ParseIP("192.0.2.3"), 0, 10, ebpfpkg.TunnelProtoWireGuard)
+
+		state.pendingBPFEntries = entries
+		state.pendingDirectBPFEntries = direct
+		state.pendingAssignmentBPFEntries = assignment
+
+		if err := reconcileAssignmentReturnDataplane(&config{}, state); !errors.Is(err, returns.err) {
+			t.Fatalf("return map write: %v", err)
+		}
+
+		if err := reconcilePendingBPFEntries(state); err != nil {
+			t.Fatal(err)
+		}
+
+		if state.pendingBPFEntries != nil || state.pendingDirectBPFEntries != nil || state.pendingAssignmentBPFEntries != nil {
+			t.Fatal("rebuild left pending entries")
+		}
+	}
+	transition := func(next healthcheck.SessionState) {
+		for _, id := range []string{gateway, downlink} {
+			old := health.states[id]
+			health.states[id] = next
+			state.onPeerHealthChange(id, next, old)
+		}
+	}
+	check := func(stage string, healthy bool, prefixes ...string) {
+		t.Helper()
+
+		for _, prefix := range prefixes {
+			hops := primary.entries[prefix].Nexthops
+			if len(hops) != 2 || hops[0].PeerName != gateway || hops[0].Healthy != healthy || !hops[1].Healthy {
+				t.Errorf("%s: primary %s want gateway healthy=%t, got %+v", stage, prefix, healthy, hops)
+			}
+		}
+
+		if hops := returns.entries[local].Nexthops; len(hops) != 1 || hops[0].PeerName != downlink || hops[0].Healthy != healthy {
+			t.Errorf("%s: return %s want downlink healthy=%t, got %+v", stage, local, healthy, hops)
+		}
+
+		if hops := primary.entries[local].Nexthops; len(hops) != 1 || hops[0].PeerName != "worker" || !hops[0].Healthy {
+			t.Errorf("%s: assignment health affected the direct mesh: %+v", stage, hops)
+		}
+
+		if probe := primary.entries["198.51.100.1/32"].Nexthops; len(probe) != 1 || !probe[0].Healthy || probe[0].IfIndex != 7 {
+			t.Errorf("%s: lost recovery probe: %+v", stage, probe)
+		}
+	}
+
+	rebuild(remote)
+	transition(healthcheck.StateUp)
+	check("up", true, remote)
+	transition(healthcheck.StateDown)
+	check("down", false, remote)
+	rebuild(remote, added)
+	check("rebuild while down", false, remote, added)
+	transition(healthcheck.StateUp)
+	check("recovered", true, remote, added)
+	rebuild(remote)
+	check("rebuild after recovery", true, remote)
+
+	if _, exists := primary.entries[added]; exists {
+		t.Fatal("removed prefix was restored")
+	}
+}
+
 func TestDirectBPFRouteAddressFamilies(t *testing.T) {
 	t.Parallel()
 

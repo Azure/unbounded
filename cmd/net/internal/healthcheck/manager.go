@@ -277,6 +277,25 @@ func (m *Manager) GetAllPeerStatuses() map[string]*PeerStatus {
 	return result
 }
 
+// WithdrawnPeers excludes the initial Down state. New sessions forward traffic
+// optimistically until a health transition withdraws the peer.
+func (m *Manager) WithdrawnPeers() map[string]bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	withdrawn := make(map[string]bool)
+
+	for id, s := range m.sessions {
+		s.mu.Lock()
+		if s.hasTransitioned && s.state != StateUp {
+			withdrawn[id] = true
+		}
+		s.mu.Unlock()
+	}
+
+	return withdrawn
+}
+
 func (m *Manager) handleReply(pkt *pb.HealthCheckPacket, from net.Addr) {
 	m.mu.RLock()
 	s, exists := m.sessions[pkt.SourceHostname]
