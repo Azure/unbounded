@@ -241,14 +241,15 @@ func TestLocalDNSMetricsAddress(t *testing.T) {
 func TestRenderLocalDNSCorefile(t *testing.T) {
 	t.Parallel()
 
-	got, err := renderLocalDNSCorefile(defaultLocalDNSCorefileTemplate, LocalDNSCorefileTemplateData{
+	data := LocalDNSCorefileTemplateData{
 		NodeListenerIP:        "169.254.10.10",
 		ClusterListenerIP:     "169.254.10.11",
 		NodeUpstreamIPs:       []string{"10.0.0.4", "10.0.0.5"},
 		NodeUpstreamIPsJoined: "10.0.0.4 10.0.0.5",
 		ClusterDNSServiceIP:   "10.1.0.10",
 		MetricsAddress:        "10.0.0.7:9253",
-	})
+	}
+	got, err := renderLocalDNSCorefile(defaultLocalDNSCorefileTemplate, data, CoreDNSVersion)
 	if err != nil {
 		t.Fatalf("renderLocalDNSCorefile() error = %v", err)
 	}
@@ -267,5 +268,24 @@ func TestRenderLocalDNSCorefile(t *testing.T) {
 
 	if count := strings.Count(string(got), "prometheus 10.0.0.7:9253"); count != 1 {
 		t.Fatalf("rendered Corefile Prometheus directive count = %d, want 1:\n%s", count, got)
+	}
+
+	if count := strings.Count(string(got), "serve_stale 3600s verify 0 0 1s\n"); count != 2 {
+		t.Fatalf("rendered Corefile coalescing directive count = %d, want 2:\n%s", count, got)
+	}
+
+	for _, version := range []string{"1.12.3", "1.14.6", "1.14.7-rc.1", "custom"} {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+
+			corefile, err := renderLocalDNSCorefile(defaultLocalDNSCorefileTemplate, data, version)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if count := strings.Count(string(corefile), "serve_stale 3600s verify\n"); count != 2 {
+				t.Fatalf("rendered Corefile legacy directive count = %d, want 2:\n%s", count, corefile)
+			}
+		})
 	}
 }

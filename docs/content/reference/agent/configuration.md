@@ -82,13 +82,19 @@ for the workflow and requirements.
 | `LocalDNS.MemoryLimitInMB` | *(optional)* CoreDNS slice memory limit. Defaults to `128`. |
 | `LocalDNS.RequiredPlugins` | *(optional)* Additional plugins that the selected binary must report through `coredns -plugins`. |
 | `LocalDNS.CorefileTemplate` | *(optional)* Full replacement Go template for the Corefile. Empty uses the built-in two-listener template. |
-| `Downloads.CoreDNS` | *(optional)* CoreDNS URL, BaseURL, and version override. The offline manifest `versions.coredns` takes precedence when offline artifacts are configured. |
+| `Downloads.CoreDNS` | *(optional)* CoreDNS URL, BaseURL, and version override. The default version is `1.14.7`. The offline manifest `versions.coredns` takes precedence when offline artifacts are configured. |
 | `Attest.URL` | *(optional)* Base URL of a metalman serve-pxe instance for TPM attestation. |
 
 LocalDNS requires direct IPv4 nameservers in `/etc/resolv.conf`, or a
 `systemd-resolved` stub backed by direct nameservers in
 `/run/systemd/resolve/resolv.conf`. Other local caching stubs and split-DNS
 routing policies are not supported when LocalDNS is enabled.
+
+With CoreDNS `1.14.7` or later, the built-in Corefile allows only one upstream
+refresh at a time per stale cache entry on each listener. Concurrent requests
+receive the stale answer while a refresh is in flight. After a failed refresh,
+LocalDNS waits one second before retrying that entry. This setting is not added
+for older CoreDNS pins or custom Corefile templates.
 
 ## Kubelet serving certificates
 
