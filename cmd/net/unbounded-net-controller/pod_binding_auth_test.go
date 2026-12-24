@@ -96,9 +96,9 @@ func TestPodBoundAuthenticationRevocation(t *testing.T) {
 				client := k8sfake.NewClientset(pod, sa)
 				caches, _ := startNodeAuthTestCaches(t, client)
 
-				verifier, err := caches.wrapOIDCFactory(func(context.Context, string, string) (serviceAccountTokenVerifier, error) {
+				verifier, err := caches.wrapOIDCFactory(func(context.Context, string, []string) (serviceAccountTokenVerifier, error) {
 					return fakeServiceAccountTokenVerifier{identity: identity}, nil
-				})(t.Context(), "", "")
+				})(t.Context(), "", nil)
 				if err != nil {
 					t.Fatal(err)
 				}

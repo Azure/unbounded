@@ -75,8 +75,8 @@ func (i *nodeAuthInformers) readinessCheck(verifier serviceAccountTokenVerifier)
 }
 
 func (i *nodeAuthInformers) wrapOIDCFactory(factory oidcVerifierFactory) oidcVerifierFactory {
-	return func(ctx context.Context, issuer, audience string) (serviceAccountTokenVerifier, error) {
-		verifier, err := factory(ctx, issuer, audience)
+	return func(ctx context.Context, issuer string, audiences []string) (serviceAccountTokenVerifier, error) {
+		verifier, err := factory(ctx, issuer, audiences)
 		if err != nil {
 			return nil, err
 		}
