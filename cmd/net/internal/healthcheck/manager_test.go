@@ -8,6 +8,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestManagerAddRemovePeer(t *testing.T) {
@@ -272,6 +274,60 @@ func TestScopedPeersUseRemoteHostnameAndIndependentReplies(t *testing.T) {
 	if err != nil || after.PacketsReceived != before.PacketsReceived {
 		t.Fatalf("another relationship satisfied the stopped session: %v, %v", after, err)
 	}
+}
+
+func TestManagerPeerGaugesTrackStateTransitions(t *testing.T) {
+	m, err := NewManager("mgr-gauges", 0, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	assertGauges := func(wantUp, wantDown, wantAdminDown float64) {
+		t.Helper()
+
+		if got := testutil.ToFloat64(metricPeers.WithLabelValues(StateUp.String())); got != wantUp {
+			t.Fatalf("healthcheck_peers{state=Up} = %v, want %v", got, wantUp)
+		}
+
+		if got := testutil.ToFloat64(metricPeers.WithLabelValues(StateDown.String())); got != wantDown {
+			t.Fatalf("healthcheck_peers{state=Down} = %v, want %v", got, wantDown)
+		}
+
+		if got := testutil.ToFloat64(metricPeers.WithLabelValues(StateAdminDown.String())); got != wantAdminDown {
+			t.Fatalf("healthcheck_peers{state=AdminDown} = %v, want %v", got, wantAdminDown)
+		}
+	}
+
+	if err := m.AddPeer("peer-1", net.ParseIP("10.0.0.1"), DefaultSettings()); err != nil {
+		t.Fatalf("AddPeer peer-1: %v", err)
+	}
+
+	if err := m.AddPeer("peer-2", net.ParseIP("10.0.0.2"), DefaultSettings()); err != nil {
+		t.Fatalf("AddPeer peer-2: %v", err)
+	}
+
+	assertGauges(0, 2, 0)
+
+	m.sessions["peer-1"].setState(StateUp)
+	assertGauges(1, 1, 0)
+
+	m.sessions["peer-2"].setState(StateAdminDown)
+	assertGauges(1, 0, 1)
+
+	m.sessions["peer-1"].setState(StateDown)
+	assertGauges(0, 1, 1)
+
+	if err := m.RemovePeer("peer-1"); err != nil {
+		t.Fatalf("RemovePeer peer-1: %v", err)
+	}
+
+	assertGauges(0, 0, 1)
+
+	if err := m.RemovePeer("peer-2"); err != nil {
+		t.Fatalf("RemovePeer peer-2: %v", err)
+	}
+
+	assertGauges(0, 0, 0)
 }
 
 func waitForState(t *testing.T, ch chan stateEvt, peer string, want SessionState, timeout time.Duration) {

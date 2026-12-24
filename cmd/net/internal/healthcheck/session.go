@@ -54,6 +54,7 @@ type session struct {
 	flapTimestamps     []time.Time
 	seqNum             atomic.Uint64
 	onStateChange      StateChangeFunc
+	onStateUpdated     func()
 
 	conn             net.PacketConn
 	cancel           context.CancelFunc
@@ -66,13 +67,14 @@ type session struct {
 
 // sessionConfig holds the parameters needed to create a new session.
 type sessionConfig struct {
-	peerHostname  string
-	overlayIP     net.IP
-	port          int
-	localHostname string
-	settings      HealthCheckSettings
-	onChange      StateChangeFunc
-	conn          net.PacketConn
+	peerHostname   string
+	overlayIP      net.IP
+	port           int
+	localHostname  string
+	settings       HealthCheckSettings
+	onChange       StateChangeFunc
+	onStateUpdated func()
+	conn           net.PacketConn
 	// Tests can inject the phase fraction, not an unchecked timer duration.
 	probePhaseSeed *uint64
 }
@@ -96,6 +98,7 @@ func newSession(cfg sessionConfig) *session {
 		state:            StateDown,
 		stateSince:       now,
 		onStateChange:    cfg.onChange,
+		onStateUpdated:   cfg.onStateUpdated,
 		conn:             cfg.conn,
 		callbackCh:       make(chan stateEvent, 8),
 		probeSettingsCh:  make(chan struct{}, 1),
@@ -490,6 +493,10 @@ func (s *session) setStateIf(newState SessionState, ready func() bool) bool {
 
 	klog.Infof("healthcheck: peer %s state %s -> %s", s.peerHostname, oldState, newState)
 	metricSessionFlaps.Inc()
+
+	if s.onStateUpdated != nil {
+		s.onStateUpdated()
+	}
 
 	select {
 	case s.callbackCh <- stateEvent{newState: newState, oldState: oldState}:
