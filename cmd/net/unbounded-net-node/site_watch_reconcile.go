@@ -31,10 +31,26 @@ import (
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	unboundednetv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
-	ebpfpkg "github.com/Azure/unbounded/cmd/net/internal/ebpf"
 	"github.com/Azure/unbounded/cmd/net/internal/healthcheck"
 	unboundednetnetlink "github.com/Azure/unbounded/cmd/net/internal/netlink"
 )
+
+func (state *wireGuardState) onPeerHealthChange(peerHostname string, newState, oldState healthcheck.SessionState) {
+	klog.V(2).Infof("Healthcheck state change for peer %s: %s -> %s", peerHostname, oldState, newState)
+
+	state.bpfHealthMu.Lock()
+	defer state.bpfHealthMu.Unlock()
+
+	healthy := newState == healthcheck.StateUp
+
+	for _, tm := range []nodeTunnelMap{state.tunnelMap, state.assignmentTunnelMap} {
+		if tm != nil {
+			if n := tm.SetPeerHealth(peerHostname, healthy); n > 0 {
+				klog.V(2).Infof("eBPF: set %d BPF entries for peer %s healthy=%v", n, peerHostname, healthy)
+			}
+		}
+	}
+}
 
 // watchSitesAndConfigureWireGuard watches SiteNodeSlice objects and configures WireGuard peers for nodes in the same site
 // Gateway nodes can operate without being assigned to a site - they will still configure themselves to accept connections
@@ -99,24 +115,7 @@ func watchSiteAndConfigureWireGuard(ctx context.Context, clientset kubernetes.In
 	setPodCIDRPreferredSources(routeManager, nodePodCIDRs)
 
 	// Initialize healthcheck manager for peer health monitoring.
-	healthCheckMgr, err := healthcheck.NewManager(cfg.NodeName, cfg.HealthCheckPort, func(peerHostname string, newState, oldState healthcheck.SessionState) {
-		klog.V(2).Infof("Healthcheck state change for peer %s: %s -> %s", peerHostname, oldState, newState)
-		// Toggle BPF map health for eBPF dataplane peers.
-		if tm := state.tunnelMap; tm != nil {
-			healthy := newState == healthcheck.StateUp
-			if n := tm.SetPeerHealth(peerHostname, healthy); n > 0 {
-				klog.V(2).Infof("eBPF: set %d BPF entries for peer %s healthy=%v", n, peerHostname, healthy)
-			}
-		}
-
-		state.mu.Lock()
-		assignmentMap := state.assignmentTunnelMap
-		state.mu.Unlock()
-
-		if assignmentMap != nil {
-			assignmentMap.SetPeerHealth(peerHostname, newState == healthcheck.StateUp)
-		}
-	})
+	healthCheckMgr, err := healthcheck.NewManager(cfg.NodeName, cfg.HealthCheckPort, state.onPeerHealthChange)
 	if err != nil {
 		return fmt.Errorf("failed to create healthcheck manager: %w", err)
 	}
@@ -2206,7 +2205,7 @@ func updateWireGuardFromSlices(ctx context.Context, dynamicClient dynamic.Interf
 
 		// Heartbeat reconciliations also follow changed native underlay routes.
 
-		for _, tunnelMap := range []*ebpfpkg.TunnelMap{tunnelMap, assignmentMap} {
+		for _, tunnelMap := range []nodeTunnelMap{tunnelMap, assignmentMap} {
 			if tunnelMap != nil {
 				if err := tunnelMap.RefreshNativeNexthops(); err != nil {
 					refreshErrors = append(refreshErrors, err)

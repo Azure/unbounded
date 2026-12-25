@@ -133,9 +133,9 @@ func prepareAssignmentReturnRoutes(cfg *config, state *wireGuardState, prefixes 
 			return nil, err
 		}
 
-		state.mu.Lock()
+		state.bpfHealthMu.Lock()
 		state.assignmentTunnelMap = tunnelMap
-		state.mu.Unlock()
+		state.bpfHealthMu.Unlock()
 	}
 
 	if err := state.assignmentTunnelMap.AttachToInterface(assignmentReturnDeviceName); err != nil {
@@ -217,9 +217,9 @@ func reconcileAssignmentReturnDataplane(cfg *config, state *wireGuardState) erro
 			return err
 		}
 
-		state.mu.Lock()
+		state.bpfHealthMu.Lock()
 		state.assignmentTunnelMap = nil
-		state.mu.Unlock()
+		state.bpfHealthMu.Unlock()
 
 		if tunnelMap != nil {
 			if err := tunnelMap.Close(); err != nil {
@@ -245,7 +245,7 @@ func reconcileAssignmentReturnDataplane(cfg *config, state *wireGuardState) erro
 		return fmt.Errorf("assignment return map is unavailable")
 	}
 
-	if err := tunnelMap.Reconcile(entries); err != nil {
+	if err := state.reconcileTunnelMap(tunnelMap, entries); err != nil {
 		return err
 	}
 
