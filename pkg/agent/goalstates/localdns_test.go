@@ -249,6 +249,7 @@ func TestRenderLocalDNSCorefile(t *testing.T) {
 		ClusterDNSServiceIP:   "10.1.0.10",
 		MetricsAddress:        "10.0.0.7:9253",
 	}
+
 	got, err := renderLocalDNSCorefile(defaultLocalDNSCorefileTemplate, data, CoreDNSVersion)
 	if err != nil {
 		t.Fatalf("renderLocalDNSCorefile() error = %v", err)
