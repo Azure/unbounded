@@ -3562,7 +3562,7 @@ def offline_artifact_manifest(kube_version: str, container_images: list[str] | N
             "runc": "1.5.0",
             "cni": "1.5.1",
             "crictl": _crictl_version_for_kubernetes(kube_version),
-            "coredns": "1.12.3",
+            "coredns": "1.14.7",
         },
     }
     if container_images is not None:
