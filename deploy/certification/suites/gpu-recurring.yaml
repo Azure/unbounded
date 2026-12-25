@@ -1,0 +1,52 @@
+name: unbounded-gpu-recurring-v1
+gpus: 8
+completedRunTTL: 168h
+selector:
+  nvidia.com/gpu.present: "true"
+kueue:
+  localQueue: gpu-certification
+  workloadPriorityClass: low-priority
+
+phases:
+  - name: recurring-health
+    stages:
+      - name: gpu-inventory
+        displayName: GPU inventory and ECC check
+        script: scripts/gpu-inventory.sh
+        timeout: 5m
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          eccUncorrectableCount: Count
+          gpuArchitecture: Status
+        env:
+          MAX_UNCORRECTABLE_ECC: "0"
+        assertions:
+          - name: canonical-script-pass
+            metric: scriptResult
+            operator: StatusEquals
+            expected: Pass
+          - name: no-uncorrectable-ecc
+            metric: eccUncorrectableCount
+            operator: Maximum
+            expected: 0
+
+      - name: nccl-quick-all-reduce
+        displayName: Quick NCCL all-reduce check
+        script: scripts/nccl-collective.sh
+        timeout: 10m
+        dependsOn:
+          - gpu-inventory:Completed
+        metrics:
+          observedGPUCount: Count:devices
+          coveredGPUCount: Count:devices
+          minimumBusBandwidthGBps: Bandwidth:GB/s
+          peakBusBandwidthGBps: Bandwidth:GB/s
+        security:
+          ipcLock: true
+        env:
+          NCCL_MAX_BYTES: "256M"
+          NCCL_MIN_BYTES: "8"
+          NCCL_NUM_CYCLES: "1"
+          NCCL_NUM_ITERATIONS: "5"
+          CERTIFICATION_NCCL_COLLECTIVE: "all-reduce"

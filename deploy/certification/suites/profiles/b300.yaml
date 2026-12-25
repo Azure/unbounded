@@ -1,0 +1,31 @@
+# Copyright (c) Microsoft Corporation.
+# SPDX-License-Identifier: Apache-2.0
+name: b300
+displayName: NVIDIA B300 (HGX Blackwell, 18 NVLinks)
+hostArch: amd64
+gpus: 8
+productToken: B300
+productRegex: ".*B300.*"
+interconnect: NVLink NV18 / NVSwitch
+cpu:
+  onlineCount: 0
+  numaNodes: 0
+  modelRegex: ".*"
+  memoryMinMiB: 1000000
+links:
+  nvlinkIndices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+  c2cMode: disabled
+# Single-node loopback transport only; override with IB + active HCAs for fabric testing.
+ncclBackend:
+  backend: Socket
+  socketInterface: lo
+  messageSizesBytes: "33554432,268435456"
+benchmarks:
+  bf16MinTflops: 1500
+  fp8MinTflops: 3000
+  nvlink32MiBMinGBps: 385.4
+  nvlink32GiBMinGBps: 641.08
+  backend32MiBMinGBps: 2.0
+  backendLargePayloadMinGBps: 2.0
+  cpuStreamMinMBps: 50000
+  hbmMinBytesPerGPU: 206158430208
