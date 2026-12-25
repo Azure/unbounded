@@ -15,13 +15,14 @@ import (
 	"strings"
 	"text/template"
 
+	"golang.org/x/mod/semver"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 
 	"github.com/Azure/unbounded/pkg/agent/config"
 )
 
 const (
-	CoreDNSVersion            = "1.12.3"
+	CoreDNSVersion            = "1.14.7"
 	LocalDNSInterfaceName     = "localdns"
 	LocalDNSCorefilePath      = "/etc/unbounded/localdns/Corefile"
 	LocalDNSUpstreamsPath     = "/etc/unbounded/localdns/node-upstreams"
@@ -196,7 +197,7 @@ func resolveLocalDNS(cfg *config.AgentConfig, downloads *DownloadOverrides) (Loc
 		NodeUpstreamIPsJoined: strings.Join(upstreamStrings, " "),
 		ClusterDNSServiceIP:   resolved.clusterDNS.String(),
 		MetricsAddress:        resolved.metricsAddress,
-	})
+	}, resolved.coreDNSVersion)
 	if err != nil {
 		return LocalDNS{}, err
 	}
@@ -448,8 +449,17 @@ func validateLocalDNSHostIP(ip net.IP, interfaceAddrs func() ([]net.Addr, error)
 	return fmt.Errorf("IP %s is not assigned to a host interface", ip)
 }
 
-func renderLocalDNSCorefile(source string, data LocalDNSCorefileTemplateData) ([]byte, error) {
-	tmpl, err := template.New("localdns-corefile").Option("missingkey=error").Parse(source)
+func renderLocalDNSCorefile(source string, data LocalDNSCorefileTemplateData, coreDNSVersion string) ([]byte, error) {
+	staleVerifyOptions := ""
+	if semver.Compare("v"+coreDNSVersion, "v1.14.7") >= 0 {
+		// Keep the default verify timeout and response TTL; enable a retry delay to coalesce refreshes.
+		staleVerifyOptions = " 0 0 1s"
+	}
+
+	tmpl, err := template.New("localdns-corefile").
+		Funcs(template.FuncMap{"staleVerifyOptions": func() string { return staleVerifyOptions }}).
+		Option("missingkey=error").
+		Parse(source)
 	if err != nil {
 		return nil, fmt.Errorf("parse LocalDNS Corefile template: %w", err)
 	}
