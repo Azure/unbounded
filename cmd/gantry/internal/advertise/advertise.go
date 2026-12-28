@@ -137,6 +137,11 @@ func WithMetrics(h MetricsHooks) Option {
 	return func(a *Advertiser) { a.metrics = h }
 }
 
+// WithProvideObserver observes successful publications, including those from reconciliation.
+func WithProvideObserver(f func(context.Context, digest.Digest)) Option {
+	return func(a *Advertiser) { a.onProvided = f }
+}
+
 // Advertiser keeps DHT provider records in sync with the local content
 // store. Methods are safe for concurrent use.
 type Advertiser struct {
@@ -149,7 +154,8 @@ type Advertiser struct {
 	provideTimeout    time.Duration
 	withdrawTimeout   time.Duration
 
-	metrics MetricsHooks
+	metrics    MetricsHooks
+	onProvided func(context.Context, digest.Digest)
 
 	mu        sync.Mutex
 	announced map[string]struct{} // digest.String() set
@@ -459,6 +465,10 @@ func (a *Advertiser) provide(ctx context.Context, d digest.Digest) bool {
 
 	if a.metrics.OnProvide != nil {
 		a.metrics.OnProvide()
+	}
+
+	if a.onProvided != nil {
+		a.onProvided(pctx, d)
 	}
 
 	return true

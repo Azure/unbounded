@@ -237,6 +237,18 @@ func runAgent(args []string) error {
 		transfer.WithMaxConcurrentServes(c.TransferMaxConcurrentServes),
 	}
 
+	var onProvided func(context.Context, digest.Digest)
+
+	if len(c.LayerHandoffDigests) != 0 {
+		handoffs := newLayerHandoffLogs(c.LayerHandoffDigests, logger.With("peer_id", disco.PeerID().String()))
+		if rangeCache != nil {
+			handoffs.hasFullBlob = cdstore.Openable
+		}
+
+		onProvided = handoffs.provided
+		transferOpts = append(transferOpts, transfer.WithFirstWriteObserver(handoffs.firstWrite))
+	}
+
 	if rangeCache != nil {
 		transferOpts = append(transferOpts,
 			transfer.WithMaxConcurrentRangeServes(c.TransferMaxConcurrentRangeServes),
@@ -340,6 +352,7 @@ func runAgent(args []string) error {
 
 	adv := advertise.New(advInv, disco,
 		advertise.WithLogger(logger),
+		advertise.WithProvideObserver(onProvided),
 		advertise.WithReconcileInterval(c.AdvertiseReconcileInterval),
 		advertise.WithMetrics(advertise.MetricsHooks{
 			OnReconcileStart: func() { p9.advReconcileTotal.Inc() },
