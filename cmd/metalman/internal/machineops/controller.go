@@ -1228,6 +1228,13 @@ func (r *Reconciler) updateOperationStatus(ctx context.Context, op *v1alpha3.Mac
 			return nil
 		}
 
+		// Fanout can fail an unclaimed child between our read and first
+		// write. Never reopen it on retry. Cleanup that started from a
+		// terminal operation can still record its progress.
+		if latest.Status.IsTerminal() && !op.Status.IsTerminal() {
+			return nil
+		}
+
 		mutate(&latest)
 
 		return r.Status().Update(ctx, &latest)

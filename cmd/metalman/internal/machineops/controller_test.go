@@ -122,6 +122,42 @@ func TestReconcilerUsesDeclaredMachine(t *testing.T) {
 	}
 }
 
+func TestReconcilerDoesNotRestartTimedOutChild(t *testing.T) {
+	t.Parallel()
+
+	for _, waiting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("waiting=%t", waiting), func(t *testing.T) {
+			machine := testBareMetalMachine("machine-a", "rack-a")
+			op := testOperation("op-b", v1alpha3.OperationHostPowerOff)
+			op.Spec.MachineRef = machine.Name
+			builder := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(machine, op).WithStatusSubresource(op)
+
+			if waiting {
+				older := testOperation("op-a", v1alpha3.OperationHostHardReboot)
+				older.Spec.MachineRef = machine.Name
+				builder.WithObjects(older)
+			}
+
+			c := builder.Build()
+			power := &recordingPowerClient{states: map[string]redfish.PowerState{machine.Name: redfish.PowerOn}}
+			r := testReconciler(c, power, "rack-a")
+			stale := getOperation(t, c, op.Name)
+			// Fanout times out the child after metalman reads it but before
+			// metalman records the first status update.
+			current := stale.DeepCopy()
+			current.Status.Phase = v1alpha3.OperationPhaseFailed
+			current.Status.CompletedAt = ptrTo(fixedNow())
+			setCompletedCondition(current, metav1.ConditionFalse, v1alpha3.OperationReasonNotPickedUp, "not picked up")
+			require.NoError(t, c.Status().Update(t.Context(), current))
+
+			_, err := r.reconcileOperation(t.Context(), &stale)
+			require.NoError(t, err)
+			require.Empty(t, power.calls)
+			require.Equal(t, current.Status, getOperation(t, c, op.Name).Status)
+		})
+	}
+}
+
 func TestReconcilerOperationReplacement(t *testing.T) {
 	t.Parallel()
 
