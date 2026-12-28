@@ -496,7 +496,7 @@ func templateEmbedsAgentConfig(content []byte) bool {
 }
 
 func (f *FileResolver) installRequested(ctx context.Context, node *v1alpha3.Machine) (bool, error) {
-	if f.Reader == nil || node == nil {
+	if f.Reader == nil || node == nil || !node.DeletionTimestamp.IsZero() {
 		return false, nil
 	}
 
@@ -509,17 +509,8 @@ func (f *FileResolver) installRequested(ctx context.Context, node *v1alpha3.Mach
 		return false, fmt.Errorf("list MachineOperations: %w", err)
 	}
 
-	for _, op := range list.Items {
-		// A selector operation lists every machine it will replace long
-		// before each one's turn. Only the machineRef operation created for
-		// a machine asks for its install. A held operation is not started,
-		// so a machine that boots while it waits must not be handed the
-		// installer either.
-		if op.Spec.OperationKind != v1alpha3.OperationHostReplace || op.Status.IsTerminal() || op.Spec.IsSelectorOperation() || op.IsHeld() {
-			continue
-		}
-
-		if operationRequestsInstall(&op, node.Name) {
+	for i := range list.Items {
+		if operationRequestsInstall(&list.Items[i], node.Name) {
 			return true, nil
 		}
 	}
@@ -528,7 +519,13 @@ func (f *FileResolver) installRequested(ctx context.Context, node *v1alpha3.Mach
 }
 
 func operationRequestsInstall(op *v1alpha3.MachineOperation, machineName string) bool {
-	if op.Spec.MachineRef != machineName {
+	// Only a live, released machineRef operation requests an install. A
+	// selector can list this machine long before its turn in the rollout.
+	if op.Spec.OperationKind != v1alpha3.OperationHostReplace || op.Spec.MachineRef == "" || op.Spec.MachineRef != machineName {
+		return false
+	}
+
+	if op.IsHeld() || op.Status.IsTerminal() || !op.DeletionTimestamp.IsZero() {
 		return false
 	}
 
