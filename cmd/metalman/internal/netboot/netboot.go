@@ -528,6 +528,10 @@ func (f *FileResolver) installRequested(ctx context.Context, node *v1alpha3.Mach
 }
 
 func operationRequestsInstall(op *v1alpha3.MachineOperation, machineName string) bool {
+	if op.Spec.MachineRef != machineName {
+		return false
+	}
+
 	if cond := apimeta.FindStatusCondition(op.Status.Conditions, v1alpha3.MachineOperationConditionBootImageWritten); cond != nil && cond.Status == metav1.ConditionTrue {
 		return false
 	}
@@ -540,7 +544,7 @@ func operationRequestsInstall(op *v1alpha3.MachineOperation, machineName string)
 		return target.BootMedia == nil && target.Phase != v1alpha3.OperationPhaseComplete && target.Phase != v1alpha3.OperationPhaseFailed
 	}
 
-	return len(op.Status.Targets) == 0 && op.Spec.MachineRef == machineName
+	return len(op.Status.Targets) == 0
 }
 
 var (

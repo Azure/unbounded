@@ -68,12 +68,12 @@ func (p *MediaProvider) liveFirstBootOwner(ctx context.Context, ip string) (*med
 				return nil, true, fmt.Errorf("ambiguous media first-boot lease")
 			}
 
-			if b.MachineUID == "" || validateMediaLease(b.Netboot) != nil {
+			if op.Spec.MachineRef == "" || op.Spec.MachineRef != target.MachineRef || op.IsHeld() || b.MachineUID == "" || validateMediaLease(b.Netboot) != nil {
 				return nil, true, fmt.Errorf("invalid frozen media identity or lease")
 			}
 
 			var machine v1alpha3.Machine
-			if err := p.Client.Get(ctx, client.ObjectKey{Name: target.MachineRef}, &machine); err != nil {
+			if err := p.Client.Get(ctx, client.ObjectKey{Name: op.Spec.MachineRef}, &machine); err != nil {
 				return nil, true, err
 			}
 

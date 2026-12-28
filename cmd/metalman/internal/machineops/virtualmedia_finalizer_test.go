@@ -67,7 +67,7 @@ func TestMediaFinalizerCleanupOwnership(t *testing.T) {
 
 			r.Site = tt.site
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(op), op))
-			_, _, err := r.reconcileMediaCleanup(t.Context(), op)
+			_, err := r.reconcileMediaCleanup(t.Context(), op)
 			require.NoError(t, err)
 
 			err = r.Get(t.Context(), client.ObjectKeyFromObject(op), op)
@@ -83,7 +83,7 @@ func TestMediaFinalizerCleanupOwnership(t *testing.T) {
 
 func TestMediaFinalizerRestartBeforeOwnershipSaved(t *testing.T) {
 	r, d, _, op := mediaFixture(t)
-	_, err := r.mediaFinalizer(t.Context(), op.Name, true)
+	_, err := r.mediaFinalizer(t.Context(), op, true)
 	require.NoError(t, err)
 
 	r = testReconciler(r.Client, d, "rack-a")
@@ -126,7 +126,7 @@ func TestMediaFinalizerCleanupRechecksStatus(t *testing.T) {
 				acquire()
 			}
 
-			_, _, err := r.reconcileMediaCleanup(t.Context(), stale)
+			_, err := r.reconcileMediaCleanup(t.Context(), stale)
 			require.NoError(t, err)
 			require.NoError(t, base.Get(t.Context(), client.ObjectKeyFromObject(op), current))
 			require.Contains(t, current.Finalizers, mediaFinalizer)
@@ -142,7 +142,7 @@ func TestMediaFinalizerRetainsPendingAcquisition(t *testing.T) {
 	current.Status.Targets = append(current.Status.Targets, v1alpha3.MachineOperationTargetStatus{MachineRef: "pending"})
 	require.NoError(t, r.Status().Update(t.Context(), current))
 
-	removed, err := r.mediaFinalizer(t.Context(), op.Name, false)
+	removed, err := r.mediaFinalizer(t.Context(), op, false)
 	require.NoError(t, err)
 	require.False(t, removed)
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(op), current))
@@ -151,7 +151,7 @@ func TestMediaFinalizerRetainsPendingAcquisition(t *testing.T) {
 
 func TestMediaFinalizerProtectionBeforeEffects(t *testing.T) {
 	for _, phase := range []string{"Preparing", "Staging"} {
-		for _, failure := range []string{"none", "update", "response", "deleted", "deleting", "terminal"} {
+		for _, failure := range []string{"none", "update", "response", "deleted", "deleting", "terminal", "replaced"} {
 			t.Run(phase+"/"+failure, func(t *testing.T) {
 				r, d, machine, op := mediaFixture(t)
 
@@ -174,6 +174,10 @@ func TestMediaFinalizerProtectionBeforeEffects(t *testing.T) {
 
 				if failure == "deleted" {
 					require.NoError(t, base.Delete(t.Context(), current))
+				}
+
+				if failure == "replaced" {
+					stale.UID = "previous-uid"
 				}
 
 				if failure == "terminal" {
@@ -213,7 +217,7 @@ func TestMediaFinalizerProtectionBeforeEffects(t *testing.T) {
 func TestMediaFinalizerDeletedOperationCannotAcquire(t *testing.T) {
 	r, _, _, op := mediaFixture(t)
 	require.NoError(t, r.Delete(t.Context(), op))
-	_, err := r.mediaFinalizer(t.Context(), op.Name, true)
+	_, err := r.mediaFinalizer(t.Context(), op, true)
 	require.True(t, apierrors.IsNotFound(err))
 
 	_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(op)})

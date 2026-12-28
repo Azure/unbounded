@@ -245,15 +245,14 @@ func TestVirtualMediaForeignSiteReconcileLeavesTargetUntouched(t *testing.T) {
 				require.Nil(t, d.seen)
 				require.Empty(t, d.calls)
 
-				changes, _ := r.advanceTargets(t.Context(), current, nil)
-				require.Len(t, changes, 1)
-				require.True(t, changes[0].aggregateOnly)
+				change := r.advanceTarget(t.Context(), current, current.Status.Targets[0])
+				require.True(t, change.aggregateOnly)
 
 				current.Status.Targets[0] = completeTarget(current.Status.Targets[0], "owner completed", now).target
 				require.NoError(t, r.Status().Update(t.Context(), current))
 				completed := current.Status.Targets[0].DeepCopy()
 
-				require.NoError(t, r.applyTargetChanges(t.Context(), op.Name, changes, false))
+				require.NoError(t, r.applyTargetChange(t.Context(), op, change))
 				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(op), current))
 				require.Equal(t, *completed, current.Status.Targets[0])
 				require.Nil(t, d.seen)
@@ -479,7 +478,7 @@ func TestVirtualMediaTerminalConflictAndCallbackMerge(t *testing.T) {
 	require.NoError(t, r.Status().Update(t.Context(), current))
 
 	stale.Phase = v1alpha3.OperationPhaseFailed
-	require.NoError(t, r.applyTargetChanges(t.Context(), op.Name, []targetChange{{target: stale}}, false))
+	require.NoError(t, r.applyTargetChange(t.Context(), op, targetChange{target: stale}))
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(op), current))
 	require.True(t, current.Status.Targets[0].BootMedia.ImageWritten)
 	require.NotNil(t, current.Status.Targets[0].BootMedia.RebootRequestedAt)
@@ -491,6 +490,7 @@ func TestVirtualMediaTerminalConflictAndCallbackMerge(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, keys, "redfish:https://bmc.example.com")
 	require.Contains(t, keys, "machine:media-machine")
+	require.NotContains(t, keys, "machine:another-machine")
 }
 
 func TestConflictingOperationsMediaPriority(t *testing.T) {
@@ -673,6 +673,20 @@ func TestVirtualMediaMergeRequiresMatchingMedia(t *testing.T) {
 	}
 }
 
+func TestVirtualMediaCleanupRequiresDeclaredMachine(t *testing.T) {
+	r, driver, _, op := mediaFixture(t)
+	current := mediaInstalling(t, r, op.Name)
+	current.Status.Targets[0].MachineRef = "other-machine"
+	current.Status.Phase = v1alpha3.OperationPhaseFailed
+	require.NoError(t, r.Status().Update(t.Context(), current))
+
+	driver.calls = nil
+	current = mediaStep(t, r, op.Name)
+	require.Empty(t, driver.calls)
+	require.False(t, current.Status.Targets[0].BootMedia.Cleaned)
+	require.Contains(t, current.Finalizers, mediaFinalizer)
+}
+
 func TestVirtualMediaCleanupFailureKeepsOwnership(t *testing.T) {
 	r, d, _, op := mediaFixture(t)
 
@@ -715,7 +729,6 @@ func TestVirtualMediaCleanupFailureDoesNotBlockOtherTargets(t *testing.T) {
 			second.Spec.Netboot().Redfish.URL = "https://second-bmc.example.com"
 			require.NoError(t, r.Create(t.Context(), second))
 
-			require.NoError(t, r.Update(t.Context(), current))
 			current.Status.Targets[0].BootMedia.ImageWritten = true
 			current.Status.Targets[0].BootMedia.LoaderStartedAt = ptrTo(fixedNow())
 			healthy := current.Status.Targets[0].DeepCopy()
@@ -726,7 +739,13 @@ func TestVirtualMediaCleanupFailureDoesNotBlockOtherTargets(t *testing.T) {
 			healthy.BootMedia.Netboot = second.Spec.Netboot().DeepCopy()
 			healthy.BootMedia.SourceName = "ub-" + healthy.BootMedia.ID + ".iso"
 
-			current.Status.Targets = append(current.Status.Targets, *healthy)
+			otherOp := testOperation("second-operation", v1alpha3.OperationHostReplace)
+			otherOp.Spec.MachineRef = second.Name
+			otherOp.Finalizers = []string{mediaFinalizer}
+			otherOp.Status.Phase = v1alpha3.OperationPhaseInProgress
+			otherOp.Status.Targets = []v1alpha3.MachineOperationTargetStatus{*healthy}
+			require.NoError(t, r.Create(t.Context(), otherOp))
+
 			if action == "delete" {
 				current.Status.Targets[0].BootMedia.Cleaned = true
 				current.Status.Targets[0].BootMedia.CleanedAt = ptrTo(fixedNow())
@@ -737,7 +756,7 @@ func TestVirtualMediaCleanupFailureDoesNotBlockOtherTargets(t *testing.T) {
 			cleanupErr := errors.New("BMC unavailable")
 			d.err = cleanupErr
 			d.calls = nil
-			healthyDriver := &mediaTestDriver{c: r.Client, opName: op.Name, supported: true}
+			healthyDriver := &mediaTestDriver{c: r.Client, opName: otherOp.Name, supported: true}
 			r.PowerClients = mediaTestClients{m.Name: d, second.Name: healthyDriver}
 			r.BootMedia = healthyDriver
 
@@ -749,20 +768,17 @@ func TestVirtualMediaCleanupFailureDoesNotBlockOtherTargets(t *testing.T) {
 				require.Equal(t, *failedTarget, current.Status.Targets[0], "failed target must not advance or lose ownership")
 				require.True(t, outstandingMedia(current.Status.Targets[0]))
 				require.Contains(t, current.Finalizers, mediaFinalizer)
-				other := current.Status.Targets[1]
+				otherOp = mediaStep(t, r, otherOp.Name)
+				other := otherOp.Status.Targets[0]
 				require.True(t, other.BootMedia.Cleaned)
 				require.NotNil(t, other.BootMedia.CleanedAt)
 				require.True(t, other.BootMedia.CleanedAt.Equal(ptrTo(fixedNow())))
 
 				if attempt == 0 {
-					require.Equal(t, "waiting for installer reboot handoff", other.Message)
-
-					current.Status.Targets[1].BootMedia.RebootRequestedAt = ptrTo(fixedNow())
-					require.NoError(t, r.Status().Update(t.Context(), current))
+					otherOp.Status.Targets[0].BootMedia.RebootRequestedAt = ptrTo(fixedNow())
+					require.NoError(t, r.Status().Update(t.Context(), otherOp))
 				} else {
 					require.True(t, other.BootMedia.StagedDeleted)
-					require.Equal(t, "Installed", other.BootMedia.Phase)
-					require.Equal(t, v1alpha3.OperationStageWaitingCloudInit, other.Stage)
 				}
 
 				if attempt >= 2 {
@@ -779,8 +795,11 @@ func TestVirtualMediaCleanupFailureDoesNotBlockOtherTargets(t *testing.T) {
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: op.Name}})
 			require.ErrorIs(t, err, cleanupErr)
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(op), current))
-			require.Equal(t, v1alpha3.OperationPhaseComplete, current.Status.Targets[1].Phase)
-			require.False(t, outstandingMedia(current.Status.Targets[1]))
+			otherOp = mediaStep(t, r, otherOp.Name)
+			require.NotContains(t, otherOp.Finalizers, mediaFinalizer)
+			otherOp = mediaStep(t, r, otherOp.Name)
+			require.Equal(t, v1alpha3.OperationPhaseComplete, otherOp.Status.Targets[0].Phase)
+			require.False(t, outstandingMedia(otherOp.Status.Targets[0]))
 			require.Equal(t, *failedTarget, current.Status.Targets[0])
 			require.Contains(t, current.Finalizers, mediaFinalizer)
 		})
@@ -1459,7 +1478,7 @@ func TestVirtualMediaMergeLoaderStartWithFailure(t *testing.T) {
 				require.NoError(t, r.Status().Update(t.Context(), current))
 			}
 
-			require.NoError(t, r.applyTargetChanges(t.Context(), op.Name, []targetChange{change}, false))
+			require.NoError(t, r.applyTargetChange(t.Context(), op, change))
 
 			var saved v1alpha3.MachineOperation
 			require.NoError(t, r.Get(t.Context(), client.ObjectKey{Name: op.Name}, &saved))

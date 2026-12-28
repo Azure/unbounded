@@ -168,11 +168,7 @@ func (q *StatusQueue) flushOperationCondition(ctx context.Context, machineName, 
 			return err
 		}
 
-		for i := range op.Status.Targets {
-			target := &op.Status.Targets[i]
-			if target.MachineRef != machineName || target.BootMedia == nil {
-				continue
-			}
+		if target := operationTarget(op); target != nil && target.BootMedia != nil {
 			// Image completion must come from the operation-scoped media callback.
 			if conditionType != v1alpha3.MachineOperationConditionCloudInitDone || !target.BootMedia.ImageWritten || !target.BootMedia.Cleaned {
 				return nil
@@ -233,12 +229,18 @@ func (q *StatusQueue) activeOperationForMachine(ctx context.Context, machineName
 		// runs, and records boot milestones on, the machineRef operation
 		// created for the machine. A held operation is not started, so it
 		// records no milestones either.
-		if op.Spec.IsSelectorOperation() || op.IsHeld() || operationHasForeignMediaForMachine(op, machineName, q.Site) {
+		if op.Spec.OperationKind != v1alpha3.OperationHostReplace || op.Spec.MachineRef != machineName || op.IsHeld() {
 			continue
 		}
 
-		retained := operationRetainsMediaForMachine(op, machineName)
-		if op.Spec.OperationKind != v1alpha3.OperationHostReplace || (!retained && (op.Status.IsTerminal() || !operationTargetsMachine(op, machineName))) {
+		target := operationTarget(op)
+		if target == nil {
+			if op.Status.IsTerminal() || len(op.Status.Targets) != 0 {
+				continue
+			}
+		} else if target.BootMedia != nil && target.BootMedia.Site != q.Site {
+			continue
+		} else if !outstandingMedia(*target) && (op.Status.IsTerminal() || isTerminalTarget(*target)) {
 			continue
 		}
 
@@ -250,47 +252,10 @@ func (q *StatusQueue) activeOperationForMachine(ctx context.Context, machineName
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
-		a, b := operationRetainsMediaForMachine(candidates[i], machineName), operationRetainsMediaForMachine(candidates[j], machineName)
-		if a != b {
-			return a
-		}
-
-		return operationBefore(candidates[i], candidates[j])
+		return conflictingOperationBefore(candidates[i], candidates[j])
 	})
 
 	return candidates[0], true, nil
-}
-
-func operationHasForeignMediaForMachine(op *v1alpha3.MachineOperation, machineName, site string) bool {
-	for _, target := range op.Status.Targets {
-		if target.MachineRef == machineName && target.BootMedia != nil && target.BootMedia.Site != site {
-			return true
-		}
-	}
-
-	return false
-}
-
-func operationRetainsMediaForMachine(op *v1alpha3.MachineOperation, machineName string) bool {
-	for _, target := range op.Status.Targets {
-		if target.MachineRef == machineName && outstandingMedia(target) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func operationTargetsMachine(op *v1alpha3.MachineOperation, machineName string) bool {
-	for _, target := range op.Status.Targets {
-		if target.MachineRef != machineName {
-			continue
-		}
-
-		return target.Phase != v1alpha3.OperationPhaseComplete && target.Phase != v1alpha3.OperationPhaseFailed
-	}
-
-	return len(op.Status.Targets) == 0 && op.Spec.MachineRef == machineName
 }
 
 func (q *StatusQueue) log() *slog.Logger {

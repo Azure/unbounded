@@ -277,7 +277,7 @@ func firstPullSecretRef(namespace string, secrets []corev1.LocalObjectReference)
 
 func (r *OCIReconciler) mapOperationToImage(_ context.Context, obj client.Object) []reconcile.Request {
 	op, ok := obj.(*v1alpha3.MachineOperation)
-	if !ok || op.Spec.OperationKind != v1alpha3.OperationHostReplace {
+	if !ok || op.Spec.OperationKind != v1alpha3.OperationHostReplace || op.Spec.MachineRef == "" || op.IsHeld() {
 		return nil
 	}
 
@@ -285,7 +285,7 @@ func (r *OCIReconciler) mapOperationToImage(_ context.Context, obj client.Object
 
 	for _, target := range op.Status.Targets {
 		media := target.BootMedia
-		if !mediaInSite(media, r.Site) || media.Netboot == nil {
+		if target.MachineRef != op.Spec.MachineRef || !mediaInSite(media, r.Site) || media.Netboot == nil {
 			continue
 		}
 

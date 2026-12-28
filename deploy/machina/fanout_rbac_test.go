@@ -38,6 +38,7 @@ const (
 	machinaControllerRole = "machina-controller"
 	agentDaemonRole       = "unbounded-daemon-controller-machine"
 	agentDaemonGroup      = "unbounded-agent-daemons"
+	agentDaemonPolicy     = "unbounded-daemon-machine-trust-restriction"
 	parentStatusPolicy    = "09-machineoperation-parent-status-policy.yaml"
 	parentStatusDenial    = "only an identity allowed to create machineoperations may write the status of a selector operation or of a held operation"
 )
@@ -195,7 +196,7 @@ func TestCreateGrantSeparatesTheFanOutFromTheAgents(t *testing.T) {
 	// release one (a patch of spec.suspend) or delete one: a selector
 	// operation counts a deleted child as failed.
 	require.Equal(t, []string{"get", "list", "watch"}, verbsOn(agentDaemonClusterRole(t), "machineoperations"))
-	require.Contains(t, verbsOn(agentDaemonClusterRole(t), "machineoperations/status"), "update")
+	require.Equal(t, []string{"get", "patch", "update"}, verbsOn(agentDaemonClusterRole(t), "machineoperations/status"))
 }
 
 // verbsOn returns the sorted verbs the role grants on one resource of the
@@ -239,9 +240,9 @@ func TestMachinaRoleGrantsTheFanOutExactly(t *testing.T) {
 	}
 }
 
-// With only the rendered machina role, the fan-out controller takes a
-// selector operation from creation to Complete.
-func TestEnvtestFanOutRunsUnderTheMachinaRole(t *testing.T) {
+func startMachinaEnvtest(t *testing.T) (*envtest.Environment, client.Client) {
+	t.Helper()
+
 	assets := os.Getenv("KUBEBUILDER_ASSETS")
 	if assets == "" {
 		t.Skip("set KUBEBUILDER_ASSETS for real API server tests")
@@ -264,6 +265,104 @@ func TestEnvtestFanOutRunsUnderTheMachinaRole(t *testing.T) {
 	admin, err := client.New(cfg, client.Options{Scheme: scheme})
 	require.NoError(t, err)
 
+	return env, admin
+}
+
+func TestEnvtestOperationStatusAdmission(t *testing.T) {
+	env, admin := startMachinaEnvtest(t)
+	ctx := t.Context()
+
+	for _, document := range renderedDocuments(t, "07-bootstrapper-rbac.yaml") {
+		obj := &unstructured.Unstructured{}
+		require.NoError(t, yaml.Unmarshal([]byte(document), &obj.Object))
+
+		if obj.GetName() == agentDaemonRole || obj.GetName() == agentDaemonPolicy {
+			require.NoError(t, admin.Create(ctx, obj), "apply %s %s", obj.GetKind(), obj.GetName())
+		}
+	}
+
+	user, err := env.AddUser(envtest.User{Name: "system:node:machine-a", Groups: []string{"system:nodes", agentDaemonGroup}}, nil)
+	require.NoError(t, err)
+	agent, err := client.New(user.Config(), client.Options{Scheme: admin.Scheme()})
+	require.NoError(t, err)
+
+	create := func(t *testing.T, name string, spec unboundedv1alpha3.MachineOperationSpec) *unboundedv1alpha3.MachineOperation {
+		t.Helper()
+
+		op := &unboundedv1alpha3.MachineOperation{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: spec}
+		require.NoError(t, admin.Create(ctx, op))
+
+		return op
+	}
+
+	held := create(t, "held", unboundedv1alpha3.MachineOperationSpec{
+		OperationKind: unboundedv1alpha3.OperationNodeReboot, MachineRef: "machine-a", Suspend: true,
+	})
+	held.Status.Phase = unboundedv1alpha3.OperationPhasePending
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		err := agent.Status().Update(ctx, held.DeepCopy(), client.DryRunAll)
+		require.True(c, apierrors.IsForbidden(err), "%v", err)
+		require.ErrorContains(c, err, agentDaemonPolicy)
+	}, 30*time.Second, 100*time.Millisecond)
+
+	parent := create(t, "selector", unboundedv1alpha3.MachineOperationSpec{
+		OperationKind:   unboundedv1alpha3.OperationHostSoftReboot,
+		MachineSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"site": "edge"}},
+	})
+	parent.Status.Phase = unboundedv1alpha3.OperationPhasePending
+	requireForbidden(t, agent.Status().Update(ctx, parent), "report selector status")
+
+	for _, tc := range []struct {
+		kind    unboundedv1alpha3.OperationKind
+		allowed bool
+	}{
+		{unboundedv1alpha3.OperationNodeReboot, true},
+		{unboundedv1alpha3.OperationHostSoftReboot, true},
+		{unboundedv1alpha3.OperationAgentUpgrade, true},
+		{unboundedv1alpha3.OperationAgentReset, true},
+		{unboundedv1alpha3.OperationHostHardReboot, false},
+		{unboundedv1alpha3.OperationHostPowerOff, false},
+		{unboundedv1alpha3.OperationHostPowerOn, false},
+		{unboundedv1alpha3.OperationHostReplace, false},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			op := create(t, strings.ToLower(string(tc.kind)), unboundedv1alpha3.MachineOperationSpec{OperationKind: tc.kind, MachineRef: "machine-a"})
+			requireForbidden(t, agent.Delete(ctx, op), "delete operation")
+
+			patch := client.MergeFrom(op.DeepCopy())
+			op.Status.Phase = unboundedv1alpha3.OperationPhaseInProgress
+
+			if !tc.allowed {
+				requireForbidden(t, agent.Status().Patch(ctx, op, patch), "patch status")
+				requireForbidden(t, agent.Status().Update(ctx, op), "update status")
+				require.NoError(t, admin.Status().Update(ctx, op))
+
+				return
+			}
+
+			require.NoError(t, agent.Status().Patch(ctx, op, patch))
+			op.Status.Targets = []unboundedv1alpha3.MachineOperationTargetStatus{{MachineRef: "machine-b", Phase: unboundedv1alpha3.OperationPhasePending}}
+			requireForbidden(t, agent.Status().Update(ctx, op), "report another target")
+
+			if tc.kind == unboundedv1alpha3.OperationHostSoftReboot {
+				op.Status.Targets[0].MachineRef = op.Spec.MachineRef
+				op.Status.Targets[0].Phase = unboundedv1alpha3.OperationPhaseComplete
+			} else {
+				op.Status.Targets = nil
+			}
+
+			op.Status.Phase = unboundedv1alpha3.OperationPhaseComplete
+			require.NoError(t, agent.Status().Update(ctx, op))
+		})
+	}
+}
+
+// With only the rendered machina role, the fan-out controller takes a
+// selector operation from creation to Complete.
+func TestEnvtestFanOutRunsUnderTheMachinaRole(t *testing.T) {
+	env, admin := startMachinaEnvtest(t)
+	scheme := admin.Scheme()
 	ctx := t.Context()
 
 	role := machinaClusterRole(t)

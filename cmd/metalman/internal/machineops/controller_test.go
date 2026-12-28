@@ -77,6 +77,79 @@ func TestReconcilerCompletesMachineRefPowerOff(t *testing.T) {
 	require.Equal(t, []string{"machine-1:ForceOff"}, power.calls)
 }
 
+func TestReconcilerUsesDeclaredMachine(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		includeMatch bool
+		wantPhase    v1alpha3.OperationPhase
+		wantCalls    []string
+	}{
+		{name: "missing", wantPhase: v1alpha3.OperationPhaseFailed},
+		{name: "second", includeMatch: true, wantPhase: v1alpha3.OperationPhaseComplete, wantCalls: []string{"machine-a:ForceOff"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			machine := testBareMetalMachine("machine-a", "rack-a")
+			other := testBareMetalMachine("machine-b", "rack-a")
+			other.Spec.Netboot().Redfish.URL = "https://second-bmc.example.com"
+			op := testOperation("op", v1alpha3.OperationHostPowerOff)
+			op.Spec.MachineRef = machine.Name
+			unrelated := v1alpha3.MachineOperationTargetStatus{MachineRef: other.Name, Phase: v1alpha3.OperationPhasePending}
+			op.Status.Targets = []v1alpha3.MachineOperationTargetStatus{unrelated}
+
+			if tc.includeMatch {
+				op.Status.Targets = append(op.Status.Targets, v1alpha3.MachineOperationTargetStatus{MachineRef: machine.Name, Phase: v1alpha3.OperationPhaseInProgress})
+			}
+
+			c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(machine, other, op, testRedfishSecret()).WithStatusSubresource(op).Build()
+			power := &recordingPowerClient{states: map[string]redfish.PowerState{machine.Name: redfish.PowerOn, other.Name: redfish.PowerOn}}
+			r := testReconciler(c, power, "rack-a")
+			keys, err := r.operationConflictKeys(t.Context(), op)
+			require.NoError(t, err)
+			require.Equal(t, map[string]struct{}{"machine:machine-a": {}, "redfish:https://bmc.example.com": {}}, keys)
+
+			for range 2 {
+				_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(op)})
+				require.NoError(t, err)
+			}
+
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(op), op))
+			require.Equal(t, tc.wantPhase, op.Status.Phase)
+			require.Equal(t, unrelated, op.Status.Targets[0])
+			require.Equal(t, tc.wantCalls, power.calls)
+		})
+	}
+}
+
+func TestReconcilerOperationReplacement(t *testing.T) {
+	t.Parallel()
+
+	op := testOperation("restart", v1alpha3.OperationHostHardReboot)
+	op.UID = "current"
+	op.Spec.MachineRef = "machine-a"
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(op).WithStatusSubresource(op).Build()
+	r := testReconciler(c, &recordingPowerClient{}, "rack-a")
+	stale := op.DeepCopy()
+	stale.UID = "previous"
+	stale.ResourceVersion = "1"
+	stale.Spec.TTLSecondsAfterFinished = ptrTo(int32(0))
+	stale.Status.Phase = v1alpha3.OperationPhaseComplete
+	stale.Status.CompletedAt = ptrTo(fixedNow())
+
+	require.NoError(t, r.finishOperation(t.Context(), stale, v1alpha3.OperationPhaseComplete, reasonSucceeded, "done"))
+	_, err := r.reconcileTerminal(t.Context(), stale)
+	require.True(t, apierrors.IsConflict(err))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(op), op))
+	require.Empty(t, op.Status.Phase)
+
+	op.Spec.TTLSecondsAfterFinished = ptrTo(int32(0))
+	op.Status = stale.Status
+	_, err = r.reconcileTerminal(t.Context(), op)
+	require.NoError(t, err)
+	require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(op), op)))
+}
+
 func TestReconcilerDoesNotCompletePowerOnForTransientState(t *testing.T) {
 	t.Parallel()
 
@@ -2144,7 +2217,7 @@ func TestReconcilerCompletesAllHostReplaceTargetsWhenOperationMilestonesComplete
 	require.Equal(t, v1alpha3.OperationPhaseComplete, updated.Status.Phase)
 	require.Len(t, updated.Status.Targets, 2)
 	require.Equal(t, v1alpha3.OperationPhaseComplete, updated.Status.Targets[0].Phase)
-	require.Equal(t, v1alpha3.OperationPhaseComplete, updated.Status.Targets[1].Phase)
+	require.Equal(t, op.Status.Targets[1], updated.Status.Targets[1])
 }
 
 func TestReconcilerWaitsForOlderOperation(t *testing.T) {
