@@ -95,4 +95,8 @@ data:
 
     log_level: "debug"
     log_format: "json"
+    {{- with .Values.gantry.layerHandoffDigests }}
+    layer_handoff_digests:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     {{- end }}

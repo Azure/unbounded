@@ -40,7 +40,7 @@ spec:
         checksum/hosts-config: {{ include "gantry.nodeConfigPayload" . | sha256sum }}
     spec:
       automountServiceAccountToken: false
-      priorityClassName: gantry-low
+      priorityClassName: {{ include "gantry.priorityClassName" . | quote }}
       nodeSelector:
         {{- toYaml .Values.nodeSelector | nindent 8 }}
       tolerations:
