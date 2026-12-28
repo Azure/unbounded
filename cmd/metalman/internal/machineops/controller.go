@@ -161,7 +161,7 @@ func shouldReconcile(op *v1alpha3.MachineOperation) bool {
 		return false
 	}
 
-	if isHostOperation(op.Spec.OperationKind) {
+	if isHostOperation(op.Spec.OperationKind) || hasMediaFinalizer(op) {
 		return true
 	}
 
@@ -1048,7 +1048,8 @@ func (r *Reconciler) olderConflictingOperation(ctx context.Context, op *v1alpha3
 	candidates := make([]v1alpha3.MachineOperation, 0, len(list.Items))
 
 	for _, candidate := range list.Items {
-		if candidate.Name == op.Name || (candidate.Status.IsTerminal() && !hasOutstandingMedia(&candidate)) || !isHostOperation(candidate.Spec.OperationKind) {
+		activeHost := isHostOperation(candidate.Spec.OperationKind) && !candidate.Status.IsTerminal()
+		if candidate.Name == op.Name || (!activeHost && !hasOutstandingMedia(&candidate)) {
 			continue
 		}
 

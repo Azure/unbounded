@@ -56,9 +56,19 @@ func cloudInitReported(target v1alpha3.MachineOperationTargetStatus) bool {
 	return target.CloudInitReported()
 }
 
+func hasMediaFinalizer(op *v1alpha3.MachineOperation) bool {
+	return slices.Contains(op.Finalizers, mediaFinalizer)
+}
+
+// The kind can change after HostReplace mounts media. On another kind, only
+// our finalizer establishes that we took responsibility for cleanup.
+func canCleanupMedia(op *v1alpha3.MachineOperation) bool {
+	return op.Spec.OperationKind == v1alpha3.OperationHostReplace || (!op.Spec.OperationKind.IsAllocationOperation() && hasMediaFinalizer(op))
+}
+
 func hasOutstandingMedia(op *v1alpha3.MachineOperation) bool {
 	target := operationTarget(op)
-	return target != nil && outstandingMedia(*target)
+	return target != nil && canCleanupMedia(op) && outstandingMedia(*target)
 }
 
 func mediaMachine(target v1alpha3.MachineOperationTargetStatus) *v1alpha3.Machine {
@@ -100,15 +110,19 @@ func (r *Reconciler) mediaFinalizer(ctx context.Context, expected *v1alpha3.Mach
 		}
 
 		if add {
+			if op.Spec.OperationKind != v1alpha3.OperationHostReplace {
+				return fmt.Errorf("boot media requires HostReplace")
+			}
+
 			if !op.DeletionTimestamp.IsZero() || op.Status.IsTerminal() {
 				return fmt.Errorf("operation is being deleted or is terminal")
 			}
 
-			if !slices.Contains(op.Finalizers, mediaFinalizer) {
+			if !hasMediaFinalizer(&op) {
 				op.Finalizers = append(op.Finalizers, mediaFinalizer)
 			}
 		} else {
-			if !slices.Contains(op.Finalizers, mediaFinalizer) || hasOutstandingMedia(&op) {
+			if !hasMediaFinalizer(&op) || hasOutstandingMedia(&op) {
 				return nil
 			}
 
@@ -125,7 +139,7 @@ func (r *Reconciler) mediaFinalizer(ctx context.Context, expected *v1alpha3.Mach
 			return err
 		}
 
-		if add && !slices.Contains(op.Finalizers, mediaFinalizer) {
+		if add && !hasMediaFinalizer(&op) {
 			return fmt.Errorf("operation media finalizer was not persisted")
 		}
 
@@ -188,15 +202,21 @@ func (r *Reconciler) canReleaseMediaFinalizer(ctx context.Context, op *v1alpha3.
 	return false, nil
 }
 
+// An agent-handled kind has no host execution left for metalman to advance
+// or fail. Keep polling for cleanup without waiting for the agent to finish.
+func mediaCleanupOnly(op *v1alpha3.MachineOperation) bool {
+	return op.Status.IsTerminal() || !op.DeletionTimestamp.IsZero() || !isHostOperation(op.Spec.OperationKind)
+}
+
 // Cleanup runs before conflict waits and terminal TTL handling.
 func (r *Reconciler) reconcileMediaCleanup(ctx context.Context, op *v1alpha3.MachineOperation) (bool, error) {
-	if op.Spec.OperationKind != v1alpha3.OperationHostReplace {
+	if !canCleanupMedia(op) {
 		return false, nil
 	}
 
 	target := operationTarget(op)
 	if target == nil || !outstandingMedia(*target) {
-		if slices.Contains(op.Finalizers, mediaFinalizer) {
+		if hasMediaFinalizer(op) {
 			return r.mediaFinalizer(ctx, op, false)
 		}
 
@@ -214,7 +234,7 @@ func (r *Reconciler) reconcileMediaCleanup(ctx context.Context, op *v1alpha3.Mac
 		}
 	}
 
-	return op.Status.IsTerminal() || !op.DeletionTimestamp.IsZero(), nil
+	return mediaCleanupOnly(op), nil
 }
 
 func (r *Reconciler) cleanupMediaTarget(ctx context.Context, op *v1alpha3.MachineOperation, target *v1alpha3.MachineOperationTargetStatus) (bool, error) {
@@ -229,7 +249,7 @@ func (r *Reconciler) cleanupMediaTarget(ctx context.Context, op *v1alpha3.Machin
 		return true, nil
 	}
 
-	if op.DeletionTimestamp.IsZero() && !op.Status.IsTerminal() && !isTerminalTarget(*target) && !b.ImageWritten && !b.Cleaned {
+	if !mediaCleanupOnly(op) && !isTerminalTarget(*target) && !b.ImageWritten && !b.Cleaned {
 		return false, nil
 	}
 
@@ -297,7 +317,7 @@ func (r *Reconciler) mediaRetentionExpired(op *v1alpha3.MachineOperation, target
 		return false
 	}
 
-	if !op.Status.IsTerminal() && op.DeletionTimestamp.IsZero() && !isTerminalTarget(target) {
+	if !mediaCleanupOnly(op) && !isTerminalTarget(target) {
 		return false
 	}
 

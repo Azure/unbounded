@@ -192,7 +192,7 @@ func TestMediaFinalizerWithUnrelatedTarget(t *testing.T) {
 
 func TestMediaFinalizerProtectionBeforeEffects(t *testing.T) {
 	for _, phase := range []string{"Preparing", "Staging"} {
-		for _, failure := range []string{"none", "update", "response", "deleted", "deleting", "terminal", "replaced"} {
+		for _, failure := range []string{"none", "update", "response", "deleted", "deleting", "terminal", "replaced", "kind changed"} {
 			t.Run(phase+"/"+failure, func(t *testing.T) {
 				r, d, machine, op := mediaFixture(t)
 
@@ -205,6 +205,10 @@ func TestMediaFinalizerProtectionBeforeEffects(t *testing.T) {
 				stale := current.DeepCopy()
 				base, ok := r.Client.(client.WithWatch)
 				require.True(t, ok)
+
+				if failure == "kind changed" {
+					current.Spec.OperationKind = v1alpha3.OperationHostPowerOff
+				}
 
 				if failure == "deleting" {
 					require.NoError(t, base.Delete(t.Context(), current))

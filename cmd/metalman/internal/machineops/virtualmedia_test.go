@@ -687,6 +687,113 @@ func TestVirtualMediaCleanupRequiresDeclaredMachine(t *testing.T) {
 	require.Contains(t, current.Finalizers, mediaFinalizer)
 }
 
+func TestVirtualMediaCleanupAfterKindChange(t *testing.T) {
+	r, d, _, op := mediaFixture(t)
+	current := mediaInstalling(t, r, op.Name)
+	d.calls = nil
+	current.Spec.OperationKind = v1alpha3.OperationHostPowerOff
+	require.NoError(t, r.Update(t.Context(), current))
+
+	current = mediaStep(t, r, op.Name)
+	require.Equal(t, v1alpha3.OperationPhaseFailed, current.Status.Phase)
+	require.Contains(t, current.Status.Targets[0].Message, reasonUnsupportedTarget)
+	require.Empty(t, d.calls)
+
+	for range 4 {
+		current = mediaStep(t, r, op.Name)
+	}
+
+	require.Equal(t, []string{"cleanup", "delete", "release"}, d.calls)
+	require.True(t, current.Status.Targets[0].BootMedia.Released)
+	require.NotContains(t, current.Finalizers, mediaFinalizer)
+}
+
+func TestVirtualMediaCleanupAfterChangeToAgentOperation(t *testing.T) {
+	for _, state := range []string{"active", "terminal", "deleting"} {
+		t.Run(state, func(t *testing.T) {
+			r, d, machine, op := mediaFixture(t)
+			current := mediaInstalling(t, r, op.Name)
+			d.calls = nil
+			current.Spec.OperationKind = v1alpha3.OperationNodeReboot
+			require.NoError(t, r.Update(t.Context(), current))
+
+			current.Status.Targets[0].BootMedia.LoaderStartedAt = ptrTo(fixedNow())
+			if state == "terminal" {
+				current.Status.Phase = v1alpha3.OperationPhaseComplete
+			}
+
+			require.NoError(t, r.Status().Update(t.Context(), current))
+
+			if state == "deleting" {
+				require.NoError(t, r.Delete(t.Context(), current))
+				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(op), current))
+			}
+
+			require.True(t, shouldReconcile(current))
+			phase := current.Status.Phase
+
+			mediaStep(t, r, op.Name)
+			current = mediaStep(t, r, op.Name)
+			require.True(t, current.Status.Targets[0].BootMedia.StagedDeleted)
+
+			// Wait for the running installer before unblocking another operation.
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(op)})
+			require.NoError(t, err)
+			require.Positive(t, result.RequeueAfter)
+
+			next := testOperation("next", v1alpha3.OperationHostPowerOff)
+			next.Spec.MachineRef = machine.Name
+			blocker, err := r.olderConflictingOperation(t.Context(), next)
+			require.NoError(t, err)
+			require.Equal(t, op.Name, blocker)
+
+			r.Now = func() metav1.Time { return metav1.NewTime(fixedNow().Add(r.mediaInstallTimeout())) }
+			mediaStep(t, r, op.Name)
+			current = mediaStep(t, r, op.Name)
+			require.Equal(t, []string{"cleanup", "delete", "release"}, d.calls)
+			require.Equal(t, phase, current.Status.Phase)
+			require.True(t, current.Status.Targets[0].BootMedia.Released)
+			require.True(t, shouldReconcile(current), "finalizer removal must survive a restart")
+			reconcileOnce(t, r, op.Name)
+
+			err = r.Get(t.Context(), client.ObjectKeyFromObject(op), current)
+			if state == "deleting" {
+				require.True(t, apierrors.IsNotFound(err))
+			} else {
+				require.NoError(t, err)
+				require.NotContains(t, current.Finalizers, mediaFinalizer)
+				require.False(t, shouldReconcile(current))
+			}
+
+			blocker, err = r.olderConflictingOperation(t.Context(), next)
+			require.NoError(t, err)
+			require.Empty(t, blocker)
+		})
+	}
+}
+
+func TestVirtualMediaCleanupRequiresFinalizerAfterKindChange(t *testing.T) {
+	r, d, machine, op := mediaFixture(t)
+	current := mediaInstalling(t, r, op.Name)
+	d.calls = nil
+	current.Spec.OperationKind = v1alpha3.OperationNodeReboot
+	current.Finalizers = []string{"example.com/unrelated"}
+	require.NoError(t, r.Update(t.Context(), current))
+	current.Status.Phase = v1alpha3.OperationPhaseFailed
+	require.NoError(t, r.Status().Update(t.Context(), current))
+
+	require.False(t, shouldReconcile(current))
+	current = mediaStep(t, r, op.Name)
+	require.False(t, current.Status.Targets[0].BootMedia.Cleaned)
+	require.Empty(t, d.calls)
+
+	next := testOperation("next", v1alpha3.OperationHostPowerOff)
+	next.Spec.MachineRef = machine.Name
+	blocker, err := r.olderConflictingOperation(t.Context(), next)
+	require.NoError(t, err)
+	require.Empty(t, blocker)
+}
+
 func TestVirtualMediaCleanupFailureKeepsOwnership(t *testing.T) {
 	r, d, _, op := mediaFixture(t)
 
