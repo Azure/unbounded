@@ -149,6 +149,47 @@ func TestMediaFinalizerRetainsPendingAcquisition(t *testing.T) {
 	require.Contains(t, current.Finalizers, mediaFinalizer)
 }
 
+func TestMediaFinalizerWithUnrelatedTarget(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		otherMedia *v1alpha3.MachineOperationBootMediaStatus
+		wantRemove bool
+	}{
+		{name: "no media", wantRemove: true},
+		{name: "released media", otherMedia: &v1alpha3.MachineOperationBootMediaStatus{Site: "rack-b", Released: true}, wantRemove: true},
+		{name: "outstanding media", otherMedia: &v1alpha3.MachineOperationBootMediaStatus{Site: "rack-b"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, driver, _, op := mediaFixture(t)
+			current := mediaStep(t, r, op.Name)
+			current.Status.Targets[0].BootMedia.Released = true
+			current.Status.Targets = append(current.Status.Targets, v1alpha3.MachineOperationTargetStatus{
+				MachineRef: "other-machine", BootMedia: tt.otherMedia,
+			})
+			require.NoError(t, r.Status().Update(t.Context(), current))
+			require.NoError(t, r.Delete(t.Context(), current))
+
+			r.Site = "rack-b"
+			reconcileOnce(t, r, op.Name)
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(op), current))
+			require.Contains(t, current.Finalizers, mediaFinalizer)
+
+			r.Site = "rack-a"
+			reconcileOnce(t, r, op.Name)
+
+			err := r.Get(t.Context(), client.ObjectKeyFromObject(op), current)
+			if tt.wantRemove {
+				require.True(t, apierrors.IsNotFound(err))
+			} else {
+				require.NoError(t, err)
+				require.Contains(t, current.Finalizers, mediaFinalizer)
+			}
+
+			require.Empty(t, driver.calls)
+		})
+	}
+}
+
 func TestMediaFinalizerProtectionBeforeEffects(t *testing.T) {
 	for _, phase := range []string{"Preparing", "Staging"} {
 		for _, failure := range []string{"none", "update", "response", "deleted", "deleting", "terminal", "replaced"} {

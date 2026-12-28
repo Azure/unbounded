@@ -139,24 +139,18 @@ func (r *Reconciler) mediaFinalizer(ctx context.Context, expected *v1alpha3.Mach
 
 func (r *Reconciler) canReleaseMediaFinalizer(ctx context.Context, op *v1alpha3.MachineOperation) (bool, error) {
 	active := !op.Status.IsTerminal() && op.DeletionTimestamp.IsZero()
-	owned, hasMedia := false, false
 
 	for _, target := range op.Status.Targets {
-		if op.Spec.MachineRef != "" && target.MachineRef != op.Spec.MachineRef {
-			return false, nil
-		}
-
-		if target.BootMedia != nil {
-			hasMedia = true
-			owned = owned || target.BootMedia.Site == r.Site
-		} else if active && !isTerminalTarget(target) {
-			// A target may be between adding the finalizer and saving ownership.
+		// Keep the finalizer for unresolved media, even when the target is
+		// unrelated and we cannot clean it up. An active target may still be
+		// between acquiring the finalizer and saving ownership.
+		if outstandingMedia(target) || (active && target.BootMedia == nil && !isTerminalTarget(target)) {
 			return false, nil
 		}
 	}
 
-	if hasMedia {
-		return owned, nil
+	if target := operationTarget(op); target != nil && target.BootMedia != nil {
+		return target.BootMedia.Site == r.Site, nil
 	}
 
 	if active {
@@ -166,8 +160,10 @@ func (r *Reconciler) canReleaseMediaFinalizer(ctx context.Context, op *v1alpha3.
 	// Before BootMedia is saved, targets have no site. Use fresh Machine
 	// labels. Missing Machines do not prove ownership.
 	names := []string{op.Spec.MachineRef}
-	for _, target := range op.Status.Targets {
-		names = append(names, target.MachineRef)
+	if op.Spec.MachineRef == "" {
+		for _, target := range op.Status.Targets {
+			names = append(names, target.MachineRef)
+		}
 	}
 
 	for _, name := range names {
