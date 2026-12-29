@@ -272,6 +272,8 @@ func TestResolveTunnelProtocolsOnPeers_CrossCloudPrivateUnderlay(t *testing.T) {
 		name string
 		// meshNodes true puts the remote site in peeredSites as well as
 		// networkPeeredSites; false puts it only in networkPeeredSites.
+		// The SitePeering tunnelProtocol is still collected either way,
+		// matching production.
 		meshNodes bool
 		// peeringTunnel is SitePeering.spec.tunnelProtocol, "" meaning unset.
 		peeringTunnel string
@@ -304,10 +306,12 @@ func TestResolveTunnelProtocolsOnPeers_CrossCloudPrivateUnderlay(t *testing.T) {
 		},
 		{
 			// With meshNodes false the sites are network-peered but nodes do
-			// not mesh, so no SitePeering scope applies to this mesh peer and
-			// it resolves through Auto. It must not become WireGuard: the site
-			// is still reachable on internal IPs across the interconnect.
-			name:          "network-peered without node mesh is not treated as an internet link",
+			// not mesh. The SitePeering's explicit IPIP is still collected in
+			// peeringSiteTunnelProtos, but no SitePeering scope applies to
+			// this mesh peer, so it resolves through Auto and ignores the
+			// override. It must not become WireGuard either: the site is still
+			// reachable on internal IPs across the interconnect.
+			name:          "network-peered without node mesh ignores peering protocol and is not an internet link",
 			meshNodes:     false,
 			peeringTunnel: "IPIP",
 			wantProtocol:  "GENEVE",
@@ -322,13 +326,12 @@ func TestResolveTunnelProtocolsOnPeers_CrossCloudPrivateUnderlay(t *testing.T) {
 			networkPeeredSites := map[string]bool{localSite: true, remoteSite: true}
 
 			peeringSiteTunnelProtos := map[string]string{}
+			if tt.peeringTunnel != "" {
+				peeringSiteTunnelProtos[remoteSite] = tt.peeringTunnel
+			}
 
 			if tt.meshNodes {
 				peeredSites[remoteSite] = true
-
-				if tt.peeringTunnel != "" {
-					peeringSiteTunnelProtos[remoteSite] = tt.peeringTunnel
-				}
 			}
 
 			resolveTunnelProtocolsOnPeers(
