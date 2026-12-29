@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -1822,7 +1823,10 @@ func updateWireGuardFromSlices(ctx context.Context, dynamicClient dynamic.Interf
 		staleAfter := gatewayNodeHeartbeatInterval * 4
 		now := time.Now().UTC()
 
-		for _, pool := range poolsToIterate {
+		// Use a fixed order. A reconcile compares gatewayPeers with the previous list, so a random
+		// order would look like a changed topology and rebuild the whole tunnel map.
+		for _, poolName := range slices.Sorted(maps.Keys(poolsToIterate)) {
+			pool := poolsToIterate[poolName]
 			poolType := normalizeGatewayPoolType(pool.Spec.Type)
 
 			// Build routed CIDRs from pool spec and node CIDRs from sites
