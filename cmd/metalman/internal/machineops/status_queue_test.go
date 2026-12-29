@@ -28,6 +28,7 @@ func TestStatusQueueRecordsServerMilestones(t *testing.T) {
 		},
 	}
 	op := testOperation("op-queue", v1alpha3.OperationHostReplace)
+	op.Spec.MachineRef = machine.Name
 	op.Status.Phase = v1alpha3.OperationPhaseInProgress
 	op.Status.Targets = []v1alpha3.MachineOperationTargetStatus{{
 		MachineRef: machine.Name,
@@ -117,6 +118,7 @@ func TestStatusQueueReportsAfterSiteMove(t *testing.T) {
 						}},
 					}
 					foreign := testOperation("old-operation", v1alpha3.OperationHostReplace)
+					foreign.Spec.MachineRef = machine.Name
 					foreign.CreationTimestamp = fixedNow()
 					foreign.Status.Phase = v1alpha3.OperationPhaseInProgress
 
@@ -138,6 +140,7 @@ func TestStatusQueueReportsAfterSiteMove(t *testing.T) {
 					}
 
 					local := testOperation("local-operation", v1alpha3.OperationHostReplace)
+					local.Spec.MachineRef = machine.Name
 					local.CreationTimestamp = metav1.NewTime(fixedNow().Add(time.Hour))
 					local.Status.Phase = v1alpha3.OperationPhaseInProgress
 					local.Status.Targets = []v1alpha3.MachineOperationTargetStatus{{
@@ -182,6 +185,7 @@ func TestStatusQueueRecordsPXEDisabledSynchronously(t *testing.T) {
 	s := testScheme(t)
 	machine := &v1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "machine-1", Generation: 7}}
 	op := testOperation("op-pxe-disabled", v1alpha3.OperationHostReplace)
+	op.Spec.MachineRef = machine.Name
 	op.Status.Phase = v1alpha3.OperationPhaseInProgress
 	op.Status.Targets = []v1alpha3.MachineOperationTargetStatus{{
 		MachineRef: machine.Name,
@@ -256,6 +260,7 @@ func TestStatusQueueLatchesTrueOperationConditions(t *testing.T) {
 
 	s := testScheme(t)
 	op := testOperation("op-latch", v1alpha3.OperationHostReplace)
+	op.Spec.MachineRef = "machine-1"
 	op.Status.Phase = v1alpha3.OperationPhaseInProgress
 	op.Status.Targets = []v1alpha3.MachineOperationTargetStatus{{
 		MachineRef: "machine-1",
@@ -293,6 +298,7 @@ func TestStatusQueueCopiesCloudInitProgressToHostReplaceOperation(t *testing.T) 
 	s := testScheme(t)
 	machine := &v1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "machine-1", Generation: 4}}
 	op := testOperation("op-cloud-init-progress", v1alpha3.OperationHostReplace)
+	op.Spec.MachineRef = machine.Name
 	op.Status.Phase = v1alpha3.OperationPhaseInProgress
 	op.Status.Targets = []v1alpha3.MachineOperationTargetStatus{{
 		MachineRef: machine.Name,
@@ -334,6 +340,7 @@ func TestStatusQueueCopiesCloudInitTimeoutToHostReplaceOperation(t *testing.T) {
 	s := testScheme(t)
 	machine := &v1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "machine-1", Generation: 4}}
 	op := testOperation("op-cloud-init-timeout", v1alpha3.OperationHostReplace)
+	op.Spec.MachineRef = machine.Name
 	op.Status.Phase = v1alpha3.OperationPhaseInProgress
 	op.Status.Targets = []v1alpha3.MachineOperationTargetStatus{{
 		MachineRef: machine.Name,
@@ -365,12 +372,14 @@ func TestStatusQueueIgnoresTerminalAndNonHostReplaceOperations(t *testing.T) {
 
 	s := testScheme(t)
 	terminal := testOperation("op-terminal", v1alpha3.OperationHostReplace)
+	terminal.Spec.MachineRef = "machine-1"
 	terminal.Status.Phase = v1alpha3.OperationPhaseComplete
 	terminal.Status.Targets = []v1alpha3.MachineOperationTargetStatus{{
 		MachineRef: "machine-1",
 		Phase:      v1alpha3.OperationPhaseComplete,
 	}}
 	nonReplace := testOperation("op-poweron", v1alpha3.OperationHostPowerOn)
+	nonReplace.Spec.MachineRef = "machine-2"
 	nonReplace.Status.Phase = v1alpha3.OperationPhaseInProgress
 	nonReplace.Status.Targets = []v1alpha3.MachineOperationTargetStatus{{
 		MachineRef: "machine-2",

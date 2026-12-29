@@ -413,7 +413,7 @@ func TestAttestRetainedMediaAfterLeaseEdit(t *testing.T) {
 	now := metav1.Now()
 	op := &v1alpha3.MachineOperation{
 		ObjectMeta: metav1.ObjectMeta{Name: "replace", UID: "replace-uid"},
-		Spec:       v1alpha3.MachineOperationSpec{OperationKind: v1alpha3.OperationHostReplace},
+		Spec:       v1alpha3.MachineOperationSpec{OperationKind: v1alpha3.OperationHostReplace, MachineRef: node.Name},
 		Status: v1alpha3.MachineOperationStatus{Targets: []v1alpha3.MachineOperationTargetStatus{{
 			MachineRef: node.Name,
 			BootMedia: &v1alpha3.MachineOperationBootMediaStatus{

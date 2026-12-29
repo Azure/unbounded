@@ -147,7 +147,7 @@ func (p *MediaProvider) callbackOwner(ctx context.Context, id string) (*mediaOwn
 				return nil, fmt.Errorf("duplicate media ownership")
 			}
 
-			if t.BootMedia.MachineUID == "" || t.BootMedia.Netboot == nil {
+			if op.Spec.MachineRef == "" || op.Spec.MachineRef != t.MachineRef || op.IsHeld() || t.BootMedia.MachineUID == "" || t.BootMedia.Netboot == nil {
 				return nil, fmt.Errorf("missing frozen media identity")
 			}
 
