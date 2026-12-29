@@ -31,6 +31,7 @@ func TestConfigureKubeletWritesHostnameOverride(t *testing.T) {
 				BootstrapToken: "token",
 			},
 			ClusterDNS: "10.0.0.10",
+			ConfigDir:  "/etc/kubernetes/kubelet.conf.d",
 		},
 	}
 	require.NoError(t, ConfigureKubelet(goalState).Do(context.Background()))
@@ -42,7 +43,56 @@ func TestConfigureKubeletWritesHostnameOverride(t *testing.T) {
 	))
 	require.NoError(t, err)
 	require.Contains(t, string(data), "--hostname-override=worker-1")
+	require.Contains(t, string(data), "--config-dir=/etc/kubernetes/kubelet.conf.d")
 	require.Contains(t, string(data), "--node-ip=10.0.0.15")
+}
+
+// TestRenderNodeConfigDropInMatchesProvisioning checks that re-rendering the
+// node-config drop-in, as the registry-auth reconciler does, reproduces the file
+// provisioning wrote for every field the template uses.
+func TestRenderNodeConfigDropInMatchesProvisioning(t *testing.T) {
+	t.Parallel()
+
+	machineDir := t.TempDir()
+	goalState := &goalstates.NodeStart{
+		MachineDir: machineDir,
+		NodeName:   "worker-1",
+		Kubelet: goalstates.Kubelet{
+			APIServer:  "https://api.example.com",
+			CACertData: []byte("ca"),
+			NodeIP:     "10.0.0.15",
+			KubeletAuthInfo: config.KubeletAuthInfo{
+				BootstrapToken: "token",
+			},
+			ClusterDNS:         "10.0.0.10",
+			ConfigDir:          "/etc/kubernetes/kubelet.conf.d",
+			NodeLabels:         map[string]string{"team": "infra", "env": "prod"},
+			RegisterWithTaints: []string{"workload=batch:NoSchedule"},
+			ImageCredentialProvider: &goalstates.ImageCredentialProvider{
+				ConfigPath: "/etc/kubernetes/credential-provider.yaml",
+				BinDir:     "/usr/local/bin/credential-providers",
+			},
+		},
+	}
+	require.NoError(t, ConfigureKubelet(goalState).Do(context.Background()))
+
+	provisioned, err := os.ReadFile(filepath.Join(machineDir, goalstates.KubeletServiceDropInDir, "20-node-config.conf"))
+	require.NoError(t, err)
+
+	rendered, err := RenderNodeConfigDropIn(&goalState.Kubelet, goalState.NodeName)
+	require.NoError(t, err)
+	require.Equal(t, string(provisioned), string(rendered))
+
+	for _, flag := range []string{
+		"--hostname-override=worker-1",
+		"--node-ip=10.0.0.15",
+		"--config-dir=/etc/kubernetes/kubelet.conf.d",
+		"--node-labels=env=prod,team=infra",
+		"--register-with-taints=workload=batch:NoSchedule",
+		"--image-credential-provider-config=/etc/kubernetes/credential-provider.yaml",
+	} {
+		require.Contains(t, string(rendered), flag)
+	}
 }
 
 func TestConfigureKubeletOmitsNodeIPWhenEmpty(t *testing.T) {
@@ -275,6 +325,44 @@ func TestConfigureKubeletOmitsEmptyNodeLabelsAndTaints(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(data), "--node-labels=")
 	require.NotContains(t, string(data), "--register-with-taints=")
+	require.NotContains(t, string(data), "--config-dir=")
 	require.NotContains(t, string(data), "--image-credential-provider-config=")
 	require.NotContains(t, string(data), "--image-credential-provider-bin-dir=")
+}
+
+// TestConfigureKubeletReportsOnlyRealChanges backs the restart decision. If an
+// identical reapply reported a change, every retry would bounce kubelet on a
+// running node; if a real change went unreported, the files and the running
+// service would silently disagree.
+func TestConfigureKubeletReportsOnlyRealChanges(t *testing.T) {
+	t.Parallel()
+
+	machineDir := t.TempDir()
+	goalState := &goalstates.NodeStart{
+		MachineDir: machineDir,
+		NodeName:   "worker-1",
+		Kubelet: goalstates.Kubelet{
+			APIServer:  "https://api.example.com",
+			CACertData: []byte("ca"),
+			NodeIP:     "10.0.0.15",
+			KubeletAuthInfo: config.KubeletAuthInfo{
+				BootstrapToken: "token",
+			},
+			ClusterDNS: "10.0.0.10",
+		},
+	}
+
+	first := &configureKubelet{goalState: goalState}
+	require.NoError(t, first.Do(context.Background()))
+	require.True(t, first.changed, "creating the configuration is a change")
+
+	second := &configureKubelet{goalState: goalState}
+	require.NoError(t, second.Do(context.Background()))
+	require.False(t, second.changed, "an identical reapply is not a change")
+
+	goalState.Kubelet.ClusterDNS = "10.0.0.11"
+
+	third := &configureKubelet{goalState: goalState}
+	require.NoError(t, third.Do(context.Background()))
+	require.True(t, third.changed, "a different cluster DNS is a change")
 }

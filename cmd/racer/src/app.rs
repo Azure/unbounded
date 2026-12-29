@@ -1,0 +1,3911 @@
+//! Dependency composition and ordered node/worker lifecycle.
+//!
+//! Startup validates budgets/cpuset/geometry, enrolls credentials, opens O_DIRECT
+//! slabs, recovers checkpoints, accepts a compatible snapshot, then starts workers
+//! and listeners. Readiness follows usable resources. Control publication is a sole
+//! node-level owner distributing immutable snapshots/key epochs to worker handles.
+//!
+//! Shutdown stops admission, drains reads/relays and dirty writes to the deadline,
+//! writes each worker's checkpoint, revokes RDMA permissions,
+//! fences kernel/NIC references, then destroys buffers/devices and owned sockets.
+//! Cache removal closes new admission; accepted resource owners drain independently.
+//! Startup failures roll back created resources. Constructors perform no operational I/O.
+
+use crate::admission::AdmissionPolicy;
+use crate::client::RequestParser;
+use crate::client::Responses;
+use crate::client::listener::ClientListeners;
+use crate::client::listener::PreparedListeners;
+use crate::config::Config;
+use crate::config::Limits;
+use crate::control::CacheTransition;
+use crate::control::ControlEndpoint;
+use crate::control::ReactorControlIo;
+use crate::control::Snapshot;
+use crate::control::cell::PublicationCell;
+use crate::control::publication::PublicationTarget;
+use crate::control::rails::RailJournal;
+use crate::control::session::Session;
+use crate::control::transient;
+use crate::enrollment::Enrollment;
+use crate::error::Error;
+use crate::error::Operation;
+use crate::error::Result;
+use crate::http::Delivery;
+use crate::http::HttpPool;
+use crate::memory::BufferPool;
+use crate::memory::MemoryCache;
+use crate::model::RequestId;
+use crate::model::WorkerId;
+use crate::origin::Origin;
+use crate::origin::OriginClient;
+use crate::peer::Requester;
+use crate::peer::forwarding::Forwarding;
+use crate::peer::protocol::Signatures;
+use crate::peer::server::PeerServer;
+use crate::peer::transport::Transfers;
+use crate::rdma::Links;
+use crate::read::Coordinator;
+use crate::read::candidates::CandidatePolicy;
+use crate::read::dispatch::NodeDirectory;
+use crate::read::dispatch::WorkerDirectory;
+use crate::read::dispatch::WorkerEndpoint;
+use crate::read::dispatch::WorkerMap;
+use crate::read::fill::Fill;
+use crate::read::fill::FillDependencies;
+use crate::read::flight::Flights;
+use crate::runtime::FixedHash;
+use crate::runtime::Reactor;
+use crate::runtime::RequestScope;
+use crate::security::CredentialCrypto;
+use crate::security::PageCrypto;
+use crate::security::PageCryptoEngine;
+use crate::store::Store;
+use crate::store::StoreReader;
+use crate::store::StoreWriter;
+use crate::store::checkpoint::CheckpointGeometry;
+use crate::store::checkpoint::Checkpointer;
+use crate::store::checkpoint::Recovery;
+use crate::store::checkpoint::ShardImage;
+use crate::store::page_table::PageTable;
+use crate::store::page_table::SegmentClock;
+use crate::telemetry::Gauge;
+use crate::telemetry::Health;
+use crate::telemetry::Resources;
+#[cfg(test)]
+use crate::telemetry::State;
+use crate::telemetry::Telemetry;
+use crate::topology::LinkHealth;
+use crate::topology::Paths;
+use crate::topology::Placement;
+use crate::worker::AffinityPlan;
+use crate::worker::CryptoRuntime;
+use crate::worker::WorkerGroup;
+use crate::worker::WorkerRuntime;
+use indexmap::IndexMap;
+use racer_crypto::identity::BundleInstaller;
+use racer_crypto::identity::Certificates;
+use racer_crypto::identity::KeyEpochs;
+use racer_crypto::identity::KeyPurpose;
+use racer_crypto::identity::Keyring;
+use racer_wire::control::CacheDefinition;
+use racer_wire::control::NodeId;
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::task::Context;
+use std::task::Poll;
+use std::time::Duration;
+use std::time::UNIX_EPOCH;
+
+use crate::drivers::poll_task;
+
+/// Whole-application deterministic simulation harness: real worker graphs on
+/// `Driver::Sim`, driven by `racer-dst` (test support only, not a public API).
+#[cfg(any(test, feature = "dst"))]
+#[doc(hidden)]
+pub mod dst;
+mod file_storage;
+mod native;
+mod recovery;
+pub(crate) mod rollout;
+
+/// Node-level composition and startup owner for the worker service group.
+pub struct Application {
+    resources: std::sync::OnceLock<crate::worker::Resources>,
+
+    config: Arc<Config>,
+
+    node: Arc<NodeState>,
+
+    limits: Limits,
+
+    discovered_nics: Vec<racer_wire::control::RailMapping>,
+
+    /// Worker context every lane, helper, and lifecycle scope runs on.
+    ctx: racer_io::WorkerCtx,
+}
+
+/// Shared immutable-publication and partitioned-admission roots. No Rc worker
+/// graph crosses a thread. Worker zero alone drives enrollment/control reloads.
+pub struct NodeState {
+    /// The process-wide GPU helper slot. In `RACER_ENABLE_GPU=auto` it
+    /// starts on the first `gpu-read`; read it with `get()`, which never
+    /// starts it.
+    gpu: Arc<crate::gpu_slot::GpuSlot>,
+    inventory: Arc<crate::rdma::Inventory>,
+
+    /// Startup-fixed effective sizing as JSON for `/debug/config`; empty until sized.
+    sizing: Arc<str>,
+
+    /// Each worker's share of the node's peer admission limits.
+    peer_limits: crate::topology::PeerLimits,
+
+    ingress: Arc<crate::admission::Ingress>,
+
+    /// Inbound peer sockets, admitted against `PeerIngressConnection`.
+    peer_ingress: Arc<crate::admission::Ingress>,
+
+    metrics: Vec<(WorkerId, crate::telemetry::Metrics)>,
+
+    failures: crate::telemetry::Failures,
+
+    publications: Arc<PublicationCell<Snapshot>>,
+
+    keys: Arc<KeyEpochs>,
+
+    control_worker: WorkerId,
+
+    workers: Arc<NodeDirectory>,
+
+    count: usize,
+
+    prepared: AtomicUsize,
+
+    /// Usable disk cache bytes, summed by workers as they prepare storage.
+    disk_capacity: AtomicU64,
+
+    /// Workers that installed their checkpoint image or started cold.
+    recovered: AtomicUsize,
+
+    observations: Observations,
+
+    native: native::NativeNode,
+
+    cache_rollout: crate::app::rollout::Rollout<WorkerId, Vec<CacheDefinition>>,
+
+    /// Process-wide memory-pressure level, written only by the control worker.
+    pressure: crate::pressure::SharedPressure,
+
+    /// Node-wide diagnostics listener, started by the control worker and
+    /// joined after the worker group stops.
+    diagnostics: std::sync::Mutex<Option<crate::telemetry::RunningDiagnostics>>,
+
+    /// Native Azure origin limits, token caches, and TLS trust roots.
+    azure: crate::origin::azure::AzureNode,
+
+    /// Node-wide monotonic and wall time.
+    clock: racer_io::Clock,
+}
+
+impl Default for NodeState {
+    fn default() -> Self {
+        // Production replaces the default node before running workers.
+        let ctx = racer_io::WorkerCtx::host();
+        Self::new(vec![WorkerId(0), WorkerId(1)], 16, ctx).expect("valid default worker map")
+    }
+}
+
+impl NodeState {
+    /// The default two-worker node on a test role's time and entropy.
+    #[cfg(test)]
+    pub(crate) fn on(ctx: racer_io::WorkerCtx) -> Self {
+        Self::new(vec![WorkerId(0), WorkerId(1)], 16, ctx).expect("valid default worker map")
+    }
+
+    /// Allocate shared state with default peer admission for the registered workers.
+    fn new(workers: Vec<WorkerId>, capacity: usize, ctx: racer_io::WorkerCtx) -> Result<Self> {
+        Self::build(workers, capacity, NodeSetup::default(), ctx)
+    }
+
+    /// Allocate node-wide authorities and partitioned metrics for the worker set.
+    fn build(
+        workers: Vec<WorkerId>,
+        capacity: usize,
+        setup: NodeSetup<'_>,
+        ctx: racer_io::WorkerCtx,
+    ) -> Result<Self> {
+        let clock = ctx.clock.clone();
+        let count = workers.len();
+        let map = Arc::new(WorkerMap::new(workers.clone())?);
+        let metrics = crate::telemetry::Metrics::for_workers(count)?;
+        let peer_config = setup.peer_admission;
+        peer_config.validate()?;
+        // The total is a fixed cap, published once for dashboards.
+        metrics[0].set_gauge(
+            crate::telemetry::Gauge::PeerAdmissionLimit,
+            peer_config.total as u64,
+        );
+        let gpu = match setup.gpu {
+            Some(start) => {
+                let gpu = start(metrics[0].gpu_shared())?;
+                metrics[0].gpu().attach_slot(gpu.clone());
+                gpu
+            }
+            None => Default::default(),
+        };
+        Ok(Self {
+            peer_limits: peer_config.per_worker(count),
+            gpu,
+            inventory: Arc::new(crate::rdma::Inventory::default()),
+            sizing: setup.sizing,
+            ingress: Arc::new(crate::admission::Ingress::new(&workers)),
+            peer_ingress: Arc::new(crate::admission::Ingress::for_peers(&workers)),
+            publications: Arc::new(PublicationCell::new(Snapshot::retention(
+                setup.retained_snapshots,
+            ))),
+            metrics: workers.iter().copied().zip(metrics).collect(),
+            failures: crate::telemetry::Failures::with_clock(clock.clone()),
+            keys: Arc::new(KeyEpochs::with_clock(crate::enrollment::wall_clock(&clock))),
+            control_worker: WorkerId(0),
+            cache_rollout: crate::app::rollout::Rollout::new(workers.iter().copied()),
+            workers: Arc::new(NodeDirectory::new(map, workers, capacity, ctx)?),
+            count,
+            prepared: AtomicUsize::new(0),
+            disk_capacity: AtomicU64::new(0),
+            recovered: AtomicUsize::new(0),
+            observations: Observations::default(),
+            native: native::NativeNode::default(),
+            clock: clock.clone(),
+            azure: setup.azure,
+            pressure: Default::default(),
+            diagnostics: std::sync::Mutex::new(None),
+        })
+    }
+}
+
+/// Starts the process GPU slot from the node's GPU telemetry.
+type GpuStart<'a> = Box<
+    dyn FnOnce(Arc<crate::gpu_telemetry::GpuTelemetry>) -> Result<Arc<crate::gpu_slot::GpuSlot>>
+        + 'a,
+>;
+
+/// Node-wide settings that startup fixes before the node is shared.
+struct NodeSetup<'a> {
+    peer_admission: crate::peer::Config,
+
+    /// Publications the shared publication cell retains.
+    retained_snapshots: usize,
+
+    /// Effective sizing as JSON for `/debug/config`.
+    sizing: Arc<str>,
+
+    azure: crate::origin::azure::AzureNode,
+
+    /// Starts the GPU slot; `None` leaves the default (disabled) slot.
+    gpu: Option<GpuStart<'a>>,
+}
+
+impl Default for NodeSetup<'_> {
+    fn default() -> Self {
+        Self {
+            peer_admission: Default::default(),
+            retained_snapshots: 2,
+            sizing: Arc::from(""),
+            azure: crate::origin::azure::AzureNode::unconfigured(),
+            gpu: None,
+        }
+    }
+}
+
+/// The slab file name of `worker` inside its slab directory.
+pub(crate) fn slab_file_name(worker: WorkerId) -> String {
+    format!("worker-{}-slab-0.dat", worker.0)
+}
+
+/// Remove slab files left by workers that no longer exist after a worker-count change.
+///
+/// Only regular files named `worker-<id>-slab-0.dat` with an id outside `workers` are
+/// removed. Each file is removed only while holding the same exclusive lock that slab
+/// startup takes, and only if the path still names the locked inode, so a concurrent
+/// instance's live slabs are skipped. Failures are logged and ignored because stale
+/// files never affect correctness.
+fn prune_stale_slab_files(directory: &std::path::Path, workers: &[WorkerId]) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    // Like slab startup, never follow a symlink in any path component, so a
+    // directory that slab startup would reject is never enumerated or modified.
+    let Some(dir) = open_slab_directory_nofollow(directory) else {
+        return;
+    };
+    // SAFETY: dup borrows a live descriptor; fdopendir takes ownership on success.
+    let stream = unsafe {
+        let fd = libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
+        if fd < 0 {
+            return;
+        }
+        let stream = libc::fdopendir(fd);
+        if stream.is_null() {
+            libc::close(fd);
+            return;
+        }
+        stream
+    };
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: stream is a live DIR* owned by this function.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: readdir returned a valid entry with a NUL-terminated name.
+        names.push(unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_owned());
+    }
+    // SAFETY: stream is live and closed exactly once.
+    unsafe { libc::closedir(stream) };
+
+    for name in names {
+        let Some(id) = name
+            .to_str()
+            .ok()
+            .and_then(|n| n.strip_prefix("worker-"))
+            .and_then(|n| n.strip_suffix("-slab-0.dat"))
+            .and_then(|n| n.parse::<u16>().ok())
+        else {
+            continue;
+        };
+        if workers.contains(&WorkerId(id)) {
+            continue;
+        }
+        let path = directory.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        // O_NONBLOCK keeps a FIFO from hanging; the fstat below rejects non-files.
+        // SAFETY: live directory FD and NUL-terminated name.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            eprintln!(
+                "racer: stage=slabs failed to open stale slab file {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+            continue;
+        }
+        // SAFETY: successful openat returned a uniquely owned descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let Ok(locked) = file.metadata() else {
+            continue;
+        };
+        if !locked.is_file() {
+            continue;
+        }
+        // SAFETY: flock synchronously borrows this live descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            eprintln!(
+                "racer: stage=slabs kept locked stale slab file {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+            continue;
+        }
+        // SAFETY: zeroed stat is a valid out-parameter; FD and name are live.
+        let mut current: libc::stat = unsafe { std::mem::zeroed() };
+        let same = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &mut current,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+            && current.st_mode & libc::S_IFMT == libc::S_IFREG
+            && current.st_dev == locked.dev()
+            && current.st_ino == locked.ino();
+        if !same {
+            continue;
+        }
+        // The lock is held until `file` drops, after the unlink.
+        // SAFETY: live directory FD and NUL-terminated name.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+            eprintln!(
+                "racer: stage=slabs removed stale slab file {}",
+                path.display()
+            );
+        } else {
+            eprintln!(
+                "racer: stage=slabs failed to remove stale slab file {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+/// Remove checkpoints written by releases that kept both generations in the
+/// slab directory root. Current images live in per-worker directories, so these
+/// files are dead weight. A missing directory or file is not an error.
+fn prune_legacy_checkpoint_files(directory: &std::path::Path) {
+    use std::os::fd::AsRawFd;
+
+    let Some(dir) = open_slab_directory_nofollow(directory) else {
+        return;
+    };
+
+    for name in crate::store::checkpoint::CHECKPOINT_NAMES {
+        let path = directory.join(name);
+        let Ok(name) = std::ffi::CString::new(name) else {
+            continue;
+        };
+        // SAFETY: dir is a live directory descriptor and name is NUL-terminated.
+        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+            eprintln!(
+                "racer: stage=slabs removed legacy checkpoint {}",
+                path.display()
+            );
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            eprintln!(
+                "racer: stage=slabs failed to remove legacy checkpoint {}: {}",
+                path.display(),
+                error
+            );
+        }
+    }
+}
+
+/// Open `directory` for reading by resolving each component relative to its
+/// already-open predecessor with `O_NOFOLLOW`, matching the slab startup path
+/// walk in `alloc/src/slab.rs` (`open_private_file`). Returns `None` when any
+/// component is a symlink, missing, or `..`, or the path is not a directory.
+fn open_slab_directory_nofollow(directory: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    if directory
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let anchor = if directory.is_absolute() { c"/" } else { c"." };
+    // SAFETY: valid C path; no borrowed memory retained by open.
+    let fd = unsafe {
+        libc::open(
+            anchor.as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: open returned a new, uniquely owned descriptor.
+    let mut current = unsafe { std::fs::File::from_raw_fd(fd) };
+    for component in directory.components() {
+        let Component::Normal(component) = component else {
+            continue;
+        };
+        let name = std::ffi::CString::new(component.as_bytes()).ok()?;
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        // SAFETY: live directory FD and NUL-terminated component.
+        let next = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if next < 0 {
+            return None;
+        }
+        // SAFETY: successful openat returned a uniquely owned descriptor.
+        current = unsafe { std::fs::File::from_raw_fd(next) };
+    }
+    // Reopen the verified O_PATH directory for reading. "." relative to the
+    // O_PATH descriptor refers to that same inode and is not a symlink.
+    // SAFETY: live O_PATH directory FD and static NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            current.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: successful openat returned a uniquely owned descriptor.
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+impl Application {
+    /// Composition only. Does not open files, spawn threads, or accept requests.
+    #[cfg(test)]
+    pub fn assemble(config: Config) -> Result<Self> {
+        Ok(Self {
+            resources: std::sync::OnceLock::new(),
+            limits: config.limits.clone(),
+            config: Arc::new(config),
+            node: Arc::new(NodeState::default()),
+            discovered_nics: Vec::new(),
+            ctx: racer_io::WorkerCtx::host(),
+        })
+    }
+
+    /// Discover resources, enroll the node, and run its worker group until shutdown.
+    pub fn run(mut config: Config) -> Result<()> {
+        let ctx = racer_io::WorkerCtx::host();
+        http1::tls::probe_kernel_tls();
+        let discovered_nics = crate::rdma::inventory();
+        let mut plan = AffinityPlan::discover(&config)?;
+        log_worker_plan("planned", &plan);
+        let memory = crate::sizing::MemoryFacts::read();
+        let nofile_hard = crate::fd_limit::hard_limit()?;
+        let sized = size_node(
+            &config.limits,
+            &mut plan,
+            config.enable_rdma,
+            config.io_workers.is_some(),
+            &memory,
+            nofile_hard,
+        )?;
+        config.limits = sized.node;
+        let limits = sized.worker;
+        config.admission_history_per_worker(plan.pairs.len())?;
+        // Every admitted connection is a descriptor; check before any opens.
+        crate::fd_limit::ensure(&config.limits, plan.pairs.len())?;
+        log_worker_plan("final", &plan);
+        eprintln!("{}", sized.summary.log_line());
+        let node = NodeState::build(
+            plan.pairs.iter().map(|p| p.worker).collect(),
+            limits.queue_entries.get(),
+            NodeSetup {
+                peer_admission: config.peer_admission,
+                retained_snapshots: config.limits.retained_snapshots.get(),
+                sizing: Arc::from(sized.summary.json()),
+                azure: crate::origin::azure::AzureNode::new(&config.origin, &limits, ctx.clone()),
+                gpu: Some(Box::new(|telemetry| {
+                    gpu_slot(
+                        &config,
+                        cfg!(feature = "cuda"),
+                        telemetry,
+                        Box::new(racer_gpu::Gpu::load),
+                    )
+                })),
+            },
+            ctx.clone(),
+        )?;
+        node.workers.prefetch.configure(Default::default())?;
+        node.inventory.update(discovered_nics.clone())?;
+        if config.enable_rdma {
+            node.native.place(&plan)?;
+            node.native
+                .prepare(plan.pairs.iter().map(|p| p.worker), &limits)?;
+        }
+        // Shares handlers the entry point may already hold across cluster bootstrap;
+        // a stop requested before this point stays pending.
+        let signals = StopSignals::install()?;
+        if config.managed() && config.managed_control.is_none() {
+            // Managed mode has no static endpoint; startup must attach control first.
+            return Err(Error::InvalidConfiguration);
+        }
+        let identity = if config.managed() {
+            // Election and enrollment outlive any data request deadline; keep the
+            // embedded control alive and retry bounded attempts until stopped.
+            let enrolled = retry_enrollment(
+                || {
+                    let attempt = scope(&node.clock, MANAGED_ENROLLMENT_ATTEMPT)?;
+                    bootstrap(&config, &node, &limits, &attempt, &ctx)
+                },
+                stop_requested,
+                MANAGED_ENROLLMENT_PACE,
+            );
+            match enrolled {
+                Ok(enrolled) => enrolled,
+                // A signal during enrollment is a clean stop, as it is once running.
+                Err(error) if signal_stop(error, signals.requested()) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        } else {
+            let scope = scope(&node.clock, config.request_timeout)?;
+            bootstrap(&config, &node, &limits, &scope, &ctx)?
+        };
+        let workers: Vec<_> = plan.pairs.iter().map(|p| p.worker).collect();
+        // Prune first, so sizing sees only the slab files this run keeps.
+        for directory in config.slab_directories() {
+            let placed: Vec<_> = workers
+                .iter()
+                .copied()
+                .filter(|&worker| config.slab_directory_for(worker) == directory.as_path())
+                .collect();
+            prune_stale_slab_files(directory, &placed);
+        }
+        // Legacy root checkpoints live in the checkpoint directory even when
+        // slab files use RACER_SLAB_DIRECTORIES.
+        prune_legacy_checkpoint_files(&config.slab_directory);
+        let sizes = file_storage::size(&config, &workers)?;
+        config.slab_bytes = Some(sizes.slab_bytes);
+        config.segment_bytes = Some(sizes.segment_bytes);
+        config.disk_page_entries =
+            std::num::NonZeroUsize::new(sizes.page_entries.saturating_mul(workers.len()));
+        config.checkpoint_bytes = std::num::NonZeroUsize::new(sizes.checkpoint_bytes);
+        config.node = identity;
+        let application = Self {
+            resources: std::sync::OnceLock::new(),
+            config: Arc::new(config),
+            node: Arc::new(node),
+            limits,
+            discovered_nics,
+            ctx,
+        };
+        application.serve(plan, signals)
+    }
+
+    /// Run the worker group for `plan` until shutdown.
+    fn serve(self, plan: AffinityPlan, signals: StopSignals) -> Result<()> {
+        self.prepare_workers(Some(&plan))?;
+        // The owner thread outlives the worker group: lanes and crypto jobs
+        // return its page buffers while they drain, and dropping it after the
+        // group joins waits for the owner to drain.
+        // A spare CPU keeps grant latency off busy crypto helpers.
+        let owner = match plan.owner_cpu() {
+            Some(cpu) if self.config.enable_rdma => {
+                self.node.native.start_owner(cpu, self.ctx.clone())?
+            }
+            _ => None,
+        };
+        let mut workers = WorkerGroup::new(plan, self.ctx.clone());
+        // A stop signal is a clean stop, not an error; failures recorded
+        // before or after it still fail the run.
+        workers.observe_stop_signal();
+        let result = if self.config.managed() {
+            workers.run_with_startup(&self, None)
+        } else {
+            workers.run(&self)
+        };
+        drop(workers);
+        // The token refresher is node-wide, so it stops after the worker
+        // group has released the caches. A slow token request is bounded by
+        // its own deadline; detach if it outlasts the teardown budget.
+        if !self
+            .node
+            .azure
+            .tokens
+            .shutdown(teardown_budget(self.config.shutdown_timeout))
+        {
+            eprintln!("racer: stage=azure-token-refresher state=detached");
+        }
+        // The diagnostics listener is node-wide, so it stops after the worker
+        // group has released it. Shutdown closes an idle or slow client rather
+        // than waiting for its I/O timeout; detach if it outlasts the budget.
+        let diagnostics = self
+            .node
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(diagnostics) = diagnostics
+            && !diagnostics.shutdown(teardown_budget(self.config.shutdown_timeout))
+        {
+            eprintln!("racer: stage=diagnostics state=detached");
+        }
+        let stopped = owner.map_or(Ok(()), native::OwnerThread::shutdown);
+        drop(signals);
+        result.and(stopped)
+    }
+}
+
+/// Whether `error` is the cancellation a requested SIGTERM/SIGINT produces, so the
+/// process stops cleanly instead of reporting a fatal failure.
+fn signal_stop(error: Error, requested: bool) -> bool {
+    requested && error == Error::Canceled
+}
+
+/// Budget for one managed enrollment attempt, independent of data request deadlines.
+const MANAGED_ENROLLMENT_ATTEMPT: Duration = Duration::from_secs(60);
+
+/// Bound for one startup control turn (enrollment attempt or publication poll).
+const CONTROL_TURN: Duration = Duration::from_secs(racer_wire::control::POLL_WAIT.as_secs() + 30);
+
+/// A fresh scope for one control turn, never outliving `startup`.
+///
+/// The turn owns its own cancellation so its expiry never cancels startup.
+fn control_turn(startup: &RequestScope, limit: Duration) -> Result<RequestScope> {
+    let mut turn = scope(startup.clock(), limit)?;
+    if let Some(deadline) = startup.deadline_at()
+        && deadline < turn.deadline.0
+    {
+        turn.deadline.0 = deadline;
+    }
+    Ok(turn)
+}
+
+/// Least time between managed enrollment attempts.
+const MANAGED_ENROLLMENT_PACE: Duration = Duration::from_secs(1);
+
+/// Repeat `attempt` while it fails transiently, pacing attempts and honoring `stop`.
+///
+/// Each attempt fully fences its own reactor before returning. Permanent errors
+/// (identity, cluster binding, configuration) are returned without retry.
+fn retry_enrollment<T>(
+    mut attempt: impl FnMut() -> Result<T>,
+    stop: impl Fn() -> bool,
+    pace: Duration,
+) -> Result<T> {
+    let mut attempts = 0u64;
+    loop {
+        if stop() {
+            return Err(Error::Canceled);
+        }
+        let started = std::time::Instant::now();
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) if crate::control::transient(error) && !stop() => {
+                attempts += 1;
+                eprintln!(
+                    "racer: stage=enrollment state=retrying attempt={attempts} error={error}"
+                );
+            }
+            Err(error) if stop() && crate::control::transient(error) => {
+                return Err(Error::Canceled);
+            }
+            Err(error) => return Err(error),
+        }
+        // Sleep in short slices so a stop request is observed promptly.
+        let resume = started + pace;
+        while std::time::Instant::now() < resume {
+            if stop() {
+                return Err(Error::Canceled);
+            }
+            std::thread::sleep(
+                resume
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_millis(50)),
+            );
+        }
+    }
+}
+
+/// Create a bounded scope for application-owned lifecycle operations.
+fn scope(clock: &racer_io::Clock, timeout: Duration) -> Result<RequestScope> {
+    RequestScope::with_clock(RequestId([0; 16]), clock.now() + timeout, clock.clone())
+}
+
+fn untimed(clock: &racer_io::Clock) -> Result<RequestScope> {
+    RequestScope::untimed(RequestId([0; 16]), clock.clone())
+}
+
+/// Retry enrollment under the original startup scope and the session's backoff.
+async fn start_control(
+    control: &Session,
+    reactor: Rc<Reactor>,
+    startup: &RequestScope,
+) -> Result<crate::enrollment::LocalSigningIdentity> {
+    loop {
+        startup.check()?;
+        let turn = control_turn(startup, CONTROL_TURN)?;
+        match control.start(&turn).await {
+            Ok(identity) => return Ok(identity),
+            Err(error) if transient(error) => {
+                startup.check()?;
+                ReactorControlIo::new(reactor.clone())
+                    .sleep(
+                        control
+                            .next_attempt()
+                            .unwrap_or_else(|| reactor.ctx().now()),
+                        startup,
+                    )
+                    .await?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Name the worker stage whose error is about to end the worker group. The
+/// process exit message carries only the error, so without this line a fatal
+/// failure cannot be attributed. Cancellation is the normal stop path.
+fn stage_result<T>(worker: WorkerId, stage: &str, result: Result<T>) -> Result<T> {
+    if let Err(error) = &result
+        && *error != Error::Canceled
+    {
+        eprintln!(
+            "racer: worker={} stage={stage} fatal error={error:?}",
+            worker.0
+        );
+    }
+    result
+}
+
+/// A serving listener must stay pending; shutdown permits scoped termination.
+fn listener_completion(
+    result: Result<()>,
+    stopping: bool,
+    worker: WorkerId,
+    stage: &str,
+) -> Result<()> {
+    if !stopping {
+        if let Err(error) = &result {
+            eprintln!("racer: worker={} stage={stage} error={error:?}", worker.0);
+        }
+        result?;
+        eprintln!(
+            "racer: worker={} stage={stage} fatal error=listener exited while serving",
+            worker.0
+        );
+        return Err(Error::Unavailable);
+    }
+    match result {
+        Ok(()) | Err(Error::Canceled | Error::DeadlineExceeded) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Divide aggregate resource dimensions, preserving per-operation protocol caps.
+/// Replay is a single node-wide table, so every handle uses the same node cap.
+#[cfg(test)]
+fn partition_limits(node: &Limits, workers: usize, rdma: bool) -> Result<Limits> {
+    partition_limits_with_cause(node, workers, rdma).map_err(|(_, error)| error)
+}
+
+/// Enrollment is the only authority for the Node UID. No node-bound service graph
+/// exists during this single-threaded, reactor-driven bootstrap.
+fn bootstrap(
+    config: &Config,
+    node: &NodeState,
+    limits: &Limits,
+    startup: &RequestScope,
+    ctx: &racer_io::WorkerCtx,
+) -> Result<NodeId> {
+    let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+        limits.clone(),
+    )));
+    let reactor = Rc::new(Reactor::new(
+        admission,
+        &racer_io::Env::new(racer_io::Driver::Uring, ctx.clone()),
+    ));
+    let unresolved = Rc::new(Keyring::new(
+        config.cluster.clone(),
+        NodeId(String::new()),
+        node.keys.clone(),
+    ));
+    let control = WorkerApplication::assemble_control(
+        config,
+        reactor.clone(),
+        unresolved,
+        Rc::new(PublicationTarget::new(
+            config.cluster.clone(),
+            node.publications.clone(),
+            reactor.ctx().clock.clone(),
+        )),
+        node.inventory.clone(),
+    );
+    let mut operation = Box::pin(async {
+        let identity = start_control(&control, reactor.clone(), startup).await?;
+        let keys = Rc::new(Keyring::new(
+            config.cluster.clone(),
+            identity.node().clone(),
+            node.keys.clone(),
+        ));
+        control.bind_keyring(keys)?;
+        Ok(identity.node().clone())
+    });
+    let result = drive_bootstrap(&reactor, Some(startup), true, operation.as_mut());
+    drop(operation);
+    // Fence CPU preparation before draining the reactor, on success and failure.
+    let shutdown_scope = scope(&reactor.ctx().clock, config.shutdown_timeout)?;
+    let mut shutdown = control.shutdown(&shutdown_scope);
+    let shutdown_result = drive_bootstrap(&reactor, None, false, shutdown.as_mut());
+    drop(shutdown);
+    // Dropped TLS waits can still own CQEs. Cancellation is not their fence.
+    let _ = startup.cancel();
+    let mut drain = reactor.drain();
+    drive_bootstrap(&reactor, None, false, drain.as_mut())?;
+    result.and_then(|identity| shutdown_result.map(|()| identity))
+}
+
+/// Drive one bootstrap `operation` on `reactor` until it completes, parking on
+/// the reactor's wake sources (completions, its wake handle, the process stop
+/// eventfd, ring deadlines, and this thread's alarms) and on `scope`'s
+/// deadline. With `stoppable`, a process stop ends it with `Canceled`; a
+/// failed `scope` check or reactor turn ends it with that error.
+fn drive_bootstrap<T>(
+    reactor: &Reactor,
+    scope: Option<&RequestScope>,
+    stoppable: bool,
+    mut operation: std::pin::Pin<&mut (dyn std::future::Future<Output = Result<T>> + '_)>,
+) -> Result<T> {
+    let waker = crate::drivers::thread_waker(Some(reactor.waker()?));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if stoppable && stop_requested() {
+            return Err(Error::Canceled);
+        }
+        if let Some(scope) = scope {
+            scope.check()?;
+        }
+        reactor.poll_budgeted(64)?;
+        if let Poll::Ready(result) = operation.as_mut().poll(&mut cx) {
+            return result;
+        }
+        let mut wait = reactor.next_deadline().map_or(BOOTSTRAP_MAX_PARK, |at| {
+            at.saturating_duration_since(reactor.ctx().clock.now())
+        });
+        if let Some(recheck) = scope.and_then(racer_io::Scope::recheck_within) {
+            wait = wait.min(recheck);
+        }
+        reactor.wait(wait.min(BOOTSTRAP_MAX_PARK))?;
+    }
+}
+
+/// Longest bootstrap park; it bounds only the arithmetic, since every
+/// bootstrap wait ends on a wake source or deadline first.
+const BOOTSTRAP_MAX_PARK: Duration = Duration::from_secs(3600);
+
+/// End `operation` with `Canceled` as soon as a process stop is requested.
+///
+/// The lifecycle driver re-polls startup periodically, so a stop request is
+/// observed promptly even while the operation waits on a long control turn.
+/// Dropping the operation leaves reactor and CQE fencing to normal teardown.
+async fn stoppable<T>(operation: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    stoppable_by(stop_requested, operation).await
+}
+
+/// [`stoppable`] with an explicit stop flag.
+async fn stoppable_by<T>(
+    stop: impl Fn() -> bool,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|cx| {
+        if stop() {
+            return Poll::Ready(Err(Error::Canceled));
+        }
+        operation.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Whether a process stop was requested since the stop handlers were installed.
+fn stop_requested() -> bool {
+    racer_io::signal::stop_raised()
+}
+
+/// Record a process stop request and wake parked lanes, using only a
+/// signal-safe atomic store and an eventfd write.
+extern "C" fn request_stop(_: libc::c_int) {
+    racer_io::signal::raise_stop();
+}
+
+/// Installed handler state shared by every live [`StopSignals`] guard.
+struct Installed {
+    guards: usize,
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+// SAFETY: sigaction records are plain process-global handler descriptions.
+unsafe impl Send for Installed {}
+
+static INSTALLED: Mutex<Installed> = Mutex::new(Installed {
+    guards: 0,
+    previous: Vec::new(),
+});
+
+/// Process SIGINT/SIGTERM stop handlers, shared across startup phases.
+///
+/// The first live guard installs the handlers and clears any stale stop request;
+/// nested guards (for example the one taken by [`Application::run`] while the
+/// entry point already holds one across cluster bootstrap) only share them and
+/// never clear a pending stop. The last guard dropped restores the original
+/// process handlers.
+pub struct StopSignals(());
+
+impl StopSignals {
+    /// Install, or share already installed, stop handlers.
+    pub fn install() -> Result<Self> {
+        let mut installed = INSTALLED.lock().map_err(|_| Error::Internal)?;
+        if installed.guards == 0 {
+            racer_io::signal::stop_fd()?;
+            racer_io::signal::reset_stop();
+            let mut previous = Vec::new();
+            for signal in [libc::SIGINT, libc::SIGTERM] {
+                // SAFETY: initialized sigaction records and a signal-safe atomic handler.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = request_stop as *const () as usize;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    let mut old = std::mem::zeroed();
+                    if libc::sigaction(signal, &action, &mut old) != 0 {
+                        restore(&previous);
+                        return Err(Error::Io);
+                    }
+                    previous.push((signal, old));
+                }
+            }
+            installed.previous = previous;
+        }
+        installed.guards += 1;
+        Ok(Self(()))
+    }
+
+    /// Check whether a handled process signal requested shutdown.
+    pub fn requested(&self) -> bool {
+        stop_requested()
+    }
+}
+
+impl Drop for WorkerApplication {
+    /// Break the `Links` task cycle when the worker is dropped without a drain
+    /// (crash, failed startup, or an aborted group), so setup tasks release
+    /// their connections and admission charges, and release detached drivers.
+    fn drop(&mut self) {
+        if let Some(links) = &self.links {
+            links.abandon_setups();
+        }
+        // Detached drivers retain worker services that retain this queue.
+        self.drivers.abandon();
+    }
+}
+
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        let mut installed = match INSTALLED.lock() {
+            Ok(installed) => installed,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        installed.guards = installed.guards.saturating_sub(1);
+        if installed.guards == 0 {
+            let previous = std::mem::take(&mut installed.previous);
+            restore(&previous);
+        }
+    }
+}
+
+/// Restore saved process handlers in reverse installation order.
+fn restore(previous: &[(libc::c_int, libc::sigaction)]) {
+    for (signal, previous) in previous.iter().rev() {
+        // SAFETY: restore the exact process handlers saved during installation.
+        unsafe {
+            libc::sigaction(*signal, previous, std::ptr::null_mut());
+        }
+    }
+}
+
+/// This graph is constructed on its owning worker, never sent across threads.
+/// Node-level control events enter through bounded worker commands. Mutable state
+/// is not implicitly made global by Arc/Mutex or by a background async runtime.
+pub struct WorkerApplication {
+    #[cfg(test)]
+    peer_requester: Rc<Requester>,
+
+    ingress_peers: futures::stream::FuturesUnordered<Operation<'static, ()>>,
+
+    next_health: std::time::Instant,
+
+    /// Next ciphertext holder sample (`racer_ciphertext_holder_bytes`).
+    next_holder_sample: std::time::Instant,
+
+    pressure: WorkerPressure,
+
+    drivers: Rc<crate::drivers::DriverQueue>,
+
+    http: Rc<HttpPool>,
+
+    /// Worker identity used for routing and rollout acknowledgments.
+    pub worker: WorkerId,
+
+    runtime: WorkerRuntime,
+
+    control: Option<Rc<Session>>,
+
+    snapshots: Rc<PublicationTarget>,
+
+    keys: Rc<Keyring>,
+
+    store: Store,
+
+    clients: Rc<ClientListeners>,
+
+    peers: Rc<PeerServer>,
+
+    coordinator: Rc<Coordinator>,
+
+    /// Same table as Fill; the worker drives abandoned work without user futures.
+    flights: Rc<Flights>,
+
+    links: Option<Rc<Links>>,
+
+    rdma: native::WorkerRdma,
+
+    telemetry: Rc<Telemetry>,
+
+    directory: std::rc::Rc<WorkerDirectory>,
+
+    node: Arc<NodeState>,
+
+    endpoint: Option<WorkerEndpoint>,
+
+    tasks: Tasks,
+
+    checkpoint_slots: recovery::CheckpointSlots,
+
+    checkpoint_budget: usize,
+
+    diagnostics: Option<crate::telemetry::RunningDiagnostics>,
+
+    diagnostics_address: std::net::SocketAddr,
+
+    /// Root holding `disk/by-id`, reported by `/debug/hardware`.
+    device_directory: std::path::PathBuf,
+
+    listener_scope: Option<RequestScope>,
+
+    task_scope: Option<RequestScope>,
+
+    peer_address: std::net::SocketAddr,
+
+    timeout: Duration,
+
+    shutdown_timeout: Duration,
+
+    started: bool,
+
+    stopping: bool,
+
+    snapshot_sequence: Option<racer_wire::control::PublicationSequence>,
+
+    memory: Rc<MemoryCache>,
+
+    caches: Vec<racer_wire::control::CacheDefinition>,
+
+    slab_directory: std::path::PathBuf,
+
+    prepared_listeners: Rc<std::cell::RefCell<Option<crate::client::listener::PreparedListeners>>>,
+
+    /// Caches whose sockets this node binds ([`CachePublication`]).
+    served_caches: ServedCaches,
+
+    /// This node.
+    local: NodeId,
+
+    cache_preparing_generation: u64,
+}
+
+/// A restartable background turn: at most one running operation and the
+/// scope it was started under.
+#[derive(Default)]
+struct Turn {
+    task: Option<Operation<'static, ()>>,
+
+    scope: Option<RequestScope>,
+}
+
+impl Turn {
+    /// Poll the running operation. A finished turn's transient error is
+    /// dropped so the next restart retries; any other error is returned.
+    fn poll(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        if let Some(result) = poll_task(&mut self.task, cx)
+            && !result.is_err_and(transient)
+        {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Start a turn under a fresh `scope` unless one is running.
+    fn restart(
+        &mut self,
+        scope: impl FnOnce() -> Result<RequestScope>,
+        start: impl FnOnce(RequestScope) -> Operation<'static, ()>,
+    ) -> Result<()> {
+        if self.task.is_none() {
+            let scope = scope()?;
+            self.scope = Some(scope.clone());
+            self.task = Some(start(scope));
+        }
+        Ok(())
+    }
+
+    /// Drop the running operation without canceling its scope.
+    fn abandon(&mut self) {
+        self.task.take();
+    }
+
+    /// Cancel the running turn's scope, then drop the operation.
+    fn stop(&mut self) -> Result<()> {
+        if let Some(scope) = self.scope.take() {
+            scope.cancel()?;
+        }
+        self.task.take();
+        Ok(())
+    }
+}
+
+/// A worker's supervised background tasks. Each is polled and restarted by
+/// the service that owns it.
+#[derive(Default)]
+struct Tasks {
+    /// Control publication and renewal turns (control worker only).
+    control: Turn,
+
+    /// Key delivery turns (control worker only).
+    keyring: Turn,
+
+    /// The peer listener (control worker only).
+    peer: Option<Operation<'static, ()>>,
+
+    /// One pipelined store writer pass.
+    writer: Option<Operation<'static, ()>>,
+
+    /// Successful I/O returns its reserved slot instead of toggling state blindly.
+    checkpoint: Option<Operation<'static, recovery::PeriodicOutcome>>,
+
+    checkpoint_snapshot: Option<Operation<'static, ShardImage>>,
+
+    /// Client listener preparation for the pending cache rollout.
+    cache_prepare: Option<Operation<'static, ()>>,
+}
+
+impl Tasks {
+    /// No listener, write, or checkpoint task is left to drain.
+    fn drained(&self) -> bool {
+        self.peer.is_none()
+            && self.writer.is_none()
+            && self.checkpoint.is_none()
+            && self.checkpoint_snapshot.is_none()
+    }
+}
+
+/// Spacing of ciphertext holder samples; each walks the memory cache and
+/// the writer's pending pages once.
+const HOLDER_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Record one ciphertext holder sample for the worker `admission` admits for.
+fn sample_ciphertext_holders(
+    admission: &crate::admission::Quotas,
+    memory: &MemoryCache,
+    writer: &StoreWriter,
+) {
+    let (cache_idle, cache_pinned, cache_writer) =
+        memory.ciphertext_held(|page, ciphertext| writer.pins_only_writer(page, ciphertext));
+    let (writer_staging, writer_exclusive) = writer.ciphertext_held();
+    admission
+        .policy()
+        .holders()
+        .store(crate::admission::HolderSample {
+            cache_idle,
+            cache_pinned,
+            cache_writer,
+            writer_staging,
+            writer_exclusive,
+        });
+}
+
+impl WorkerApplication {
+    /// This worker's time and entropy.
+    fn ctx(&self) -> &racer_io::WorkerCtx {
+        self.runtime.reactor.ctx()
+    }
+
+    /// All constructors below only connect dependencies. Runtime commands route
+    /// listener work to page/metadata owners before any acquisition is dispatched.
+    pub fn assemble(
+        config: &Config,
+        node: Arc<NodeState>,
+        worker: WorkerId,
+        runtime: WorkerRuntime,
+        discovered_nics: Vec<racer_wire::control::RailMapping>,
+    ) -> Result<Self> {
+        let started = runtime.reactor.ctx().now();
+        let metrics = node
+            .metrics
+            .iter()
+            .find(|(id, _)| *id == worker)
+            .map(|(_, metrics)| metrics.clone())
+            .ok_or(Error::InvalidConfiguration)?;
+        runtime.crypto.set_metrics(metrics.clone());
+        runtime
+            .crypto
+            .set_failure_observer(node.failures.observer(worker));
+        let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
+        let admission = runtime.admission.clone();
+        admission
+            .policy()
+            .set_observer(node.failures.observer(worker));
+        metrics.observe_admission(worker, admission.shared())?;
+        node.ingress.install(worker, &admission)?;
+        node.peer_ingress.install(worker, &admission)?;
+        let reactor = runtime.reactor.clone();
+        let limits = admission.policy().limits();
+        let snapshots = Rc::new(PublicationTarget::new(
+            config.cluster.clone(),
+            node.publications.clone(),
+            reactor.ctx().clock.clone(),
+        ));
+        let keys = Rc::new(Keyring::new(
+            config.cluster.clone(),
+            config.node.clone(),
+            node.keys.clone(),
+        ));
+        let certificates = Rc::new(Certificates::new(config.cluster.clone(), keys.clone()));
+        let availability = Rc::new(crate::control::Availability::new(
+            node.publications.clone(),
+            keys.clone(),
+        ));
+        let signatures = Rc::new(Signatures::new(
+            keys.clone(),
+            certificates.clone(),
+            reactor.ctx().clone(),
+        ));
+        let forwarding = Rc::new(Forwarding::new(signatures.clone()));
+        let credentials = Rc::new(CredentialCrypto::new(
+            keys.clone(),
+            admission.clone(),
+            reactor.ctx().rng.clone(),
+        ));
+        let is_sampler = worker == node.control_worker;
+        // This worker's own view of the node directory; it binds this worker's
+        // coordinator when the endpoint installs.
+        let directory = std::rc::Rc::new(node.workers.view());
+        let node_pressure = node.pressure.clone();
+        let control = if worker == node.control_worker {
+            Some(Self::assemble_control(
+                config,
+                runtime.reactor.clone(),
+                keys.clone(),
+                snapshots.clone(),
+                node.inventory.clone(),
+            ))
+        } else {
+            None
+        };
+
+        let mut http = crate::http::new_pool(
+            reactor.clone(),
+            admission.clone(),
+            limits.connections_per_neighbor.get(),
+        );
+        http.config_mut().tcp_nodelay = config.peer_tcp_nodelay;
+        http.config_mut().secondary_cap = origin_pool_capacity(
+            config.origin_connections_per_cache.get(),
+            admission.limit(crate::admission::ResourceClass::OutboundConnection),
+        );
+        let http = Rc::new(http);
+        let io = Rc::new(crate::http::new_io(
+            reactor.clone(),
+            crate::http::Codec::new(crate::peer::protocol::MAX_ENVELOPE_HEAD),
+            admission.clone(),
+            crate::model::PAGE_BYTES + 16,
+        ));
+        // Aligned ciphertext matches the 4 KiB record unit of file-backed
+        // slabs, so pages can be written without copying.
+        let buffers =
+            BufferPool::with_alignment(admission.clone(), crate::memory::default_disk_alignment());
+        let memory = Rc::new(MemoryCache::new(buffers.clone(), availability.clone()));
+        let crypto = Rc::new(PageCrypto::new(
+            keys.clone(),
+            runtime.crypto.clone(),
+            buffers.clone(),
+        ));
+        let delivery = Rc::new(
+            Delivery::new(reactor.clone(), config.reader_stall_timeout)
+                .with_metrics(metrics.clone()),
+        );
+
+        let store = Self::assemble_storage(
+            config,
+            &node,
+            worker,
+            &runtime,
+            buffers.clone(),
+            availability.clone(),
+            &metrics,
+        )?;
+        let disk = store.reader.clone();
+        let writer = store.writer.clone();
+
+        let links = if config.enable_rdma {
+            let numa = node.native.numa(worker)?.and_then(|p| p.numa_node);
+            node.native.client(worker)?.map(|client| {
+                Rc::new(
+                    Links::new(
+                        client,
+                        node.native.link_node(),
+                        config.node.clone(),
+                        Some(reactor.clone()),
+                        reactor.ctx().clone(),
+                    )
+                    .with_numa(numa)
+                    .with_page_timeout(config.rdma_page_timeout)
+                    .with_metrics(metrics.clone()),
+                )
+            })
+        } else {
+            None
+        };
+
+        let paths = Rc::new(Paths::new(
+            // Silence: the rank 0 watch's
+            // allowance, and one peer attempt per ping.
+            Rc::new(
+                LinkHealth::new(
+                    crate::topology::LINK_HEALTH_CAPACITY,
+                    runtime.reactor.ctx().clock.clone(),
+                )
+                .with_silence(config.request_timeout / 2, config.peer_attempt_timeout)
+                .with_limits(node.peer_limits, metrics.clone()),
+            ),
+        ));
+        let placement = Rc::new(Placement::new(0));
+        let network = Rc::new(crate::peer::PeerNetwork::new(
+            config.node.clone(),
+            node.publications.clone(),
+            reactor.ctx().clock.clone(),
+        )?);
+        let wire = Rc::new(crate::peer::protocol::SecurityCodec::new(
+            admission.clone(),
+            buffers.clone(),
+        ));
+        let transfers = Transfers::new(
+            http.clone(),
+            io.clone(),
+            admission.clone(),
+            wire.clone(),
+            signatures.clone(),
+        )
+        .with_reclamation(Self::ciphertext_reclaimer(
+            admission.clone(),
+            memory.clone(),
+            writer.clone(),
+        ))
+        .with_metrics(metrics.clone());
+        let transfers = Rc::new(match &links {
+            Some(links) => transfers.with_links(links.clone()),
+            None => transfers,
+        });
+        let requester = Rc::new(
+            Requester::new(
+                paths.clone(),
+                forwarding.clone(),
+                transfers.clone(),
+                network.clone(),
+            )
+            .with_metrics(metrics.clone())
+            .with_observer(admission.policy().observer().clone()),
+        );
+        let candidates = Rc::new(
+            CandidatePolicy::new(
+                config.node.clone(),
+                placement.clone(),
+                requester.clone(),
+                credentials.clone(),
+                node.publications.clone(),
+                reactor.ctx().clone(),
+                drivers.clone(),
+            )
+            .with_reactor(reactor.clone())
+            .with_replica_selection(config.replica_selection)
+            .with_attempt_timeout(config.peer_attempt_timeout)
+            .with_observer(admission.policy().observer().clone()),
+        );
+        let origin_io = Rc::new(
+            io.capped(
+                config
+                    .limits
+                    .header_bytes
+                    .get()
+                    .min(crate::http::MAX_HEAD_BYTES),
+            ),
+        );
+        let adapter = OriginClient::new(
+            node.publications.clone(),
+            http.clone(),
+            origin_io.clone(),
+            admission.clone(),
+            buffers.clone(),
+            "/run/racer",
+        )?;
+        // Caches published with a native origin read Azure Blob in process;
+        // every other cache keeps its origin socket.
+        let azure = crate::origin::azure::AzureOrigin::new(
+            crate::origin::azure::transport::PoolTransport::new(
+                http.clone(),
+                origin_io,
+                Rc::new(crate::remote::DnsResolver::new(reactor.clone())),
+                node.azure.trust.clone(),
+            ),
+            crate::origin::azure::tokens::AzureTokens::new(
+                node.azure.tokens.clone(),
+                reactor.clone(),
+            ),
+            node.publications.clone(),
+            admission.clone(),
+            buffers.clone(),
+            node.azure.limits.clone(),
+        );
+        let origin: Rc<dyn Origin> = Rc::new(crate::origin::router::OriginRouter::new(
+            node.publications.clone(),
+            adapter,
+            Some(azure),
+        ));
+        let flights = Rc::new(Flights::new(
+            admission.clone(),
+            availability.clone(),
+            reactor.ctx().clock.clone(),
+            drivers.clone(),
+            reactor.clone(),
+        ));
+        let coordinator = Self::assemble_reads(
+            config,
+            snapshots.clone(),
+            availability,
+            delivery.clone(),
+            &metrics,
+            FillDependencies {
+                memory: memory.clone(),
+                buffers,
+                disk,
+                writer,
+                origin: origin.clone(),
+                candidates: candidates.clone(),
+                flights: flights.clone(),
+                crypto: crypto.clone(),
+                credentials: credentials.clone(),
+                admission: admission.clone(),
+                metadata_owner: directory.clone(),
+            },
+        );
+        #[cfg(not(any(test, feature = "dst")))]
+        let distributed = true;
+        #[cfg(any(test, feature = "dst"))]
+        let distributed = runtime.reactor.sim_os().is_none();
+        let peers = PeerServer::new(
+            io.clone(),
+            forwarding,
+            admission.clone(),
+            Rc::new(directory.clone()),
+            network.clone(),
+            wire,
+            signatures,
+            transfers,
+            crate::peer::server::Settings {
+                tcp_nodelay: config.peer_tcp_nodelay,
+                accept: if distributed {
+                    crate::peer::server::AcceptMode::Distributed(node.peer_ingress.clone())
+                } else {
+                    crate::peer::server::AcceptMode::Local
+                },
+                request_timeout: config.request_timeout,
+            },
+            drivers.clone(),
+        )
+        .with_page_size(origin.clone())
+        .with_metrics(metrics.clone());
+        let peers = Rc::new(peers);
+        let clients = Self::assemble_clients(
+            config,
+            &node,
+            &runtime,
+            coordinator.clone(),
+            delivery,
+            &metrics,
+            distributed,
+        );
+
+        let telemetry = Telemetry {
+            failures: node.failures.clone(),
+            metrics,
+            health: node.observations.health.clone(),
+            ..Telemetry::default()
+        };
+        Ok(Self {
+            ingress_peers: futures::stream::FuturesUnordered::new(),
+            #[cfg(test)]
+            peer_requester: requester,
+            http,
+            drivers,
+            worker,
+            runtime,
+            control,
+            snapshots,
+            keys,
+            store,
+            clients,
+            peers,
+            coordinator,
+            flights,
+            links,
+            rdma: native::WorkerRdma::new(
+                discovered_nics,
+                config
+                    .managed_control
+                    .as_ref()
+                    .map(|managed| managed.report.clone()),
+                started,
+            ),
+            telemetry: Rc::new(telemetry),
+            directory: directory.clone(),
+            node,
+            endpoint: None,
+            tasks: Tasks::default(),
+            checkpoint_slots: Default::default(),
+            checkpoint_budget: config
+                .checkpoint_bytes
+                .ok_or(Error::InvalidConfiguration)?
+                .get(),
+            diagnostics: None,
+            diagnostics_address: config.diagnostics_listen,
+            device_directory: config.device_directory.clone(),
+            listener_scope: None,
+            task_scope: None,
+            peer_address: config.peer_listen,
+            timeout: config.request_timeout,
+            shutdown_timeout: config.shutdown_timeout,
+            started: false,
+            stopping: false,
+            snapshot_sequence: None,
+            memory,
+            caches: Vec::new(),
+            slab_directory: config.slab_directory.clone(),
+            prepared_listeners: Rc::new(std::cell::RefCell::new(None)),
+            served_caches: Rc::new(RefCell::new(None)),
+            local: config.node.clone(),
+            cache_preparing_generation: 0,
+            next_health: started,
+            next_holder_sample: started,
+            pressure: WorkerPressure::new(
+                config.memory_pressure,
+                &node_pressure,
+                is_sampler,
+                started,
+            ),
+        })
+    }
+
+    /// Connect shared publication state to worker-local read and metadata services.
+    fn assemble_reads(
+        config: &Config,
+        snapshots: Rc<PublicationTarget>,
+        availability: Rc<crate::control::Availability>,
+        delivery: Rc<Delivery>,
+        metrics: &crate::telemetry::Metrics,
+        dependencies: FillDependencies,
+    ) -> Rc<Coordinator> {
+        let index = dependencies.writer.index().clone();
+        let entries = dependencies
+            .admission
+            .policy()
+            .limits()
+            .metadata_entries
+            .get();
+        let fill = Rc::new(
+            Fill::new(dependencies)
+                .with_metrics(metrics.clone())
+                .with_plaintext_wait(delivery.reactor().clone()),
+        );
+        Coordinator::assemble(
+            fill,
+            index,
+            snapshots.published.clone(),
+            availability,
+            delivery,
+            entries,
+            config.limits.range_window_pages.get(),
+        )
+    }
+
+    /// Compose client framing and optional distributed ingress without binding sockets.
+    fn assemble_clients(
+        config: &Config,
+        node: &NodeState,
+        runtime: &WorkerRuntime,
+        coordinator: Rc<Coordinator>,
+        delivery: Rc<Delivery>,
+        metrics: &crate::telemetry::Metrics,
+        distributed: bool,
+    ) -> Rc<ClientListeners> {
+        let admission = runtime.admission.clone();
+        let io = Rc::new(crate::http::client_io(
+            runtime.reactor.clone(),
+            admission.clone(),
+        ));
+        let mut responses = Responses::new(io.clone(), delivery)
+            .with_observer(admission.policy().observer().clone())
+            .with_host_crypto(runtime.crypto.clone());
+        if let Some(gpu) = node.gpu.get() {
+            responses = responses.with_gpu(Rc::new(crate::gpu::GpuClient::new(gpu.clone())));
+        } else if node.gpu.standby() {
+            responses = responses.with_lazy_gpu(node.gpu.clone());
+        }
+        let responses = Rc::new(responses);
+        let clients = ClientListeners::new(
+            coordinator,
+            RequestParser::new(config.limits.header_bytes.get()),
+            responses,
+            io,
+            admission,
+        )
+        .with_request_timeout(config.request_timeout)
+        .with_metrics(metrics.clone());
+        Rc::new(if distributed {
+            clients.with_ingress(node.ingress.clone())
+        } else {
+            clients
+        })
+    }
+
+    /// Bind independent control feeds and durable enrollment to the serving reactor.
+    fn assemble_control(
+        config: &Config,
+        reactor: Rc<Reactor>,
+        keys: Rc<Keyring>,
+        snapshots: Rc<PublicationTarget>,
+        inventory: Arc<crate::rdma::Inventory>,
+    ) -> Rc<Session> {
+        let io = Rc::new(ReactorControlIo::new(reactor));
+        let rails = RailJournal::new(inventory, config.identity_directory.clone(), io.clone());
+        let enrollment = Rc::new(Enrollment::new(
+            config.cluster.clone(),
+            config.service_account_token.clone(),
+            config
+                .enrollment_directory
+                .clone()
+                .unwrap_or_else(|| config.identity_directory.clone()),
+            io.clone(),
+        ));
+        let secrets = BundleInstaller::new(keys.clone());
+        let control = Rc::new(Session::new(
+            ControlEndpoint {
+                url: config.control_endpoint.clone().unwrap_or_default(),
+                trust_bundle: config.trust_bundle.clone(),
+                discovered: config
+                    .managed_control
+                    .as_ref()
+                    .map(|managed| managed.endpoints.clone()),
+            },
+            enrollment,
+            rails,
+            keys,
+            secrets,
+            snapshots,
+        ));
+        if let Some(managed) = &config.managed_control {
+            control.set_report(managed.report.clone());
+        }
+        control
+            .attach_io(io)
+            .expect("valid static feed configuration");
+        control
+    }
+
+    /// Compose worker storage, checkpointing, and retention without opening files.
+    fn assemble_storage(
+        config: &Config,
+        node: &NodeState,
+        worker: WorkerId,
+        runtime: &WorkerRuntime,
+        buffers: BufferPool,
+        availability: Rc<crate::control::Availability>,
+        metrics: &crate::telemetry::Metrics,
+    ) -> Result<Store> {
+        let limits = runtime.admission.policy().limits();
+        let index = Rc::new(PageTable::new(
+            worker,
+            limits.metadata_entries.get(),
+            availability.clone(),
+            runtime.reactor.ctx().clock.clone(),
+        ));
+        index.seed_page_hash(&runtime.reactor.ctx().rng)?;
+        let segment_bytes = config.segment_bytes.ok_or(Error::InvalidConfiguration)?;
+        let slab_bytes = config.slab_bytes.ok_or(Error::InvalidConfiguration);
+        let segments = Rc::new(page_alloc::Segments::new(segment_bytes));
+        let eviction = Rc::new(SegmentClock::with_budget(
+            index.clone(),
+            segments.clone(),
+            config.free_segment_reserve,
+            crate::store::page_table::FOREGROUND_RECLAIM_BUDGET,
+        ));
+        let slab_file = config
+            .slab_directory_for(worker)
+            .join(slab_file_name(worker));
+        let slabs = Rc::new(
+            page_alloc::Slab::new(
+                slab_file.clone(),
+                slab_bytes?,
+                segment_bytes,
+                crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
+            )
+            // Slab files are a re-fetchable cache. A checkpoint taken at the old
+            // size no longer matches slab_bytes, so recovery starts this worker
+            // cold. An older checkpoint taken at the new size, as after a resize
+            // rollback, may still be accepted; record validation and AEAD then
+            // turn its references to discarded pages into misses, as for any
+            // checkpoint that outlives its payload.
+            .reset_mismatched_size()
+            .in_os(runtime.reactor.sim_os()),
+        );
+        let reader = Rc::new(
+            StoreReader::new(
+                index.clone(),
+                segments.clone(),
+                slabs.clone(),
+                runtime.admission.clone(),
+                runtime.reactor.clone(),
+                buffers.clone(),
+            )
+            .with_metrics(metrics.clone()),
+        );
+        let writer = Rc::new(
+            StoreWriter::new(
+                index.clone(),
+                segments.clone(),
+                slabs,
+                runtime.admission.clone(),
+                runtime.reactor.clone(),
+                buffers,
+                availability,
+            )
+            .with_metrics(metrics.clone())
+            .with_disk_groups(vec![(
+                format!("file:{}", slab_file_name(worker)).into(),
+                (slab_bytes? / segment_bytes) as usize,
+            )]),
+        );
+        let disk_page_entries = {
+            let entries = config
+                .disk_page_entries
+                .ok_or(Error::InvalidConfiguration)?;
+            (entries.get() / node.count).max(1)
+        };
+        writer.configure(
+            runtime.admission.clone(),
+            eviction.clone(),
+            limits.queue_entries.get(),
+            disk_page_entries,
+        )?;
+        // Install once before Fill attaches current-membership ownership. The
+        // writer, index, and segment clock all consult this same worker policy.
+        writer.set_retention(Rc::new(crate::retention::Retention::configured(
+            config.admission_history_per_worker(node.count)?,
+            config.admission_period,
+            config.admission_mode == crate::config::AdmissionMode::SecondSight,
+            runtime.reactor.ctx().clock.clone(),
+        )?));
+        metrics.observe_retention(writer.retention().snapshot());
+        Ok(Store {
+            reader,
+            writer,
+            checkpoint: Rc::new(Checkpointer::new(
+                recovery::checkpoint_directory(&config.slab_directory, worker),
+                index.clone(),
+                segments.clone(),
+            )),
+            recovery: Recovery::new(
+                recovery::checkpoint_directory(&config.slab_directory, worker),
+                index,
+                segments,
+            ),
+            eviction,
+        })
+    }
+
+    /// Reclaim idle ciphertext owners to make room for a reservation. Idle
+    /// pooled buffers are charged to the Pool class, not Ciphertext, so they
+    /// are left to the pool's own sizing.
+    fn ciphertext_reclaimer(
+        admission: Rc<crate::admission::Quotas>,
+        memory: Rc<MemoryCache>,
+        writer: Rc<StoreWriter>,
+    ) -> impl Fn(&racer_wire::control::CacheId, usize) {
+        move |cache, amount| {
+            let class = crate::admission::ResourceClass::Ciphertext;
+            for _ in 0..2 {
+                let Some((owner, bytes)) = admission.reclamation(cache, class, amount) else {
+                    break;
+                };
+                // Global pressure takes over-share caches' idle bytes first.
+                memory.reclaim(
+                    class,
+                    owner.as_ref(),
+                    bytes,
+                    |cache| admission.excess(cache, class),
+                    |page, ciphertext| writer.discard_idle_copy(page, ciphertext),
+                    |cache, bytes| writer.reclaim_ciphertext(cache, bytes),
+                );
+            }
+        }
+    }
+
+    /// Apply accepted cache removals and retire incompatible local native resources.
+    fn refresh_snapshot(&mut self, current_scope: &RequestScope) -> Result<()> {
+        self.refresh_inventory()?;
+        let snapshot = self.snapshots.current()?;
+        if self
+            .snapshot_sequence
+            .is_some_and(|sequence| sequence != snapshot.sequence)
+            && self.rdma.task.is_some()
+        {
+            self.rdma.task.take();
+            self.close_native();
+        }
+        if !self.rdma.actual_rails.is_empty() {
+            let registered = self
+                .runtime
+                .admission
+                .limit(crate::admission::ResourceClass::Registered);
+            let compatible = self.native_publication().is_ok_and(|published_rails| {
+                native::rails_compatible(published_rails, &self.rdma.actual_rails, registered)
+            });
+            if !compatible {
+                self.close_native();
+                self.rdma.actual_rails.clear();
+            }
+        }
+        if self.snapshot_sequence == Some(snapshot.sequence) {
+            return Ok(());
+        }
+        if let Some(links) = &self.links {
+            links.retain_edges(&snapshot.membership);
+        }
+        let removed: std::collections::HashSet<_> = self
+            .caches
+            .iter()
+            .filter(|old| !snapshot.caches.contains(&old.id))
+            .map(|old| old.id.clone())
+            .collect();
+        self.memory.remove_caches(&removed)?;
+        self.store.writer.remove_caches(&removed)?;
+        // Passthrough caches drop whatever this worker retained for them,
+        // including records left from before a restart. Reads observe each
+        // publication directly, but this worker may skip intermediate ones
+        // (passthrough, cached, passthrough), so purge on every changed
+        // snapshot rather than only on an observed transition. Purges are
+        // idempotent and passthrough reads retain nothing, so repeats are safe.
+        // All passthrough caches are purged together so each table is scanned
+        // once per snapshot rather than once per cache.
+        let passthrough: std::collections::HashSet<_> = snapshot
+            .caches
+            .iter()
+            .filter(|new| new.mode.passthrough())
+            .map(|new| new.id.clone())
+            .collect();
+        self.memory.remove_caches(&passthrough)?;
+        self.store.writer.remove_caches(&passthrough)?;
+        // Prefetch tickets end with their cache: a passthrough switch cancels
+        // them with `passthrough`, and removal, a UID change (a new cache
+        // id), or this node leaving the cache's pool with `cache_removed`.
+        self.node.workers.prefetch.passthrough_caches(&passthrough);
+        self.node
+            .workers
+            .prefetch
+            .retain_caches(|cache| prefetch_keeps(&snapshot, &self.local, cache));
+        current_scope.check()?;
+        // Priority changes apply live: memory shares are recomputed now, disk
+        // shares on the next ranking pass.
+        let admission = &self.runtime.admission;
+        if admission.policy().weights().update(&snapshot.caches) {
+            admission.reweigh();
+        }
+        self.caches = snapshot.caches.to_vec();
+        self.snapshot_sequence = Some(snapshot.sequence);
+        Ok(())
+    }
+
+    /// Advance bounded service work under this worker's environment and driver queue.
+    /// Any error here ends the worker group and the process, so each stage names
+    /// itself in the log before the error propagates.
+    fn poll_services(&mut self, cx: &mut Context<'_>, work_budget: usize) -> Result<()> {
+        if work_budget == 0 {
+            return Ok(());
+        }
+        let worker = self.worker;
+        let budget = work_budget.min(64);
+        stage_result(worker, "native", self.poll_native(cx))?;
+        let now = self.ctx().now();
+        if !self.stopping {
+            self.coordinator.poll_pings(now);
+        }
+        stage_result(worker, "checkpoint", self.poll_checkpoint(cx))?;
+        stage_result(worker, "ingress", self.poll_ingress(cx, budget))?;
+        self.http.poll_waiters(budget);
+        self.poll_pressure(now);
+        self.maintain_pools(now);
+        if !self.stopping {
+            let prepared = self.poll_cache_preparation(cx);
+            stage_result(worker, "cache-preparation", prepared)?;
+        }
+        self.poll_listeners(cx, budget)?;
+        stage_result(worker, "writer", self.poll_writer(cx))?;
+        if !self.stopping {
+            stage_result(worker, "control", self.poll_control(cx))?;
+            let refreshed = scope(&self.ctx().clock, self.timeout)
+                .and_then(|turn| self.refresh_snapshot(&turn));
+            stage_result(worker, "snapshot-refresh", refreshed)?;
+        }
+        let now = self.ctx().now();
+        if now >= self.next_health {
+            self.observe_memory(now);
+            self.sample_ciphertext_holders(now);
+            self.reclaim_cache_under_pressure();
+            stage_result(worker, "health", self.observe_health())?;
+            self.next_health = now + Duration::from_millis(100);
+        }
+        Ok(())
+    }
+
+    /// Advance demand sizing of the idle buffer pool. O(1) until its
+    /// observation window elapses.
+    fn maintain_pools(&self, now: std::time::Instant) {
+        // Under memory pressure, expire idle cache entries first so their
+        // buffers reach the pools before those decay. At Normal, entries stay
+        // until reservation, headroom, or pressure reclaim needs their space.
+        let level = self.pressure.responder.level();
+        if crate::pressure::pressure_actions(level).expire_idle_cache {
+            self.memory.expire_idle(now);
+        }
+        // Drop pages whose key left the keyring, a bounded batch per turn.
+        self.memory
+            .sweep_unavailable(racer_core::cache::EXPIRY_BATCH);
+        let index = self.store.writer.index();
+        index.sweep_unavailable(racer_core::cache::EXPIRY_BATCH);
+        self.memory.buffers().maintain_idle_buffers(now);
+    }
+
+    /// Sample memory pressure on the sampling worker, then apply any level
+    /// change on this worker. O(1) between samples and level changes.
+    fn poll_pressure(&mut self, now: std::time::Instant) {
+        let Some(shared) = self.pressure.shared.clone() else {
+            return;
+        };
+        if let Some(monitor) = self.pressure.monitor.as_mut() {
+            let from = monitor.level();
+            let changed = monitor.poll(now);
+            let level = monitor.level();
+            if let Some(level) = changed {
+                let sample = monitor.last_sample().copied().unwrap_or_default();
+                eprintln!(
+                    "racer: worker={} stage=memory-pressure from={from:?} to={level:?} cgroup_current_bytes={} cgroup_limit_bytes={} psi_some_avg10={} resident_bytes={}",
+                    self.worker.0,
+                    sample.current.map_or(-1, |v| v as i128),
+                    sample.limit.map_or(-1, |v| v as i128),
+                    sample.some_avg10.unwrap_or(-1.0),
+                    sample.resident.map_or(-1, |v| v as i128),
+                );
+                let metrics = &self.telemetry.metrics;
+                metrics.record(crate::telemetry::Event::MemoryPressureTransitions, 1);
+                metrics.set_gauge(crate::telemetry::Gauge::MemoryPressureLevel, level as u64);
+            }
+            let entered = changed.is_some_and(|level| level > from);
+            if self.pressure.trims.due(now, level, entered) {
+                crate::pressure::trim_allocator();
+                self.telemetry
+                    .metrics
+                    .record(crate::telemetry::Event::AllocatorTrims, 1);
+            }
+        }
+        if let Some(transition) = self.pressure.responder.on_level(shared.level()) {
+            self.apply_pressure(transition, now);
+        }
+    }
+
+    /// Apply one worker-local level change: set the pressure both idle pools
+    /// size for and, when severity rose, drop retained idle buffers and
+    /// connections.
+    fn apply_pressure(&self, transition: crate::pressure::Transition, now: std::time::Instant) {
+        let actions = transition.actions;
+        self.set_pool_pressure(actions.pool_pressure);
+        if transition.reclaim {
+            if actions.reclaim_idle_buffers {
+                self.memory.buffers().reclaim_idle_buffers();
+                self.maintain_pools(now);
+            }
+            if actions.clear_idle_connections {
+                self.http.release_idle();
+            }
+        }
+    }
+
+    /// While Critical, release a bounded number of idle memory-cache quanta.
+    /// The cache holds only ciphertext; entries whose ciphertext is still
+    /// referenced by readers or queued writes are never evicted.
+    fn reclaim_cache_under_pressure(&self) {
+        let level = self.pressure.responder.level();
+        let quanta = crate::pressure::pressure_actions(level).reclaim_cache_quanta;
+        if quanta == 0 {
+            return;
+        }
+        for _ in 0..quanta {
+            let released = self.memory.reclaim_idle(
+                crate::admission::ResourceClass::Ciphertext,
+                None,
+                usize::MAX,
+                |_, _| 0,
+            );
+            if released == 0 {
+                break;
+            }
+        }
+        self.memory.buffers().reclaim_idle_buffers();
+    }
+
+    /// Attribute this worker's ciphertext charges to the memory cache and
+    /// disk writer at most once per [`HOLDER_SAMPLE_INTERVAL`]. Admission
+    /// rejections and `/metrics` read the latest sample.
+    fn sample_ciphertext_holders(&mut self, now: std::time::Instant) {
+        if now < self.next_holder_sample {
+            return;
+        }
+        self.next_holder_sample = now + HOLDER_SAMPLE_INTERVAL;
+        sample_ciphertext_holders(&self.runtime.admission, &self.memory, &self.store.writer);
+    }
+
+    /// Publish this worker's buffer pool and, on the sampling worker, the
+    /// process memory sample at most once per second.
+    fn observe_memory(&mut self, now: std::time::Instant) {
+        let metrics = &self.telemetry.metrics;
+        metrics.observe_buffer_pool(self.worker, self.memory.buffers().pool_stats());
+        if !self.pressure.samples_memory || now < self.pressure.next_memory_sample {
+            return;
+        }
+        self.pressure.next_memory_sample = now + crate::pressure::SAMPLE_INTERVAL;
+        // cgroup fields come from the monitor's last sample; RSS is read fresh
+        // because the monitor backs off to 30 s when the cgroup is unavailable.
+        let cgroup = self.pressure.monitor.as_ref().and_then(|m| m.last_sample());
+        let memory = crate::telemetry::ProcessMemory {
+            resident: crate::pressure::sample_resident(),
+            ..cgroup.map(Into::into).unwrap_or_default()
+        };
+        metrics.observe_memory(memory);
+    }
+
+    /// Set the memory pressure every idle pool sizes for.
+    pub(crate) fn set_pool_pressure(&self, pressure: page_alloc::Pressure) {
+        self.memory.buffers().set_idle_pressure(pressure);
+    }
+
+    /// Idle and trimming counters of this worker's buffer pool.
+    #[cfg(test)]
+    pub(crate) fn buffer_pool_stats(&self) -> page_alloc::PoolStats {
+        self.memory.buffers().pool_stats()
+    }
+
+    /// Admit a bounded batch of handed-off connections and poll active peer work.
+    fn poll_ingress(&mut self, cx: &mut Context<'_>, budget: usize) -> Result<()> {
+        if !self.stopping {
+            let mut clients = self
+                .node
+                .ingress
+                .pop_batch::<64>(self.worker, cx.waker(), budget)?;
+            let mut peers =
+                self.node
+                    .peer_ingress
+                    .pop_batch::<64>(self.worker, cx.waker(), budget)?;
+            // Take items in place: moving whole batches through iterator adapters
+            // copies both arrays on every poll, even when the queues are empty.
+            for accepted in clients
+                .iter_mut()
+                .chain(peers.iter_mut())
+                .filter_map(Option::take)
+            {
+                let connection =
+                    crate::http::from_reserved(accepted.fd.into(), accepted.reservation);
+                // Isolated retirement failures must not terminate listener service.
+                if let crate::admission::Kind::Retirement(authorization) = accepted.kind {
+                    match connection {
+                        Ok(connection) => {
+                            self.clients.install_retirement(connection, authorization)?;
+                        }
+                        Err(error) => eprintln!(
+                            "racer: stage=client-retirement operation=from-reserved error={error}"
+                        ),
+                    }
+                    continue;
+                }
+                let connection = connection?;
+                match accepted.kind {
+                    crate::admission::Kind::Client(cache, retired) => {
+                        self.clients
+                            .install_connection(connection, cache, retired)?;
+                    }
+                    crate::admission::Kind::Retirement(_) => unreachable!("handled above"),
+                    crate::admission::Kind::Peer => {
+                        let peers = self.peers.clone();
+                        let scope = self.task_scope.clone().ok_or(Error::Unavailable)?;
+                        self.ingress_peers.push(Box::pin(async move {
+                            let mut connection = connection;
+                            loop {
+                                connection = peers.serve_connection(connection, &scope).await?;
+                                if !connection.is_reusable() {
+                                    return Ok(());
+                                }
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+        for _ in 0..budget {
+            use futures::Stream;
+            if !matches!(
+                std::pin::Pin::new(&mut self.ingress_peers).poll_next(cx),
+                Poll::Ready(Some(_))
+            ) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance listeners, read flights, and native transfers while observing failures.
+    fn poll_listeners(&mut self, cx: &mut Context<'_>, budget: usize) -> Result<()> {
+        if let Some(endpoint) = &mut self.endpoint {
+            endpoint.poll(cx, budget).inspect_err(|error| {
+                eprintln!(
+                    "racer: worker={} stage=worker-endpoint error={error:?}",
+                    self.worker.0
+                );
+            })?;
+        }
+        stage_result(
+            self.worker,
+            "read-flights",
+            self.flights.poll_with_context(cx, budget),
+        )?;
+        self.clients
+            .poll_budgeted(cx, budget)
+            .inspect_err(|error| {
+                eprintln!(
+                    "racer: worker={} stage=client-listeners error={error:?}",
+                    self.worker.0
+                );
+            })?;
+        if let Some(links) = &self.links {
+            links.poll(cx);
+        }
+        if let Some(result) = poll_task(&mut self.tasks.peer, cx) {
+            listener_completion(result, self.stopping, self.worker, "peer-listener")?;
+        }
+        Ok(())
+    }
+
+    /// Drive queued writes.
+    fn poll_writer(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        // `Error::FlightFull` is not listed: it comes only from peer responses,
+        // which the store writer never issues.
+        if let Some(result) = poll_task(&mut self.tasks.writer, cx)
+            && !matches!(
+                result,
+                Err(Error::Io
+                    | Error::Os(_)
+                    | Error::Unavailable
+                    | Error::Overloaded
+                    | Error::MissingKey
+                    | Error::Canceled
+                    | Error::DeadlineExceeded)
+            )
+        {
+            result?;
+        }
+        if self.tasks.writer.is_none()
+            && self.store.writer.can_start_progress()
+            && self.store.writer.pending_count() != 0
+        {
+            let writer = self.store.writer.clone();
+            let write_scope = scope(&self.ctx().clock, self.timeout)?;
+            self.tasks.writer = Some(Box::pin(async move {
+                writer
+                    .progress_pipelined(
+                        crate::store::WRITER_WINDOW,
+                        crate::store::WRITER_CALL_WRITES,
+                        &write_scope,
+                    )
+                    .await
+                    .map(|_| ())
+            }));
+        }
+        Ok(())
+    }
+
+    /// Advance publication and renewal work without blocking the independent key feed.
+    fn poll_control(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        // Raw filesystem errno and uncertain publication outcomes are not blanket
+        // retries: the owner must reconcile namespace state before another mutation.
+        self.poll_keyring(cx)?;
+        self.tasks.control.poll(cx)?;
+        if let Some(control) = &self.control {
+            let control = control.clone();
+            let clock = self.ctx().clock.clone();
+            self.tasks.control.restart(
+                || {
+                    scope(
+                        &clock,
+                        racer_wire::control::POLL_WAIT + Duration::from_secs(10),
+                    )
+                },
+                |turn| Box::pin(async move { control.progress(&turn).await }),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Keep one scoped keyring turn active and preserve nontransient failures.
+    fn poll_keyring(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        self.tasks.keyring.poll(cx)?;
+        if let Some(control) = &self.control {
+            let control = control.clone();
+            let clock = self.ctx().clock.clone();
+            self.tasks.keyring.restart(
+                || scope(&clock, Duration::from_secs(80)),
+                |turn| Box::pin(async move { control.keyring_progress(&turn).await }),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Finish teardown after drain: stop profiling and control, uninstall the
+    /// endpoint, and mark the worker stopped. Runs before the ownership fence,
+    /// so any I/O it starts is fenced.
+    pub fn finish<'a>(&'a mut self, shutdown_scope: &'a RequestScope) -> Operation<'a, ()> {
+        Box::pin(async move {
+            self.tasks.control.abandon();
+            self.tasks.keyring.abandon();
+            if let Some(control) = &self.control {
+                control.shutdown(shutdown_scope).await?;
+            }
+            if let Some(endpoint) = &mut self.endpoint {
+                endpoint.uninstall()?;
+            }
+            self.endpoint.take();
+            self.started = false;
+            self.telemetry
+                .health
+                .transition_at(crate::telemetry::State::Stopped, self.node.clock.now())?;
+            Ok(())
+        })
+    }
+}
+
+impl Application {
+    /// Allocate paired worker resources once before building service lanes.
+    /// With a plan, crypto helpers on one NUMA node share their queued jobs.
+    fn prepare_workers(&self, plan: Option<&AffinityPlan>) -> Result<()> {
+        let resources = crate::worker::Resources::new(
+            self.limits.clone(),
+            self.node
+                .metrics
+                .iter()
+                .map(|(worker, _)| *worker)
+                .collect(),
+            1,
+            self.ctx.clone(),
+        )?;
+        if let Some(plan) = plan {
+            resources.share_crypto(plan.crypto_share_keys())?;
+        }
+        self.resources
+            .set(resources)
+            .map_err(|_| Error::InvalidConfiguration)
+    }
+
+    /// Build one worker-local service graph from the node's shared authorities.
+    fn build(
+        &self,
+        worker: WorkerId,
+        runtime: WorkerRuntime,
+    ) -> Result<Box<dyn crate::lifecycle::Service>> {
+        let application = WorkerApplication::assemble(
+            &self.config,
+            self.node.clone(),
+            worker,
+            runtime,
+            self.discovered_nics.clone(),
+        )?;
+        Ok(Box::new(application))
+    }
+
+    /// Build the crypto service. The RDMA owner runs on its own thread.
+    fn build_crypto(
+        &self,
+        _worker: WorkerId,
+        runtime: CryptoRuntime,
+    ) -> Result<Box<dyn crate::lifecycle::Service>> {
+        Ok(Box::new(PageCryptoEngine::new(runtime)))
+    }
+}
+
+/// Teardown runs the configured drain, the final checkpoint, control
+/// shutdown, and the ownership fence, so it gets the drain budget plus the fixed lifecycle
+/// budget. A shorter fixed deadline would fail a drain the operator allowed.
+fn teardown_budget(shutdown_timeout: Duration) -> Duration {
+    shutdown_timeout.saturating_add(crate::worker::LIFECYCLE_TIMEOUT)
+}
+
+impl crate::lifecycle::Factory for Application {
+    fn build_lane(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service>> {
+        self.resources
+            .get()
+            .ok_or(Error::InvalidConfiguration)?
+            .build_lane(lane, |worker, runtime| self.build(worker, runtime))
+    }
+
+    fn build_helper(&self, lane: usize) -> Result<Box<dyn crate::lifecycle::Service>> {
+        self.resources
+            .get()
+            .ok_or(Error::InvalidConfiguration)?
+            .build_helper(lane, |worker, runtime| self.build_crypto(worker, runtime))
+    }
+
+    fn abandon_lane(&self, lane: usize) -> Result<()> {
+        self.resources
+            .get()
+            .ok_or(Error::InvalidConfiguration)?
+            .abandon_lane(lane)
+    }
+
+    fn teardown_scope(&self, startup: &RequestScope) -> RequestScope {
+        scope(
+            startup.clock(),
+            teardown_budget(self.config.shutdown_timeout),
+        )
+        .unwrap_or_else(|_| startup.clone())
+    }
+}
+
+impl crate::lifecycle::Service for WorkerApplication {
+    fn wait_timeout(&self, maximum: Duration) -> Duration {
+        self.endpoint
+            .as_ref()
+            .and_then(WorkerEndpoint::next_deadline)
+            .into_iter()
+            // An idle worker must still renew its health observation before
+            // it lapses, or the node reports not ready while serving.
+            .chain(Some(self.next_health))
+            .min()
+            .map_or(maximum, |deadline| {
+                maximum.min(deadline.saturating_duration_since(self.ctx().now()))
+            })
+    }
+
+    fn start<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
+        WorkerApplication::start(self, scope)
+    }
+
+    fn poll_budgeted(&mut self, cx: &mut Context<'_>, work_budget: usize) -> Result<()> {
+        if !self.started {
+            return Err(Error::Unavailable);
+        }
+        self.poll_services(cx, work_budget)
+    }
+
+    fn stop_admission(&mut self) -> Result<()> {
+        self.stopping = true;
+        self.node.ingress.close(self.worker);
+        self.node.peer_ingress.close(self.worker);
+        if let Some(scope) = &self.task_scope {
+            scope.cancel()?;
+        }
+        self.tasks.cache_prepare.take();
+        self.prepared_listeners.borrow_mut().take();
+        let now = self.node.clock.now();
+        if self.telemetry.health.state_at(now)? != crate::telemetry::State::Stopped {
+            self.telemetry
+                .health
+                .transition_at(crate::telemetry::State::Draining, now)?;
+        }
+        self.clients.stop_admission();
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.stop_admission();
+        }
+        if let Some(scope) = &self.listener_scope {
+            scope.cancel()?;
+        }
+        if let Some(control) = &self.control {
+            control.stop();
+        }
+        self.tasks.control.abandon();
+        self.tasks.keyring.stop()?;
+        Ok(())
+    }
+
+    fn drain<'a>(&'a mut self, scope: &'a RequestScope) -> Operation<'a, ()> {
+        Box::pin(async move {
+            let drained = self.drain_work().await;
+            let finished = self.finish(scope).await;
+            drained.and(finished)
+        })
+    }
+}
+
+impl WorkerApplication {
+    /// Drain accepted work, then take the final checkpoint.
+    fn drain_work(&mut self) -> Operation<'_, ()> {
+        Box::pin(async move {
+            crate::lifecycle::Service::stop_admission(self)?;
+            let deadline = scope(&self.ctx().clock, self.shutdown_timeout)?;
+            if let Some(control) = &self.control {
+                control.shutdown(&deadline).await?;
+            }
+            let clients = self.clients.clone();
+            let flights = self.flights.clone();
+            let fence_scope = untimed(&self.ctx().clock)?;
+            let mut client_drain = clients.drain(&deadline);
+            let mut flight_drain = flights.drain(&fence_scope);
+            let mut clients_done = false;
+            let mut flights_done = false;
+            let mut first_error = None;
+            std::future::poll_fn(|cx| {
+                if deadline.check().is_err()
+                    && let Err(error) = self.store.writer.cancel_pending_writes()
+                {
+                    first_error.get_or_insert(error);
+                }
+                if let Err(error) = self.poll_services(cx, 64) {
+                    first_error.get_or_insert(error);
+                }
+                if !clients_done && let Poll::Ready(result) = client_drain.as_mut().poll(cx) {
+                    if let Err(error) = result {
+                        first_error.get_or_insert(error);
+                    }
+                    clients_done = true;
+                }
+                if !flights_done && let Poll::Ready(result) = flight_drain.as_mut().poll(cx) {
+                    if let Err(error) = result {
+                        first_error.get_or_insert(error);
+                    }
+                    flights_done = true;
+                }
+                if let Some(endpoint) = &mut self.endpoint {
+                    let mut drain = endpoint.drain(&deadline);
+                    if let Poll::Ready(Err(error)) = drain.as_mut().poll(cx) {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                if clients_done
+                    && flights_done
+                    && self.clients.active_connections() == 0
+                    && self
+                        .endpoint
+                        .as_ref()
+                        .is_none_or(WorkerEndpoint::is_drained)
+                    && self.tasks.drained()
+                    && self.ingress_peers.is_empty()
+                    && self.store.writer.is_idle()
+                {
+                    Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            })
+            .await;
+            if let Some(links) = &self.links {
+                links.drain().await?;
+            }
+            // The diagnostics listener is node-wide. Hand it to the node so
+            // the node-level shutdown path can join it after the worker group
+            // stops; dropping it here would only detach it.
+            if let Some(diagnostics) = self.diagnostics.take() {
+                *self
+                    .node
+                    .diagnostics
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(diagnostics);
+            }
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            if self.started {
+                self.checkpoint(&deadline).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Control-worker projection and local resources for a registered-worker rollout.
+pub(crate) struct CachePublication {
+    node: Arc<NodeState>,
+
+    listeners: Rc<RefCell<Option<PreparedListeners>>>,
+
+    capacity: usize,
+
+    /// Generation, proposed definitions, and the definitions this node serves.
+    proposal: RefCell<Option<CacheProposal>>,
+
+    /// This node, or `None` to serve every cache (fixtures without a membership).
+    local: Option<NodeId>,
+
+    /// Caches whose client and origin sockets the control worker binds: those whose
+    /// pool has this node. Shared with the control worker's listener preparation.
+    served: ServedCaches,
+}
+
+/// Rollout generation, proposed definitions, and served definitions.
+type CacheProposal = (u64, Arc<Vec<CacheDefinition>>, Arc<Vec<CacheDefinition>>);
+
+/// Definitions of the caches whose sockets this node binds, set with each proposal.
+pub(crate) type ServedCaches = Rc<RefCell<Option<Arc<Vec<CacheDefinition>>>>>;
+
+/// Reserved worker barrier and the control worker's prepared listeners.
+struct Transition<'a> {
+    guard: Option<crate::app::rollout::Guard<'a, WorkerId, Vec<CacheDefinition>>>,
+
+    listeners: Option<PreparedListeners>,
+}
+
+impl CacheTransition for Transition<'_> {
+    fn commit(mut self: Box<Self>) {
+        if let Some(listeners) = self.listeners.take() {
+            listeners.commit();
+        }
+        if let Some(guard) = self.guard.take() {
+            guard.commit();
+        }
+    }
+}
+
+impl CachePublication {
+    /// Propose changed definitions or reserve the acknowledged cut for atomic commit.
+    #[cfg(any(test, feature = "dst"))]
+    pub(crate) fn stage(
+        &self,
+        definitions: &[CacheDefinition],
+    ) -> Result<Box<dyn CacheTransition + '_>> {
+        self.stage_for(definitions, None)
+    }
+
+    /// Like [`Self::stage`], binding sockets only for the caches whose pool in
+    /// `membership` has this node. A change of the served caches alone is a
+    /// new proposal, so a node that leaves a pool unbinds its sockets.
+    pub(crate) fn stage_for(
+        &self,
+        definitions: &[CacheDefinition],
+        membership: Option<&crate::topology::Membership>,
+    ) -> Result<Box<dyn CacheTransition + '_>> {
+        racer_wire::control::validate_definitions(definitions)?;
+        let served: Vec<CacheDefinition> = match (&self.local, membership) {
+            (Some(local), Some(membership)) => definitions
+                .iter()
+                .filter(|definition| membership.serves(&definition.id, local))
+                .cloned()
+                .collect(),
+            _ => definitions.to_vec(),
+        };
+        let mut proposal = self.proposal.borrow_mut();
+        if proposal.as_ref().is_none_or(|(_, old, old_served)| {
+            old.as_slice() != definitions || old_served.as_slice() != served
+        }) {
+            if definitions.len() > self.capacity {
+                return Err(Error::Overloaded);
+            }
+            let value = Arc::new(definitions.to_vec());
+            let served = Arc::new(served);
+            *self.served.borrow_mut() = Some(served.clone());
+            let generation = self.node.cache_rollout.propose(value.clone())?;
+            self.listeners.borrow_mut().take();
+            *proposal = Some((generation, value, served));
+            return Err(Error::Unavailable);
+        }
+        let generation = proposal.as_ref().ok_or(Error::Internal)?.0;
+        if self.node.cache_rollout.committed(generation)? {
+            return Ok(Box::new(Transition {
+                guard: None,
+                listeners: None,
+            }));
+        }
+        let guard = self.node.cache_rollout.stage(generation)?;
+        let listeners = self
+            .listeners
+            .borrow_mut()
+            .take()
+            .ok_or(Error::Unavailable)?;
+        if listeners.definitions() != served {
+            return Err(Error::Unavailable);
+        }
+        Ok(Box::new(Transition {
+            guard: Some(guard),
+            listeners: Some(listeners),
+        }))
+    }
+}
+
+/// Whether this node keeps prefetch tickets of `cache`: the cache is
+/// published and this node is in its pool.
+fn prefetch_keeps(
+    snapshot: &crate::control::Snapshot,
+    local: &NodeId,
+    cache: &racer_wire::control::CacheId,
+) -> bool {
+    snapshot.caches.contains(cache) && snapshot.membership.serves(cache, local)
+}
+
+impl WorkerApplication {
+    /// Attach cache rollout policy only on the worker that owns control feeds.
+    fn attach_cache_adapter(&self) {
+        if let Some(control) = &self.control {
+            control.attach_cache_publication(Rc::new(CachePublication {
+                node: self.node.clone(),
+                listeners: self.prepared_listeners.clone(),
+                proposal: RefCell::new(None),
+                local: Some(self.local.clone()),
+                served: self.served_caches.clone(),
+                capacity: self
+                    .runtime
+                    .admission
+                    .policy()
+                    .limits()
+                    .metadata_entries
+                    .get(),
+            }));
+        }
+    }
+
+    /// Prepare local resources and acknowledge only the current rollout generation.
+    fn poll_cache_preparation(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        let node = self.node.clone();
+        let Some(proposal) = node.cache_rollout.pending(&self.worker)? else {
+            return Ok(());
+        };
+        let generation = proposal.generation;
+        let definitions = proposal.value;
+        if self.cache_preparing_generation != generation {
+            self.tasks.cache_prepare.take();
+            self.prepared_listeners.borrow_mut().take();
+            self.cache_preparing_generation = generation;
+        }
+        // Reject publications exceeding this worker's metadata catalog.
+        if definitions.len()
+            > self
+                .runtime
+                .admission
+                .policy()
+                .limits()
+                .metadata_entries
+                .get()
+        {
+            return Ok(());
+        }
+        if self.control.is_some() && self.prepared_listeners.borrow().is_none() {
+            if self.tasks.cache_prepare.is_none() {
+                let clients = self.clients.clone();
+                let prepared = self.prepared_listeners.clone();
+                let startup = scope(&self.ctx().clock, self.timeout)?;
+                // Bind only the caches whose pool has this node.
+                let served = self
+                    .served_caches
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| definitions.clone());
+                self.tasks.cache_prepare = Some(Box::pin(async move {
+                    *prepared.borrow_mut() = Some(clients.prepare(&served, &startup).await?);
+                    Ok(())
+                }));
+            }
+            if let Some(result) = poll_task(&mut self.tasks.cache_prepare, cx) {
+                match result {
+                    Ok(()) => (),
+                    Err(error) if transient(error) => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            if self.prepared_listeners.borrow().is_none() {
+                return Ok(());
+            }
+        }
+        match node.cache_rollout.ack(self.worker, generation) {
+            Ok(()) | Err(Error::StaleFlight) => (),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
+/// Readiness expires unless every required worker keeps progressing.
+#[derive(Default)]
+struct Observations {
+    pub health: Health,
+
+    workers: Mutex<
+        IndexMap<
+            WorkerId,
+            (Resources, Option<racer_wire::control::PublicationSequence>),
+            FixedHash,
+        >,
+    >,
+}
+
+impl Observations {
+    /// Record fixture readiness without an accepted publication cursor.
+    #[cfg(test)]
+    fn record(&self, worker: WorkerId, resources: Resources, count: usize) -> Result<()> {
+        self.record_snapshot(
+            worker,
+            resources,
+            count,
+            None,
+            racer_io::Clock::host().now(),
+        )
+    }
+
+    /// Combine fresh worker observations into node-wide readiness.
+    fn record_snapshot(
+        &self,
+        worker: WorkerId,
+        resources: Resources,
+        count: usize,
+        sequence: Option<racer_wire::control::PublicationSequence>,
+        now: std::time::Instant,
+    ) -> Result<()> {
+        let mut workers = self.workers.lock().map_err(|_| Error::Unavailable)?;
+        workers.insert(worker, (resources, sequence));
+
+        let complete = workers.len() == count;
+        let all = |test: fn(&Resources) -> bool| {
+            complete
+                && workers
+                    .values()
+                    .all(|(r, _)| test(r) && r.observed_until.is_some_and(|until| now < until))
+        };
+        let resources = Resources {
+            workers_usable: all(|r| r.workers_usable),
+            storage_usable: all(|r| r.storage_usable),
+            listeners_usable: all(|r| r.listeners_usable),
+            membership_usable: all(|r| r.membership_usable),
+            admission_usable: all(|r| r.admission_usable),
+            credentials_valid_until: workers
+                .values()
+                .map(|(r, _)| r.credentials_valid_until)
+                .min()
+                .flatten(),
+            observed_until: workers
+                .values()
+                .map(|(r, _)| r.observed_until)
+                .min()
+                .flatten(),
+        };
+        // Judge usability at the aggregation instant under the health lock. A
+        // separate check and Ready transition re-reads the clock, so a peer's
+        // observation expiring in between failed the transition and, through
+        // observe_health, terminated the process with a bare Unavailable.
+        self.health.settle(resources, now)?;
+        Ok(())
+    }
+
+    /// Count fresh worker observations matching the accepted publication.
+    fn membership_workers(
+        &self,
+        diagnostic: &mut crate::telemetry::MembershipDiagnostic,
+        count: usize,
+        now: std::time::Instant,
+    ) -> Result<()> {
+        let workers = self.workers.lock().map_err(|_| Error::Unavailable)?;
+
+        diagnostic.expected_workers = count;
+        diagnostic.matching_workers = workers
+            .values()
+            .filter(|(r, sequence)| {
+                sequence.is_some_and(|s| s.0 == diagnostic.accepted_sequence)
+                    && r.workers_usable
+                    && r.observed_until.is_some_and(|until| now < until)
+            })
+            .count();
+        Ok(())
+    }
+}
+
+impl WorkerApplication {
+    /// Start the blocking diagnostics server on the control worker using its
+    /// live publication observer.
+    fn start_diagnostics(&mut self) -> Result<()> {
+        if self.control.is_none() {
+            return Ok(());
+        }
+        let membership = Arc::new(crate::telemetry::MembershipSnapshot::default());
+        self.telemetry
+            .membership
+            .set(membership)
+            .map_err(|_| Error::InvalidConfiguration)?;
+        self.refresh_membership()?;
+        self.telemetry
+            .config
+            .set(self.node.sizing.clone())
+            .map_err(|_| Error::InvalidConfiguration)?;
+        let node = self.node.clone();
+        let device_directory = self.device_directory.clone();
+        self.telemetry
+            .hardware
+            .set(Arc::new(move || -> crate::telemetry::HardwareJob {
+                // Capture the rails here; the diagnostics thread walks sysfs.
+                let snapshot = node
+                    .inventory
+                    .snapshot()
+                    .map_err(|error| format!("{error:?}"));
+                let device_directory = device_directory.clone();
+                Box::new(move |walk| {
+                    crate::hardware::report_with_snapshot(
+                        walk,
+                        std::path::Path::new("/sys"),
+                        &device_directory,
+                        snapshot,
+                    )
+                })
+            }))
+            .map_err(|_| Error::InvalidConfiguration)?;
+        let diagnostics = self.telemetry.diagnostics(self.runtime.admission.shared());
+        self.diagnostics = Some(crate::telemetry::RunningDiagnostics::start(
+            diagnostics,
+            self.diagnostics_address,
+        )?);
+        Ok(())
+    }
+
+    /// Publish the control worker's latest membership for diagnostics.
+    fn refresh_membership(&self) -> Result<()> {
+        let Some(control) = &self.control else {
+            return Ok(());
+        };
+        let Some(membership) = self.telemetry.membership.get() else {
+            return Ok(());
+        };
+        let mut diagnostic = control.membership_diagnostic()?;
+        self.node.observations.membership_workers(
+            &mut diagnostic,
+            self.node.count,
+            self.ctx().clock.now(),
+        )?;
+        membership.set(diagnostic);
+        Ok(())
+    }
+
+    /// Report this worker's current resources and credential lifetime.
+    fn observe_health(&self) -> Result<()> {
+        let node = &self.node;
+        self.refresh_membership()?;
+        self.store.writer.observe_disks();
+        self.store.writer.observe_cache_disks(&self.caches);
+        self.telemetry
+            .metrics
+            .observe_retention(self.store.writer.retention().snapshot());
+        let now = self.ctx().now();
+        if self.control.is_some() {
+            self.telemetry.metrics.set_gauge(
+                crate::telemetry::Gauge::KeyringGeneration,
+                self.keys.generation()?.unwrap_or(0),
+            );
+        }
+        let credentials = self.keys.signing_identity().ok().and_then(|identity| {
+            let expiry = identity.expires_at_seconds();
+            if self.control.is_some() {
+                self.telemetry
+                    .metrics
+                    .set_gauge(crate::telemetry::Gauge::IdentityExpiresAtSeconds, expiry);
+            }
+            let remaining = (UNIX_EPOCH + Duration::from_secs(expiry))
+                .duration_since(self.ctx().clock.wall_now())
+                .ok()?;
+            now.checked_add(remaining)
+        });
+        let snapshot = self.snapshots.current().ok();
+        node.observations.record_snapshot(
+            self.worker,
+            Resources {
+                workers_usable: self.started && !self.stopping,
+                storage_usable: self.store.writer.slabs().alignment().is_ok(),
+                listeners_usable: self.started
+                    && (self.control.is_none()
+                        || self.tasks.peer.is_some() && self.diagnostics.is_some()),
+                membership_usable: self.membership_usable(snapshot.as_deref()),
+                admission_usable: !self.runtime.admission.is_stopped() && !self.stopping,
+                credentials_valid_until: credentials,
+                observed_until: Some(now + Duration::from_secs(2)),
+            },
+            node.count,
+            self.snapshot_sequence,
+            now,
+        )
+    }
+
+    /// The worker applied `snapshot` and it lists this node. A node not
+    /// listed in its own membership cannot route a read; a new node is
+    /// listed only after it serves ("Joining members" in
+    /// designs/racer-core-simulation.md), so it is not ready until then.
+    fn membership_usable(&self, snapshot: Option<&Snapshot>) -> bool {
+        snapshot.is_some_and(|s| {
+            self.snapshot_sequence == Some(s.sequence)
+                && s.membership.position(self.keys.node()).is_ok()
+        })
+    }
+
+    /// Recover storage and accept initial control state before opening listeners.
+    pub fn start<'a>(&'a mut self, startup: &'a RequestScope) -> Operation<'a, ()> {
+        Box::pin(stoppable(async move {
+            startup.check()?;
+            if self.started || self.stopping {
+                return Err(Error::InvalidConfiguration);
+            }
+            // The authenticated node identity was installed before this graph existed.
+            self.keys.signing_identity()?;
+            self.store
+                .checkpoint
+                .prepare_directory(&self.runtime.reactor, startup)
+                .await?;
+            let geometry = self.prepare_storage().await?;
+            self.endpoint = Some(
+                self.directory
+                    .install(self.worker, self.coordinator.clone())?,
+            );
+            self.node.prepared.fetch_add(1, Ordering::Release);
+            self.attach_cache_adapter();
+            self.accept_initial_publication(startup).await?;
+            self.wait_for_prepared_workers(startup).await?;
+            // Recovery must consult the accepted cache UID set, not only secrets.
+            self.recover_worker(geometry, startup).await?;
+            self.refresh_snapshot(startup)?;
+            self.activate_native(startup).await?;
+            self.start_listeners().await?;
+            // Only now may managed control report this Pod: a primary
+            // admits a new member once it reports, so peers never route to
+            // a member whose listener is not open.
+            if let Some(control) = &self.control {
+                control.mark_serving(self.node.disk_capacity.load(Ordering::Acquire));
+            }
+            self.started = true;
+            self.observe_health()?;
+            Ok(())
+        }))
+    }
+
+    /// Open storage and publish the effective disk capacity metrics.
+    async fn prepare_storage(&self) -> Result<CheckpointGeometry> {
+        let _ = self.store.open().await?;
+        let geometry = self.store.checkpoint.geometry()?;
+        let (payload, tail) = geometry.payload_capacity(
+            self.store.eviction.reserve(),
+            self.store.writer.index().page_capacity(),
+        )?;
+        self.telemetry
+            .metrics
+            .add_gauge(Gauge::EffectivePayloadBytes, payload);
+        self.node
+            .disk_capacity
+            .fetch_add(payload, Ordering::Release);
+        self.telemetry
+            .metrics
+            .add_gauge(Gauge::SegmentTailBytes, tail);
+        self.telemetry.metrics.add_gauge(
+            Gauge::DiskPageEntries,
+            self.store.writer.index().page_capacity() as u64,
+        );
+        Ok(geometry)
+    }
+
+    /// Drive enrollment and local installation until the first publication is accepted.
+    async fn accept_initial_publication(&mut self, startup: &RequestScope) -> Result<()> {
+        if let Some(control) = self.control.clone() {
+            let identity = start_control(&control, self.runtime.reactor.clone(), startup).await?;
+            if identity.node() != self.keys.node() {
+                return Err(Error::NodeIdentityChanged);
+            }
+            control.activate_identity()?;
+            // Accept a complete compatible first snapshot before any listener.
+            while self.snapshots.current().is_err() {
+                startup.check()?;
+                let turn = control_turn(startup, CONTROL_TURN)?;
+                let mut progress = control.progress(&turn);
+                let result = std::future::poll_fn(|cx| {
+                    self.poll_keyring(cx)?;
+                    self.poll_cache_preparation(cx)?;
+                    let result = progress.as_mut().poll(cx).map(|r| r.map(|_| ()));
+                    if matches!(result, Poll::Ready(Err(_))) {
+                        return result;
+                    }
+                    // Progress can install the prepared first snapshot while
+                    // awaiting the next long poll. Startup depends on that
+                    // local commit, not on another controller publication.
+                    startup.check()?;
+                    if self.snapshots.current().is_ok() {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        result
+                    }
+                })
+                .await;
+                match result {
+                    Ok(_) => (),
+                    Err(error) if transient(error) => {
+                        let io = ReactorControlIo::new(self.runtime.reactor.clone());
+                        ReactorControlIo::sleep(
+                            &io,
+                            self.ctx().now() + Duration::from_millis(100),
+                            startup,
+                        )
+                        .await?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep rollout preparation moving until every registered worker is ready.
+    async fn wait_for_prepared_workers(&mut self, startup: &RequestScope) -> Result<()> {
+        let node = self.node.clone();
+        std::future::poll_fn(|cx| {
+            startup.check()?;
+            self.poll_cache_preparation(cx)?;
+            if stop_requested() {
+                return Poll::Ready(Err(Error::Canceled));
+            }
+            if node.prepared.load(Ordering::Acquire) == node.count
+                && self.snapshots.current().is_ok()
+            {
+                Poll::Ready(Ok(()))
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    /// Start diagnostics and bind the control worker's peer listener before readiness.
+    async fn start_listeners(&mut self) -> Result<()> {
+        std::future::poll_fn(|_| Poll::Ready(self.start_diagnostics())).await?;
+        self.task_scope = Some(untimed(&self.ctx().clock)?);
+        if self.control.is_some() {
+            let listener_scope = untimed(&self.ctx().clock)?;
+            let peers = self.peers.clone();
+            let peer_scope = listener_scope.clone();
+            let address = self.peer_address;
+            self.tasks.peer = Some(Box::pin(
+                async move { peers.listen(address, &peer_scope).await },
+            ));
+            self.listener_scope = Some(listener_scope);
+            // The first poll actually binds the socket. A failed bind is a
+            // startup error, never a successful readiness transition.
+            if let Some(result) =
+                std::future::poll_fn(|cx| Poll::Ready(poll_task(&mut self.tasks.peer, cx))).await
+            {
+                result?;
+                return Err(Error::Unavailable);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Divide node quotas and report the first resource that cannot fund worker progress.
+fn partition_limits_with_cause(
+    node: &Limits,
+    workers: usize,
+    rdma: bool,
+) -> std::result::Result<Limits, (&'static str, Error)> {
+    let invalid = |dimension| (dimension, Error::InvalidConfiguration);
+    if workers == 0 {
+        return Err(invalid("io_workers"));
+    }
+    let mut limits = node.clone();
+    for (dimension, value) in [
+        ("plaintext_bytes", &mut limits.plaintext_bytes),
+        ("ciphertext_bytes", &mut limits.ciphertext_bytes),
+        ("dirty_bytes", &mut limits.dirty_bytes),
+        ("request_context_bytes", &mut limits.request_context_bytes),
+        ("flights", &mut limits.flights),
+        ("queue_entries", &mut limits.queue_entries),
+        ("client_connections", &mut limits.client_connections),
+        ("peer_connections", &mut limits.peer_connections),
+        ("outbound_connections", &mut limits.outbound_connections),
+        ("metadata_entries", &mut limits.metadata_entries),
+    ] {
+        *value = NonZeroUsize::new(value.get() / workers).ok_or_else(|| invalid(dimension))?;
+    }
+    // Registered memory is one node-wide pool owned by a single native thread;
+    // it is never divided per worker.
+    let floors = worker_floors(&limits, 1);
+    let below = |value: NonZeroUsize, floor: u64| (value.get() as u64) < floor;
+    for (dimension, insufficient) in [
+        (
+            "plaintext_bytes",
+            below(limits.plaintext_bytes, floors.plaintext_bytes),
+        ),
+        (
+            "ciphertext_bytes",
+            below(limits.ciphertext_bytes, floors.ciphertext_bytes),
+        ),
+        ("dirty_bytes", below(limits.dirty_bytes, floors.dirty_bytes)),
+        (
+            "registered_bytes",
+            rdma && native::buffer_count(&limits) == 0,
+        ),
+        (
+            "request_context_bytes",
+            below(limits.request_context_bytes, floors.request_context_bytes),
+        ),
+        // Preserve the ordinary two-slot progress floor.
+        ("queue_entries", limits.queue_entries.get() < 2),
+        (
+            "outbound_connections",
+            limits.outbound_connections < limits.connections_per_neighbor,
+        ),
+    ] {
+        if insufficient {
+            return Err(invalid(dimension));
+        }
+    }
+    // Snapshot polling, renewal, and key delivery need independent control slots.
+    let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits.clone()));
+    if admission.limit(crate::admission::ResourceClass::ControlConnection) < 3 {
+        return Err(invalid("control_connections"));
+    }
+    Ok(limits)
+}
+
+/// Node-wide floors for `workers` I/O workers: each worker's progress floor
+/// checked by [`partition_limits_with_cause`] times the worker count. The
+/// registered pool is not divided, so its floor is one buffer for the whole
+/// node. The diagnostics thread has its own blocking stack and buffers, so it
+/// contributes no per-worker request-context or queue floor.
+fn worker_floors(limits: &Limits, workers: u64) -> crate::sizing::Floors {
+    let page = crate::model::PAGE_BYTES;
+    let window = limits.range_window_pages.get() as u64;
+    let request_context = crate::peer::protocol::MIN_REQUEST_CONTEXT_BYTES
+        + 4 * limits.header_bytes.get().max(crate::model::MAX_FIELD_BYTES);
+    let per_worker = |floor: u64| floor.saturating_mul(workers);
+    crate::sizing::Floors {
+        plaintext_bytes: per_worker((window + 1) * page),
+        ciphertext_bytes: per_worker(crate::config::min_ciphertext_bytes(window)),
+        dirty_bytes: per_worker(page + 16),
+        request_context_bytes: per_worker(request_context as u64),
+        registered_bytes: crate::rdma::BUFFER_LEN as u64,
+        // A quarter of each worker's client share, up to three, is control.
+        client_connections: per_worker(12),
+        peer_connections: per_worker(1),
+        outbound_connections: per_worker(limits.connections_per_neighbor.get() as u64),
+    }
+}
+
+/// Report worker counts and CPU placement for one startup planning stage.
+fn log_worker_plan(stage: &str, plan: &AffinityPlan) {
+    let groups = plan.crypto_groups();
+    eprintln!(
+        "racer: stage=worker-plan state={stage} io_workers={} crypto_workers={} total_threads={} max_threads={}",
+        plan.pairs.len(),
+        groups.len(),
+        plan.pairs.len() + groups.len(),
+        plan.max_threads
+    );
+    for indices in groups {
+        let crypto = &plan.pairs[indices[0]].crypto;
+        let io = indices
+            .iter()
+            .map(|&index| {
+                let pair = &plan.pairs[index];
+                (pair.worker.0, pair.io.cpu, pair.io.numa_node)
+            })
+            .collect::<Vec<_>>();
+        eprintln!(
+            "racer: stage=worker-placement state={stage} crypto_cpu={} crypto_numa={:?} io_worker_cpu_numa={io:?}",
+            crypto.cpu, crypto.numa_node
+        );
+    }
+}
+
+/// Reduce worker count until each shard can fund its required progress resources.
+#[cfg(test)]
+fn size_workers(node: &Limits, plan: &mut AffinityPlan, rdma: bool) -> Result<Limits> {
+    size_workers_policy(node, plan, rdma, false)
+}
+
+/// Startup sizing for one affinity plan.
+struct Sizing {
+    /// Node-wide limits after fitting to memory and descriptors.
+    node: Limits,
+    /// One worker's share of `node`.
+    worker: Limits,
+    summary: crate::sizing::Summary,
+}
+
+/// Scale per-worker `limits` to node totals for `plan`, fit them to node
+/// memory and descriptors, and partition them per worker, shedding workers
+/// from `plan` when a share cannot fund progress (never with `exact`).
+fn size_node(
+    limits: &Limits,
+    plan: &mut AffinityPlan,
+    rdma: bool,
+    exact: bool,
+    memory: &crate::sizing::MemoryFacts,
+    nofile_hard: u64,
+) -> Result<Sizing> {
+    // Limits are stated per worker. Scale them to node-wide totals before
+    // sizing partitions them back out, so lane budgets stay constant as
+    // cores are added instead of shrinking until workers are shed. Then fit
+    // them to node memory and descriptors at the planned count; shedding
+    // workers afterwards only needs fewer descriptors.
+    let mut node = crate::sizing::scale(limits, plan.pairs.len())?;
+    let floors = worker_floors(&node, plan.pairs.len() as u64);
+    crate::sizing::fit(
+        &mut node,
+        plan.pairs.len(),
+        rdma,
+        &floors,
+        crate::sizing::memory_cap(memory),
+        nofile_hard,
+    )?;
+    let worker = size_workers_policy(&node, plan, rdma, exact)?;
+    let summary = crate::sizing::Summary::new(
+        &node,
+        plan.pairs.len(),
+        plan.crypto_groups().len(),
+        rdma,
+        memory,
+        nofile_hard,
+    );
+    Ok(Sizing {
+        node,
+        worker,
+        summary,
+    })
+}
+
+fn size_workers_policy(
+    node: &Limits,
+    plan: &mut AffinityPlan,
+    rdma: bool,
+    exact: bool,
+) -> Result<Limits> {
+    // Reduce shards to fund progress, then rebalance shared crypto execution.
+    let mut count = plan.pairs.len();
+    // Shedding a few lanes to fund progress is reasonable; shedding most of them
+    // silently converts a larger host into a smaller dataplane. Past this floor
+    // the configuration is wrong and must say so instead of quietly complying.
+    let floor = plan.pairs.len().div_ceil(2).max(1);
+    let mut limiting_resource = None;
+    loop {
+        let partition = partition_limits_with_cause(node, count, rdma);
+        match partition {
+            Ok(limits) => {
+                if count != plan.pairs.len() {
+                    eprintln!(
+                        "racer: stage=worker-sizing planned_io={} final_io={count} limiting_resource={}",
+                        plan.pairs.len(),
+                        limiting_resource.unwrap_or("unknown")
+                    );
+                    plan.reduce_workers(count);
+                }
+                return Ok(limits);
+            }
+            Err((dimension, _)) if count > floor && !exact => {
+                limiting_resource = Some(dimension);
+                count -= 1;
+            }
+            Err((dimension, error)) => {
+                eprintln!(
+                    "racer: stage=worker-sizing io_workers={count} limiting_resource={dimension} error={error:?}"
+                );
+                return Err(error);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+/// Bound the per-cache origin pool by outbound admission so the pool's
+/// metadata reservation engages before page fetches hold every outbound slot.
+pub(crate) fn origin_pool_capacity(configured: usize, outbound: usize) -> usize {
+    configured.min(outbound).max(1)
+}
+
+/// Per-worker memory-pressure state. Every worker applies the shared level;
+/// only the sampling worker owns the cgroup monitor and trims the allocator.
+struct WorkerPressure {
+    /// None when memory-pressure monitoring is disabled.
+    shared: Option<crate::pressure::SharedPressure>,
+    responder: crate::pressure::PressureResponder,
+    monitor: Option<crate::pressure::PressureMonitor>,
+    trims: crate::pressure::TrimSchedule,
+    /// Whether this worker publishes process memory telemetry.
+    samples_memory: bool,
+    next_memory_sample: std::time::Instant,
+}
+
+impl WorkerPressure {
+    fn new(
+        enabled: bool,
+        shared: &crate::pressure::SharedPressure,
+        sampler: bool,
+        now: std::time::Instant,
+    ) -> Self {
+        Self {
+            shared: enabled.then(|| shared.clone()),
+            responder: Default::default(),
+            monitor: (enabled && sampler)
+                .then(|| crate::pressure::PressureMonitor::new(shared.clone())),
+            trims: Default::default(),
+            samples_memory: sampler,
+            next_memory_sample: now,
+        }
+    }
+}
+
+/// Resolve `RACER_ENABLE_GPU` into the process GPU slot. `built` says
+/// whether the binary has the `cuda` feature; `loader` loads the driver.
+///
+/// - `false`: off; nothing GPU-related runs.
+/// - `true`: an explicit request. Start the helper now and fail startup when
+///   no GPU is usable.
+/// - `auto` with `cuda`: touch no GPU now. The helper (driver load and
+///   contexts) starts on the first `gpu-read` request head, once per process;
+///   if that start fails or finds no usable GPU, GPU mode stays off (501) and
+///   is never retried.
+/// - `auto` without `cuda`: off, logged as `reason=not-built`.
+pub(crate) fn gpu_slot(
+    config: &Config,
+    built: bool,
+    telemetry: Arc<crate::gpu_telemetry::GpuTelemetry>,
+    loader: crate::gpu::Loader,
+) -> Result<Arc<crate::gpu_slot::GpuSlot>> {
+    use crate::config::GpuMode;
+    let on_start = move |gpu: &Arc<crate::gpu::GpuHelper>| {
+        telemetry.attach_helper(gpu.clone());
+    };
+    let mode = config.enable_gpu;
+    let options = crate::gpu::GpuOptions::default();
+    if mode == GpuMode::Auto && built {
+        eprintln!("racer: stage=gpu state=standby start=first-gpu-read");
+        return Ok(Arc::new(crate::gpu_slot::GpuSlot::lazy(
+            Box::new(move || crate::gpu::GpuHelper::start_built(mode, built, options, loader)),
+            Box::new(on_start),
+        )));
+    }
+    let gpu = crate::gpu::GpuHelper::start_built(mode, built, options, loader)?;
+    if let Some(gpu) = &gpu {
+        on_start(gpu);
+    }
+    Ok(Arc::new(crate::gpu_slot::GpuSlot::ready(gpu)))
+}
+
+#[cfg(test)]
+mod lifecycle_policy_tests {
+    //! Listener completion and control retry classification remain independent.
+
+    use super::*;
+
+    #[test]
+    fn enrollment_retries_past_attempt_deadline_until_success() {
+        let attempts = std::cell::Cell::new(0u32);
+        let result = retry_enrollment(
+            || {
+                attempts.set(attempts.get() + 1);
+                // Each attempt runs under its own deadline that expires first.
+                let attempt = scope(&racer_io::Clock::host(), Duration::from_millis(1))?;
+                std::thread::sleep(Duration::from_millis(2));
+                if attempts.get() < 4 {
+                    attempt.check()?;
+                    unreachable!("attempt deadline elapsed");
+                }
+                Ok(7)
+            },
+            || false,
+            Duration::ZERO,
+        );
+        assert_eq!(result, Ok(7));
+        assert_eq!(attempts.get(), 4);
+        // Transient control unavailability is also retried.
+        let seen = std::cell::Cell::new(0);
+        let result = retry_enrollment(
+            || {
+                seen.set(seen.get() + 1);
+                match seen.get() {
+                    1 => Err(Error::Unavailable),
+                    2 => Err(Error::Overloaded),
+                    3 => Err(Error::Io),
+                    _ => Ok(()),
+                }
+            },
+            || false,
+            Duration::ZERO,
+        );
+        assert_eq!((result, seen.get()), (Ok(()), 4));
+    }
+
+    #[test]
+    fn control_turns_are_bounded_and_never_outlive_startup() {
+        // Managed startup is untimed and ends only when stopped.
+        let long = RequestScope::untimed(RequestId([0; 16]), racer_io::Clock::host()).unwrap();
+        assert_eq!(long.deadline_at(), None);
+        let turn = control_turn(&long, CONTROL_TURN).unwrap();
+        let now = racer_io::Clock::host().now();
+        assert!(turn.deadline.0 <= now + CONTROL_TURN);
+        assert!(turn.deadline.0 > now + racer_wire::control::POLL_WAIT);
+        // Expiry of a turn must not cancel startup.
+        let _ = turn.cancel();
+        assert_eq!(long.check(), Ok(()));
+        let short = scope(&racer_io::Clock::host(), Duration::from_millis(5)).unwrap();
+        let turn = control_turn(&short, CONTROL_TURN).unwrap();
+        assert_eq!(turn.deadline.0, short.deadline.0);
+    }
+
+    #[test]
+    fn stoppable_startup_ends_promptly_and_passes_results() {
+        use std::sync::atomic::AtomicBool;
+        let stop = AtomicBool::new(false);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut pending = Box::pin(stoppable_by(
+            || stop.load(Ordering::Relaxed),
+            std::future::pending::<Result<()>>(),
+        ));
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(
+            pending.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Canceled))
+        );
+        let clear = AtomicBool::new(false);
+        let mut done = Box::pin(stoppable_by(|| clear.load(Ordering::Relaxed), async {
+            Err::<(), _>(Error::Unauthorized)
+        }));
+        assert_eq!(
+            done.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Error::Unauthorized))
+        );
+    }
+
+    #[test]
+    fn enrollment_permanent_errors_are_not_retried() {
+        for permanent in [
+            Error::NodeIdentityChanged,
+            Error::Unauthorized,
+            Error::InvalidConfiguration,
+            Error::Internal,
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let result: Result<()> = retry_enrollment(
+                || {
+                    calls.set(calls.get() + 1);
+                    Err(permanent)
+                },
+                || false,
+                Duration::ZERO,
+            );
+            assert_eq!((result, calls.get()), (Err(permanent), 1));
+        }
+    }
+
+    #[test]
+    fn enrollment_stop_is_prompt() {
+        // Stop before any attempt.
+        let result: Result<()> = retry_enrollment(|| unreachable!(), || true, Duration::ZERO);
+        // Only a signal-requested cancellation is a clean stop; other errors stay fatal.
+        assert!(signal_stop(result.unwrap_err(), true));
+        assert!(!signal_stop(Error::Canceled, false));
+        assert!(!signal_stop(Error::Unavailable, true));
+        assert_eq!(result, Err(Error::Canceled));
+        // Stop during a long pace is observed within a short slice.
+        let begun = std::time::Instant::now();
+        let calls = std::cell::Cell::new(0);
+        let result: Result<()> = retry_enrollment(
+            || {
+                calls.set(calls.get() + 1);
+                Err(Error::DeadlineExceeded)
+            },
+            || begun.elapsed() > Duration::from_millis(100),
+            Duration::from_secs(3600),
+        );
+        assert_eq!((result, calls.get()), (Err(Error::Canceled), 1));
+        assert!(begun.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn enrollment_budget_is_independent_of_request_timeout() {
+        let config = Config::from_lookup(|name| {
+            Ok(match name {
+                "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                "RACER_REQUEST_TIMEOUT_MS" => Some("1".into()),
+                "RACER_READER_STALL_TIMEOUT_MS" => Some("1".into()),
+                "RACER_ENABLE_RDMA" => Some("false".into()),
+                _ => None,
+            })
+        });
+        assert_eq!(
+            config.expect("config").request_timeout,
+            Duration::from_millis(1)
+        );
+        assert!(MANAGED_ENROLLMENT_ATTEMPT >= Duration::from_secs(60));
+        assert!(MANAGED_ENROLLMENT_PACE > Duration::ZERO);
+    }
+
+    #[test]
+    fn exact_sizing_rejects_unfunded_workers_without_reduction() {
+        let mut config = Config::from_lookup(|name| {
+            Ok(match name {
+                "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                "RACER_ENABLE_RDMA" => Some("false".into()),
+                _ => None,
+            })
+        })
+        .unwrap();
+        config.io_workers = Some(20);
+        config.crypto_helpers = Some(20);
+        config.max_threads = 43;
+        let mut plan = AffinityPlan::from_topology(
+            &config,
+            crate::affinity::EffectiveTopology {
+                cpus: (0..72)
+                    .map(|cpu| crate::affinity::CpuLocation {
+                        cpu,
+                        package: 0,
+                        core: cpu,
+                        numa_node: Some(0),
+                    })
+                    .collect(),
+                quota: None,
+                nics: vec![],
+            },
+            &[],
+        )
+        .unwrap();
+        let mut limits = config.limits.clone();
+        limits.queue_entries = NonZeroUsize::new(1).unwrap();
+        assert!(size_workers_policy(&limits, &mut plan, false, true).is_err());
+        assert_eq!(plan.pairs.len(), 20);
+        assert_eq!(plan.crypto_groups().len(), 20);
+        for (index, pair) in plan.pairs.iter().enumerate() {
+            assert_eq!(pair.io.cpu, index);
+            assert_eq!(pair.crypto.cpu, 20 + index);
+        }
+    }
+
+    #[test]
+    fn exact_helper_counts_preserve_successful_per_io_budgets() {
+        let make = |helpers: usize| {
+            let mut config = Config::from_lookup(|name| {
+                Ok(match name {
+                    "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                    "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                    "RACER_ENABLE_RDMA" => Some("false".into()),
+                    "RACER_MAX_THREADS" => Some((23 + helpers).to_string()),
+                    "RACER_PLAINTEXT_BYTES" => Some("4294967296".into()),
+                    "RACER_CIPHERTEXT_BYTES" => Some("8589934592".into()),
+                    "RACER_DIRTY_BYTES" => Some("1073741824".into()),
+                    // Each worker funds the 1 MiB diagnostic response buffers.
+                    "RACER_REQUEST_CONTEXT_BYTES" => Some("536870912".into()),
+                    "RACER_QUEUE_ENTRIES" | "RACER_CLIENT_CONNECTIONS" => Some("1024".into()),
+                    _ => None,
+                })
+            })
+            .unwrap();
+            config.io_workers = Some(20);
+            config.crypto_helpers = Some(helpers);
+            config.limits.outbound_connections = NonZeroUsize::new(1024).unwrap();
+            let mut plan = AffinityPlan::from_topology(
+                &config,
+                crate::affinity::EffectiveTopology {
+                    cpus: (0..144)
+                        .map(|cpu| crate::affinity::CpuLocation {
+                            cpu,
+                            package: 0,
+                            core: cpu,
+                            numa_node: Some(cpu / 72),
+                        })
+                        .collect(),
+                    quota: None,
+                    nics: vec![],
+                },
+                &[],
+            )
+            .unwrap();
+            let limits = size_workers_policy(&config.limits, &mut plan, false, true).unwrap();
+            assert_eq!(plan.pairs.len(), 20);
+            assert_eq!(plan.crypto_groups().len(), helpers);
+            assert_eq!(limits.plaintext_bytes.get(), 4294967296 / 20);
+            assert_eq!(limits.ciphertext_bytes.get(), 8589934592 / 20);
+            (
+                format!("{limits:?}"),
+                config.admission_history_per_worker(20).unwrap(),
+            )
+        };
+        assert_eq!(make(10), make(20));
+    }
+
+    /// Pins startup sizing for representative node shapes.
+    #[test]
+    fn sizing_outputs_are_pinned_for_representative_nodes() {
+        const GIB: u64 = 1 << 30;
+        let shape = |workers: usize, rdma: bool, memory, nofile_hard| {
+            let config = Config::from_lookup(|name| {
+                Ok(match name {
+                    "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                    "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                    "RACER_ENABLE_RDMA" => Some(rdma.to_string()),
+                    _ => None,
+                })
+            })
+            .unwrap();
+            let cpu = |cpu| crate::affinity::CpuLocation {
+                cpu,
+                package: 0,
+                core: cpu,
+                numa_node: Some(0),
+            };
+            let mut plan = AffinityPlan {
+                max_threads: 2 * workers + 1,
+                pairs: (0..workers)
+                    .map(|id| crate::worker::WorkerPair {
+                        worker: WorkerId(id as u16),
+                        io: cpu(id),
+                        crypto: cpu(workers + id),
+                        nic: None,
+                    })
+                    .collect(),
+                owner_cpu: None,
+            };
+            let sized =
+                size_node(&config.limits, &mut plan, rdma, false, &memory, nofile_hard).unwrap();
+            format!(
+                "workers={} node={:?}\nworker={:?}\n{}",
+                plan.pairs.len(),
+                sized.node,
+                sized.worker,
+                sized.summary.log_line()
+            )
+        };
+        let unknown = crate::sizing::MemoryFacts::default();
+        let cgroup = |bytes| crate::sizing::MemoryFacts {
+            cgroup_limit: Some(bytes),
+            mem_total: Some(512 * GIB),
+        };
+        let host = |bytes| crate::sizing::MemoryFacts {
+            cgroup_limit: None,
+            mem_total: Some(bytes),
+        };
+        let outputs = [
+            shape(2, false, unknown, 1 << 20),
+            shape(4, false, cgroup(8 * GIB), 1 << 20),
+            shape(16, false, host(64 * GIB), 4096),
+            shape(8, true, cgroup(64 * GIB), 65536),
+            shape(32, true, cgroup(4 * GIB), 8192),
+        ];
+        let expected = [
+            concat!(
+                "workers=2 node=Limits { plaintext_bytes: 268435456, ciphertext_bytes: 268435456, dirty_bytes: 335544320, registered_bytes: 805306368, request_context_bytes: 67108864, flights: 128, waiters_per_flight: 64, queue_entries: 512, connections_per_neighbor: 8, client_connections: 128, peer_connections: 4096, outbound_connections: 128, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 8192 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 805306368, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 2048, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=none ciphertext_bytes=268435456 client_connections=128 crypto_helpers=2 dirty_bytes=335544320 host_budget_bytes=939524096 io_workers=2 mem_total_bytes=none memory_cap_bytes=none memory_cap_source=unknown nofile_hard=1048576 nofile_required=5504 outbound_connections=128 peer_connections=4096 plaintext_bytes=268435456 registered_bytes=none request_context_bytes=67108864",
+            ),
+            concat!(
+                "workers=4 node=Limits { plaintext_bytes: 536870912, ciphertext_bytes: 536870912, dirty_bytes: 671088640, registered_bytes: 1610612736, request_context_bytes: 134217728, flights: 256, waiters_per_flight: 64, queue_entries: 1024, connections_per_neighbor: 8, client_connections: 256, peer_connections: 8192, outbound_connections: 256, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 16384 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 1610612736, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 2048, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=8589934592 ciphertext_bytes=536870912 client_connections=256 crypto_helpers=4 dirty_bytes=671088640 host_budget_bytes=1879048192 io_workers=4 mem_total_bytes=549755813888 memory_cap_bytes=4294967296 memory_cap_source=cgroup nofile_hard=1048576 nofile_required=9984 outbound_connections=256 peer_connections=8192 plaintext_bytes=536870912 registered_bytes=none request_context_bytes=134217728",
+            ),
+            concat!(
+                "workers=16 node=Limits { plaintext_bytes: 2147483648, ciphertext_bytes: 2147483648, dirty_bytes: 2684354560, registered_bytes: 6442450944, request_context_bytes: 536870912, flights: 1024, waiters_per_flight: 64, queue_entries: 4096, connections_per_neighbor: 8, client_connections: 1008, peer_connections: 16, outbound_connections: 1024, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 65536 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 6442450944, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 63, peer_connections: 1, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=none ciphertext_bytes=2147483648 client_connections=1008 crypto_helpers=16 dirty_bytes=2684354560 host_budget_bytes=7516192768 io_workers=16 mem_total_bytes=68719476736 memory_cap_bytes=17179869184 memory_cap_source=mem_total nofile_hard=4096 nofile_required=4096 outbound_connections=1024 peer_connections=16 plaintext_bytes=2147483648 registered_bytes=none request_context_bytes=536870912",
+            ),
+            concat!(
+                "workers=8 node=Limits { plaintext_bytes: 1073741824, ciphertext_bytes: 1073741824, dirty_bytes: 1342177280, registered_bytes: 3221225472, request_context_bytes: 268435456, flights: 512, waiters_per_flight: 64, queue_entries: 2048, connections_per_neighbor: 8, client_connections: 512, peer_connections: 16384, outbound_connections: 512, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 32768 }\n",
+                "worker=Limits { plaintext_bytes: 134217728, ciphertext_bytes: 134217728, dirty_bytes: 167772160, registered_bytes: 3221225472, request_context_bytes: 33554432, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 2048, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=68719476736 ciphertext_bytes=1073741824 client_connections=512 crypto_helpers=8 dirty_bytes=1342177280 host_budget_bytes=6979321856 io_workers=8 mem_total_bytes=549755813888 memory_cap_bytes=34359738368 memory_cap_source=cgroup nofile_hard=65536 nofile_required=18944 outbound_connections=512 peer_connections=16384 plaintext_bytes=1073741824 registered_bytes=3221225472 request_context_bytes=268435456",
+            ),
+            concat!(
+                "workers=32 node=Limits { plaintext_bytes: 2684354560, ciphertext_bytes: 2685012480, dirty_bytes: 536871424, registered_bytes: 18874368, request_context_bytes: 19590144, flights: 2048, waiters_per_flight: 64, queue_entries: 8192, connections_per_neighbor: 8, client_connections: 2048, peer_connections: 1024, outbound_connections: 2048, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 131072 }\n",
+                "worker=Limits { plaintext_bytes: 83886080, ciphertext_bytes: 83906640, dirty_bytes: 16777232, registered_bytes: 18874368, request_context_bytes: 612192, flights: 64, waiters_per_flight: 64, queue_entries: 256, connections_per_neighbor: 8, client_connections: 64, peer_connections: 32, outbound_connections: 64, range_window_pages: 4, header_bytes: 32768, retained_snapshots: 2, metadata_entries: 4096 }\n",
+                "racer: stage=sizing cgroup_memory_limit_bytes=4294967296 ciphertext_bytes=2685012480 client_connections=2048 crypto_helpers=32 dirty_bytes=536871424 host_budget_bytes=5944702976 io_workers=32 mem_total_bytes=549755813888 memory_cap_bytes=2147483648 memory_cap_source=cgroup nofile_hard=8192 nofile_required=8192 outbound_connections=2048 peer_connections=1024 plaintext_bytes=2684354560 registered_bytes=18874368 request_context_bytes=19590144",
+            ),
+        ];
+        for (output, expected) in outputs.iter().zip(expected) {
+            assert_eq!(output, expected);
+        }
+    }
+
+    /// A finished turn's transient error is absorbed and the next restart
+    /// starts a fresh turn; any other error is returned.
+    #[test]
+    fn turn_absorbs_transient_errors_and_restarts_only_when_idle() {
+        let clock = racer_io::Clock::host();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut turn = Turn::default();
+        let mut starts = 0;
+        for _ in 0..2 {
+            turn.restart(
+                || scope(&clock, Duration::from_secs(1)),
+                |_| {
+                    starts += 1;
+                    Box::pin(std::future::pending())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(starts, 1, "a running turn is never replaced");
+        assert_eq!(turn.poll(&mut cx), Ok(()));
+        assert!(turn.task.is_some());
+
+        turn.task = Some(Box::pin(async { Err(Error::Unavailable) }));
+        assert_eq!(turn.poll(&mut cx), Ok(()));
+        assert!(turn.task.is_none());
+        turn.restart(
+            || scope(&clock, Duration::from_secs(1)),
+            |_| Box::pin(async { Err(Error::Unauthorized) }),
+        )
+        .unwrap();
+        assert_eq!(turn.poll(&mut cx), Err(Error::Unauthorized));
+        assert!(turn.task.is_none());
+
+        // A failed scope leaves the turn idle.
+        turn.restart(|| Err(Error::Internal), |_| unreachable!())
+            .unwrap_err();
+        assert!(turn.task.is_none());
+    }
+
+    /// `stop` cancels the running turn's scope; `abandon` only drops it.
+    #[test]
+    fn turn_stop_cancels_its_scope_and_abandon_does_not() {
+        let clock = racer_io::Clock::host();
+        let mut turn = Turn::default();
+        let mut started = None;
+        turn.restart(
+            || scope(&clock, Duration::from_secs(60)),
+            |scope| {
+                started = Some(scope);
+                Box::pin(std::future::pending())
+            },
+        )
+        .unwrap();
+        let started = started.unwrap();
+        turn.abandon();
+        assert!(turn.task.is_none());
+        assert_eq!(started.check(), Ok(()));
+        turn.stop().unwrap();
+        assert_eq!(started.check(), Err(Error::Canceled));
+        assert!(turn.scope.is_none());
+    }
+
+    /// Only cancellation and deadline expiry become successful shutdown outcomes.
+    #[test]
+    fn listener_completion_preserves_serving_and_shutdown_errors() {
+        for result in [
+            Ok(()),
+            Err(Error::Canceled),
+            Err(Error::DeadlineExceeded),
+            Err(Error::Io),
+            Err(Error::Unavailable),
+            Err(Error::Overloaded),
+            Err(Error::Unauthorized),
+            Err(Error::Os(libc::EIO)),
+        ] {
+            assert_eq!(
+                listener_completion(result, false, WorkerId(0), "test"),
+                result.and(Err(Error::Unavailable)),
+            );
+            let expected = match result {
+                Ok(()) | Err(Error::Canceled | Error::DeadlineExceeded) => Ok(()),
+                other => other,
+            };
+            assert_eq!(
+                listener_completion(result, true, WorkerId(0), "test"),
+                expected
+            );
+        }
+    }
+
+    /// A pending listener is retained without invoking completion policy.
+    #[test]
+    fn pending_listener_is_not_a_completion() {
+        let mut task: Option<Operation<'static, ()>> = Some(Box::pin(std::future::pending()));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(poll_task(&mut task, &mut cx).is_none());
+        assert!(task.is_some());
+    }
+}

@@ -15,9 +15,9 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 
-	"github.com/Azure/unbounded/internal/gantry/chaircall"
-	"github.com/Azure/unbounded/internal/gantry/coord"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/chaircall"
+	"github.com/Azure/unbounded/cmd/gantry/internal/coord"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
 )
 
 // Request lifetime bounds for the chair listener. ReadHeaderTimeout alone

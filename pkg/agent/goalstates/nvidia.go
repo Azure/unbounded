@@ -6,6 +6,7 @@ package goalstates
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/Azure/unbounded/pkg/agent/config"
+	"github.com/Azure/unbounded/pkg/agent/internal/nvidia"
+	"github.com/Azure/unbounded/pkg/agent/isolation"
 )
 
 // NVIDIA host discovery and goal state resolution.
@@ -106,11 +111,7 @@ type NvidiaLibMapping struct {
 
 // NvidiaLibDirMount represents a read-only bind mount of a host directory
 // containing NVIDIA libraries into the nspawn container.
-type NvidiaLibDirMount struct {
-	Index        int    // mount index, used by symlink creation to map libs to their container path
-	HostDir      string // e.g. "/usr/lib/x86_64-linux-gnu"
-	ContainerDir string // e.g. "/run/host-nvidia/0"
-}
+type NvidiaLibDirMount = isolation.LibDirMount
 
 // NvidiaRuntime describes the NVIDIA container runtime configuration for
 // containerd. When Enabled is true the runtime is registered as a handler
@@ -123,18 +124,47 @@ type NvidiaRuntime struct {
 }
 
 // ResolveNvidiaHost probes the host for NVIDIA GPU devices and driver
-// libraries, returning a fully populated NvidiaHost. The arch parameter is a
+// libraries and requires usable GPU enumeration when NVIDIA hardware or device
+// paths are present, returning a fully populated NvidiaHost. The arch parameter is a
 // GOARCH value (e.g. "amd64", "arm64") used to select the correct multiarch
 // library path and ldconfig filter. Returns an error for unsupported
 // architectures. On a non-GPU host the returned struct has all nil/empty
 // fields (except ContainerLibDir).
 func ResolveNvidiaHost(arch string) (NvidiaHost, error) {
+	return resolveNvidiaHostWithReadiness(arch, true)
+}
+
+func resolveNvidiaHostWithReadiness(arch string, requireReadiness bool) (NvidiaHost, error) {
+	return resolveNvidiaHost(arch, defaultNvidiaDeviceInitDeps(), nvidiaHostOptions{
+		requireReadiness: requireReadiness,
+	})
+}
+
+type nvidiaHostOptions struct {
+	requireReadiness bool
+}
+
+func resolveNvidiaHost(arch string, initDeps nvidiaDeviceInitDeps, opts nvidiaHostOptions) (NvidiaHost, error) {
 	archInfo, ok := nvidiaArchMap[arch]
 	if !ok {
 		return NvidiaHost{}, fmt.Errorf("unsupported architecture %q for NVIDIA library discovery", arch)
 	}
 
-	devices := discoverNVIDIADevices()
+	if opts.requireReadiness {
+		if err := initializeAzureLinuxNVIDIADevices(initDeps); err != nil {
+			return NvidiaHost{}, err
+		}
+	}
+
+	devices := discoverNVIDIADevicesIn(initDeps.deviceDir)
+	if opts.requireReadiness && (len(devices) > 0 || hasNVIDIADisplayHardware(initDeps)) {
+		if err := nvidia.CheckReadiness(context.Background(), initDeps.lookPath, initDeps.outputCmd); err != nil {
+			return NvidiaHost{}, fmt.Errorf("%w: %w", ErrNVIDIAStateUnavailable, err)
+		}
+
+		devices = discoverNVIDIADevicesIn(initDeps.deviceDir)
+	}
+
 	libraries := resolveNVIDIALibraries(archInfo)
 
 	return NvidiaHost{
@@ -144,11 +174,164 @@ func ResolveNvidiaHost(arch string) (NvidiaHost, error) {
 		LibDirMounts:      libraries.libDirMounts,
 		I386LibMappings:   libraries.i386LibMappings,
 		I386LibDirMounts:  libraries.i386LibDirMounts,
-		NvidiaSMIPath:     discoverNVIDIASMI(),
+		NvidiaSMIPath:     discoverNVIDIABinary("nvidia-smi"),
 		NvidiaIMEXPath:    discoverNVIDIABinary("nvidia-imex"),
 		NvidiaIMEXCtlPath: discoverNVIDIABinary("nvidia-imex-ctl"),
 		DriverVersion:     libraries.driverVersion,
 	}, nil
+}
+
+const (
+	nvidiaPCIVendorID       = "0x10de"
+	pciDisplayClassPrefix   = "0x03"
+	nvidiaModprobeBinary    = "nvidia-modprobe"
+	nvidiaControlDeviceName = "nvidiactl"
+	nvidiaUVMDeviceName     = "nvidia-uvm"
+	nvidiaModesetDeviceName = "nvidia-modeset"
+)
+
+type nvidiaDeviceInitDeps struct {
+	hostDistro    func() string
+	pciDevicesDir string
+	deviceDir     string
+	readDir       func(string) ([]os.DirEntry, error)
+	readFile      func(string) ([]byte, error)
+	isCharDevice  func(string) bool
+	lookPath      func(string) (string, error)
+	runCommand    func(string, ...string) ([]byte, error)
+	outputCmd     func(context.Context, string, ...string) ([]byte, error)
+}
+
+func defaultNvidiaDeviceInitDeps() nvidiaDeviceInitDeps {
+	return nvidiaDeviceInitDeps{
+		hostDistro:    detectHostDistro,
+		pciDevicesDir: "/sys/bus/pci/devices",
+		deviceDir:     devDir,
+		readDir:       os.ReadDir,
+		readFile:      os.ReadFile,
+		isCharDevice: func(path string) bool {
+			info, err := os.Stat(path)
+
+			return err == nil && info.Mode()&os.ModeDevice != 0 && info.Mode()&os.ModeCharDevice != 0
+		},
+		lookPath: exec.LookPath,
+		runCommand: func(name string, args ...string) ([]byte, error) {
+			return exec.Command(name, args...).CombinedOutput()
+		},
+		outputCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, name, args...).CombinedOutput()
+		},
+	}
+}
+
+func initializeAzureLinuxNVIDIADevices(deps nvidiaDeviceInitDeps) error {
+	if deps.hostDistro() != hostDistroAzureLinux3 || !hasNVIDIADisplayHardware(deps) {
+		return nil
+	}
+
+	modprobe, err := deps.lookPath(nvidiaModprobeBinary)
+	if err != nil {
+		return fmt.Errorf("locate %s on Azure Linux NVIDIA host: %w", nvidiaModprobeBinary, err)
+	}
+
+	for _, args := range [][]string{{"-u", "-c0"}, {"-m"}} {
+		output, runErr := deps.runCommand(modprobe, args...)
+		if runErr != nil {
+			return fmt.Errorf(
+				"run %s %s on Azure Linux NVIDIA host: %w: %s",
+				modprobe,
+				strings.Join(args, " "),
+				runErr,
+				strings.TrimSpace(string(output)),
+			)
+		}
+	}
+
+	if err := validateNVIDIADeviceNodes(deps); err != nil {
+		return fmt.Errorf("validate Azure Linux NVIDIA device initialization: %w", err)
+	}
+
+	return nil
+}
+
+func hasNVIDIADisplayHardware(deps nvidiaDeviceInitDeps) bool {
+	entries, err := deps.readDir(deps.pciDevicesDir)
+	if err != nil {
+		return false
+	}
+
+	for _, entry := range entries {
+		devicePath := filepath.Join(deps.pciDevicesDir, entry.Name())
+		vendor, vendorErr := deps.readFile(filepath.Join(devicePath, "vendor"))
+
+		class, classErr := deps.readFile(filepath.Join(devicePath, "class"))
+		if vendorErr != nil || classErr != nil {
+			continue
+		}
+
+		if strings.EqualFold(strings.TrimSpace(string(vendor)), nvidiaPCIVendorID) &&
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(string(class))), pciDisplayClassPrefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func validateNVIDIADeviceNodes(deps nvidiaDeviceInitDeps) error {
+	entries, err := deps.readDir(deps.deviceDir)
+	if err != nil {
+		return fmt.Errorf("read NVIDIA device directory %s: %w", deps.deviceDir, err)
+	}
+
+	present := make(map[string]bool, len(entries))
+	hasGPU := false
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if !deps.isCharDevice(filepath.Join(deps.deviceDir, name)) {
+			continue
+		}
+
+		present[name] = true
+		hasGPU = hasGPU || isNVIDIAGPUDeviceName(name)
+	}
+
+	var missing []string
+	if !hasGPU {
+		missing = append(missing, "nvidia[0-9]+")
+	}
+
+	for _, name := range []string{
+		nvidiaControlDeviceName,
+		nvidiaUVMDeviceName,
+		nvidiaModesetDeviceName,
+	} {
+		if !present[name] {
+			missing = append(missing, name)
+		}
+	}
+
+	if len(missing) > 0 {
+		return fmt.Errorf("required device nodes are missing from %s: %s", deps.deviceDir, strings.Join(missing, ", "))
+	}
+
+	return nil
+}
+
+func isNVIDIAGPUDeviceName(name string) bool {
+	suffix := strings.TrimPrefix(name, nvidiaDevPrefix)
+	if suffix == name || suffix == "" {
+		return false
+	}
+
+	for _, character := range suffix {
+		if character < '0' || character > '9' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // NVIDIAStateAvailable reports whether discovery produced all host state needed
@@ -157,13 +340,53 @@ func NVIDIAStateAvailable(nvidia NvidiaHost) bool {
 	return len(nvidia.GPUDevicePaths) > 0 && len(nvidia.LibMappings) > 0 && nvidia.DriverVersion != ""
 }
 
+// NvidiaToolkit locates the NVIDIA Container Toolkit tools for a node stack
+// that runs them from the host (isolation mode none). The zero value means the
+// paths the rootfs images ship them at, which is what every other mode uses.
+type NvidiaToolkit struct {
+	// CTKPath is the nvidia-ctk executable. Empty means NvidiaCTKPath.
+	CTKPath string
+	// ContainerRuntimePath is the nvidia-container-runtime executable. Empty
+	// means NvidiaContainerRuntimePath.
+	ContainerRuntimePath string
+}
+
+// CTK returns the nvidia-ctk path.
+func (t NvidiaToolkit) CTK() string {
+	if t.CTKPath != "" {
+		return t.CTKPath
+	}
+
+	return NvidiaCTKPath
+}
+
+// ContainerRuntime returns the nvidia-container-runtime path.
+func (t NvidiaToolkit) ContainerRuntime() string {
+	if t.ContainerRuntimePath != "" {
+		return t.ContainerRuntimePath
+	}
+
+	return NvidiaContainerRuntimePath
+}
+
+// nvidiaToolkitFor returns the toolkit location cfg selects. Only isolation
+// mode none runs the toolkit from the host, so the setting means nothing to
+// the other modes and is not applied there.
+func nvidiaToolkitFor(cfg *config.AgentConfig) NvidiaToolkit {
+	if cfg.NvidiaToolkit == nil || cfg.Isolation != string(isolation.ModeNone) {
+		return NvidiaToolkit{}
+	}
+
+	return NvidiaToolkit{CTKPath: cfg.NvidiaToolkit.CTKPath, ContainerRuntimePath: cfg.NvidiaToolkit.ContainerRuntimePath}
+}
+
 // resolveNvidiaRuntime returns the NVIDIA container runtime goal state using
 // the caller-selected provisioned capability.
-func resolveNvidiaRuntime(enabled bool) NvidiaRuntime {
+func resolveNvidiaRuntime(enabled bool, toolkit NvidiaToolkit) NvidiaRuntime {
 	return NvidiaRuntime{
 		Enabled:                    enabled,
 		RuntimeClassName:           NvidiaRuntimeClassName,
-		RuntimePath:                NvidiaContainerRuntimePath,
+		RuntimePath:                toolkit.ContainerRuntime(),
 		DisableSetAsDefaultRuntime: false,
 	}
 }
@@ -200,7 +423,7 @@ var nvidiaArchMap = map[string]nvidiaArch{
 	"arm64": {ldconfigTag: "aarch64", libDir: "/usr/lib/aarch64-linux-gnu"},
 }
 
-// discoverNVIDIADevices scans /dev for NVIDIA device nodes and returns them
+// discoverNVIDIADevicesIn scans deviceDir for NVIDIA device nodes and returns them
 // as a sorted slice of device paths. The following device nodes are collected
 // when present:
 //
@@ -216,10 +439,6 @@ var nvidiaArchMap = map[string]nvidiaArch{
 //
 // Returns nil (not an error) when no NVIDIA devices are found; the host
 // simply does not have NVIDIA GPUs or the driver is not loaded.
-func discoverNVIDIADevices() []string {
-	return discoverNVIDIADevicesIn(devDir)
-}
-
 func discoverNVIDIADevicesIn(deviceDir string) []string {
 	var devices []string
 
@@ -365,10 +584,6 @@ func resolveNVIDIALibraries(arch nvidiaArch) nvidiaLibraryResolution {
 		i386LibDirMounts: i386Mounts,
 		driverVersion:    driverVersion,
 	}
-}
-
-func discoverNVIDIASMI() string {
-	return discoverNVIDIABinary("nvidia-smi")
 }
 
 func discoverNVIDIABinary(name string) string {
@@ -525,7 +740,18 @@ func nvidiaDriverVersionFromName(name string) string {
 }
 
 func isNVIDIADriverVersion(version string) bool {
-	return strings.Count(version, ".") >= 2 && strings.Trim(version, "0123456789.") == ""
+	parts := strings.Split(version, ".")
+	if len(parts) != 2 && len(parts) != 3 {
+		return false
+	}
+
+	for _, part := range parts {
+		if part == "" || strings.Trim(part, "0123456789") != "" {
+			return false
+		}
+	}
+
+	return true
 }
 
 func nvidiaI386LibraryDirs(i386LibDir string) []string {
@@ -699,7 +925,7 @@ func parseNVIDIALibraries(ldconfigOutput []byte, archTag string) []NvidiaLibMapp
 		}
 
 		// Filter to the target architecture only when an architecture was given.
-		if archTag != "" && !strings.Contains(line, archTag) {
+		if archTag != "" && !strings.Contains(strings.ToLower(line), strings.ToLower(archTag)) {
 			continue
 		}
 

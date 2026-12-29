@@ -4,11 +4,14 @@
 package unboundedoperator
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -16,8 +19,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/Azure/unbounded/hack/cmd/render-manifests/render"
-	"github.com/Azure/unbounded/internal/operator"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/crds"
 )
 
 // TestOperatorConfigEndpointAndHashRender asserts the make/GitOps render path
@@ -29,20 +31,13 @@ import (
 func TestOperatorConfigEndpointAndHashRender(t *testing.T) {
 	t.Parallel()
 
-	const endpoint = `https://api.example.test:6443/path?mode="strict"&ready=true`
+	const endpoint = `https://api.example.test:6443/path,tenant?mode="strict"&ready=true`
 
-	templatesDir := filepath.Join(repoRoot(t), "deploy", "unbounded-operator")
-	outputDir := t.TempDir()
-
-	data := map[string]string{
-		"Namespace":         "unbounded-system",
-		"OperatorImage":     "operator:test",
-		"ImageRegistry":     "registry.example.com/mirror",
-		"APIServerEndpoint": endpoint,
-	}
-	if err := render.Render(templatesDir, outputDir, data); err != nil {
-		t.Fatalf("render.Render: %v", err)
-	}
+	outputDir := renderStatic(t, staticRender{
+		image:    "operator:test",
+		registry: "registry.example.com/mirror",
+		endpoint: endpoint,
+	})
 
 	// The ConfigMap carries the endpoint that the operator reads via envFrom.
 	var cm struct {
@@ -50,6 +45,10 @@ func TestOperatorConfigEndpointAndHashRender(t *testing.T) {
 	}
 
 	readYAML(t, filepath.Join(outputDir, "03-configmap.yaml"), &cm)
+
+	if _, found := cm.Data["ENABLE_RACER"]; found {
+		t.Fatal("configmap contains obsolete ENABLE_RACER")
+	}
 
 	if got := cm.Data["UNBOUNDED_API_SERVER_ENDPOINT"]; got != endpoint {
 		t.Fatalf("configmap UNBOUNDED_API_SERVER_ENDPOINT = %q, want %q", got, endpoint)
@@ -111,17 +110,19 @@ func TestOperatorConfigEndpointAndHashRender(t *testing.T) {
 		t.Fatalf("deployment pod annotation kubernetes.azure.com/set-kube-service-host-fqdn = %q, want \"true\"", got)
 	}
 
-	if deploy.Spec.Replicas != 1 {
-		t.Fatalf("deployment replicas = %d, want 1", deploy.Spec.Replicas)
+	// Every replica serves the admission webhook.
+	if deploy.Spec.Replicas != 2 {
+		t.Fatalf("deployment replicas = %d, want 2", deploy.Spec.Replicas)
 	}
 
-	if got := deploy.Spec.Strategy["type"]; got != "Recreate" {
-		t.Fatalf("deployment strategy = %q, want Recreate", got)
+	// Host networking: a surge pod could not bind the ports where a replica
+	// already runs, so roll one at a time without surge.
+	if got := deploy.Spec.Strategy["type"]; got != "RollingUpdate" {
+		t.Fatalf("deployment strategy = %q, want RollingUpdate", got)
 	}
 
-	rollingUpdate, found := deploy.Spec.Strategy["rollingUpdate"]
-	if !found || rollingUpdate != nil {
-		t.Fatalf("deployment strategy rollingUpdate = %#v (present: %t), want explicit null", rollingUpdate, found)
+	if got := deploy.Spec.Strategy["rollingUpdate"]; !reflect.DeepEqual(got, map[string]any{"maxSurge": 0, "maxUnavailable": 1}) {
+		t.Fatalf("deployment strategy rollingUpdate = %#v, want maxSurge 0 and maxUnavailable 1", got)
 	}
 
 	if !deploy.Spec.Template.Spec.HostNetwork {
@@ -157,8 +158,8 @@ func TestOperatorConfigEndpointAndHashRender(t *testing.T) {
 
 		budget := time.Duration(container.StartupProbe.FailureThreshold) *
 			time.Duration(container.StartupProbe.PeriodSeconds) * time.Second
-		if budget <= operator.CRDBootstrapTimeout {
-			t.Fatalf("startup probe budget = %s, must exceed CRD bootstrap timeout %s", budget, operator.CRDBootstrapTimeout)
+		if budget <= crds.BootstrapTimeout {
+			t.Fatalf("startup probe budget = %s, must exceed CRD bootstrap timeout %s", budget, crds.BootstrapTimeout)
 		}
 
 		return
@@ -183,16 +184,12 @@ func TestOperatorConfigHashChangesWithEachConfigValue(t *testing.T) {
 	renderHash := func(endpoint, registry, reapLegacyResources string) string {
 		t.Helper()
 
-		outputDir := t.TempDir()
-		if err := render.Render(filepath.Join(repoRoot(t), "deploy", "unbounded-operator"), outputDir, map[string]string{
-			"Namespace":           "unbounded-system",
-			"OperatorImage":       "operator:test",
-			"ImageRegistry":       registry,
-			"APIServerEndpoint":   endpoint,
-			"ReapLegacyResources": reapLegacyResources,
-		}); err != nil {
-			t.Fatalf("render.Render: %v", err)
-		}
+		outputDir := renderStatic(t, staticRender{
+			image:    "operator:test",
+			registry: registry,
+			endpoint: endpoint,
+			reap:     reapLegacyResources,
+		})
 
 		var cm struct {
 			Data map[string]string `yaml:"data"`
@@ -251,14 +248,7 @@ func TestOperatorConfigHashChangesWithEachConfigValue(t *testing.T) {
 func TestOperatorRBACIncludesCachedReadKinds(t *testing.T) {
 	t.Parallel()
 
-	outputDir := t.TempDir()
-	if err := render.Render(filepath.Join(repoRoot(t), "deploy", "unbounded-operator"), outputDir, map[string]string{
-		"Namespace":     "unbounded-system",
-		"OperatorImage": "operator:test",
-		"ImageRegistry": "ghcr.io",
-	}); err != nil {
-		t.Fatalf("render.Render: %v", err)
-	}
+	outputDir := renderStatic(t, staticRender{image: "operator:test", registry: "ghcr.io"})
 
 	var role struct {
 		Rules []struct {
@@ -318,15 +308,14 @@ func TestOperatorImageAndComponentRegistryShareRegistry(t *testing.T) {
 		operatorImage = "ghcr.io/azure/unbounded-operator:" + tag
 	)
 
-	outputDir := t.TempDir()
-	// Omit ImageRegistry so the ConfigMap default is exercised; supply
-	// OperatorImage as the make/release render path does.
-	if err := render.Render(filepath.Join(repoRoot(t), "deploy", "unbounded-operator"), outputDir, map[string]string{
-		"Namespace":     "unbounded-system",
-		"OperatorImage": operatorImage,
-	}); err != nil {
-		t.Fatalf("render.Render: %v", err)
-	}
+	// Use the chart's default imageRegistry so its value is exercised; supply
+	// the operator image as the make/release render path does.
+	chartDefaults := struct {
+		ImageRegistry string `yaml:"imageRegistry"`
+	}{}
+	readYAML(t, filepath.Join(repoRoot(t), "deploy", "unbounded-operator", "chart", "values.yaml"), &chartDefaults)
+
+	outputDir := renderStatic(t, staticRender{image: operatorImage, registry: chartDefaults.ImageRegistry})
 
 	var cm struct {
 		Data map[string]string `yaml:"data"`
@@ -379,6 +368,155 @@ func TestOperatorImageAndComponentRegistryShareRegistry(t *testing.T) {
 	want := registry + "/unbounded-operator:" + tag
 	if image != want {
 		t.Fatalf("operator image %q does not match component registry %q (want %q)", image, registry, want)
+	}
+}
+
+func TestRegistryAuthMigrationLeaseDeletionIsNamespaceAndNameScoped(t *testing.T) {
+	outputDir := renderStatic(t, staticRender{namespace: "custom-system", image: "operator:test", registry: "ghcr.io"})
+
+	data, err := os.ReadFile(filepath.Join(outputDir, "02-rbac.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	foundRole, foundBinding := false, false
+
+	for {
+		var document struct {
+			Kind     string `yaml:"kind"`
+			Metadata struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"metadata"`
+			Rules []struct {
+				APIGroups     []string `yaml:"apiGroups"`
+				Resources     []string `yaml:"resources"`
+				ResourceNames []string `yaml:"resourceNames"`
+				Verbs         []string `yaml:"verbs"`
+			} `yaml:"rules"`
+			RoleRef struct {
+				Kind string `yaml:"kind"`
+				Name string `yaml:"name"`
+			} `yaml:"roleRef"`
+			Subjects []struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"subjects"`
+		}
+		if err := decoder.Decode(&document); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, rule := range document.Rules {
+			if contains(rule.APIGroups, "coordination.k8s.io") && contains(rule.Resources, "leases") && contains(rule.Verbs, "delete") {
+				if document.Kind != "Role" || document.Metadata.Namespace != "custom-system" ||
+					len(rule.ResourceNames) != 1 || rule.ResourceNames[0] != "gantry-acr-auth-restart" ||
+					len(rule.Verbs) != 1 {
+					t.Fatalf("overbroad Lease deletion permission: %+v", document)
+				}
+
+				foundRole = true
+			}
+		}
+
+		if document.Kind == "RoleBinding" && document.RoleRef.Name == "unbounded-operator-registry-auth-migration" {
+			if document.Metadata.Namespace != "custom-system" || document.RoleRef.Kind != "Role" ||
+				len(document.Subjects) != 1 || document.Subjects[0].Name != "unbounded-operator" ||
+				document.Subjects[0].Namespace != "custom-system" {
+				t.Fatalf("incorrect migration RoleBinding: %+v", document)
+			}
+
+			foundBinding = true
+		}
+	}
+
+	if !foundRole || !foundBinding {
+		t.Fatal("migration Lease deletion permission or its operator binding is missing")
+	}
+}
+
+// The Racer cutover deletes dataplane Pods. The grant is the only Pod write
+// the operator holds and is limited to its own namespace.
+func TestRacerCutoverPodDeletionIsNamespaceScoped(t *testing.T) {
+	outputDir := renderStatic(t, staticRender{namespace: "custom-system", image: "operator:test", registry: "ghcr.io"})
+
+	data, err := os.ReadFile(filepath.Join(outputDir, "02-rbac.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	foundRole, foundBinding := false, false
+
+	for {
+		var document struct {
+			Kind     string `yaml:"kind"`
+			Metadata struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"metadata"`
+			Rules []struct {
+				APIGroups []string `yaml:"apiGroups"`
+				Resources []string `yaml:"resources"`
+				Verbs     []string `yaml:"verbs"`
+			} `yaml:"rules"`
+			RoleRef struct {
+				Kind string `yaml:"kind"`
+				Name string `yaml:"name"`
+			} `yaml:"roleRef"`
+			Subjects []struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"subjects"`
+		}
+		if err := decoder.Decode(&document); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, rule := range document.Rules {
+			if !contains(rule.APIGroups, "") || !contains(rule.Resources, "pods") {
+				continue
+			}
+
+			writes := false
+
+			for _, verb := range rule.Verbs {
+				if verb != "get" && verb != "list" && verb != "watch" {
+					writes = true
+				}
+			}
+
+			if !writes {
+				continue
+			}
+
+			if document.Kind != "Role" || document.Metadata.Name != "unbounded-operator-racer-cutover" ||
+				document.Metadata.Namespace != "custom-system" || len(rule.Resources) != 1 ||
+				len(rule.Verbs) != 1 || rule.Verbs[0] != "delete" {
+				t.Fatalf("overbroad Pod write permission: %+v", document)
+			}
+
+			foundRole = true
+		}
+
+		if document.Kind == "RoleBinding" && document.RoleRef.Name == "unbounded-operator-racer-cutover" {
+			if document.Metadata.Namespace != "custom-system" || document.RoleRef.Kind != "Role" ||
+				len(document.Subjects) != 1 || document.Subjects[0].Name != "unbounded-operator" ||
+				document.Subjects[0].Namespace != "custom-system" {
+				t.Fatalf("incorrect cutover RoleBinding: %+v", document)
+			}
+
+			foundBinding = true
+		}
+	}
+
+	if !foundRole || !foundBinding {
+		t.Fatal("Racer cutover Pod deletion permission or its operator binding is missing")
 	}
 }
 

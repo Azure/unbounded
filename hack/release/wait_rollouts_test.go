@@ -9,7 +9,7 @@
 // through, so its control flow is covered here instead.
 //
 // The tests drive the real script with a fake kubectl on PATH, following the
-// pattern in hack/cmd/gantry-benchmark/enable_test.go.
+// pattern in cmd/gantry/hack/gantry-benchmark/enable_test.go.
 package release
 
 import (
@@ -314,7 +314,7 @@ func workload(selector string, images ...string) string {
 }
 
 // workloadWithInit renders a workload that also declares an init container,
-// matching the shape of deploy/gantry/daemonset.yaml.tmpl.
+// matching the shape of deploy/gantry/chart/templates/daemonset.yaml.
 func workloadWithInit(selector, image, init string) string {
 	return renderWorkload("", selector, []string{image}, []string{init}, nil)
 }

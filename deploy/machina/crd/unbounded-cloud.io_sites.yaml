@@ -25,16 +25,8 @@ spec:
     - jsonPath: .spec.podCidrAssignments
       name: Pod CIDR Assignments
       type: string
-    - jsonPath: .spec.components.machina.enabled
-      name: Machina
-      priority: 1
-      type: boolean
     - jsonPath: .spec.components.metalman.enabled
       name: Metalman
-      priority: 1
-      type: boolean
-    - jsonPath: .spec.components.storage.enabled
-      name: Storage
       priority: 1
       type: boolean
     - jsonPath: .spec.components.gantry.enabled
@@ -43,6 +35,10 @@ spec:
       type: boolean
     - jsonPath: .spec.components.tokenRefresher.enabled
       name: Token Refresher
+      priority: 1
+      type: boolean
+    - jsonPath: .spec.components.centerPivot.enabled
+      name: Center Pivot
       priority: 1
       type: boolean
     - jsonPath: .status.overrides.phase
@@ -89,6 +85,171 @@ spec:
                 description: Components declares optional Unbounded components managed
                   for this site.
                 properties:
+                  centerPivot:
+                    description: |-
+                      CenterPivot updates the Site's Azure Container Linux nodes from
+                      Nebraska. It is disabled unless enabled is true.
+                    properties:
+                      apps:
+                        description: |-
+                          Apps are the Nebraska applications the Site's nodes run, one for each
+                          image flavor, such as ACL with NVIDIA drivers and ACL with AMD
+                          drivers. A node runs the app its centerpivot.unbounded-cloud.io/app
+                          label names, or the only app, when there is one. Required when
+                          enabled.
+                        items:
+                          description: CenterPivotApp is a Nebraska application a
+                            Site's nodes may run.
+                          properties:
+                            appID:
+                              description: AppID is the app's Nebraska application
+                                ID.
+                              minLength: 1
+                              type: string
+                            defaultTrack:
+                              description: |-
+                                DefaultTrack is the Nebraska track for the app's nodes without the
+                                centerpivot.unbounded-cloud.io/track label. A node with neither isn't
+                                updated.
+                              type: string
+                            name:
+                              description: |-
+                                Name is what a node's centerpivot.unbounded-cloud.io/app label calls
+                                the app.
+                              maxLength: 63
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                              type: string
+                          required:
+                          - appID
+                          - name
+                          type: object
+                        maxItems: 32
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      caConfigMap:
+                        description: |-
+                          CAConfigMap names a ConfigMap in the namespace Unbounded's components
+                          run in (unbounded-system by default) whose ca.crt key holds the
+                          certificates that sign Nebraska's. The image's certificates are used
+                          when it is empty. No node is checked for an update while the ConfigMap
+                          it names, or its ca.crt, is missing.
+                        type: string
+                      checkInterval:
+                        description: |-
+                          CheckInterval is how often each node is checked for an update. Defaults
+                          to 1h.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
+                      deleteEmptyDirData:
+                        description: |-
+                          DeleteEmptyDirData lets the drain move pods with emptyDir volumes,
+                          losing their data, like kubectl drain --delete-emptydir-data.
+                        type: boolean
+                      drainDeadline:
+                        description: |-
+                          DrainDeadline is how long moving a node's pods may take. Defaults to
+                          30m.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
+                      enabled:
+                        description: Enabled controls whether the component is reconciled.
+                        type: boolean
+                      maxUnavailable:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          MaxUnavailable is how many of the Site's managed nodes may be updating
+                          or unavailable at once: a signed 32-bit integer or a whole percentage
+                          from "0%" to "100%" without leading zeros. Positive percentages round
+                          down to at least one node. Nonpositive integers and "0%" stop new
+                          updates. Defaults to 1.
+                        x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: maxUnavailable must be a signed 32-bit integer
+                            or a whole percentage from 0% to 100% without leading
+                            zeros
+                          rule: (type(self) == int && self >= -2147483648 && self
+                            <= 2147483647) || (type(self) == string && self.matches('^(0|[1-9][0-9]?|100)%$'))
+                      movePodsWithNoController:
+                        description: |-
+                          MovePodsWithNoController lets the drain delete pods that no controller
+                          recreates, like kubectl drain --force.
+                        type: boolean
+                      nebraskaURL:
+                        description: |-
+                          NebraskaURL is Nebraska's update endpoint, such as
+                          https://nebraska.example.com/v1/update. Required when enabled.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be an https URL with a host, such as https://nebraska.example.com/v1/update
+                          rule: isURL(self) && url(self).getScheme() == 'https' &&
+                            url(self).getHostname() != ''
+                      recoveryDeadline:
+                        description: |-
+                          RecoveryDeadline is how long the workloads moved off a node have to
+                          recover after it comes back. Defaults to 30m.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
+                      restartDeadline:
+                        description: |-
+                          RestartDeadline is how long a node has to come back running the new
+                          version. Defaults to 30m.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
+                      settleTime:
+                        description: |-
+                          SettleTime is how long to wait after the moved workloads recover
+                          before the next node starts. Defaults to 5m.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
+                      statusDeadline:
+                        description: |-
+                          StatusDeadline is how long the node's agent has to answer a request.
+                          It has its own timeout plus this to finish it: 20m for a stage, and
+                          10m for a finalize. A node whose agent misses either is held.
+                          Defaults to 5m.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
+                      updateTimeout:
+                        description: |-
+                          UpdateTimeout must be no longer than the update timeout of the nodes'
+                          Nebraska groups. Every update ends its Nebraska grant at least 10m
+                          before it, so staging, the drain, finalizing, and the restart, each
+                          to its deadline, must fit in it, with 10m to spare. Defaults to 2h.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: must be a positive duration, such as 30m or 1h
+                          rule: duration(self) > duration('0s')
+                    type: object
+                    x-kubernetes-validations:
+                    - message: nebraskaURL and apps are required when centerPivot
+                        is enabled
+                      rule: '!has(self.enabled) || !self.enabled || (has(self.nebraskaURL)
+                        && has(self.apps) && size(self.apps) > 0)'
+                    - message: updateTimeout must fit staging (20m plus statusDeadline),
+                        drainDeadline, finalizing (10m plus statusDeadline), restartDeadline,
+                        and 10m to spare
+                      rule: '!has(self.enabled) || !self.enabled || duration(has(self.updateTimeout)
+                        ? self.updateTimeout : ''2h'') >= duration(''40m'') + duration(has(self.statusDeadline)
+                        ? self.statusDeadline : ''5m'') + duration(has(self.statusDeadline)
+                        ? self.statusDeadline : ''5m'') + duration(has(self.drainDeadline)
+                        ? self.drainDeadline : ''30m'') + duration(has(self.restartDeadline)
+                        ? self.restartDeadline : ''30m'')'
                   gantry:
                     default:
                       enabled: true
@@ -100,13 +261,34 @@ spec:
                       (for example the Gantry print column) whenever a components block is
                       present. A site that omits the components block entirely is not defaulted.
                     properties:
+                      artifactStreaming:
+                        description: |-
+                          ArtifactStreaming configures Gantry as the node-local range proxy for
+                          AKS ACR Artifact Streaming. It is disabled when omitted. Because Gantry is
+                          a cluster singleton, every Site that enables it must use the same node
+                          selector.
+                        properties:
+                          enabled:
+                            description: Enabled controls the Gantry range endpoint
+                              and OverlayBD configurator.
+                            type: boolean
+                          nodeSelector:
+                            additionalProperties:
+                              type: string
+                            description: |-
+                              NodeSelector must select only AKS node pools with Artifact Streaming
+                              enabled. It is required when Enabled is true.
+                            minProperties: 1
+                            type: object
+                        type: object
                       enabled:
                         description: Enabled controls whether the component is reconciled.
                         type: boolean
                     type: object
                   machina:
-                    description: Machina configures the machina controller for this
-                      site.
+                    description: |-
+                      Machina is a deprecated compatibility setting and is ignored.
+                      Machina is required and cannot be disabled.
                     properties:
                       enabled:
                         description: Enabled controls whether the component is reconciled.
@@ -116,6 +298,14 @@ spec:
                     description: Metalman configures the Metalman PXE controller for
                       this site.
                     properties:
+                      agentBaseURL:
+                        description: |-
+                          AgentBaseURL is the base URL Metalman downloads the unbounded-agent
+                          release tarball from before serving it to hosts. It must use the GitHub
+                          releases layout (<base>/latest/download/<asset> and
+                          <base>/download/<tag>/<asset>), so a mirror of the release assets works.
+                          Defaults to the upstream GitHub releases URL.
+                        type: string
                       dhcpAutoInterface:
                         description: DHCPAutoInterface lets Metalman choose the DHCP
                           interface automatically.
@@ -130,14 +320,6 @@ spec:
                         format: int32
                         minimum: 0
                         type: integer
-                    type: object
-                  storage:
-                    description: Storage configures the unbounded-storage supervisor
-                      for this site.
-                    properties:
-                      enabled:
-                        description: Enabled controls whether the component is reconciled.
-                        type: boolean
                     type: object
                   tokenRefresher:
                     default:
@@ -174,6 +356,7 @@ spec:
                     description: |-
                       ReceiveInterval is the minimum interval between received health check packets.
                       Accepts either a duration string (e.g. "300ms") or an integer interpreted as milliseconds.
+                      Defaults to 15s when omitted from the selected health check scope.
                     x-kubernetes-int-or-string: true
                   transmitInterval:
                     anyOf:
@@ -182,6 +365,7 @@ spec:
                     description: |-
                       TransmitInterval is the minimum interval between transmitted health check packets.
                       Accepts either a duration string (e.g. "300ms") or an integer interpreted as milliseconds.
+                      Defaults to 15s when omitted from the selected health check scope.
                     x-kubernetes-int-or-string: true
                 type: object
               localCidrs:
@@ -198,10 +382,10 @@ spec:
                   CNI config is written and all same-site nodes are tunnel peers.
                   When false, only tunnel links to gateway pools for other sites are created,
                   allowing an external CNI plugin to manage intra-site networking.
-                  Pod CIDR assignment is also disabled when manageCniPlugin is false,
-                  regardless of the assignmentEnabled setting on individual podCidrAssignments
-                  rules. The podCidrAssignments are still required to define the CIDR ranges
-                  used for inter-site routing.
+                  Omitted assignmentEnabled values on podCidrAssignments default to this
+                  setting. Explicit assignmentEnabled values override that default.
+                  The podCidrAssignments are still required to define the CIDR ranges
+                  used for inter-site routing, even when assignment is disabled.
                 type: boolean
               nodeCidrs:
                 description: NodeCidrs are the CIDRs that contain the internal IPs
@@ -226,8 +410,10 @@ spec:
                     for nodes in a site.
                   properties:
                     assignmentEnabled:
-                      description: AssignmentEnabled controls whether this assignment
-                        is active. Defaults to true.
+                      description: |-
+                        AssignmentEnabled controls whether this assignment is active. When omitted,
+                        it inherits the Site's manageCniPlugin setting, which defaults to true.
+                        Explicit true or false overrides the inherited value.
                       type: boolean
                     cidrBlocks:
                       description: CidrBlocks are the CIDR pools to allocate from.
@@ -302,7 +488,7 @@ spec:
                 description: |-
                   Conditions report the last observed state of site components. One
                   condition is published per component (for example NetReady, MachinaReady,
-                  MetalmanReady, StorageReady) so callers can `kubectl wait` on a Site.
+                  MetalmanReady) so callers can `kubectl wait` on a Site.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

@@ -29,6 +29,12 @@ trigger.
 The tag is pushed with an SSH deploy key rather than `GITHUB_TOKEN`, because
 GitHub suppresses workflow triggers for tags pushed with the default token.
 
+One consequence is worth knowing before it confuses someone: GitHub attributes a
+deploy-key push to whoever **registered the key**, so the actor shown on every
+`release.yaml` run is the same person regardless of who cut the release. It is
+not evidence that they did anything. `relctl watch <tag>` reports the real cutter
+on a `Cut by:` line, and `relctl status` in a `BY` column.
+
 ## Driving this: `relctl` or `gh`
 
 Every procedure below is given twice: with `relctl`, and with `gh` directly.
@@ -368,12 +374,36 @@ before that.
 
 `release.yaml` needs no input. It validates the tag shape, then builds the
 binaries via GoReleaser, the frontend, every container image, the offline agent
-artifacts, the manifests tarball and the storage tarballs. Everything is signed
+artifacts and the manifests tarball. Everything is signed
 with keyless cosign, images carry SPDX SBOM attestations, and a digest-pinned
-release BOM records exactly what shipped.
+release BOM records exactly what shipped. The exception is racer-vllm, whose
+SBOM is too large for the public Rekor log to accept as an attestation. It is
+published as a release asset with a cosign signature bundle instead.
 
 It always creates the release as a **draft**. Prerelease is inferred from a `-`
 in the tag.
+
+### Image vulnerability scans
+
+`release.yaml` can scan the images with Trivy before it pushes them, and fail
+the release on what it finds. The scans run only when the repository variable
+`RELEASE_TRIVY_SCAN` is `true`, and they are off by default. Since 2026-11-03 the
+Trivy installer cannot reach `get.trivy.dev`
+([aquasecurity/trivy#11533](https://github.com/aquasecurity/trivy/discussions/11533)),
+so a scan fails before it starts. Every release run with scans off carries a
+warning saying so.
+
+```sh
+gh variable set RELEASE_TRIVY_SCAN --body true    # scans on
+gh variable set RELEASE_TRIVY_SCAN --body false   # scans off
+```
+
+The variable is read when the workflow runs, so changing it takes no commit and
+no new tag. GitHub documents that a re-run reads it again, which would let you
+turn scans off and re-run a release that failed in Trivy. That has not been
+tried here yet, and it only applies to tags whose `release.yaml` has the
+variable. Images that are never scanned, such as the host images and
+racer-vllm, are marked `trivy: false` in the `component-images` matrix.
 
 ### Soaking and publishing
 
@@ -397,10 +427,6 @@ per-Site component, so those targets are discovered from the cluster rather than
 assumed: on `unbounded-stable` the cluster's own Site is `stable` while metalman
 runs for a remote site. A cluster where **no** Site enables it fails the deploy,
 because this one is expected to run it.
-
-**`unbounded-storage-supervisor` is still not gated**, so a release can publish
-with it failing to start; tracked in
-[#625](https://github.com/Azure/unbounded/issues/625).
 
 A clean deploy, a clean Orca deploy and green smoke are the soak gate.
 **Publishing is not a manual step.** If you find yourself running
@@ -533,11 +559,11 @@ changes; the next `rc` is chosen for you. Promote when it is good.
 
 The operator resolves each component image as
 `<registry>/<repository>:<operator version>`, where the version is the one
-compiled into the operator binary. So `machina`, `gantry`, `metalman`,
-`unbounded-storage-supervisor` and the two `unbounded-net-*` images are all
+compiled into the operator binary. So `machina`, `gantry`, `metalman`
+and the two `unbounded-net-*` images are all
 deployed at the release tag. There is no per-component versioning, and a
 component's image must be built by the release pipeline or its workload will not
-start. `internal/operator/imagecoverage_test.go` enforces that.
+start. The operator's image coverage tests enforce that.
 
 ## How trains work
 
@@ -789,8 +815,8 @@ same tree.
 
 Two limits on this:
 
-- **It has a seven-day shelf life.** `finalize` downloads the GoReleaser dist,
-  the manifests tarball and the storage tarballs by name, and those artifacts
+- **It has a seven-day shelf life.** `finalize` downloads the GoReleaser dist
+  and the manifests tarball by name, and those artifacts
   are kept for seven days. Past that, `--failed` will not help: the jobs that
   produced them are still green, so it will not rebuild them, and `finalize`
   fails on the missing artifact. Use a full `gh run rerun <run-id>` instead,

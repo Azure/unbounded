@@ -6,7 +6,7 @@ description: "Packet-level routing flows for the eBPF dataplane and protocol sel
 
 This document describes the detailed packet-level routing flows for the
 eBPF dataplane. For architecture context, see
-[Architecture]({{< relref "reference/networking/architecture" >}}).
+[Architecture](https://unbounded-cloud.io/reference/networking/architecture/).
 
 ## eBPF Dataplane
 
@@ -162,9 +162,9 @@ non-network-peered links.
 
 ## Next Steps
 
-- **[Architecture]({{< relref "reference/networking/architecture" >}})** --
+- **[Architecture](https://unbounded-cloud.io/reference/networking/architecture/)** --
   System design and data flows.
-- **[Configuration]({{< relref "reference/networking/configuration" >}})** --
+- **[Configuration](https://unbounded-cloud.io/reference/networking/configuration/)** --
   All flags and settings.
-- **[Operations]({{< relref "reference/networking/operations" >}})** --
+- **[Operations](https://unbounded-cloud.io/reference/networking/operations/)** --
   Deployment, monitoring, and troubleshooting.

@@ -1,0 +1,3767 @@
+//! Real AEAD and signed peer responses, with deterministic ranked source scripts.
+
+use super::fill::*;
+use crate::memory::CiphertextCopy;
+use crate::peer::forwarding::Forwarding;
+use crate::peer::forwarding::VerifiedResponse;
+use crate::peer::protocol::PeerRequest;
+use crate::test_support::security::network;
+use crate::test_support::security::node;
+use racer_wire::control::NodeId;
+use std::collections::VecDeque;
+
+enum Reply {
+    Copy(CiphertextCopy),
+    Miss,
+    Unauthorized,
+    Stale,
+    Deadline,
+    Serve,
+    Cancel(RequestScope),
+    FencedCopy(CiphertextCopy, Rc<Cell<bool>>, Rc<Cell<bool>>),
+}
+/// Scripted peer responses and the route evidence observed by each request.
+struct ScriptedPeers {
+    receiver: RefCell<Option<Rc<crate::read::Coordinator>>>,
+
+    admission: Rc<crate::admission::Quotas>,
+
+    env: racer_io::Env,
+
+    local: usize,
+
+    signing: Vec<Forwarding>,
+
+    replies: RefCell<VecDeque<(NodeId, Reply)>>,
+
+    // Keep the recorded wire facts directly comparable in fixture assertions.
+    #[allow(clippy::type_complexity)]
+    calls: RefCell<Vec<(NodeId, bool, u32, (), Instant)>>,
+
+    /// Membership version each request was routed under.
+    memberships: RefCell<Vec<u64>>,
+
+    local_deadlines: RefCell<Vec<(Instant, Instant)>>,
+}
+impl ScriptedPeers {
+    fn reply(&self, to: &NodeId, reply: Reply) {
+        self.replies.borrow_mut().push_back((to.clone(), reply));
+    }
+    fn requester(self: &Rc<Self>) -> Rc<Requester> {
+        Requester::scripted(self.env.ctx.clock.clone(), self.clone(), Self::request)
+    }
+    fn request<'a>(
+        &'a self,
+        request: PeerRequest,
+        membership: std::sync::Arc<crate::topology::Membership>,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, VerifiedResponse> {
+        Box::pin(async move {
+            let (overall, share) = scope.body_deadlines.expect("local candidate time share");
+            assert_eq!(overall, scope.deadline.0);
+            assert_eq!(overall, request.route.deadline.0);
+            assert_eq!(overall, request.origin.scope().deadline.0);
+            self.local_deadlines.borrow_mut().push((overall, share));
+            let destination = request.route.destination.clone();
+            self.calls.borrow_mut().push((
+                destination.clone(),
+                matches!(
+                    request.operation,
+                    PeerOperation::Page {
+                        mode: FetchMode::CopyOnly,
+                        ..
+                    }
+                ),
+                request.route.remaining_attempts,
+                // Exchanges carry no link budget.
+                (),
+                request.route.deadline.0,
+            ));
+            self.memberships
+                .borrow_mut()
+                .push(request.route.membership.0);
+            let (expected, reply) = self
+                .replies
+                .borrow_mut()
+                .pop_front()
+                .expect("no repeated source");
+            assert_eq!(destination, expected);
+            let response = match reply {
+                Reply::FencedCopy(copy, accepted, completed) => {
+                    // Own the accepted receive buffer until its explicit completion
+                    // fence, including after the independent attempt is canceled.
+                    accepted.set(true);
+                    std::future::poll_fn(|_| {
+                        if completed.get() {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    PeerResponse::Page {
+                        metadata: copy.metadata,
+                        ciphertext: copy.ciphertext,
+                    }
+                }
+                Reply::Cancel(parent) => {
+                    parent.cancel()?;
+                    return Err(Error::Canceled);
+                }
+                Reply::Deadline => return Err(Error::DeadlineExceeded),
+                Reply::Serve => {
+                    use crate::peer::server::LocalPageService;
+                    let remote = (0..4).find(|i| node(*i) == destination).unwrap();
+                    let (signed, binding) =
+                        self.signing[self.local].authenticate_request(request)?;
+                    let admitted = self.signing[remote].verify_request(signed)?;
+                    let reply_binding = admitted.binding().clone();
+                    let receiver = self.receiver.borrow().as_ref().unwrap().clone();
+                    let response = receiver.serve_peer(admitted, membership, scope).await?;
+                    // As on the wire, receive buffers belong to the requester.
+                    let response = match response {
+                        PeerResponse::Page {
+                            metadata,
+                            ciphertext,
+                        } => {
+                            let copy = BufferPool::new(self.admission.clone()).ciphertext(
+                                self.admission.reserve(
+                                    Some(&metadata.version.object.cache),
+                                    ResourceClass::Ciphertext,
+                                    ciphertext.bytes().len(),
+                                )?,
+                                ciphertext.envelope().clone(),
+                                ciphertext.bytes(),
+                            )?;
+                            PeerResponse::Page {
+                                metadata,
+                                ciphertext: copy,
+                            }
+                        }
+                        other => other,
+                    };
+                    let response =
+                        self.signing[remote].authenticate_response(&reply_binding, response)?;
+                    return self.signing[self.local].verify_response(response, &binding);
+                }
+                Reply::Copy(copy) => PeerResponse::Page {
+                    metadata: copy.metadata,
+                    ciphertext: copy.ciphertext,
+                },
+                Reply::Miss => PeerResponse::Miss,
+                Reply::Unauthorized => return Err(Error::Unauthorized),
+                Reply::Stale => PeerResponse::StaleMembership,
+            };
+            let remote = (0..4).find(|i| node(*i) == destination).unwrap();
+            let (signed, binding) = self.signing[self.local].authenticate_request(request)?;
+            let admitted = self.signing[remote].verify_request(signed)?;
+            let response =
+                self.signing[remote].authenticate_response(admitted.binding(), response)?;
+            self.signing[self.local].verify_response(response, &binding)
+        })
+    }
+}
+
+fn install_peers(
+    env: &racer_io::Env,
+    f: &mut Fixture,
+    rank: Option<usize>,
+) -> (Rc<ScriptedPeers>, Vec<NodeId>) {
+    f.membership = Arc::new(
+        Membership::validate(
+            racer_wire::control::MembershipVersion(1),
+            (0..4)
+                .map(|i| Member {
+                    node: node(i),
+                    shares: NonZeroU32::new(4).unwrap(),
+                    peer_endpoint: format!("127.0.0.1:{}", 8000 + i),
+                    rails: vec![],
+                    site: String::new(),
+                })
+                .collect(),
+        )
+        .unwrap(),
+    );
+    let placement = Rc::new(Placement::new(16));
+    let ordered = placement
+        .rank(f.membership.clone(), &f.context.object, f.page.number)
+        .ordered;
+    let local = rank
+        .map(|rank| ordered[rank].clone())
+        .unwrap_or_else(|| (0..4).map(node).find(|n| !ordered.contains(n)).unwrap());
+    let peers = Rc::new(ScriptedPeers {
+        env: env.clone(),
+        receiver: RefCell::new(None),
+        admission: f.fill.dependencies.admission.clone(),
+        local: (0..4).find(|i| node(*i) == local).unwrap(),
+        signing: network(env, 4).into_iter().map(Forwarding::new).collect(),
+        replies: RefCell::new(VecDeque::new()),
+        calls: RefCell::new(Vec::new()),
+        memberships: RefCell::new(Vec::new()),
+        local_deadlines: RefCell::new(Vec::new()),
+    });
+    let mut dependencies = f.fill.dependencies.clone();
+    dependencies.candidates = Rc::new(CandidatePolicy::new(
+        local,
+        placement,
+        Requester::scripted(env.ctx.clock.clone(), peers.clone(), ScriptedPeers::request),
+        dependencies.credentials.clone(),
+        Arc::new(crate::control::cell::PublicationCell::new(
+            crate::control::Snapshot::retention(2),
+        )),
+        env.ctx.clone(),
+        f.fill.drivers().clone(),
+    ));
+    f.fill = Fill::new(dependencies);
+    f.fill
+        .dependencies
+        .writer
+        .retention()
+        .set_ownership(Rc::new(move |_| rank.is_some()));
+    (peers, ordered)
+}
+
+#[test]
+fn bounded_admission_reciprocal_authenticated_peers_reject_while_both_owners_are_full() {
+    use crate::peer::server::LocalPageService;
+    let env = racer_io::Env::host();
+    let mut a = fixture(&env);
+    let mut b = fixture(&env);
+    let (pa, _) = install_peers(&env, &mut a, Some(0));
+    let (pb, _) = install_peers(&env, &mut b, Some(1));
+    let graph = |f: &Fixture| {
+        f.read_graph(
+            &env,
+            Rc::new(f.fill.clone()),
+            &f.membership,
+            ReadGraphSettings {
+                name: "reciprocal",
+                snapshots: 4,
+                metadata: 16,
+                window: 1,
+                stall: Duration::from_secs(10),
+                seed: None,
+            },
+        )
+    };
+    let (ca, _ea, _) = graph(&a);
+    let (cb, _eb, _) = graph(&b);
+    let held_a = a
+        .fill
+        .dependencies
+        .admission
+        .reserve(
+            None,
+            ResourceClass::Flight,
+            a.fill.dependencies.admission.limit(ResourceClass::Flight),
+        )
+        .unwrap();
+    let held_b = b
+        .fill
+        .dependencies
+        .admission
+        .reserve(
+            None,
+            ResourceClass::Flight,
+            b.fill.dependencies.admission.limit(ResourceClass::Flight),
+        )
+        .unwrap();
+    let make = |from: &Fixture, signer: &ScriptedPeers, to: usize, id: u8| {
+        let attempt = crate::model::AttemptId([id; 16]);
+        let request = PeerRequest {
+            operation: PeerOperation::Page {
+                page: from.page.clone(),
+                mode: FetchMode::Acquire,
+            },
+            route: crate::topology::RouteBudget {
+                membership: from.membership.version,
+                request: from.scope.request,
+                attempt,
+                destination: node(to),
+                remaining_attempts: 4,
+                deadline: from.scope.deadline,
+            },
+            origin: from
+                .fill
+                .dependencies
+                .credentials
+                .seal(&from.context, attempt, &from.scope)
+                .unwrap(),
+        };
+        let (signed, _) = signer.signing[signer.local]
+            .authenticate_request(request)
+            .unwrap();
+        signer.signing[to].verify_request(signed).unwrap()
+    };
+    let mut ab = cb.serve_peer(make(&a, &pa, pb.local, 71), a.membership.clone(), &a.scope);
+    let mut ba = ca.serve_peer(make(&b, &pb, pa.local, 72), b.membership.clone(), &b.scope);
+    let mut ab_done = false;
+    let mut ba_done = false;
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    for _ in 0..16 {
+        if !ab_done && let Poll::Ready(result) = ab.as_mut().poll(&mut cx) {
+            assert!(matches!(result, Ok(PeerResponse::Overloaded)));
+            ab_done = true;
+        }
+        if !ba_done && let Poll::Ready(result) = ba.as_mut().poll(&mut cx) {
+            assert!(matches!(result, Ok(PeerResponse::Overloaded)));
+            ba_done = true;
+        }
+        if ab_done && ba_done {
+            break;
+        }
+    }
+    assert!(
+        ab_done && ba_done,
+        "reciprocal admission must finish without advancing deadlines"
+    );
+    assert!(a.scope.check().is_ok() && b.scope.check().is_ok());
+    assert_eq!(a.fill.dependencies.flights.admission_state(), (0, 0, false));
+    assert_eq!(b.fill.dependencies.flights.admission_state(), (0, 0, false));
+    assert_eq!((a.origin.calls.get(), b.origin.calls.get()), (0, 0));
+    drop((ab, ba, held_a, held_b));
+}
+
+#[test]
+fn bounded_admission_authenticated_remote_saturation_exits_without_request_expiry() {
+    let env = racer_io::Env::host();
+    let mut target = fixture(&env);
+    install_peers(&env, &mut target, Some(0));
+    let (receiver, _endpoint, _) = target.read_graph(
+        &env,
+        Rc::new(target.fill.clone()),
+        &target.membership,
+        ReadGraphSettings {
+            name: "flight-pressure",
+            snapshots: 4,
+            metadata: 16,
+            window: 1,
+            stall: Duration::from_secs(10),
+            seed: None,
+        },
+    );
+    let admission = target.fill.dependencies.admission.clone();
+    let held = admission
+        .reserve(
+            None,
+            ResourceClass::Flight,
+            admission.limit(ResourceClass::Flight),
+        )
+        .unwrap();
+    let mut source = fixture(&env);
+    let (peers, ordered) = install_peers(&env, &mut source, None);
+    *peers.receiver.borrow_mut() = Some(receiver);
+    peers.replies.borrow_mut().extend([
+        (ordered[0].clone(), Reply::Serve),
+        (ordered[1].clone(), Reply::Miss),
+        (ordered[2].clone(), Reply::Miss),
+    ]);
+    let mut budget = AcquisitionBudget::new(source.scope.deadline.0, 16);
+    let result = acquire(&mut source, &mut budget);
+    assert!(result.is_err());
+    assert!(
+        source.scope.check().is_ok(),
+        "remote pressure must not wait for original expiry"
+    );
+    assert!(
+        peers.calls.borrow().len() >= 2,
+        "actual overloaded receiver must allow fallback"
+    );
+    assert_eq!(
+        target.fill.dependencies.flights.admission_state(),
+        (0, 0, false)
+    );
+    assert_eq!(target.origin.calls.get(), 0);
+    drop(held);
+}
+
+#[test]
+fn serial_zero_grant_reaches_real_pending_and_disk_copy() {
+    let env = racer_io::Env::host();
+    for (disk, missing) in [(false, false), (true, false), (false, true)] {
+        let mut target = fixture(&env);
+        target.reactor.init().unwrap();
+        let _ = futures::executor::block_on(target.fill.dependencies.writer.open()).unwrap();
+        let mut seed_budget = AcquisitionBudget::new(target.scope.deadline.0, 4);
+        let seeded = if missing {
+            None
+        } else {
+            Some(acquire(&mut target, &mut seed_budget).unwrap())
+        };
+        let expected = seeded
+            .as_ref()
+            .map(|p| p.ciphertext.bytes().to_vec())
+            .unwrap_or_default();
+        if disk {
+            assert_eq!(
+                drive_disk(
+                    &target,
+                    target.fill.dependencies.writer.progress(1, &target.scope)
+                )
+                .unwrap(),
+                1
+            );
+        }
+        drop(seeded);
+        target
+            .fill
+            .dependencies
+            .memory
+            .remove_cache(&target.context.object.cache)
+            .unwrap();
+        assert!(
+            target
+                .fill
+                .dependencies
+                .memory
+                .ciphertext(&target.page)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            target
+                .fill
+                .dependencies
+                .writer
+                .copy_only(&target.page)
+                .unwrap()
+                .is_none(),
+            disk || missing
+        );
+        install_peers(&env, &mut target, Some(2));
+        let (receiver, endpoint, _) = target.read_graph(
+            &env,
+            Rc::new(target.fill.clone()),
+            &target.membership,
+            ReadGraphSettings {
+                name: "zero-grant",
+                snapshots: 4,
+                metadata: 16,
+                window: 1,
+                stall: Duration::from_secs(10),
+                seed: None,
+            },
+        );
+        let mut source = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut source, None);
+        *peers.receiver.borrow_mut() = Some(receiver);
+        peers.replies.borrow_mut().extend([
+            (ordered[0].clone(), Reply::Deadline),
+            (ordered[1].clone(), Reply::Deadline),
+            (ordered[2].clone(), Reply::Serve),
+        ]);
+        let scope = source.scope.clone();
+        let mut budget = crate::read::range_stream::client_page_budget_for_test(scope.deadline.0);
+        let fill = source.fill.clone();
+        let context = OriginContext {
+            object: source.context.object.clone(),
+            metadata: None,
+            authorization: None,
+        };
+        let mut read = Box::pin(fill.acquire(
+            source.page.clone(),
+            source.membership.clone(),
+            &context,
+            &scope,
+            &mut budget,
+        ));
+        let mut result = None;
+        for _ in 0..4096 {
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            for f in [&mut source, &mut target] {
+                f.fill.drivers().poll(&mut cx, 64);
+                crate::lifecycle::Service::poll_budgeted(&mut f.engine, &mut cx, 64).unwrap();
+                f.crypto.poll_budgeted(64).unwrap();
+            }
+            target.reactor.poll_budgeted(64).unwrap();
+            if let Poll::Ready(done) = read.as_mut().poll(&mut cx) {
+                result = Some(done);
+                break;
+            }
+            if disk {
+                target.reactor.wait(Duration::from_millis(1)).unwrap();
+            }
+        }
+        drop(read);
+        let calls = peers.calls.borrow();
+        assert_eq!(calls.iter().map(|c| c.2).collect::<Vec<_>>(), [3, 2, 0]);
+        assert_eq!(
+            calls.iter().map(|c| c.1).collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert!(calls.iter().all(|c| c.4 == scope.deadline.0));
+        assert_eq!(budget.remaining_attempts(), 0);
+        assert_eq!(scope.check(), Ok(()));
+        assert_eq!(source.origin.calls.get(), 0);
+        assert_eq!(
+            target.origin.calls.get(),
+            usize::from(!missing),
+            "only fixture seeding uses origin"
+        );
+        let result = result.expect("bounded coordinator completion");
+        if missing {
+            assert!(matches!(result, Err(Error::Unavailable)));
+            assert_unpublished(&source);
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result.plaintext.bytes(), b"abc");
+            assert_eq!(result.ciphertext.bytes(), expected);
+        }
+        drop(calls);
+        // Independent signed control with the SAME original ceiling and last-route
+        // allowance, not a retry or a replenishment of the exhausted acquisition.
+        peers.reply(&ordered[2], Reply::Serve);
+        let mut control_budget = AcquisitionBudget::new(scope.deadline.0, 1);
+        let operation = PeerOperation::Page {
+            page: source.page.clone(),
+            mode: FetchMode::CopyOnly,
+        };
+        let mut control = Box::pin(fill.dependencies.candidates.request(
+            &source.membership,
+            &ordered[2],
+            &context,
+            &operation,
+            FetchMode::CopyOnly,
+            &scope,
+            &mut control_budget,
+            1,
+        ));
+        let mut copy = None;
+        for _ in 0..4096 {
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            source.fill.drivers().poll(&mut cx, 64);
+            target.fill.drivers().poll(&mut cx, 64);
+            crate::lifecycle::Service::poll_budgeted(&mut target.engine, &mut cx, 64).unwrap();
+            target.crypto.poll_budgeted(64).unwrap();
+            target.reactor.poll_budgeted(64).unwrap();
+            if let Poll::Ready(done) = control.as_mut().poll(&mut cx) {
+                copy = Some(done);
+                break;
+            }
+            target.reactor.wait(Duration::from_millis(1)).unwrap();
+        }
+        let copy = copy.expect("bounded signed copy completion").unwrap();
+        drop(control);
+        if missing {
+            assert!(matches!(copy.response(), PeerResponse::Miss));
+        } else {
+            let PeerResponse::Page { ciphertext, .. } = copy.response() else {
+                panic!("signed copy")
+            };
+            assert_eq!(ciphertext.bytes(), expected);
+        }
+        assert_eq!(control_budget.remaining_attempts(), 0);
+        assert_eq!(scope.check(), Ok(()));
+        drop(endpoint);
+    }
+}
+
+#[test]
+fn serial_zero_grant_copy_failures_and_positive_grant_acquire() {
+    let env = racer_io::Env::host();
+    let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
+    for attempts in [8, 16] {
+        for case in ["good", "corrupt", "missing", "auth", "cancel"] {
+            let captured = crate::telemetry::capture();
+            let mut f = fixture(&env);
+            let (peers, ordered) = install_peers(&env, &mut f, None);
+            let failures = crate::telemetry::Failures::default();
+            let mut deps = f.fill.dependencies.clone();
+            deps.candidates = Rc::new(
+                CandidatePolicy::new(
+                    node(peers.local),
+                    Rc::new(Placement::new(16)),
+                    peers.requester(),
+                    deps.credentials.clone(),
+                    Arc::new(crate::control::cell::PublicationCell::new(
+                        crate::control::Snapshot::retention(2),
+                    )),
+                    racer_io::WorkerCtx::host(),
+                    drivers.clone(),
+                )
+                .with_observer(failures.observer(WorkerId(0))),
+            );
+            f.fill = Fill::new(deps);
+            let good = encrypted_copy(&mut f);
+            let bad = unusable_copy(&f, &good, false);
+            let last = match case {
+                "good" => Reply::Copy(good.clone()),
+                "corrupt" => Reply::Copy(bad.clone()),
+                "missing" => Reply::Miss,
+                "auth" => Reply::Unauthorized,
+                "cancel" => Reply::Cancel(f.scope.clone()),
+                _ => unreachable!(),
+            };
+            peers.replies.borrow_mut().extend([
+                (ordered[0].clone(), Reply::Deadline),
+                (ordered[1].clone(), Reply::Copy(bad)),
+                (ordered[2].clone(), last),
+            ]);
+            let deadline = f.scope.deadline.0;
+            let mut budget = AcquisitionBudget::new(deadline, attempts);
+            let result = acquire(&mut f, &mut budget);
+            match case {
+                "good" => {
+                    let result = result.unwrap();
+                    assert_eq!(result.plaintext.bytes(), b"abc");
+                    assert_eq!(result.ciphertext.bytes(), good.ciphertext.bytes());
+                }
+                // A last owner whose answer fails verification is that owner's unusable copy,
+                // not the read's end (formerly terminal `Unauthorized`).
+                "cancel" => assert!(matches!(result, Err(Error::Canceled))),
+                _ => assert!(matches!(result, Err(Error::Unavailable))),
+            }
+            if case != "good" {
+                assert_unpublished(&f);
+            }
+            let calls = peers.calls.borrow();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(
+                calls.iter().map(|c| c.1).collect::<Vec<_>>(),
+                [false, false, attempts == 8]
+            );
+            assert_eq!(
+                calls.iter().map(|c| c.2).collect::<Vec<_>>(),
+                if attempts == 8 {
+                    vec![3, 2, 0]
+                } else {
+                    vec![5, 5, 3]
+                }
+            );
+            assert!(calls.iter().all(|c| c.4 == deadline));
+            assert_eq!(budget.remaining_attempts(), 0);
+            assert_eq!(budget.deadline(), deadline);
+            assert_eq!(f.origin.calls.get(), 0);
+            assert_eq!(f.crypto.outstanding(), 0);
+            let diagnostics = captured.text();
+            if case == "good" {
+                assert!(
+                    !diagnostics.contains("stage=candidate-final"),
+                    "{diagnostics}"
+                );
+            } else {
+                assert_eq!(
+                    diagnostics.matches("stage=candidate-final").count(),
+                    1,
+                    "{diagnostics}"
+                );
+                let last = diagnostics
+                    .lines()
+                    .rfind(|line| line.contains("rank=2"))
+                    .unwrap();
+                assert!(
+                    last.contains(if attempts == 8 {
+                        "acquire=false"
+                    } else {
+                        "acquire=true"
+                    }),
+                    "{last}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn serial_zero_grant_cancel_waits_for_accepted_copy_fence() {
+    let env = racer_io::Env::host();
+    let mut f = fixture(&env);
+    let (peers, ordered) = install_peers(&env, &mut f, None);
+    let copy = encrypted_copy(&mut f);
+    let allocation = Arc::downgrade(&copy.ciphertext.inner);
+    let accepted = Rc::new(Cell::new(false));
+    let completed = Rc::new(Cell::new(false));
+    peers.replies.borrow_mut().extend([
+        (ordered[0].clone(), Reply::Deadline),
+        (ordered[1].clone(), Reply::Deadline),
+        (
+            ordered[2].clone(),
+            Reply::FencedCopy(copy, accepted.clone(), completed.clone()),
+        ),
+    ]);
+    let policy = f.fill.dependencies.candidates.clone();
+    let candidates = policy.candidates(f.membership.clone(), &f.context.object, f.page.number);
+    let operation = PeerOperation::Page {
+        page: f.page.clone(),
+        mode: FetchMode::Acquire,
+    };
+    let deadline = f.scope.deadline.0;
+    let mut budget = crate::read::range_stream::client_page_budget_for_test(deadline);
+    let mut resolve =
+        policy.resolve_with_budget(candidates, &f.context, operation, &f.scope, &mut budget);
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    assert!(resolve.as_mut().poll(&mut cx).is_pending());
+    assert!(accepted.get());
+    assert!(allocation.upgrade().is_some());
+    assert_eq!(
+        peers
+            .calls
+            .borrow()
+            .iter()
+            .map(|c| (c.1, c.2))
+            .collect::<Vec<_>>(),
+        [(false, 3), (false, 2), (true, 0)]
+    );
+    f.scope.cancel().unwrap();
+    assert!(
+        resolve.as_mut().poll(&mut cx).is_pending(),
+        "cancellation is not a completion fence"
+    );
+    assert!(
+        allocation.upgrade().is_some(),
+        "accepted buffer remains owned"
+    );
+    completed.set(true);
+    assert!(matches!(
+        resolve.as_mut().poll(&mut cx),
+        Poll::Ready(Err(Error::Canceled))
+    ));
+    drop(resolve);
+    assert!(allocation.upgrade().is_none());
+    assert_eq!(budget.remaining_attempts(), 0);
+    assert_eq!(budget.deadline(), deadline);
+    assert_eq!(peers.calls.borrow().len(), 3);
+    assert_eq!(f.origin.calls.get(), 0);
+    assert_eq!(f.crypto.outstanding(), 0);
+    assert_unpublished(&f);
+}
+
+#[test]
+fn serial_zero_grant_predicate_matches_unpartitioned_remote_grant() {
+    let env = racer_io::Env::host();
+    for attempts in 0u32..=16 {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, None);
+        peers.reply(&ordered[0], Reply::Copy(encrypted_copy(&mut f)));
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts);
+        let result = acquire(&mut f, &mut budget);
+        let calls = peers.calls.borrow();
+        if attempts == 0 {
+            assert!(matches!(result, Err(Error::Unavailable)));
+            assert!(calls.is_empty());
+            continue;
+        }
+        assert_eq!(result.unwrap().plaintext.bytes(), b"abc");
+        assert_eq!(calls.len(), 1);
+        let grant = (attempts - 1).div_ceil(3);
+        assert_eq!(calls[0].2, grant);
+        assert_eq!(calls[0].1, grant == 0);
+        assert_eq!(budget.remaining_attempts() + 1 + grant, attempts);
+    }
+}
+
+fn encrypted_copy(f: &mut Fixture) -> CiphertextCopy {
+    let admission = &f.fill.dependencies.admission;
+    let plaintext = admission
+        .reserve(Some(&f.context.object.cache), ResourceClass::Plaintext, 3)
+        .unwrap();
+    let ciphertext = admission
+        .reserve(Some(&f.context.object.cache), ResourceClass::Ciphertext, 19)
+        .unwrap();
+    let mut plaintext = f.fill.dependencies.buffers.plaintext(plaintext, 3).unwrap();
+    plaintext.bytes_mut().unwrap().copy_from_slice(b"abc");
+    let (_, ciphertext) = drive(
+        f.fill.dependencies.crypto.encrypt(
+            f.page.clone(),
+            racer_wire::object::PageSize::DEFAULT,
+            plaintext,
+            ciphertext,
+            &f.scope,
+        ),
+        &mut f.engine,
+        &f.crypto,
+        f.fill.drivers(),
+    )
+    .unwrap();
+    CiphertextCopy {
+        metadata: f.origin.metadata.clone(),
+        ciphertext,
+    }
+}
+
+#[test]
+fn retained_small_copy_admits_actual_plaintext_with_live_pressure() {
+    let env = racer_io::Env::host();
+    // Pooled plaintext is charged at one 4 KiB granule, not a full page.
+    for free in [4096, 8192] {
+        let mut f = fixture(&env);
+        let copy = encrypted_copy(&mut f);
+        let admission = f.fill.dependencies.admission.clone();
+        let pressure = admission
+            .reserve(
+                None,
+                ResourceClass::Plaintext,
+                admission.limit(ResourceClass::Plaintext) - free,
+            )
+            .unwrap();
+        f.fill
+            .dependencies
+            .memory
+            .publish_ciphertext(crate::memory::UnverifiedPage {
+                copy: copy.clone(),
+                disk_token: None,
+            })
+            .unwrap();
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+        let result = drive(
+            f.fill.acquire(
+                f.page.clone(),
+                f.membership.clone(),
+                &f.context,
+                &f.scope,
+                &mut budget,
+            ),
+            &mut f.engine,
+            &f.crypto,
+            f.fill.drivers(),
+        )
+        .expect("known three-byte ciphertext must not require a full plaintext page");
+        assert_eq!(result.plaintext.bytes(), b"abc");
+        assert!(Arc::ptr_eq(
+            &copy.ciphertext.inner,
+            &result.ciphertext.inner
+        ));
+        assert_eq!(
+            pressure.amount(),
+            admission.limit(ResourceClass::Plaintext) - free
+        );
+        assert_eq!(
+            admission.used(ResourceClass::Plaintext),
+            pressure.amount() + 4096
+        );
+        assert_eq!(f.origin.calls.get(), 0);
+        assert_eq!(budget.remaining_attempts(), 8);
+        assert_eq!(f.crypto.outstanding(), 0);
+    }
+}
+
+#[test]
+fn known_copy_admission_validates_before_reclaim_and_preserves_failures() {
+    let env = racer_io::Env::host();
+    for case in ["success", "short", "metadata", "identity"] {
+        let mut f = fixture(&env);
+        let mut copy = encrypted_copy(&mut f);
+        let admission = f.fill.dependencies.admission.clone();
+        if case == "metadata" {
+            copy.metadata.length = 4;
+        }
+        if case == "identity" {
+            f.page.number = PageNumber(1);
+        }
+        let free = if case == "short" { 4095 } else { 4096 };
+        let pressure = admission
+            .reserve(
+                None,
+                ResourceClass::Plaintext,
+                admission.limit(ResourceClass::Plaintext) - free,
+            )
+            .unwrap();
+        let before = pressure.amount();
+        let result = f.fill.reserve_copy_plaintext(&f.page, &copy).map(|_| ());
+        match case {
+            "success" => assert!(result.is_ok(), "{result:?}"),
+            "short" => assert_eq!(result, Err(Error::Overloaded)),
+            _ => assert_eq!(result, Err(Error::CorruptRecord)),
+        }
+        assert_eq!(pressure.amount(), before);
+        assert_eq!(f.crypto.outstanding(), 0);
+        assert_eq!(f.origin.calls.get(), 0);
+        if case != "success" {
+            assert!(
+                f.fill
+                    .dependencies
+                    .memory
+                    .ciphertext(&f.page)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(admission.used(ResourceClass::Plaintext), before);
+        }
+    }
+}
+
+#[test]
+fn known_copy_reclaims_only_idle_bytes_after_validation() {
+    let env = racer_io::Env::host();
+    let mut f = fixture(&env);
+    let copy = encrypted_copy(&mut f);
+    let admission = f.fill.dependencies.admission.clone();
+    let mut descriptor = copy.metadata.immutable();
+    descriptor.version.etag = StrongEtag::test_value("busy");
+    let busy = crate::memory::tests::bundle_for(&admission, descriptor.clone());
+    f.fill.dependencies.memory.publish(busy.clone()).unwrap();
+    descriptor.version.etag = StrongEtag::test_value("idle");
+    let idle = crate::memory::tests::bundle_for(&admission, descriptor);
+    let idle_id = idle.plaintext.page().clone();
+    f.fill.dependencies.memory.publish(idle).unwrap();
+    // Only the busy reader's plaintext is charged; the cache released the idle
+    // page's plaintext at publication. Leave room for exactly one small page,
+    // charged at its 4 KiB pooled granule.
+    assert_eq!(admission.used(ResourceClass::Plaintext), 4096);
+    let pressure = admission
+        .reserve(
+            None,
+            ResourceClass::Plaintext,
+            admission.limit(ResourceClass::Plaintext)
+                - admission.used(ResourceClass::Plaintext)
+                - 4096,
+        )
+        .unwrap();
+    let mut wrong = copy.clone();
+    wrong.metadata.length = 4;
+    assert!(matches!(
+        f.fill.reserve_copy_plaintext(&f.page, &wrong),
+        Err(Error::CorruptRecord)
+    ));
+    assert!(
+        f.fill
+            .dependencies
+            .memory
+            .ciphertext(&idle_id)
+            .unwrap()
+            .is_some()
+    );
+    let reservation = f.fill.reserve_copy_plaintext(&f.page, &copy).unwrap();
+    assert_eq!(reservation.amount(), 4096);
+    // Plaintext admission never needs to evict cached ciphertext.
+    assert!(
+        f.fill
+            .dependencies
+            .memory
+            .ciphertext(&idle_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.fill
+            .dependencies
+            .memory
+            .get(busy.plaintext.page())
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(busy.plaintext.bytes(), &[1; 3]);
+    assert_eq!(
+        admission.used(ResourceClass::Plaintext),
+        pressure.amount() + 8192
+    );
+}
+
+#[test]
+fn known_copy_full_page_still_requires_full_plaintext_admission() {
+    let env = racer_io::Env::host();
+    let mut f = fixture_with(&env, PAGE_BYTES, None);
+    let admission = f.fill.dependencies.admission.clone();
+    let plaintext = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
+    let plaintext = f
+        .fill
+        .dependencies
+        .buffers
+        .plaintext(plaintext, PAGE_BYTES as usize)
+        .unwrap();
+    let ciphertext = admission
+        .reserve(
+            Some(&f.context.object.cache),
+            ResourceClass::Ciphertext,
+            PAGE_BYTES as usize + 16,
+        )
+        .unwrap();
+    let (_, ciphertext) = drive(
+        f.fill.dependencies.crypto.encrypt(
+            f.page.clone(),
+            racer_wire::object::PageSize::DEFAULT,
+            plaintext,
+            ciphertext,
+            &f.scope,
+        ),
+        &mut f.engine,
+        &f.crypto,
+        f.fill.drivers(),
+    )
+    .unwrap();
+    let copy = CiphertextCopy {
+        metadata: f.origin.metadata.clone(),
+        ciphertext,
+    };
+    let pressure = admission
+        .reserve(
+            None,
+            ResourceClass::Plaintext,
+            admission.limit(ResourceClass::Plaintext) - PAGE_BYTES as usize + 1,
+        )
+        .unwrap();
+    assert!(matches!(
+        f.fill.reserve_copy_plaintext(&f.page, &copy),
+        Err(Error::Overloaded)
+    ));
+    drop(pressure);
+    let reservation = f.fill.reserve_copy_plaintext(&f.page, &copy).unwrap();
+    assert_eq!(reservation.amount(), PAGE_BYTES as usize);
+}
+
+/// In-process peer mesh recording source, destination, and route budgets.
+struct Mesh {
+    signing: Vec<Forwarding>,
+
+    nodes: RefCell<Vec<Rc<crate::read::Coordinator>>>,
+
+    // Keep the recorded wire facts directly comparable in fixture assertions.
+    #[allow(clippy::type_complexity)]
+    calls: RefCell<Vec<(NodeId, NodeId, bool, u32, ())>>,
+
+    unavailable: RefCell<Vec<NodeId>>,
+
+    admissions: Vec<Rc<crate::admission::Quotas>>,
+}
+struct Peer {
+    mesh: Rc<Mesh>,
+    local: usize,
+}
+impl Peer {
+    fn request<'a>(
+        &'a self,
+        request: PeerRequest,
+        membership: std::sync::Arc<crate::topology::Membership>,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, VerifiedResponse> {
+        Box::pin(async move {
+            let destination = request.route.destination.clone();
+            let copy = matches!(
+                request.operation,
+                PeerOperation::Page {
+                    mode: FetchMode::CopyOnly,
+                    ..
+                }
+            );
+            self.mesh.calls.borrow_mut().push((
+                node(self.local),
+                destination.clone(),
+                copy,
+                request.route.remaining_attempts,
+                // Exchanges carry no link budget.
+                (),
+            ));
+            let remote = (0..4).find(|i| node(*i) == destination).unwrap();
+            let (signed, binding) = self.mesh.signing[self.local].authenticate_request(request)?;
+            let admitted = self.mesh.signing[remote].verify_request(signed)?;
+            let reply_binding = admitted.binding().clone();
+            if self.mesh.calls.borrow().len() == 1 {
+                let mut polls = 0;
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    if polls >= 4 {
+                        Poll::Ready(())
+                    } else {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+            let response = if self.mesh.unavailable.borrow().contains(&destination) {
+                PeerResponse::Unavailable
+            } else {
+                let coordinator = self.mesh.nodes.borrow()[remote].clone();
+                crate::peer::server::LocalPageService::serve_peer(
+                    &*coordinator,
+                    admitted,
+                    membership,
+                    scope,
+                )
+                .await?
+            };
+            // Match wire reception: the requester owns ciphertext admission,
+            // not the destination's allocation from this in-process mesh.
+            let response = match response {
+                PeerResponse::Page {
+                    metadata,
+                    ciphertext,
+                } => {
+                    let admission = &self.mesh.admissions[self.local];
+                    let copy = crate::memory::BufferPool::new(admission.clone()).ciphertext(
+                        admission.reserve(
+                            Some(&metadata.version.object.cache),
+                            ResourceClass::Ciphertext,
+                            ciphertext.bytes().len(),
+                        )?,
+                        ciphertext.envelope().clone(),
+                        ciphertext.bytes(),
+                    )?;
+                    PeerResponse::Page {
+                        metadata,
+                        ciphertext: copy,
+                    }
+                }
+                other => other,
+            };
+            let response =
+                self.mesh.signing[remote].authenticate_response(&reply_binding, response);
+            let response = response?;
+            self.mesh.signing[self.local].verify_response(response, &binding)
+        })
+    }
+}
+
+#[test]
+fn cold_backup_coordinators_probe_predecessors_then_reach_origin_with_original_budget() {
+    let env = racer_io::Env::host();
+    let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
+    for target_rank in [1usize, 2] {
+        let mut fixtures: Vec<_> = (0..4).map(|_| fixture(&env)).collect();
+        let (_, ordered) = install_peers(&env, &mut fixtures[0], None);
+        let membership = fixtures[0].membership.clone();
+        let source = (0..4).find(|i| !ordered.contains(&node(*i))).unwrap();
+        let target = (0..4).find(|i| node(*i) == ordered[target_rank]).unwrap();
+        let mesh = Rc::new(Mesh {
+            signing: network(&env, 4).into_iter().map(Forwarding::new).collect(),
+            nodes: RefCell::new(Vec::new()),
+            calls: RefCell::new(Vec::new()),
+            unavailable: RefCell::new(ordered[..target_rank].to_vec()),
+            admissions: fixtures
+                .iter()
+                .map(|f| f.fill.dependencies.admission.clone())
+                .collect(),
+        });
+        let mut endpoints = Vec::new();
+        for (i, f) in fixtures.iter_mut().enumerate() {
+            f.membership = membership.clone();
+            let peers = Rc::new(Peer {
+                mesh: mesh.clone(),
+                local: i,
+            });
+            let policy = CandidatePolicy::new(
+                node(i),
+                Rc::new(Placement::new(16)),
+                Requester::scripted(env.ctx.clock.clone(), peers.clone(), Peer::request),
+                f.fill.dependencies.credentials.clone(),
+                Arc::new(crate::control::cell::PublicationCell::new(
+                    crate::control::Snapshot::retention(2),
+                )),
+                racer_io::WorkerCtx::host(),
+                drivers.clone(),
+            );
+            let mut deps = f.fill.dependencies.clone();
+            deps.candidates = Rc::new(policy);
+            f.fill = Fill::new(deps);
+            let (coordinator, endpoint, _) = f.read_graph(
+                &env,
+                Rc::new(f.fill.clone()),
+                &membership,
+                ReadGraphSettings {
+                    name: "cold",
+                    snapshots: 4,
+                    metadata: 16,
+                    window: 1,
+                    stall: Duration::from_secs(10),
+                    seed: None,
+                },
+            );
+            endpoints.push(endpoint);
+            mesh.nodes.borrow_mut().push(coordinator);
+        }
+        let attempts = if target_rank == 1 { 8 } else { 20 };
+        let mut budget = if target_rank == 1 {
+            crate::read::range_stream::client_page_budget_for_test(
+                fixtures[source].scope.deadline.0,
+            )
+        } else {
+            AcquisitionBudget::new(fixtures[source].scope.deadline.0, attempts)
+        };
+        assert_eq!(budget.remaining_attempts(), attempts);
+        let source_fill = fixtures[source].fill.clone();
+        let page = fixtures[source].page.clone();
+        let context = OriginContext {
+            object: fixtures[source].context.object.clone(),
+            metadata: None,
+            authorization: None,
+        };
+        let scope = fixtures[source].scope.clone();
+        let mut read =
+            Box::pin(source_fill.acquire(page, membership, &context, &scope, &mut budget));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut result = None;
+        for _ in 0..512 {
+            for f in &mut fixtures {
+                f.fill.drivers().poll(&mut cx, 64);
+                crate::lifecycle::Service::poll_budgeted(
+                    &mut f.engine,
+                    &mut std::task::Context::from_waker(futures::task::noop_waker_ref()),
+                    64,
+                )
+                .unwrap();
+                f.crypto.poll_budgeted(64).unwrap();
+            }
+            if let Poll::Ready(done) = read.as_mut().poll(&mut cx) {
+                result = Some(done);
+                break;
+            }
+        }
+        assert_eq!(
+            result
+                .expect("bounded cold coordinator read")
+                .unwrap_or_else(|e| panic!(
+                    "cold rank{target_rank} failed {e:?}; calls={:?}; origin={:?}",
+                    mesh.calls.borrow(),
+                    fixtures
+                        .iter()
+                        .map(|f| f.origin.calls.get())
+                        .collect::<Vec<_>>()
+                ))
+                .plaintext
+                .bytes(),
+            b"abc"
+        );
+        drop(read);
+        assert_eq!(fixtures[target].origin.calls.get(), 1);
+        for (i, f) in fixtures.iter().enumerate() {
+            if i != target {
+                assert_eq!(f.origin.calls.get(), 0);
+            }
+        }
+        let calls = mesh.calls.borrow();
+        // The target asks each predecessor once before its origin fetch.
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(from, _, _, _, _)| *from == node(target))
+                .count(),
+            target_rank
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|(from, to, copy, attempts, _)| *from == node(source)
+                    && *to == node(target)
+                    && !copy
+                    && *attempts > target_rank as u32)
+        );
+        assert!(budget.remaining_attempts() <= attempts);
+        drop(endpoints);
+    }
+}
+
+fn unusable_copy(f: &Fixture, good: &CiphertextCopy, missing_key: bool) -> CiphertextCopy {
+    let mut envelope = good.ciphertext.envelope().clone();
+    let mut bytes = good.ciphertext.bytes().to_vec();
+    if missing_key {
+        envelope.key_id = racer_wire::control::KeyId([99; 16]);
+    } else {
+        bytes[0] ^= 1;
+    }
+    let ciphertext = f
+        .fill
+        .dependencies
+        .buffers
+        .ciphertext(
+            f.fill
+                .dependencies
+                .admission
+                .reserve(
+                    Some(&f.context.object.cache),
+                    ResourceClass::Ciphertext,
+                    bytes.len(),
+                )
+                .unwrap(),
+            envelope,
+            bytes,
+        )
+        .unwrap();
+    let copy = CiphertextCopy {
+        metadata: good.metadata.clone(),
+        ciphertext,
+    };
+    validate_copy(&copy, &f.page, crate::model::PageSize::DEFAULT).unwrap(); // Structural checks cannot detect flipped ciphertext.
+    copy
+}
+
+#[test]
+fn corrupt_disk_decrypt_is_counted_without_publishing_plaintext() {
+    let env = racer_io::Env::host();
+    let mut f = fixture(&env);
+    let good = encrypted_copy(&mut f);
+    let bad = unusable_copy(&f, &good, false);
+    let dirty = f
+        .fill
+        .dependencies
+        .admission
+        .reserve(
+            Some(&f.context.object.cache),
+            ResourceClass::DirtyCiphertext,
+            bad.ciphertext.bytes().len(),
+        )
+        .unwrap();
+    f.fill.dependencies.writer.enqueue(bad, dirty).unwrap();
+    f.reactor.init().unwrap();
+    let _ = futures::executor::block_on(f.fill.dependencies.writer.open()).unwrap();
+    drive_disk(&f, f.fill.dependencies.writer.progress(1, &f.scope)).unwrap();
+    let result = drive_io(
+        f.fill.acquire_local_copy(&f.page, &f.scope, true),
+        &f.reactor,
+        &mut f.engine,
+        &f.crypto,
+        f.fill.drivers(),
+    )
+    .unwrap();
+    assert!(result.is_none());
+    assert_eq!(f.fill.metrics.count(Event::FillDecryptDiskCorrupt), 1);
+    assert_eq!(f.fill.metrics.count(Event::FillDecryptRetainedCorrupt), 0);
+    assert_eq!(f.fill.metrics.count(Event::FillDecryptPeerCorrupt), 0);
+    assert_unpublished(&f);
+    assert_eq!(f.origin.calls.get(), 0);
+}
+
+fn assert_published(f: &Fixture, result: &PageResult, persist: bool) {
+    result.validate_for(&f.page).unwrap();
+    assert_eq!(result.plaintext.bytes(), b"abc");
+    let cached = f.fill.dependencies.memory.get(&f.page).unwrap().unwrap();
+    assert_eq!(cached.ciphertext.bytes(), result.ciphertext.bytes());
+    let pending = f.fill.dependencies.writer.copy_only(&f.page).unwrap();
+    assert_eq!(pending.is_some(), persist);
+    if let Some(copy) = pending {
+        assert_eq!(copy.ciphertext.bytes(), result.ciphertext.bytes());
+    }
+    assert_eq!(f.crypto.outstanding(), 0);
+    assert_eq!(f.fill.drivers().pending(), 0);
+}
+
+fn assert_unpublished(f: &Fixture) {
+    assert!(
+        f.fill
+            .dependencies
+            .memory
+            .ciphertext(&f.page)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.fill
+            .dependencies
+            .writer
+            .copy_only(&f.page)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        f.fill.dependencies.admission.used(ResourceClass::Plaintext),
+        0
+    );
+    assert_eq!(
+        f.fill
+            .dependencies
+            .admission
+            .used(ResourceClass::DirtyCiphertext),
+        0
+    );
+    assert_eq!(f.crypto.outstanding(), 0);
+}
+
+#[test]
+fn unusable_peer_copy_advances_to_alternate_or_authorized_origin() {
+    let env = racer_io::Env::host();
+    for missing_key in [false, true] {
+        for (rank, use_origin) in [(None, false), (Some(2), false), (Some(2), true)] {
+            let mut f = fixture(&env);
+            let (peers, ordered) = install_peers(&env, &mut f, rank);
+            let good = encrypted_copy(&mut f);
+            let bad = unusable_copy(&f, &good, missing_key);
+            peers.replies.borrow_mut().extend([
+                (ordered[0].clone(), Reply::Copy(bad.clone())),
+                (
+                    ordered[1].clone(),
+                    Reply::Copy(if use_origin { bad } else { good.clone() }),
+                ),
+            ]);
+            let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+            let result = acquire(&mut f, &mut budget).unwrap();
+            assert_published(&f, &result, rank.is_some());
+            assert_eq!(f.origin.calls.get(), usize::from(use_origin));
+            assert_eq!(
+                f.fill.metrics.count(Event::OriginFill),
+                u64::from(use_origin)
+            );
+            assert_eq!(f.fill.metrics.count(Event::PeerHit), u64::from(!use_origin));
+            // Rank 0's unusable copy is why the walk reached origin.
+            assert_eq!(
+                f.fill.metrics.count(Event::OriginWalkRank0Unusable),
+                u64::from(use_origin)
+            );
+            assert_eq!(f.fill.metrics.count(Event::OriginWalkRank0Miss), 0);
+            assert_eq!(
+                f.fill.metrics.count(Event::FillDecryptPeerCorrupt),
+                if missing_key {
+                    0
+                } else if use_origin {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(f.fill.metrics.count(Event::FillDecryptDiskCorrupt), 0);
+            assert_eq!(f.fill.metrics.count(Event::FillDecryptRetainedCorrupt), 0);
+            assert_eq!(
+                f.fill.metrics.count(Event::CorruptMiss),
+                if missing_key {
+                    0
+                } else if use_origin {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert_eq!(f.fill.metrics.gauge(Gauge::ActiveFills), 0);
+            if !use_origin {
+                assert_eq!(result.ciphertext.bytes(), good.ciphertext.bytes());
+            }
+            let calls = peers.calls.borrow();
+            assert_eq!(calls.len(), 2);
+            // An owner asks rank 0 to acquire (one origin credit), then
+            // probes copy-only; a non-owner sends Acquire to both.
+            assert!(
+                calls
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (_, copy, credits, (), deadline))| {
+                        let delegated = rank.is_some() && i == 0;
+                        *copy == (rank.is_some() && !delegated)
+                            && (!delegated || *credits == 1)
+                            && *deadline == f.scope.deadline.0
+                    })
+            );
+            // Both probes retain later candidates or local origin as a fallback.
+            // Only local time shares advance; signed authority never renews.
+            let deadlines = peers.local_deadlines.borrow();
+            assert_eq!(deadlines.len(), 2);
+            assert!(deadlines.iter().all(|(overall, share)| *share < *overall));
+            assert!(deadlines[0].1 < deadlines[1].1);
+            let spent: u32 = calls.iter().map(|(_, _, credits, _, _)| 1 + credits).sum();
+            assert_eq!(
+                budget.remaining_attempts(),
+                8 - spent - f.origin.calls.get() as u32
+            );
+            assert_eq!(budget.deadline(), f.scope.deadline.0);
+        }
+    }
+}
+
+#[test]
+fn peer_ciphertext_from_another_version_cannot_be_published_under_the_pin() {
+    let env = racer_io::Env::host();
+    let mut f = fixture(&env);
+    let (peers, ordered) = install_peers(&env, &mut f, Some(1));
+    let pinned = f.page.version.etag.clone();
+    f.page.version.etag = StrongEtag::test_value("different-version");
+    let other = encrypted_copy(&mut f);
+    f.page.version.etag = pinned;
+    // The signed response claims the requested pin but the AEAD bytes were
+    // encrypted under another version. Structural and signature checks pass.
+    let mut envelope = other.ciphertext.envelope().clone();
+    envelope.page = f.page.clone();
+    let bytes = other.ciphertext.bytes().to_vec();
+    let ciphertext = f
+        .fill
+        .dependencies
+        .buffers
+        .ciphertext(
+            f.fill
+                .dependencies
+                .admission
+                .reserve(
+                    Some(&f.context.object.cache),
+                    ResourceClass::Ciphertext,
+                    bytes.len(),
+                )
+                .unwrap(),
+            envelope,
+            bytes,
+        )
+        .unwrap();
+    peers.reply(
+        &ordered[0],
+        Reply::Copy(CiphertextCopy {
+            metadata: f.origin.metadata.clone(),
+            ciphertext,
+        }),
+    );
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+    let result = acquire(&mut f, &mut budget).unwrap();
+    assert_published(&f, &result, true);
+    assert_eq!(f.origin.calls.get(), 1);
+    assert_eq!(peers.calls.borrow().len(), 1);
+    assert_eq!(result.metadata.version, f.page.version);
+    assert_ne!(result.ciphertext.bytes(), other.ciphertext.bytes());
+}
+
+#[test]
+fn origin_version_miss_checks_every_later_copy_without_claiming_false_absence() {
+    let env = racer_io::Env::host();
+    for healthy_last in [false, true] {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, Some(0));
+        f.origin.version_unavailable.set(true);
+        let good = encrypted_copy(&mut f);
+        let bad = unusable_copy(&f, &good, false);
+        peers.replies.borrow_mut().extend([
+            (ordered[1].clone(), Reply::Copy(bad.clone())),
+            (
+                ordered[2].clone(),
+                Reply::Copy(if healthy_last { good.clone() } else { bad }),
+            ),
+        ]);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+        let result = acquire(&mut f, &mut budget);
+        if healthy_last {
+            let result = result.unwrap();
+            assert_eq!(result.ciphertext.bytes(), good.ciphertext.bytes());
+            assert_published(&f, &result, true);
+        } else {
+            assert!(matches!(result, Err(Error::Unavailable)));
+            assert_unpublished(&f);
+        }
+        assert_eq!(f.origin.calls.get(), 1);
+        assert_eq!(peers.calls.borrow().len(), 2);
+        assert!(
+            peers
+                .calls
+                .borrow()
+                .iter()
+                .all(|(_, copy, credits, _, _)| *copy && *credits == 0)
+        );
+        assert_eq!(budget.remaining_attempts(), 5);
+    }
+}
+
+#[test]
+fn corrupt_predecessor_evidence_survives_origin_and_later_copy_misses() {
+    let env = racer_io::Env::host();
+    let mut f = fixture(&env);
+    let (peers, ordered) = install_peers(&env, &mut f, Some(1));
+    f.origin.version_unavailable.set(true);
+    let good = encrypted_copy(&mut f);
+    let bad = unusable_copy(&f, &good, false);
+    peers.replies.borrow_mut().extend([
+        (ordered[0].clone(), Reply::Copy(bad)),
+        (ordered[2].clone(), Reply::Miss),
+    ]);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+    assert!(matches!(
+        acquire(&mut f, &mut budget),
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(f.origin.calls.get(), 1);
+    assert_eq!(peers.calls.borrow().len(), 2);
+    // Acquire to rank 0 (exchange and its origin credit), origin, and one
+    // remaining-copy probe.
+    assert_eq!(budget.remaining_attempts(), 4);
+    assert_unpublished(&f);
+}
+
+#[test]
+fn corrupt_copies_exhaust_sources_or_original_credits_without_origin_for_noncandidate() {
+    let env = racer_io::Env::host();
+    for (attempts, expected_calls, expected_error) in
+        [(8, 3, Error::Unavailable), (1, 1, Error::Unavailable)]
+    {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, None);
+        let good = encrypted_copy(&mut f);
+        let bad = unusable_copy(&f, &good, false);
+        peers.replies.borrow_mut().extend(
+            ordered
+                .iter()
+                .map(|n| (n.clone(), Reply::Copy(bad.clone()))),
+        );
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts);
+        assert!(matches!(acquire(&mut f, &mut budget), Err(error) if error == expected_error));
+        let calls = peers.calls.borrow();
+        assert_eq!(calls.len(), expected_calls);
+        assert_eq!(
+            budget.remaining_attempts()
+                + calls
+                    .iter()
+                    .map(|(_, _, credits, _, _)| 1 + credits)
+                    .sum::<u32>(),
+            attempts
+        );
+        assert_eq!(f.origin.calls.get(), 0);
+        assert_unpublished(&f);
+    }
+}
+
+#[test]
+fn unauthorized_after_corrupt_copy_falls_through_to_local_origin() {
+    let env = racer_io::Env::host();
+    let mut f = fixture(&env);
+    let (peers, ordered) = install_peers(&env, &mut f, Some(2));
+    let good = encrypted_copy(&mut f);
+    let bad = unusable_copy(&f, &good, false);
+    peers.replies.borrow_mut().extend([
+        (ordered[0].clone(), Reply::Copy(bad)),
+        (ordered[1].clone(), Reply::Unauthorized),
+    ]);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+    // Formerly terminal `Unauthorized`: a verification failure is rank 1's unusable copy, so
+    // the local rank 2 owner fetches from origin. Both failures are transient evidence.
+    assert!(acquire(&mut f, &mut budget).is_ok());
+    assert_eq!(f.origin.calls.get(), 1);
+    assert_eq!(peers.calls.borrow().len(), 2);
+    // The Acquire to rank 0 spends its exchange and rank 0's origin credit; rank 1 its exchange.
+    assert_eq!(budget.remaining_attempts(), 4);
+}
+
+#[test]
+fn corrupt_copy_cannot_extend_original_budget_deadline() {
+    let clock = racer_io::SimClock::new(921);
+    let sim_env = clock.ctx(0);
+    let env = racer_io::Env::new(racer_io::Driver::Uring, sim_env.clone());
+    let sim_ctx = sim_env.clone();
+    let mut f = fixture(&env);
+    let (peers, ordered) = install_peers(&env, &mut f, Some(2));
+    let good = encrypted_copy(&mut f);
+    let bad = unusable_copy(&f, &good, false);
+    peers.reply(&ordered[0], Reply::Copy(bad));
+    let deadline = sim_ctx.clock.now() + Duration::from_millis(100);
+    let mut budget = AcquisitionBudget::new(deadline, 8);
+    let mut future = Box::pin(f.fill.acquire_once(
+        &f.page,
+        f.membership.clone(),
+        &f.context,
+        &f.scope,
+        &mut budget,
+        true,
+    ));
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    assert!(future.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(f.crypto.outstanding(), 1);
+    // Complete AEAD while live, then resume fallback after the tighter budget
+    // deadline. The caller scope is still live and must not renew that deadline.
+    crate::lifecycle::Service::poll_budgeted(
+        &mut f.engine,
+        &mut std::task::Context::from_waker(futures::task::noop_waker_ref()),
+        64,
+    )
+    .unwrap();
+    clock.advance(Duration::from_millis(100));
+    assert!(matches!(
+        drive(future, &mut f.engine, &f.crypto, f.fill.drivers()),
+        Err(Error::DeadlineExceeded)
+    ));
+    assert_eq!(peers.calls.borrow().len(), 1);
+    // The Acquire to rank 0 spends its exchange and rank 0's origin credit.
+    assert_eq!(budget.remaining_attempts(), 6);
+    assert_eq!(budget.deadline(), deadline);
+    assert_eq!(f.origin.calls.get(), 0);
+    assert_unpublished(&f);
+}
+
+/// A non-owner in `Spread` mode sends its first Acquire to the owner chosen by
+/// its visiting order. A non-primary owner then checks its local copy and asks
+/// rank 0 to acquire, so rank 0 alone fills from origin.
+/// `Primary` mode keeps the primary-first order.
+#[test]
+fn replica_selection_orders_first_acquire_and_non_primary_owner_fills() {
+    use crate::read::candidates::ReplicaSelection;
+    let env = racer_io::Env::host();
+    let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
+    for selection in [ReplicaSelection::Primary, ReplicaSelection::Spread] {
+        let mut fixtures: Vec<_> = (0..4).map(|_| fixture(&env)).collect();
+        let (_, ordered) = install_peers(&env, &mut fixtures[0], None);
+        let membership = fixtures[0].membership.clone();
+        let source = (0..4).find(|i| !ordered.contains(&node(*i))).unwrap();
+        let mesh = Rc::new(Mesh {
+            signing: network(&env, 4).into_iter().map(Forwarding::new).collect(),
+            nodes: RefCell::new(Vec::new()),
+            calls: RefCell::new(Vec::new()),
+            unavailable: RefCell::new(Vec::new()),
+            admissions: fixtures
+                .iter()
+                .map(|f| f.fill.dependencies.admission.clone())
+                .collect(),
+        });
+        let mut endpoints = Vec::new();
+        let mut first_rank = None;
+        for (i, f) in fixtures.iter_mut().enumerate() {
+            f.membership = membership.clone();
+            let peers = Rc::new(Peer {
+                mesh: mesh.clone(),
+                local: i,
+            });
+            let policy = CandidatePolicy::new(
+                node(i),
+                Rc::new(Placement::new(16)),
+                Requester::scripted(env.ctx.clock.clone(), peers.clone(), Peer::request),
+                f.fill.dependencies.credentials.clone(),
+                Arc::new(crate::control::cell::PublicationCell::new(
+                    crate::control::Snapshot::retention(2),
+                )),
+                racer_io::WorkerCtx::host(),
+                drivers.clone(),
+            )
+            .with_replica_selection(selection);
+            if i == source {
+                let candidates =
+                    policy.candidates(membership.clone(), &f.context.object, f.page.number);
+                first_rank = policy
+                    .visit_order(&candidates, &f.context.object, f.page.number)
+                    .get(0);
+            }
+            let mut deps = f.fill.dependencies.clone();
+            deps.candidates = Rc::new(policy);
+            f.fill = Fill::new(deps);
+            let (coordinator, endpoint, _) = f.read_graph(
+                &env,
+                Rc::new(f.fill.clone()),
+                &membership,
+                ReadGraphSettings {
+                    name: "replica-selection",
+                    snapshots: 4,
+                    metadata: 16,
+                    window: 1,
+                    stall: Duration::from_secs(10),
+                    seed: None,
+                },
+            );
+            endpoints.push(endpoint);
+            mesh.nodes.borrow_mut().push(coordinator);
+        }
+        let first_rank = first_rank.unwrap();
+        match selection {
+            ReplicaSelection::Primary => assert_eq!(first_rank, 0),
+            // Fixed fixture identities make this deterministic; the spread
+            // case must exercise a non-primary first owner.
+            ReplicaSelection::Spread => assert_ne!(first_rank, 0),
+        }
+        let target = (0..4).find(|i| node(*i) == ordered[first_rank]).unwrap();
+        let mut budget = AcquisitionBudget::new(fixtures[source].scope.deadline.0, 32);
+        let source_fill = fixtures[source].fill.clone();
+        let page = fixtures[source].page.clone();
+        let context = OriginContext {
+            object: fixtures[source].context.object.clone(),
+            metadata: None,
+            authorization: None,
+        };
+        let scope = fixtures[source].scope.clone();
+        let mut read =
+            Box::pin(source_fill.acquire(page, membership.clone(), &context, &scope, &mut budget));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut result = None;
+        for _ in 0..512 {
+            for f in &mut fixtures {
+                f.fill.drivers().poll(&mut cx, 64);
+                crate::lifecycle::Service::poll_budgeted(
+                    &mut f.engine,
+                    &mut std::task::Context::from_waker(futures::task::noop_waker_ref()),
+                    64,
+                )
+                .unwrap();
+                f.crypto.poll_budgeted(64).unwrap();
+            }
+            if let Poll::Ready(done) = read.as_mut().poll(&mut cx) {
+                result = Some(done);
+                break;
+            }
+        }
+        assert_eq!(
+            result
+                .expect("bounded replica-selection read")
+                .unwrap_or_else(|e| panic!(
+                    "{selection:?} failed {e:?}; calls={:?}",
+                    mesh.calls.borrow()
+                ))
+                .plaintext
+                .bytes(),
+            b"abc"
+        );
+        drop(read);
+        let calls = mesh.calls.borrow();
+        let from_source: Vec<_> = calls
+            .iter()
+            .filter(|(from, ..)| *from == node(source))
+            .collect();
+        // Exactly one remote attempt: the first visited owner serves the page.
+        assert_eq!(from_source.len(), 1, "{calls:?}");
+        let (_, to, copy, attempts, _links) = from_source[0];
+        assert_eq!(*to, ordered[first_rank]);
+        assert!(!copy, "a non-owner sends Acquire");
+        if first_rank > 0 {
+            // Funded by canonical rank (`owner_funding`): sender, an Acquire
+            // to rank 0 with its origin credit, one probe per later
+            // predecessor, and the owner's own origin attempt.
+            assert_eq!(
+                *attempts,
+                racer_core::read::walk::owner_funding(first_rank) - 1
+            );
+        }
+        // A non-primary serving owner asks rank 0 to acquire, which fills from
+        // origin; the copy ends the walk. Rank 0 never forwards acquisition.
+        let probes: Vec<_> = calls
+            .iter()
+            .filter(|(from, ..)| *from == node(target))
+            .map(|(_, to, copy, attempts, _)| (to.clone(), *copy, *attempts))
+            .collect();
+        let primary = (0..4).find(|i| node(*i) == ordered[0]).unwrap();
+        if first_rank > 0 {
+            assert_eq!(probes, [(ordered[0].clone(), false, 1)]);
+        } else {
+            assert!(probes.is_empty());
+        }
+        assert!(
+            calls.iter().all(|(from, ..)| *from != node(primary)),
+            "{calls:?}"
+        );
+        for (i, f) in fixtures.iter().enumerate() {
+            assert_eq!(f.origin.calls.get(), usize::from(i == primary));
+        }
+        drop(calls);
+        drop(endpoints);
+    }
+}
+
+/// Wrap `copy`'s ciphertext as a received registered RDMA page on `f`'s pool.
+fn registered_copy(
+    env: &racer_io::Env,
+    f: &Fixture,
+    w: &mut crate::rdma::links::tests::World,
+    copy: &CiphertextCopy,
+    bytes: Vec<u8>,
+) -> CiphertextCopy {
+    let sent = crate::rdma::links::tests::page_with(
+        &w.b.admission,
+        copy.ciphertext.envelope().clone(),
+        bytes,
+    );
+    let received = crate::rdma::links::tests::receive_registered(env, w, &sent);
+    let admission = &f.fill.dependencies.admission;
+    let reservation = admission
+        .reserve(
+            Some(&f.context.object.cache),
+            ResourceClass::Ciphertext,
+            received.len(),
+        )
+        .unwrap();
+    let ciphertext = crate::memory::BufferPool::new(admission.clone())
+        .registered_ciphertext(reservation, copy.ciphertext.envelope().clone(), received)
+        .unwrap();
+    assert!(ciphertext.is_registered());
+    CiphertextCopy {
+        metadata: copy.metadata.clone(),
+        ciphertext,
+    }
+}
+
+fn free_buffers(w: &crate::rdma::links::tests::World) -> Option<usize> {
+    w.a.links.buffers(
+        racer_wire::control::RailId(7),
+        rdma_verbs::BufferState::Free,
+    )
+}
+
+#[test]
+fn registered_ciphertext_decrypts_in_place_and_persists_a_copy() {
+    let env = racer_io::Env::host();
+    let mut f = fixture_with(&env, 3, None);
+    let mut w = crate::rdma::links::tests::world_for(
+        [
+            crate::rdma::links::tests::node_id(1),
+            crate::rdma::links::tests::node_id(2),
+        ],
+        false,
+    );
+    let env = w.env.clone();
+    crate::rdma::links::tests::link_up(&env, &mut w);
+    let good = encrypted_copy(&mut f);
+    // Tampered page-backed ciphertext fails authentication and frees the buffer.
+    let mut tampered = good.ciphertext.bytes().to_vec();
+    tampered[0] ^= 1;
+    let bad = registered_copy(&env, &f, &mut w, &good, tampered);
+    let reservation = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
+    let before = crate::memory::registered_copy_outs();
+    let decrypted = drive(
+        f.fill
+            .decrypt(&f.page, bad, reservation, &f.scope, DecryptSource::Peer),
+        &mut f.engine,
+        &f.crypto,
+        f.fill.drivers(),
+    );
+    assert_eq!(decrypted.err(), Some(Error::CorruptRecord));
+    // The copy-out precedes decryption, so the crypto helper never reads the
+    // registered buffer; the failed page's copy is simply dropped.
+    assert_eq!(crate::memory::registered_copy_outs(), before + 1);
+    crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
+    assert_eq!(free_buffers(&w), Some(2));
+    // Page-backed ciphertext is copied out once into pooled aligned storage
+    // before decryption, so the cache and write queue share one page and the
+    // crypto helper reads that worker-local copy.
+    let copy = registered_copy(&env, &f, &mut w, &good, good.ciphertext.bytes().to_vec());
+    let reservation = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
+    let copies = crate::memory::registered_copy_outs();
+    let result = drive(
+        f.fill
+            .decrypt(&f.page, copy, reservation, &f.scope, DecryptSource::Peer),
+        &mut f.engine,
+        &f.crypto,
+        f.fill.drivers(),
+    )
+    .unwrap();
+    assert_eq!(result.plaintext.bytes(), b"abc");
+    assert!(!result.ciphertext.is_registered());
+    assert!(
+        result
+            .ciphertext
+            .is_disk_aligned(crate::memory::default_disk_alignment())
+    );
+    assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
+    crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
+    assert_eq!(free_buffers(&w), Some(2), "released right after copy-out");
+    // Retaining for memory and the store copies nothing more.
+    let admission = &f.fill.dependencies.admission;
+    let dirty = admission
+        .reserve(
+            Some(&f.context.object.cache),
+            ResourceClass::DirtyCiphertext,
+            19,
+        )
+        .unwrap();
+    f.fill
+        .dependencies
+        .writer
+        .enqueue(result.copy(), dirty)
+        .unwrap();
+    assert_eq!(f.fill.dependencies.writer.pending_count(), 1);
+    f.fill.dependencies.memory.publish(result.clone()).unwrap();
+    let cached = f.fill.dependencies.memory.get(&f.page).unwrap().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &cached.ciphertext.inner,
+        &result.ciphertext.inner
+    ));
+    assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
+    drop(result);
+    crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
+    assert_eq!(
+        free_buffers(&w),
+        Some(2),
+        "the queue does not pin the buffer"
+    );
+}
+
+/// A sealed page lives until the client sink's decrypt and the verdict's
+/// persist finish, so sealing copies a registered page out first and the
+/// RDMA buffer returns to its pool before either starts.
+#[test]
+fn sealing_registered_ciphertext_releases_the_buffer_before_decrypt_and_persist() {
+    let env = racer_io::Env::host();
+    let mut f = fixture_with(&env, 3, None);
+    let mut w = crate::rdma::links::tests::world_for(
+        [
+            crate::rdma::links::tests::node_id(1),
+            crate::rdma::links::tests::node_id(2),
+        ],
+        false,
+    );
+    let env = w.env.clone();
+    crate::rdma::links::tests::link_up(&env, &mut w);
+    let good = encrypted_copy(&mut f);
+    let copy = registered_copy(&env, &f, &mut w, &good, good.ciphertext.bytes().to_vec());
+    crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
+    assert_eq!(
+        free_buffers(&w),
+        Some(1),
+        "the received page holds a buffer"
+    );
+    let copies = crate::memory::registered_copy_outs();
+    let sealed = f
+        .fill
+        .seal(
+            &f.page,
+            crate::memory::UnverifiedPage {
+                copy,
+                disk_token: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
+    let crate::read::sealed::SealedSource::Host(host) = &sealed.source;
+    assert!(!host.copy.ciphertext.is_registered());
+    assert_eq!(host.copy.ciphertext.bytes(), good.ciphertext.bytes());
+    crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
+    assert_eq!(
+        free_buffers(&w),
+        Some(2),
+        "released while the sealed page still awaits decrypt and persist"
+    );
+    // The verdict persists the detached copy without another copy-out.
+    f.fill.sealed_verdict(sealed.report(), true);
+    assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
+    drop(sealed);
+}
+
+/// For a host-read sink, sealing keeps the registered page and attaches
+/// empty aligned storage instead; the crypto worker's fused pass fills it,
+/// and the verdict persists that copy without copying the registered
+/// buffer again.
+#[test]
+fn sealing_registered_ciphertext_for_a_host_sink_detaches_during_decrypt() {
+    use std::os::unix::fs::FileExt;
+    let env = racer_io::Env::host();
+    let mut f = fixture_with(&env, 3, None);
+    let mut w = crate::rdma::links::tests::world_for(
+        [
+            crate::rdma::links::tests::node_id(1),
+            crate::rdma::links::tests::node_id(2),
+        ],
+        false,
+    );
+    let env = w.env.clone();
+    crate::rdma::links::tests::link_up(&env, &mut w);
+    let good = encrypted_copy(&mut f);
+    let copy = registered_copy(&env, &f, &mut w, &good, good.ciphertext.bytes().to_vec());
+    let copies = crate::memory::registered_copy_outs();
+    let sealed = f
+        .fill
+        .seal(
+            &f.page,
+            crate::memory::UnverifiedPage {
+                copy,
+                disk_token: None,
+            },
+            Some(None),
+        )
+        .unwrap();
+    assert_eq!(crate::memory::registered_copy_outs(), copies);
+    assert!(sealed.fused_store.is_some());
+    let crate::read::sealed::SealedSource::Host(host) = &sealed.source;
+    assert!(host.copy.ciphertext.is_registered());
+    let length = sealed.plaintext_length() as u64;
+    // SAFETY: plain syscalls on a descriptor this test owns.
+    let file = unsafe {
+        use std::os::fd::FromRawFd;
+        let fd = libc::memfd_create(
+            c"racer-fused".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        );
+        assert!(fd >= 0);
+        let file = std::fs::File::from_raw_fd(fd);
+        file.set_len(4096).unwrap();
+        assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK), 0);
+        file
+    };
+    let mapping = crate::client::direct::HostMapping::new(
+        &file,
+        racer_wire::object::client::Destination { offset: 0, length },
+    )
+    .unwrap();
+    let mut job = Box::new(crate::client::direct::DecryptInto {
+        page: sealed,
+        range: 0..length,
+        mapping: std::sync::Arc::new(mapping),
+        destination: 0,
+        stored: None,
+        node: None,
+        numa: None,
+    });
+    job.run().unwrap();
+    assert!(job.fused());
+    // Every buffer was written by this thread, so none is on another node.
+    let numa = job.numa.expect("a fused decrypt samples NUMA locality");
+    for locality in [numa.registered, numa.store, numa.destination] {
+        assert_ne!(locality, crate::client::direct::Locality::Remote);
+    }
+    let mut plaintext = vec![0; length as usize];
+    file.read_exact_at(&mut plaintext, 0).unwrap();
+    assert_eq!(plaintext, b"abc");
+    job.publish_store();
+    assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
+    let mut report = job.page.report();
+    report.prefer_retained();
+    drop(job);
+    crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
+    assert_eq!(free_buffers(&w), Some(2), "released once the pass ends");
+    f.fill.sealed_verdict(report, true);
+    assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
+    // The verdict caches the detached copy, not the registered buffer.
+    let cached = f
+        .fill
+        .dependencies
+        .memory
+        .unverified(&f.page)
+        .unwrap()
+        .expect("cached after the verdict");
+    assert!(!cached.copy.ciphertext.is_registered());
+    assert_eq!(
+        f.fill
+            .metrics
+            .count(Event::HostReadFusedSkippedNotRegistered),
+        0
+    );
+    assert_eq!(f.fill.metrics.count(Event::HostReadFusedSkippedRetained), 0);
+    assert_eq!(
+        f.fill.metrics.count(Event::HostReadFusedSkippedReservation),
+        0
+    );
+}
+
+/// An elected driver for a host-read fetch leaves a registered page out of
+/// the memory cache, so the page reaches the host sink still registered and
+/// with no retained copy, and is fused. Other acquisitions publish it, which
+/// copies it out of the RDMA buffer.
+#[test]
+fn host_read_acquisition_defers_registered_publish_so_the_sink_fuses() {
+    let env = racer_io::Env::host();
+    let mut f = fixture_with(&env, 3, None);
+    let mut w = crate::rdma::links::tests::world_for(
+        [
+            crate::rdma::links::tests::node_id(1),
+            crate::rdma::links::tests::node_id(2),
+        ],
+        false,
+    );
+    let env = w.env.clone();
+    crate::rdma::links::tests::link_up(&env, &mut w);
+    let good = encrypted_copy(&mut f);
+    let bytes = good.ciphertext.bytes().to_vec();
+
+    // Deferred: nothing copied, nothing cached, and the sink fuses.
+    let host = f.fill.clone();
+    let page = crate::memory::UnverifiedPage {
+        copy: registered_copy(&env, &f, &mut w, &good, bytes.clone()),
+        disk_token: None,
+    };
+    let copies = crate::memory::registered_copy_outs();
+    host.publish_acquired_ciphertext(&page, true).unwrap();
+    assert_eq!(crate::memory::registered_copy_outs(), copies);
+    assert!(
+        f.fill
+            .dependencies
+            .memory
+            .unverified(&f.page)
+            .unwrap()
+            .is_none()
+    );
+    // The storage is bound to the decrypting helper's node when it is large
+    // enough for mmap storage, and never to another node.
+    let sealed = host.seal(&f.page, page, Some(Some(0))).unwrap();
+    let store = sealed.fused_store.as_ref().unwrap();
+    assert!(matches!(store.node(), None | Some(0)));
+    drop(sealed);
+
+    // Not deferred: publishing copies the page out, so the sink skips the
+    // fused pass and counts why.
+    let page = crate::memory::UnverifiedPage {
+        copy: registered_copy(&env, &f, &mut w, &good, bytes),
+        disk_token: None,
+    };
+    let copies = crate::memory::registered_copy_outs();
+    f.fill.publish_acquired_ciphertext(&page, false).unwrap();
+    assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
+    assert!(page.copy.ciphertext.retained_copy().is_some());
+    assert!(
+        f.fill
+            .dependencies
+            .memory
+            .unverified(&f.page)
+            .unwrap()
+            .is_some()
+    );
+    let retained = f.fill.metrics.count(Event::HostReadFusedSkippedRetained);
+    let sealed = f.fill.seal(&f.page, page, Some(None)).unwrap();
+    assert!(sealed.fused_store.is_none());
+    assert_eq!(
+        f.fill.metrics.count(Event::HostReadFusedSkippedRetained),
+        retained + 1
+    );
+    drop(sealed);
+
+    // A page that is not registered (memory, disk, HTTP) is not fused.
+    let skipped = f
+        .fill
+        .metrics
+        .count(Event::HostReadFusedSkippedNotRegistered);
+    let sealed = f
+        .fill
+        .seal(
+            &f.page,
+            crate::memory::UnverifiedPage {
+                copy: good.clone(),
+                disk_token: None,
+            },
+            Some(None),
+        )
+        .unwrap();
+    assert!(sealed.fused_store.is_none());
+    assert_eq!(
+        f.fill
+            .metrics
+            .count(Event::HostReadFusedSkippedNotRegistered),
+        skipped + 1
+    );
+}
+
+/// A host-read page ahead of its window's head is fused only while its
+/// receive buffer's pool keeps a reserve free for heads. Below it, the page
+/// is copied out at once so it never waits for its head in a receive buffer,
+/// and when even the copy is refused it fails `Overloaded`, returning the
+/// buffer. A head is still fused. Without this, ahead pages fill the pool
+/// and every head waits for a buffer until request deadlines.
+#[test]
+fn ahead_host_read_page_leaves_its_receive_buffer_when_the_pool_is_low() {
+    let env = racer_io::Env::host();
+    let mut f = fixture_with(&env, 3, None);
+    let mut w = crate::rdma::links::tests::world_for(
+        [
+            crate::rdma::links::tests::node_id(1),
+            crate::rdma::links::tests::node_id(2),
+        ],
+        false,
+    );
+    let env = w.env.clone();
+    crate::rdma::links::tests::link_up(&env, &mut w);
+    let good = encrypted_copy(&mut f);
+    let bytes = good.ciphertext.bytes().to_vec();
+    let host = f.fill.clone();
+    let receive = |w: &mut crate::rdma::links::tests::World| crate::memory::UnverifiedPage {
+        copy: registered_copy(&env, &f, w, &good, bytes.clone()),
+        disk_token: None,
+    };
+    let low = |host: &Fill| host.metrics.count(Event::HostReadFusedSkippedPoolLow);
+
+    // Plenty free: an ahead page is fused like a head.
+    let page = receive(&mut w);
+    let (free, total) = page.copy.ciphertext.registered_pool_free().unwrap();
+    let reserve = ahead_registered_reserve(total);
+    assert!(free >= reserve, "free {free} of {total}");
+    let sealed = host.seal_for(&f.page, page, Some(None), true).unwrap();
+    assert!(sealed.fused_store.is_some());
+    assert_eq!(low(&host), 0);
+    drop(sealed);
+
+    // Hold buffers, as ahead pages waiting for their heads do, until the
+    // next page leaves fewer than the reserve free.
+    let mut held = Vec::new();
+    loop {
+        let page = receive(&mut w);
+        let (free, _) = page.copy.ciphertext.registered_pool_free().unwrap();
+        if free < reserve {
+            held.push(page);
+            break;
+        }
+        held.push(page);
+    }
+    let page = held.pop().unwrap();
+    let (free, _) = page.copy.ciphertext.registered_pool_free().unwrap();
+
+    // A head is still fused.
+    let head = host.seal_for(&f.page, page, Some(None), false).unwrap();
+    assert!(head.fused_store.is_some());
+    assert_eq!(low(&host), 0);
+    drop(head);
+
+    // An ahead page is copied out, returning its buffer at once.
+    let page = receive(&mut w);
+    let copies = crate::memory::registered_copy_outs();
+    let sealed = host.seal_for(&f.page, page, Some(None), true).unwrap();
+    assert!(sealed.fused_store.is_none());
+    assert_eq!(low(&host), 1);
+    assert_eq!(crate::memory::registered_copy_outs(), copies + 1);
+    let crate::read::sealed::SealedSource::Host(copy) = &sealed.source;
+    assert!(!copy.copy.ciphertext.is_registered());
+    let probe = receive(&mut w);
+    assert_eq!(
+        probe.copy.ciphertext.registered_pool_free().unwrap().0,
+        free,
+        "the ahead page's buffer is free again"
+    );
+    drop(probe);
+    drop(sealed);
+
+    // A non-host (GPU) seal ignores the ahead flag.
+    let page = receive(&mut w);
+    let sealed = host.seal_for(&f.page, page, None, true).unwrap();
+    assert!(sealed.fused_store.is_none());
+    assert_eq!(low(&host), 1);
+    drop(sealed);
+
+    // With the copy refused as well, the ahead page fails Overloaded and
+    // drops its buffer, so the window retries it later.
+    let page = receive(&mut w);
+    let admission = f.fill.dependencies.admission.clone();
+    let cache = f.context.object.cache.clone();
+    let mut charges = Vec::new();
+    for amount in [65536, 4096, 1] {
+        while let Ok(charge) = admission.reserve(Some(&cache), ResourceClass::Ciphertext, amount) {
+            charges.push(charge);
+        }
+    }
+    let result = host.seal_for(&f.page, page, Some(None), true);
+    assert!(matches!(result, Err(Error::Overloaded)));
+    assert_eq!(low(&host), 2);
+    assert_eq!(host.metrics.count(Event::HostReadAheadRegisteredDropped), 1);
+    drop(charges);
+    let probe = receive(&mut w);
+    assert_eq!(
+        probe.copy.ciphertext.registered_pool_free().unwrap().0,
+        free
+    );
+    drop(probe);
+    drop(held);
+}
+
+/// A rejected host-read page is never cached by its verdict.
+#[test]
+fn rejected_host_read_page_is_not_cached() {
+    let env = racer_io::Env::host();
+    let mut f = fixture_with(&env, 3, None);
+    let good = encrypted_copy(&mut f);
+    let sealed = f
+        .fill
+        .seal(
+            &f.page,
+            crate::memory::UnverifiedPage {
+                copy: good,
+                disk_token: None,
+            },
+            Some(None),
+        )
+        .unwrap();
+    f.fill.sealed_verdict(sealed.report(), false);
+    assert!(
+        f.fill
+            .dependencies
+            .memory
+            .unverified(&f.page)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn registered_copy_out_refused_by_admission_keeps_the_registered_page() {
+    let env = racer_io::Env::host();
+    let mut f = fixture_with(&env, 3, None);
+    let mut w = crate::rdma::links::tests::world_for(
+        [
+            crate::rdma::links::tests::node_id(1),
+            crate::rdma::links::tests::node_id(2),
+        ],
+        false,
+    );
+    let env = w.env.clone();
+    crate::rdma::links::tests::link_up(&env, &mut w);
+    let good = encrypted_copy(&mut f);
+    let copy = registered_copy(&env, &f, &mut w, &good, good.ciphertext.bytes().to_vec());
+    let reservation = f
+        .fill
+        .reserve_origin_plaintext(&f.context.object.cache)
+        .unwrap();
+    // Exhaust ciphertext admission so the optional copy-out is refused.
+    let admission = f.fill.dependencies.admission.clone();
+    let cache = f.context.object.cache.clone();
+    let mut held = Vec::new();
+    for amount in [65536, 4096, 1] {
+        while let Ok(charge) = admission.reserve(Some(&cache), ResourceClass::Ciphertext, amount) {
+            held.push(charge);
+        }
+    }
+    let used = admission.used(ResourceClass::Ciphertext);
+    let copies = crate::memory::registered_copy_outs();
+    let result = drive(
+        f.fill
+            .decrypt(&f.page, copy, reservation, &f.scope, DecryptSource::Peer),
+        &mut f.engine,
+        &f.crypto,
+        f.fill.drivers(),
+    )
+    .unwrap();
+    assert_eq!(result.plaintext.bytes(), b"abc");
+    assert!(result.ciphertext.is_registered(), "falls back as before");
+    assert_eq!(crate::memory::registered_copy_outs(), copies);
+    assert_eq!(admission.used(ResourceClass::Ciphertext), used, "no leak");
+    drop(result);
+    drop(held);
+    crate::rdma::links::tests::pump(&mut w.a.owner, &mut w.b.owner);
+    assert_eq!(free_buffers(&w), Some(2));
+}
+
+/// When ciphertext admission refuses the fused store, a host-read page is
+/// sealed without it and the reason is counted.
+#[test]
+fn host_read_fused_store_refused_by_admission_is_counted() {
+    let env = racer_io::Env::host();
+    let mut f = fixture_with(&env, 3, None);
+    let mut w = crate::rdma::links::tests::world_for(
+        [
+            crate::rdma::links::tests::node_id(1),
+            crate::rdma::links::tests::node_id(2),
+        ],
+        false,
+    );
+    let env = w.env.clone();
+    crate::rdma::links::tests::link_up(&env, &mut w);
+    let good = encrypted_copy(&mut f);
+    let copy = registered_copy(&env, &f, &mut w, &good, good.ciphertext.bytes().to_vec());
+    let admission = f.fill.dependencies.admission.clone();
+    let cache = f.context.object.cache.clone();
+    let mut held = Vec::new();
+    for amount in [65536, 4096, 1] {
+        while let Ok(charge) = admission.reserve(Some(&cache), ResourceClass::Ciphertext, amount) {
+            held.push(charge);
+        }
+    }
+    let refused = f.fill.metrics.count(Event::HostReadFusedSkippedReservation);
+    let sealed = f
+        .fill
+        .seal(
+            &f.page,
+            crate::memory::UnverifiedPage {
+                copy,
+                disk_token: None,
+            },
+            Some(None),
+        )
+        .unwrap();
+    assert!(sealed.fused_store.is_none());
+    assert_eq!(
+        f.fill.metrics.count(Event::HostReadFusedSkippedReservation),
+        refused + 1
+    );
+    drop(sealed);
+    drop(held);
+}
+
+/// Sealed reads for host-read sinks after the GPU sealed-fetch path was
+/// removed. The CPU authenticates and decrypts them into the client mapping.
+mod sealed_passthrough {
+    use super::*;
+    use crate::read::sealed::Fetched;
+    use crate::read::sealed::SealedTarget;
+
+    fn fetch(f: &mut Fixture) -> Result<Fetched> {
+        let target = SealedTarget::host();
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 16);
+        drive(
+            f.fill.acquire_sealed(
+                f.page.clone(),
+                f.membership.clone(),
+                &f.context,
+                &f.scope,
+                &mut budget,
+                &target,
+            ),
+            &mut f.engine,
+            &f.crypto,
+            f.fill.drivers(),
+        )
+    }
+
+    #[test]
+    /// A local-route passthrough sealed read on a non-owner fills from this
+    /// node's origin without asking any peer.
+    fn passthrough_local_sealed_read_never_asks_peers() {
+        let env = racer_io::Env::host();
+        let mut f = fixture(&env);
+        let (peers, _) = install_peers(&env, &mut f, None);
+        f.set_mode(&env, racer_wire::control::CacheMode::PassthroughLocal);
+        let fetched = fetch(&mut f);
+        assert!(fetched.is_ok(), "{:?}", fetched.err());
+        assert!(peers.calls.borrow().is_empty());
+        assert_eq!(f.origin.calls.get(), 1);
+        assert!(f.fill.dependencies.memory.get(&f.page).unwrap().is_none());
+    }
+
+    #[test]
+    /// A disk copy written before a switch to passthrough is not used for a
+    /// sealed read in either passthrough mode.
+    fn passthrough_sealed_read_does_not_stage_a_residual_disk_copy() {
+        let env = racer_io::Env::host();
+        for mode in [
+            racer_wire::control::CacheMode::PassthroughPeers,
+            racer_wire::control::CacheMode::PassthroughLocal,
+        ] {
+            let mut f = fixture(&env);
+            let copy = encrypted_copy(&mut f);
+            let (peers, ordered) = install_peers(&env, &mut f, None);
+            let deps = f.fill.dependencies.clone();
+            let dirty = deps
+                .admission
+                .reserve(
+                    Some(&f.context.object.cache),
+                    ResourceClass::DirtyCiphertext,
+                    copy.ciphertext.bytes().len(),
+                )
+                .unwrap();
+            deps.writer.enqueue(copy.clone(), dirty).ok();
+            drive_disk(&f, deps.writer.progress(8, &f.scope)).unwrap();
+            assert!(
+                deps.writer.index().lookup(&f.page).unwrap().is_some(),
+                "{mode:?}"
+            );
+            deps.memory.remove_cache(&f.context.object.cache).unwrap();
+            f.set_mode(&env, mode);
+            if mode == racer_wire::control::CacheMode::PassthroughPeers {
+                peers.reply(&ordered[0], Reply::Copy(copy));
+            }
+            let fetched = fetch(&mut f);
+            assert!(fetched.is_ok(), "{mode:?}: {:?}", fetched.err());
+            assert_eq!(f.fill.metrics.count(Event::DiskHit), 0, "{mode:?}");
+        }
+    }
+}
+
+/// Install a published membership equal to the fixture's (version 1), so a
+/// `StaleMembership` answer finds nothing newer to refresh to.
+/// Fix whether this node owns every page.
+fn own(f: &Fixture, owned: bool) {
+    f.fill
+        .dependencies
+        .writer
+        .retention()
+        .set_ownership(Rc::new(move |_| owned));
+}
+
+/// Version `v` of the fixture's members that `keep` accepts, chained to `old` when given.
+fn version(
+    f: &Fixture,
+    v: u64,
+    keep: impl Fn(&NodeId) -> bool,
+    old: Option<&Membership>,
+) -> Arc<Membership> {
+    let members = f.membership.members().iter().filter(|m| keep(&m.node));
+    Arc::new(
+        Membership::validate_with_predecessor(
+            racer_wire::control::MembershipVersion(v),
+            members.cloned().collect(),
+            old,
+        )
+        .unwrap(),
+    )
+}
+
+/// Publish `versions` (oldest first, each with how many seconds ago), make the last one the
+/// fixture's membership, and install a candidate policy for `local` over them.
+fn install_versions(
+    f: &mut Fixture,
+    peers: &Rc<ScriptedPeers>,
+    local: &NodeId,
+    versions: &[(Arc<Membership>, u64)],
+    wait: bool,
+) -> Rc<Placement> {
+    let published = Arc::new(crate::control::cell::PublicationCell::new(
+        crate::control::Snapshot::retention(2),
+    ));
+    let now = racer_io::Clock::host().now();
+    for (i, (membership, ago)) in versions.iter().enumerate() {
+        let mut snapshot = crate::control::Snapshot::membership_fixture(membership.clone());
+        snapshot.sequence = racer_wire::control::PublicationSequence(i as u64 + 1);
+        let at = now - Duration::from_secs(*ago);
+        published
+            .publish(Arc::new(snapshot), at, |_, _| Ok::<_, Error>(()), || ())
+            .unwrap();
+    }
+    let placement = Rc::new(Placement::new(16));
+    let mut deps = f.fill.dependencies.clone();
+    let policy = CandidatePolicy::new(
+        local.clone(),
+        placement.clone(),
+        peers.requester(),
+        deps.credentials.clone(),
+        published,
+        racer_io::WorkerCtx::host(),
+        deps.candidates.drivers().clone(),
+    );
+    policy.instant_stale_wait.set(wait);
+    deps.candidates = Rc::new(policy);
+    f.fill = Fill::new(deps);
+    f.membership = versions.last().unwrap().0.clone();
+    placement
+}
+
+fn publish_same_membership(f: &mut Fixture, peers: &Rc<ScriptedPeers>) {
+    let mut deps = f.fill.dependencies.clone();
+    deps.candidates = Rc::new(CandidatePolicy::new(
+        node(peers.local),
+        Rc::new(Placement::new(16)),
+        peers.requester(),
+        deps.credentials.clone(),
+        crate::test_support::published_membership(f.membership.clone()),
+        racer_io::WorkerCtx::host(),
+        deps.candidates.drivers().clone(),
+    ));
+    f.fill = Fill::new(deps);
+}
+
+/// `StaleMembership` with nothing newer to refresh to, through production's membership refresh:
+/// a reader skips the owner that is behind and reads the next one; with every owner behind it ends
+/// `Unavailable` after one probe each, never at origin; an owner keeps its origin authority.
+/// Without any published membership the stale answer is terminal `Unavailable`.
+#[test]
+fn stale_answers_without_a_newer_membership() {
+    let env = racer_io::Env::host();
+    // (this node's rank, a membership is published, stale owners, a copy follows) ->
+    // (probes, origin calls)
+    for (rank, published, stale, copy, probes, origin) in [
+        (None, true, 1, true, 2, 0),
+        (None, true, 3, false, 3, 0),
+        (Some(1), true, 1, false, 1, 1),
+        (None, false, 1, false, 1, 0),
+    ] {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, rank);
+        if published {
+            publish_same_membership(&mut f, &peers);
+        }
+        if rank.is_some() {
+            own(&f, true);
+        }
+        for n in &ordered[..stale] {
+            peers.reply(n, Reply::Stale);
+        }
+        if copy {
+            let good = encrypted_copy(&mut f);
+            peers.reply(&ordered[stale], Reply::Copy(good));
+        }
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+        let result = acquire(&mut f, &mut budget);
+        let case = format!("{rank:?} {published} {stale} {copy}");
+        if copy {
+            let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_eq!(result.plaintext.bytes(), b"abc", "{case}");
+        } else if rank.is_some() {
+            assert!(result.is_ok(), "{case}: {:?}", result.err());
+        } else {
+            assert!(matches!(result, Err(Error::Unavailable)), "{case}");
+            assert_unpublished(&f);
+        }
+        assert_eq!(peers.calls.borrow().len(), probes, "{case}");
+        assert_eq!(f.origin.calls.get(), origin, "{case}");
+        if copy {
+            assert!(budget.remaining_attempts() < 8);
+        }
+    }
+}
+
+/// An owner of the page is behind this node (it answers
+/// `StaleMembership` to version 2 and nothing newer exists here). A
+/// non-owner that replaced version 1 recently and is a member of it stops
+/// walking version 2 and walks the owners under version 1, which they still
+/// resolve, instead of spending a funded probe on each owner that is behind
+/// and failing. Too old a replacement, or no version 1 listing this node,
+/// keeps the old behavior: one probe per owner, then `Unavailable`. The
+/// fallback never reaches the origin and never grows the budget.
+#[test]
+fn stale_owners_fall_back_to_the_recent_previous_membership() {
+    let env = racer_io::Env::host();
+    // (seconds since version 1 was replaced, version 1 lists this node,
+    // previous owners copy) -> fell back
+    for (age, member, copy, fell_back) in [
+        (0, true, true, true),
+        (9, true, true, true),
+        (11, true, true, false),
+        (0, false, true, false),
+        (0, true, false, true),
+    ] {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, None);
+        let good = encrypted_copy(&mut f);
+        let local = node(peers.local);
+        let current = version(&f, 2, |_| true, None);
+        // Version 1 ranks the same owners: they are only behind.
+        let old = version(&f, 1, |n| member || *n != local, None);
+        let placement = install_versions(
+            &mut f,
+            &peers,
+            &local,
+            &[(old.clone(), 60), (current, age)],
+            false,
+        );
+        let previous = placement
+            .rank(old, &f.context.object, f.page.number)
+            .ordered;
+        if member {
+            assert_eq!(previous, ordered);
+        }
+        if fell_back {
+            peers.reply(&ordered[0], Reply::Stale);
+            peers.replies.borrow_mut().extend(previous.iter().map(|n| {
+                (
+                    n.clone(),
+                    if copy {
+                        Reply::Copy(good.clone())
+                    } else {
+                        Reply::Miss
+                    },
+                )
+            }));
+        } else {
+            peers
+                .replies
+                .borrow_mut()
+                .extend(ordered.iter().map(|n| (n.clone(), Reply::Stale)));
+        }
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+        let result = acquire(&mut f, &mut budget);
+        let case = format!("age {age} member {member} copy {copy}");
+        let memberships = peers.memberships.borrow().clone();
+        if !fell_back {
+            assert!(matches!(result, Err(Error::Unavailable)), "{case}");
+            assert_eq!(memberships, vec![2; ordered.len()], "{case}");
+        } else if copy {
+            let result = result.unwrap_or_else(|e| panic!("{case}: {e:?} {memberships:?}"));
+            assert_eq!(result.plaintext.bytes(), b"abc", "{case}");
+            assert_eq!(memberships, [2, 1], "{case}");
+        } else {
+            assert!(matches!(result, Err(Error::Unavailable)), "{case}");
+            assert_eq!(memberships[0], 2, "{case}");
+            assert!(memberships.len() >= 2, "{case}: {memberships:?}");
+            assert!(memberships[1..].iter().all(|v| *v == 1), "{case}");
+        }
+        assert!(budget.remaining_attempts() < 8, "{case}");
+        assert_eq!(f.origin.calls.get(), 0, "{case}");
+    }
+}
+
+/// A reader that joined in version 2 is not a member
+/// of version 1, so it cannot walk the previous membership when an owner is
+/// behind. It waits and asks the same owner again, at most
+/// `MAX_STALE_WAITS` times; a verified
+/// `StaleMembership` returns the credits the request carried, so each stale
+/// answer costs only its exchange. If the owner is still behind, the walk
+/// goes on as before and fails `Unavailable` without reaching the origin.
+#[test]
+fn readers_that_cannot_fall_back_wait_for_an_owner_that_is_behind() {
+    let env = racer_io::Env::host();
+    // (wait available, read attempts, owners asked in order (indexes into
+    // the visit order), whether the last one answers with the copy)
+    let cases: [(bool, u32, &[usize], bool); 6] = [
+        // Adopts during the first wait.
+        (true, 8, &[0, 0], true),
+        // Adopts during the second wait, which a larger budget affords.
+        (true, 16, &[0, 0, 0], true),
+        // Still behind after both waits: each owner once more as before.
+        (true, 16, &[0, 0, 0, 1, 2], false),
+        // A default read cannot afford a second ask and still fund its later
+        // owners: one wait, then as before.
+        (true, 8, &[0, 0, 1, 2], false),
+        (true, 8, &[0, 0, 1, 2], true),
+        // No timer: as before the waits.
+        (false, 8, &[0, 1, 2], false),
+    ];
+    for (wait, attempts, asked, adopts) in cases {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, None);
+        let good = encrypted_copy(&mut f);
+        let local = node(peers.local);
+        let current = version(&f, 2, |_| true, None);
+        // Version 1 does not list this node: it joined in version 2.
+        let old = version(&f, 1, |n| *n != local, None);
+        install_versions(&mut f, &peers, &local, &[(old, 0), (current, 0)], wait);
+        let expected: Vec<_> = asked.iter().map(|i| ordered[*i].clone()).collect();
+        for (k, n) in expected.iter().enumerate() {
+            let reply = if adopts && k + 1 == expected.len() {
+                Reply::Copy(good.clone())
+            } else {
+                Reply::Stale
+            };
+            peers.reply(n, reply);
+        }
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts);
+        let result = acquire(&mut f, &mut budget);
+        let case = format!("wait {wait} attempts {attempts} asked {asked:?} adopts {adopts}");
+        let calls: Vec<_> = peers.calls.borrow().iter().map(|c| c.0.clone()).collect();
+        let memberships = peers.memberships.borrow().clone();
+        assert!(
+            memberships.iter().all(|v| *v == 2),
+            "{case}: {memberships:?}"
+        );
+        assert_eq!(calls, expected, "{case}");
+        if adopts {
+            let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_eq!(result.plaintext.bytes(), b"abc", "{case}");
+        } else {
+            assert!(matches!(result, Err(Error::Unavailable)), "{case}");
+            // Each stale answer returned its remote credits: only the
+            // exchanges are spent.
+            assert_eq!(
+                budget.remaining_attempts(),
+                attempts - calls.len() as u32,
+                "{case}"
+            );
+        }
+        assert_eq!(f.origin.calls.get(), 0, "{case}");
+    }
+}
+
+/// Rank 0 arrived in version 2, after the page's other
+/// owners, which ranked above it before and may hold the copy one of them
+/// fetched however many versions ago. On a cold miss it asks them copy-only
+/// (lineage first, then version 1's previous owners) before the origin. In a
+/// chain where every owner arrived together it asks no one and fetches.
+#[test]
+fn a_newer_owner_asks_older_later_owners_before_origin() {
+    let env = racer_io::Env::host();
+    for (chained, holder) in [
+        (true, Some(1)),
+        (true, Some(2)),
+        (true, None),
+        (false, None),
+    ] {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, Some(0));
+        let good = encrypted_copy(&mut f);
+        let members = f.membership.members().to_vec();
+        let local = node(peers.local);
+        let old = version(&f, 1, |n| !chained || *n != local, None);
+        let current = version(&f, 2, |_| true, Some(&old));
+        install_versions(&mut f, &peers, &local, &[(old, 0), (current, 0)], false);
+        own(&f, true);
+        let case = format!("chained {chained} holder {holder:?}");
+        let mut expected = Vec::new();
+        if chained {
+            for (i, n) in ordered.iter().enumerate().skip(1) {
+                expected.push(n.clone());
+                let reply = if holder == Some(i) {
+                    Reply::Copy(good.clone())
+                } else {
+                    Reply::Miss
+                };
+                peers.reply(n, reply);
+            }
+            // Then version 1's other owner, which is not a current one: all
+            // previous owners are granted, so all three go out at once
+            // whoever holds the copy.
+            let other = members
+                .iter()
+                .map(|m| m.node.clone())
+                .find(|n| !ordered.contains(n))
+                .unwrap();
+            expected.push(other.clone());
+            peers.replies.borrow_mut().push_back((other, Reply::Miss));
+        }
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+        let result = acquire(&mut f, &mut budget);
+        let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(result.plaintext.bytes(), b"abc", "{case}");
+        let calls: Vec<_> = peers.calls.borrow().iter().map(|c| c.0.clone()).collect();
+        assert_eq!(
+            calls,
+            expected,
+            "{case} {:?} {}",
+            peers
+                .calls
+                .borrow()
+                .iter()
+                .map(|c| (c.2, c.3))
+                .collect::<Vec<_>>(),
+            budget.remaining_attempts()
+        );
+        assert!(
+            peers.calls.borrow().iter().all(|c| c.1),
+            "{case}: copy-only"
+        );
+        assert_eq!(
+            f.origin.calls.get(),
+            usize::from(holder.is_none()),
+            "{case}"
+        );
+    }
+}
+
+/// Rank 0 reached by a delegation carries one credit, kept for its origin
+/// attempt. It still asks every owner of the previous membership (here the
+/// later owners and the member now ranked fourth), each copy-only on its own
+/// grant, all at once, and keeps the credit.
+#[test]
+fn a_delegated_rank_zero_asks_previous_owners_on_their_own_grant() {
+    let env = racer_io::Env::host();
+    // (chained, holder: canonical rank 1 or 2, or 3 for the previous owner now ranked fourth)
+    for (chained, holder) in [
+        (true, Some(1)),
+        (true, Some(2)),
+        (true, Some(3)),
+        (true, None),
+        (false, None),
+    ] {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, Some(0));
+        let good = encrypted_copy(&mut f);
+        let members = f.membership.members().to_vec();
+        let local = node(peers.local);
+        let demoted = members
+            .iter()
+            .map(|m| m.node.clone())
+            .find(|n| !ordered.contains(n))
+            .unwrap();
+        let old = version(&f, 1, |n| !chained || *n != local, None);
+        let current = version(&f, 2, |_| true, Some(&old));
+        install_versions(&mut f, &peers, &local, &[(old, 0), (current, 0)], false);
+        own(&f, true);
+        let case = format!("chained {chained} holder {holder:?}");
+        let mut expected = Vec::new();
+        if chained {
+            let targets = [ordered[1].clone(), ordered[2].clone(), demoted.clone()];
+            for (i, n) in targets.iter().enumerate() {
+                expected.push(n.clone());
+                let reply = if holder == Some(i + 1) {
+                    Reply::Copy(good.clone())
+                } else {
+                    Reply::Miss
+                };
+                peers.reply(n, reply);
+            }
+        }
+        // What a delegation carries: the origin credit and one link.
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 1);
+        let result = acquire(&mut f, &mut budget);
+        let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(result.plaintext.bytes(), b"abc", "{case}");
+        let calls: Vec<_> = peers.calls.borrow().iter().map(|c| c.0.clone()).collect();
+        assert_eq!(calls, expected, "{case}");
+        assert!(
+            peers.calls.borrow().iter().all(|c| c.1),
+            "{case}: copy-only"
+        );
+        assert_eq!(
+            f.origin.calls.get(),
+            usize::from(holder.is_none()),
+            "{case}"
+        );
+        if holder.is_some() {
+            // The grants never touched the walk's own credit.
+            assert_eq!(budget.remaining_attempts(), 1, "{case}");
+        }
+        // All three went out at once: each on its own
+        // one-attempt grant, sharing the first one's time share (up to the
+        // test clock's progress), where one after the other each would have
+        // had a larger share of what the earlier ones left.
+        let deadlines = peers.local_deadlines.borrow();
+        let first = deadlines.first().map(|d| d.1);
+        assert!(
+            deadlines.iter().all(|d| first
+                .is_some_and(|first| { d.1.max(first) - d.1.min(first) < Duration::from_secs(1) })),
+            "{case}: {deadlines:?}"
+        );
+        assert!(
+            peers.calls.borrow().iter().all(|c| c.2 == 0),
+            "{case}: one-attempt grants"
+        );
+    }
+}
+
+/// A batch of granted
+/// probes feeds silence evidence as sequential granted probes do. A target
+/// that leaves its probe unanswered is demoted (`Answering::Unanswered`, no
+/// ping: a granted target is never rank 0), one that answers is cleared, and
+/// the timeout does not withhold the owner's origin attempt. A stale
+/// answer's refund stays in the probe's grant.
+#[test]
+fn a_granted_batch_feeds_silence_evidence() {
+    use racer_core::read::Answering;
+    let env = racer_io::Env::host();
+    let mut f = fixture(&env);
+    let (peers, ordered) = install_peers(&env, &mut f, Some(0));
+    let members = f.membership.members().to_vec();
+    let local = node(peers.local);
+    let demoted = members
+        .iter()
+        .map(|m| m.node.clone())
+        .find(|n| !ordered.contains(n))
+        .unwrap();
+    let old = version(&f, 1, |n| *n != local, None);
+    let current = version(&f, 2, |_| true, Some(&old));
+    install_versions(&mut f, &peers, &local, &[(old, 0), (current, 0)], false);
+    own(&f, true);
+    let health = f.fill.dependencies.candidates.link_health();
+    // No minimum wait, so the scripted timeout counts.
+    health.set_silence(Duration::ZERO, Duration::from_secs(1));
+    let replies = [
+        (ordered[1].clone(), Reply::Deadline),
+        (ordered[2].clone(), Reply::Miss),
+        // A verified `StaleMembership` refunds unused credits into the
+        // probe's own grant, never into the walk's budget.
+        (demoted.clone(), Reply::Stale),
+    ];
+    peers.replies.borrow_mut().extend(replies);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 1);
+    let result = acquire(&mut f, &mut budget);
+    assert!(result.is_ok(), "{:?}", result.err());
+    assert!(budget.remaining_attempts() <= 1);
+    assert_eq!(f.origin.calls.get(), 1);
+    assert_eq!(peers.calls.borrow().len(), 3);
+    assert_eq!(health.answering(&ordered[1]), Answering::Unanswered);
+    assert_eq!(health.answering(&ordered[2]), Answering::Answers);
+    // Its own (stale) answer still says it is not hung.
+    assert_eq!(health.answering(&demoted), Answering::Answers);
+    // No ping is due for a granted target.
+    assert!(
+        health
+            .due_pings(racer_io::Clock::host().now(), 8)
+            .is_empty()
+    );
+}
+
+/// The fallback walks the previous membership only as a non-owner: a node
+/// that owned the page there keeps walking the current membership rather
+/// than reach the origin with authority it no longer has. It learns that
+/// before it skips the first owner that is behind, so it still waits for
+/// that owner when it can.
+#[test]
+fn stale_fallback_never_makes_a_previous_owner_fetch() {
+    let env = racer_io::Env::host();
+    for wait in [false, true] {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, None);
+        let local = node(peers.local);
+        let current = version(&f, 2, |_| true, None);
+        // Without rank 0, version 1 has three members, this node among them, so
+        // this node owns the page under version 1.
+        let old = version(&f, 1, |n| *n != ordered[0], None);
+        let placement = install_versions(
+            &mut f,
+            &peers,
+            &local,
+            &[(old.clone(), 60), (current, 0)],
+            wait,
+        );
+        assert!(
+            placement
+                .rank(old, &f.context.object, f.page.number)
+                .ordered
+                .contains(&local)
+        );
+        let good = encrypted_copy(&mut f);
+        if wait {
+            // The first owner adopts version 2 during the wait.
+            peers.replies.borrow_mut().extend([
+                (ordered[0].clone(), Reply::Stale),
+                (ordered[0].clone(), Reply::Copy(good)),
+            ]);
+        } else {
+            peers.replies.borrow_mut().extend([
+                (ordered[0].clone(), Reply::Stale),
+                (ordered[1].clone(), Reply::Stale),
+                (ordered[2].clone(), Reply::Copy(good)),
+            ]);
+        }
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+        let result = acquire(&mut f, &mut budget).unwrap();
+        assert_eq!(result.plaintext.bytes(), b"abc");
+        let expected: &[u64] = if wait { &[2, 2] } else { &[2, 2, 2] };
+        assert_eq!(*peers.memberships.borrow(), expected, "wait {wait}");
+        assert_eq!(f.origin.calls.get(), 0);
+    }
+}
+
+/// A page owner whose ranking moved with the last membership
+/// asks the page's previous owners copy-only before origin. Here the local
+/// node is rank 0 of version 2 and was not a member of version 1, so every
+/// version 1 owner is a handoff target. A copy there avoids origin; when all
+/// miss, the owner reaches origin. Without a retained version 1 it goes to
+/// origin directly.
+#[test]
+fn owner_asks_previous_membership_owners_before_origin() {
+    let env = racer_io::Env::host();
+    for (retained, copy) in [(true, true), (true, false), (false, false)] {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, Some(0));
+        let good = encrypted_copy(&mut f);
+        let current = version(&f, 2, |_| true, None);
+        let old = version(&f, 1, |n| *n != ordered[0], None);
+        let versions = [(old.clone(), 0), (current, 0)];
+        let versions = if retained {
+            &versions[..]
+        } else {
+            &versions[1..]
+        };
+        let placement = install_versions(&mut f, &peers, &ordered[0], versions, false);
+        let previous = placement
+            .rank(old, &f.context.object, f.page.number)
+            .ordered;
+        assert!(!previous.contains(&ordered[0]));
+        let replies = previous.iter().map(|node| {
+            (
+                node.clone(),
+                if copy && node == &previous[0] {
+                    Reply::Copy(good.clone())
+                } else {
+                    Reply::Miss
+                },
+            )
+        });
+        peers.replies.borrow_mut().extend(replies);
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+        let result = acquire(&mut f, &mut budget).unwrap();
+        assert_eq!(result.plaintext.bytes(), b"abc");
+        let calls = peers.calls.borrow();
+        let asked: Vec<_> = calls.iter().map(|c| c.0.clone()).collect();
+        if !retained {
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(f.origin.calls.get(), 1);
+        } else if copy {
+            // Rank 0 asks every previous owner at once, each on its own grant.
+            assert_eq!(asked, previous);
+            assert_eq!(f.origin.calls.get(), 0);
+        } else {
+            assert_eq!(asked, previous);
+            assert_eq!(f.origin.calls.get(), 1);
+        }
+        assert!(calls.iter().all(|c| c.1), "handoff probes are copy-only");
+    }
+}
+
+/// An owner asks a predecessor that held the same rank under
+/// the previous membership under that membership, while it replaced it
+/// recently (`PREVIOUS_MEMBERSHIP_WITHIN`). A predecessor that has not adopted
+/// the current version yet then serves (here rank 0 answers the delegated
+/// Acquire with a copy) instead of answering `StaleMembership` and leaving
+/// the page to this owner's origin attempt.
+#[test]
+fn owner_asks_unchanged_predecessors_under_the_recent_previous_membership() {
+    let env = racer_io::Env::host();
+    // (superseded seconds ago, rank 0 unchanged under version 1, rank 0
+    // copies) -> (version rank 0 is asked under, origin calls)
+    for (age, same, copy, expected) in [
+        (0, true, true, (1, 0)),
+        (9, true, true, (1, 0)),
+        // Too old: a peer may have dropped version 1 already.
+        (11, true, true, (2, 0)),
+        // Rank 0 changed: the current version carries the authority.
+        (0, false, true, (2, 0)),
+        // Rank 0 no longer resolves version 1: transient evidence, no
+        // membership refresh, and this owner reaches origin.
+        (0, true, false, (1, 1)),
+    ] {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, Some(1));
+        let good = encrypted_copy(&mut f);
+        let current = version(&f, 2, |_| true, None);
+        // Without rank 0, version 1 ranks someone else first.
+        let old = version(&f, 1, |n| same || *n != ordered[0], None);
+        let versions = [(old.clone(), 60), (current, age)];
+        let placement = install_versions(&mut f, &peers, &ordered[1], &versions, false);
+        let previous = placement
+            .rank(old, &f.context.object, f.page.number)
+            .ordered;
+        assert_eq!(previous[0] == ordered[0], same);
+        peers.reply(
+            &ordered[0],
+            if copy {
+                Reply::Copy(good.clone())
+            } else {
+                Reply::Stale
+            },
+        );
+        // Handoff targets (version 1 owners that are not current
+        // predecessors or this node) answer misses if asked.
+        for node in previous
+            .iter()
+            .filter(|n| **n != ordered[0] && **n != ordered[1])
+        {
+            peers.reply(node, Reply::Miss);
+        }
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+        let result = acquire(&mut f, &mut budget).unwrap();
+        assert_eq!(result.plaintext.bytes(), b"abc");
+        let calls = peers.calls.borrow();
+        let memberships = peers.memberships.borrow();
+        assert_eq!(calls[0].0, ordered[0]);
+        assert!(!calls[0].1, "rank 0 receives the delegated Acquire");
+        assert_eq!(
+            (memberships[0], f.origin.calls.get()),
+            expected,
+            "age {age} same {same} copy {copy}"
+        );
+        // Only predecessor probes use the previous membership.
+        assert!(memberships[1..].iter().all(|v| *v == 2), "{memberships:?}");
+    }
+}
+
+/// An owner above rank 0 that sees an ownership change (it
+/// has handoff targets) still delegates the cold fetch to rank 0 with the
+/// credits a reader funds it with (handoff probes reserve nothing), and
+/// forwards its spare credits so rank 0 can ask the previous owners too.
+#[test]
+fn owner_with_handoff_targets_delegates_with_spare_credits() {
+    let env = racer_io::Env::host();
+    // Owner credits -> remote credits the Acquire carries to rank 0.
+    for (attempts, remote) in [(3, 1), (4, 2), (6, 4), (8, 4)] {
+        let mut f = fixture(&env);
+        let (peers, ordered) = install_peers(&env, &mut f, Some(1));
+        let good = encrypted_copy(&mut f);
+        let current = version(&f, 2, |_| true, None);
+        // Rank 0 joined in version 2.
+        let old = version(&f, 1, |n| *n != ordered[0], None);
+        let versions = [(old.clone(), 0), (current, 0)];
+        let placement = install_versions(&mut f, &peers, &ordered[1], &versions, false);
+        let previous = placement
+            .rank(old, &f.context.object, f.page.number)
+            .ordered;
+        // The owner set changed, and a previous owner is neither this node
+        // nor its predecessor: it is a handoff target.
+        assert!(
+            previous
+                .iter()
+                .any(|n| !ordered.contains(n) && n != &ordered[0] && n != &ordered[1])
+        );
+        peers.reply(&ordered[0], Reply::Copy(good.clone()));
+        let mut budget = AcquisitionBudget::new(f.scope.deadline.0, attempts);
+        let result = acquire(&mut f, &mut budget).unwrap();
+        assert_eq!(result.plaintext.bytes(), b"abc");
+        let calls = peers.calls.borrow();
+        assert_eq!(calls.len(), 1, "{attempts} credits");
+        assert_eq!(calls[0].0, ordered[0]);
+        assert!(!calls[0].1, "{attempts} credits: rank 0 gets an Acquire");
+        assert_eq!(calls[0].2, remote, "{attempts} credits");
+        assert_eq!(f.origin.calls.get(), 0);
+    }
+}
+
+/// A page request from `from` to the fixture's local node, signed and
+/// verified as on the wire. Copy-only requests carry no remote credits.
+fn serving_request(
+    f: &Fixture,
+    peers: &ScriptedPeers,
+    from: usize,
+    mode: FetchMode,
+    id: u8,
+) -> crate::peer::forwarding::VerifiedRequest {
+    let attempt = crate::model::AttemptId([id; 16]);
+    let attempts = u32::from(matches!(mode, FetchMode::Acquire)) * 4;
+    let request = PeerRequest {
+        operation: PeerOperation::Page {
+            page: f.page.clone(),
+            mode,
+        },
+        route: crate::topology::RouteBudget {
+            membership: f.membership.version,
+            request: f.scope.request,
+            attempt,
+            destination: node(peers.local),
+            remaining_attempts: attempts,
+            deadline: f.scope.deadline,
+        },
+        origin: f
+            .fill
+            .dependencies
+            .credentials
+            .seal(&f.context, attempt, &f.scope)
+            .unwrap(),
+    };
+    let (signed, _) = peers.signing[from].authenticate_request(request).unwrap();
+    peers.signing[peers.local].verify_request(signed).unwrap()
+}
+
+/// Rank 0 of the fixture's page serving signed peer requests.
+struct ServingFixture {
+    f: Fixture,
+    peers: Rc<ScriptedPeers>,
+    ordered: Vec<NodeId>,
+    coordinator: Rc<crate::read::Coordinator>,
+    ids: u8,
+}
+
+impl ServingFixture {
+    fn new(env: &racer_io::Env) -> Self {
+        Self::at_rank(env, 0, "serving", 0x41)
+    }
+
+    /// The fixture's node as the page's owner at `rank`, signing request
+    /// attempts from `ids` on.
+    fn at_rank(env: &racer_io::Env, rank: usize, name: &'static str, ids: u8) -> Self {
+        let mut f = fixture(env);
+        let (peers, ordered) = install_peers(env, &mut f, Some(rank));
+        let (coordinator, _, _) = f.read_graph(
+            env,
+            Rc::new(f.fill.clone()),
+            &f.membership,
+            ReadGraphSettings {
+                name,
+                snapshots: 4,
+                metadata: 16,
+                window: 1,
+                stall: Duration::from_secs(10),
+                seed: None,
+            },
+        );
+        Self {
+            f,
+            peers,
+            ordered,
+            coordinator,
+            ids,
+        }
+    }
+
+    /// Node index of the page's owner at `rank`, or of a non-owner.
+    fn index(&self, rank: Option<usize>) -> usize {
+        match rank {
+            Some(rank) => (0..4).find(|i| node(*i) == self.ordered[rank]).unwrap(),
+            None => (0..4).find(|i| !self.ordered.contains(&node(*i))).unwrap(),
+        }
+    }
+
+    fn serve(&mut self, from: usize, mode: FetchMode) -> PeerResponse {
+        use crate::peer::server::LocalPageService;
+        self.ids += 1;
+        let admitted = serving_request(&self.f, &self.peers, from, mode, self.ids);
+        let coordinator = self.coordinator.clone();
+        let f = &mut self.f;
+        drive(
+            coordinator.serve_peer(admitted, f.membership.clone(), &f.scope),
+            &mut f.engine,
+            &f.crypto,
+            f.fill.drivers(),
+        )
+        .unwrap()
+    }
+
+    fn count(&self, event: crate::telemetry::Event) -> u64 {
+        self.coordinator.fill.metrics.count(event)
+    }
+
+    #[track_caller]
+    fn page(&mut self, from: usize, mode: FetchMode) {
+        assert!(matches!(self.serve(from, mode), PeerResponse::Page { .. }));
+    }
+}
+
+/// A credential-free page request in `mode` from `from` to this node.
+fn page_request(
+    f: &Fixture,
+    peers: &ScriptedPeers,
+    from: usize,
+    id: u8,
+    mode: FetchMode,
+) -> crate::peer::forwarding::VerifiedRequest {
+    let attempt = crate::model::AttemptId([id; 16]);
+    let context = crate::security::OriginContext {
+        object: f.context.object.clone(),
+        metadata: None,
+        authorization: None,
+    };
+    let request = PeerRequest {
+        operation: PeerOperation::Page {
+            page: f.page.clone(),
+            mode,
+        },
+        route: crate::topology::RouteBudget {
+            membership: f.membership.version,
+            request: f.scope.request,
+            attempt,
+            destination: node(peers.local),
+            remaining_attempts: 0,
+            deadline: f.scope.deadline,
+        },
+        origin: f
+            .fill
+            .dependencies
+            .credentials
+            .seal(&context, attempt, &f.scope)
+            .unwrap(),
+    };
+    let (signed, _) = peers.signing[from].authenticate_request(request).unwrap();
+    peers.signing[peers.local].verify_request(signed).unwrap()
+}
+
+/// Drive this node's due silence pings until `n` more of them ended.
+fn drive_pings(f: &mut Fixture, now: Instant, n: u64) {
+    use crate::telemetry::Event;
+    let candidates = f.fill.dependencies.candidates.clone();
+    let metrics = f.fill.metrics.clone();
+    let ended = |m: &crate::telemetry::Metrics| m.count(Event::SilencePingSent);
+    let target = ended(&metrics) + n;
+    candidates.poll_pings(now, &metrics);
+    drive(
+        std::future::poll_fn(|_| {
+            if candidates.pings.get() == 0 && ended(&metrics) >= target {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+        &mut f.engine,
+        &f.crypto,
+        f.fill.drivers(),
+    );
+    assert_eq!(ended(&metrics), target, "pings sent");
+}
+
+/// An owner above rank 0 whose
+/// probe of rank 0 went unanswered pings rank 0 (mode `ping`, on its own
+/// grant: one local exchange and no remote attempts). A ping left
+/// unanswered makes rank 0 silent: the owner's next walk fails it at once,
+/// without an exchange, and takes origin authority. A ping rank 0 answers
+/// clears it.
+#[test]
+fn an_owner_pings_a_rank_zero_that_timed_out_and_skips_it_while_silent() {
+    use crate::telemetry::Event;
+
+    let env = racer_io::Env::host();
+    let mut f = fixture(&env);
+    let (peers, ordered) = install_peers(&env, &mut f, Some(1));
+    publish_same_membership(&mut f, &peers);
+    let health = f.fill.dependencies.candidates.link_health();
+    // No minimum wait, so the scripted timeout counts.
+    health.set_silence(Duration::ZERO, Duration::from_secs(1));
+    peers.reply(&ordered[0], Reply::Deadline);
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+    let first = acquire(&mut f, &mut budget);
+    assert!(first.is_err());
+    assert_eq!(f.origin.calls.get(), 0);
+    assert!(!health.silent(&ordered[0]));
+    // The ping goes unanswered: rank 0 is silent.
+    peers.reply(&ordered[0], Reply::Deadline);
+    let now = racer_io::Clock::host().now();
+    drive_pings(&mut f, now, 1);
+    {
+        let calls = peers.calls.borrow();
+        let (dest, copy_only, attempts, _, _) = calls.last().unwrap();
+        assert_eq!(dest, &ordered[0]);
+        assert!(!copy_only);
+        assert_eq!(*attempts, 0);
+    }
+    assert!(health.silent(&ordered[0]));
+    assert_eq!(f.fill.metrics.count(Event::SilencePeerSilent), 1);
+    let sent = peers.calls.borrow().len();
+    // The next walk fails rank 0 at once and fetches.
+    let mut budget = AcquisitionBudget::new(f.scope.deadline.0, 8);
+    let second = acquire(&mut f, &mut budget);
+    assert!(second.is_ok(), "{:?}", second.err());
+    assert_eq!(f.origin.calls.get(), 1);
+    assert_eq!(peers.calls.borrow().len(), sent);
+    // Recovered: the recheck ping (due at once with no hold) is answered.
+    peers.reply(&ordered[0], Reply::Miss);
+    drive_pings(&mut f, racer_io::Clock::host().now(), 1);
+    assert!(!health.silent(&ordered[0]));
+    assert_eq!(f.fill.metrics.count(Event::SilencePeerSilent), 1);
+}
+
+/// A ping is answered `Miss` at once, without a body, even by a node that
+/// holds the page; its encoding is restricted to credential-free page
+/// requests.
+#[test]
+fn a_ping_is_answered_miss_at_once_without_a_body() {
+    use crate::telemetry::Event;
+    let env = racer_io::Env::host();
+    let mut s = ServingFixture::new(&env);
+    let (reader, holder) = (s.index(None), s.index(Some(1)));
+    s.page(reader, FetchMode::Acquire);
+    assert_eq!(s.f.origin.calls.get(), 1);
+    s.ids += 1;
+    let admitted = page_request(&s.f, &s.peers, holder, s.ids, FetchMode::Ping);
+    assert!(matches!(
+        admitted.request().operation,
+        PeerOperation::Page {
+            mode: FetchMode::Ping,
+            ..
+        }
+    ));
+    let coordinator = s.coordinator.clone();
+    let response = {
+        use crate::peer::server::LocalPageService;
+        let f = &mut s.f;
+        drive(
+            coordinator.serve_peer(admitted, f.membership.clone(), &f.scope),
+            &mut f.engine,
+            &f.crypto,
+            f.fill.drivers(),
+        )
+        .unwrap()
+    };
+    assert!(matches!(response, PeerResponse::Miss));
+    assert_eq!(s.count(Event::SilencePingAnswered), 1);
+    assert_eq!(s.f.origin.calls.get(), 1);
+    // Encoding: no remote attempts, no origin credentials, pages only.
+    let f = &s.f;
+    let bare = crate::security::OriginContext {
+        object: f.context.object.clone(),
+        metadata: None,
+        authorization: None,
+    };
+    let base = |attempts: u32| PeerRequest {
+        operation: PeerOperation::Page {
+            page: f.page.clone(),
+            mode: FetchMode::Ping,
+        },
+        route: crate::topology::RouteBudget {
+            membership: f.membership.version,
+            request: f.scope.request,
+            attempt: crate::model::AttemptId([0x41; 16]),
+            destination: node(0),
+            remaining_attempts: attempts,
+            deadline: f.scope.deadline,
+        },
+        origin: f
+            .fill
+            .dependencies
+            .credentials
+            .seal(&bare, crate::model::AttemptId([0x41; 16]), &f.scope)
+            .unwrap(),
+    };
+    assert!(crate::peer::protocol::request_head(&env.ctx.clock, &base(0)).is_ok());
+    assert!(crate::peer::protocol::request_head(&env.ctx.clock, &base(1)).is_err());
+    let mut metadata = base(0);
+    metadata.operation = PeerOperation::Metadata {
+        object: f.context.object.clone(),
+        selector: crate::model::MetadataSelector::Fresh,
+        mode: FetchMode::Ping,
+    };
+    assert!(crate::peer::protocol::request_head(&env.ctx.clock, &metadata).is_err());
+}
+
+/// In peers passthrough mode, readers on distinct non-owner nodes and the
+/// ranked owner's own reader share the owner's single origin flight, and no
+/// node retains the page afterward.
+#[test]
+fn passthrough_peers_coalesces_reads_from_distinct_nodes_on_the_owner() {
+    let env = racer_io::Env::host();
+    let drivers = Rc::new(crate::drivers::DriverQueue::new(1024));
+    let mut fixtures: Vec<_> = (0..4).map(|_| fixture(&env)).collect();
+    let (_, ordered) = install_peers(&env, &mut fixtures[0], None);
+    let membership = fixtures[0].membership.clone();
+    let owner = (0..4).find(|i| node(*i) == ordered[0]).unwrap();
+    let mesh = Rc::new(Mesh {
+        signing: network(&env, 4).into_iter().map(Forwarding::new).collect(),
+        nodes: RefCell::new(Vec::new()),
+        calls: RefCell::new(Vec::new()),
+        unavailable: RefCell::new(Vec::new()),
+        admissions: fixtures
+            .iter()
+            .map(|f| f.fill.dependencies.admission.clone())
+            .collect(),
+    });
+    let mut endpoints = Vec::new();
+    for (i, f) in fixtures.iter_mut().enumerate() {
+        f.membership = membership.clone();
+        let peers = Rc::new(Peer {
+            mesh: mesh.clone(),
+            local: i,
+        });
+        let policy = CandidatePolicy::new(
+            node(i),
+            Rc::new(Placement::new(16)),
+            Requester::scripted(env.ctx.clock.clone(), peers, Peer::request),
+            f.fill.dependencies.credentials.clone(),
+            Arc::new(crate::control::cell::PublicationCell::new(
+                crate::control::Snapshot::retention(2),
+            )),
+            racer_io::WorkerCtx::host(),
+            drivers.clone(),
+        );
+        let mut deps = f.fill.dependencies.clone();
+        deps.candidates = Rc::new(policy);
+        f.fill = Fill::new(deps);
+        f.set_mode(&env, racer_wire::control::CacheMode::PassthroughPeers);
+        f.origin.blocked_pages.borrow_mut().insert(0);
+        let (coordinator, endpoint, _) = f.read_graph(
+            &env,
+            Rc::new(f.fill.clone()),
+            &membership,
+            ReadGraphSettings {
+                name: "passthrough",
+                snapshots: 4,
+                metadata: 16,
+                window: 1,
+                stall: Duration::from_secs(10),
+                seed: None,
+            },
+        );
+        endpoints.push(endpoint);
+        mesh.nodes.borrow_mut().push(coordinator);
+    }
+
+    // Every node reads: the owner locally, the other three through the mesh.
+    let mut budgets: Vec<_> = fixtures
+        .iter()
+        .map(|f| AcquisitionBudget::new(f.scope.deadline.0, 8))
+        .collect();
+    let contexts: Vec<_> = fixtures
+        .iter()
+        .map(|f| OriginContext {
+            object: f.context.object.clone(),
+            metadata: None,
+            authorization: None,
+        })
+        .collect();
+    let readers: Vec<_> = fixtures
+        .iter()
+        .map(|f| (f.fill.clone(), f.page.clone(), f.scope.clone()))
+        .collect();
+    let mut reads: Vec<_> = readers
+        .iter()
+        .zip(&contexts)
+        .zip(budgets.iter_mut())
+        .map(|(((fill, page, scope), context), budget)| {
+            Box::pin(fill.acquire(page.clone(), membership.clone(), context, scope, budget))
+        })
+        .collect();
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    let mut results: Vec<Option<Result<PageResult>>> = (0..4).map(|_| None).collect();
+    macro_rules! step {
+        () => {{
+            for f in fixtures.iter_mut() {
+                f.fill.drivers().poll(&mut cx, 64);
+                crate::lifecycle::Service::poll_budgeted(
+                    &mut f.engine,
+                    &mut Context::from_waker(futures::task::noop_waker_ref()),
+                    64,
+                )
+                .unwrap();
+                f.crypto.poll_budgeted(64).unwrap();
+            }
+            for (i, read) in reads.iter_mut().enumerate() {
+                if results[i].is_none() {
+                    if let Poll::Ready(done) = read.as_mut().poll(&mut cx) {
+                        results[i] = Some(done);
+                    }
+                }
+            }
+        }};
+    }
+    for _ in 0..256 {
+        step!();
+    }
+    // While origin is blocked, every reader is still waiting and every
+    // non-owner has delegated to the owner.
+    assert!(results.iter().all(Option::is_none));
+    let mut expected = vec![0; 4];
+    expected[owner] = 1;
+    assert_eq!(
+        fixtures
+            .iter()
+            .map(|f| f.origin.calls.get())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    for i in (0..4).filter(|i| *i != owner) {
+        assert!(
+            mesh.calls
+                .borrow()
+                .iter()
+                .any(|(from, to, _, _, _)| *from == node(i) && *to == node(owner)),
+            "node {i} did not ask the owner: {:?}",
+            mesh.calls.borrow()
+        );
+    }
+
+    for f in &fixtures {
+        f.origin.blocked_pages.borrow_mut().clear();
+    }
+    for _ in 0..512 {
+        if results.iter().all(Option::is_some) {
+            break;
+        }
+        step!();
+    }
+    drop(reads);
+    for (i, result) in results.into_iter().enumerate() {
+        let result = result
+            .unwrap_or_else(|| panic!("node {i} read did not finish"))
+            .unwrap_or_else(|e| panic!("node {i} read failed: {e:?}"));
+        assert_eq!(result.plaintext.bytes(), b"abc", "node {i}");
+    }
+    assert_eq!(
+        fixtures
+            .iter()
+            .map(|f| f.origin.calls.get())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    for (i, f) in fixtures.iter().enumerate() {
+        let deps = &f.fill.dependencies;
+        assert!(deps.memory.get(&f.page).unwrap().is_none(), "node {i}");
+        assert!(
+            deps.memory.ciphertext(&f.page).unwrap().is_none(),
+            "node {i}"
+        );
+        assert!(
+            deps.memory.metadata(&f.page.version).unwrap().is_none(),
+            "node {i}"
+        );
+        assert_eq!(deps.writer.pending_count(), 0, "node {i}");
+        assert!(
+            deps.writer.index().lookup(&f.page).unwrap().is_none(),
+            "node {i}"
+        );
+        assert!(!f.fill.holds(&f.page), "node {i}");
+    }
+    drop(endpoints);
+}
+
+/// A full flight is proof the owner is fetching: a peer asking that owner hears `FlightFull`,
+/// not `Overloaded`, so the walk leaves origin to it instead of asking a second time.
+#[test]
+fn a_peer_joining_a_waiter_capped_flight_hears_flight_full() {
+    use crate::peer::server::LocalPageService;
+    let env = racer_io::Env::host();
+    let mut limits = crate::test_support::cluster::config(false).limits;
+    limits.waiters_per_flight = std::num::NonZeroUsize::new(1).unwrap();
+    let mut target = fixture_with(&env, 3, Some(limits));
+    let (peers, _) = install_peers(&env, &mut target, Some(0));
+    let (receiver, _endpoint, _) = target.read_graph(
+        &env,
+        Rc::new(target.fill.clone()),
+        &target.membership,
+        ReadGraphSettings {
+            name: "flight-full",
+            snapshots: 4,
+            metadata: 16,
+            window: 1,
+            stall: Duration::from_secs(10),
+            seed: None,
+        },
+    );
+    // The one waiter the flight admits.
+    let budget = AcquisitionBudget::new(target.scope.deadline.0, 4);
+    let held = target
+        .fill
+        .dependencies
+        .flights
+        .join(target.page.clone(), &target.context, &target.scope, &budget)
+        .unwrap();
+    let requester = (peers.local + 1) % 4;
+    let attempt = crate::model::AttemptId([73; 16]);
+    let request = PeerRequest {
+        operation: PeerOperation::Page {
+            page: target.page.clone(),
+            mode: FetchMode::Acquire,
+        },
+        route: crate::topology::RouteBudget {
+            membership: target.membership.version,
+            request: target.scope.request,
+            attempt,
+            destination: node(peers.local),
+            remaining_attempts: 4,
+            deadline: target.scope.deadline,
+        },
+        origin: target
+            .fill
+            .dependencies
+            .credentials
+            .seal(&target.context, attempt, &target.scope)
+            .unwrap(),
+    };
+    let (signed, _) = peers.signing[requester]
+        .authenticate_request(request)
+        .unwrap();
+    let verified = peers.signing[peers.local].verify_request(signed).unwrap();
+    let response = drive(
+        receiver.serve_peer(verified, target.membership.clone(), &target.scope),
+        &mut target.engine,
+        &target.crypto,
+        target.fill.drivers(),
+    );
+    assert!(
+        matches!(response, Ok(PeerResponse::FlightFull)),
+        "{:?}",
+        response.map(|r| r.kind())
+    );
+    assert_eq!(target.origin.calls.get(), 0);
+    drop(held);
+}

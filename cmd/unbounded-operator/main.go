@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"os"
 	"os/signal"
@@ -17,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes"
@@ -28,14 +30,24 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	unboundednetv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
-	"github.com/Azure/unbounded/internal/clusterinfo"
-	"github.com/Azure/unbounded/internal/operator"
-	"github.com/Azure/unbounded/internal/unbounded"
+	racerv1alpha1 "github.com/Azure/unbounded/api/racer/v1alpha1"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/component"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/components/gantry"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/components/racer"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/operator"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/racer/injector"
+	"github.com/Azure/unbounded/cmd/unbounded-operator/internal/webhookcert"
+	"github.com/Azure/unbounded/internal/helpers/clusterinfo"
+	"github.com/Azure/unbounded/internal/systemns"
 	"github.com/Azure/unbounded/internal/version"
 )
+
+// webhookCertSecret holds the admission webhook's CA and serving key pairs.
+const webhookCertSecret = "unbounded-operator-webhook-cert"
 
 func main() {
 	cmd := newCommand(run)
@@ -71,9 +83,11 @@ func newCommand(runFn func(context.Context, config) error) *cobra.Command {
 
 	cmd.Flags().StringVar(&cfg.metricsAddr, "metrics-bind-address", ":8080", "Address for metrics endpoint")
 	cmd.Flags().StringVar(&cfg.probeAddr, "health-probe-bind-address", ":8081", "Address for health probes")
+	cmd.Flags().IntVar(&cfg.webhookPort, "webhook-port", 9445, "Port the admission webhook server listens on")
+	cmd.Flags().StringVar(&cfg.webhookService, "webhook-service", "unbounded-operator-webhook", "Service in --namespace that routes to the admission webhook, named in its serving certificate")
 	cmd.Flags().BoolVar(&cfg.leaderElection, "leader-elect", true, "Enable leader election")
-	cmd.Flags().StringVar(&cfg.leaderElectionNamespace, "leader-elect-namespace", unbounded.SystemNamespace(), "Namespace for the leader election lease")
-	cmd.Flags().StringVar(&cfg.namespace, "namespace", unbounded.SystemNamespace(), "Namespace the operator reconciles components into and migrates legacy state to")
+	cmd.Flags().StringVar(&cfg.leaderElectionNamespace, "leader-elect-namespace", systemns.Name(), "Namespace for the leader election lease")
+	cmd.Flags().StringVar(&cfg.namespace, "namespace", systemns.Name(), "Namespace the operator reconciles components into and migrates legacy state to")
 	cmd.Flags().StringVar(&cfg.imageRegistry, "image-registry", envStringDefault("UNBOUNDED_IMAGE_REGISTRY", "ghcr.io/azure"), "Full image-repository prefix (registry host plus org/namespace) for operator-managed component images (defaults to $UNBOUNDED_IMAGE_REGISTRY or ghcr.io/azure)")
 	cmd.Flags().StringVar(&cfg.apiServerEndpoint, "api-server-endpoint", os.Getenv("UNBOUNDED_API_SERVER_ENDPOINT"), "Kubernetes API server endpoint advertised by machina; overrides auto-discovery from kube-public/cluster-info or the KUBERNETES_SERVICE_HOST FQDN (defaults to $UNBOUNDED_API_SERVER_ENDPOINT)")
 	cmd.Flags().BoolVar(&cfg.reapLegacyResources, "reap-legacy-resources", true, "Translate legacy net-group Sites, migrate state into unbounded-system, and reap the pre-consolidation namespaces (defaults to $UNBOUNDED_REAP_LEGACY_RESOURCES or true)")
@@ -86,6 +100,8 @@ func newCommand(runFn func(context.Context, config) error) *cobra.Command {
 type config struct {
 	metricsAddr             string
 	probeAddr               string
+	webhookPort             int
+	webhookService          string
 	leaderElection          bool
 	leaderElectionNamespace string
 	namespace               string
@@ -147,7 +163,7 @@ func run(ctx context.Context, cfg config) error {
 
 	namespace := cfg.namespace
 	if namespace == "" {
-		namespace = unbounded.SystemNamespace()
+		namespace = systemns.Name()
 	}
 
 	restConfig := ctrl.GetConfigOrDie()
@@ -181,8 +197,22 @@ func run(ctx context.Context, cfg config) error {
 		return fmt.Errorf("bootstrap CRDs: %w", err)
 	}
 
+	// Every replica serves the webhook with the same certificate, kept in a
+	// Secret. Load or create it before the webhook server starts.
+	certs := &webhookcert.Manager{
+		Client:      bootstrapClient,
+		Reader:      bootstrapClient,
+		Namespace:   namespace,
+		SecretName:  webhookCertSecret,
+		ServiceName: cfg.webhookService,
+	}
+	if err := certs.Ensure(ctx); err != nil {
+		return fmt.Errorf("webhook serving certificate: %w", err)
+	}
+
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme: scheme,
+		Client: client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 
 		// Scope the cache to the operator's own namespace.
 		//
@@ -200,9 +230,16 @@ func run(ctx context.Context, cfg config) error {
 		// reads must bypass the cache.
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{namespace: {}},
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Node{}: {Label: labels.SelectorFromSet(gantry.RegistryAuthNodeSelector())},
+			},
 		},
 
-		Metrics:                       metricsserver.Options{BindAddress: cfg.metricsAddr},
+		Metrics: metricsserver.Options{BindAddress: cfg.metricsAddr},
+		WebhookServer: webhook.NewServer(webhook.Options{
+			Port:    cfg.webhookPort,
+			TLSOpts: []func(*tls.Config){func(c *tls.Config) { c.GetCertificate = certs.GetCertificate }},
+		}),
 		HealthProbeBindAddress:        cfg.probeAddr,
 		LeaderElection:                cfg.leaderElection,
 		LeaderElectionID:              "unbounded-operator",
@@ -213,8 +250,30 @@ func run(ctx context.Context, cfg config) error {
 		return fmt.Errorf("create manager: %w", err)
 	}
 
-	if err := mgr.Add(&operator.CRDMaintainer{Client: bootstrapClient}); err != nil {
-		return fmt.Errorf("add CRD maintainer: %w", err)
+	certs.Client, certs.Reader = mgr.GetClient(), mgr.GetAPIReader()
+	if err := mgr.Add(certs); err != nil {
+		return fmt.Errorf("add webhook certificate refresh: %w", err)
+	}
+
+	if err := (&webhookcert.CABundleReconciler{
+		Client: mgr.GetClient(), Manager: certs, Configuration: racer.WebhookConfiguration,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup webhook CA bundle controller: %w", err)
+	}
+
+	objectImage := racer.ObjectImage(component.Config{ImageRegistry: cfg.imageRegistry, ImageTag: version.Version})
+	mgr.GetWebhookServer().Register(injector.Path, &webhook.Admission{
+		Handler: injector.NewHandler(objectImage, injector.APILookups(mgr.GetAPIReader())),
+	})
+
+	if err := (&operator.CRDReconciler{Client: mgr.GetClient()}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup CRD controller: %w", err)
+	}
+
+	if err := (&gantry.RegistryAuthAudienceReconciler{
+		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Namespace: namespace,
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup registry-auth audience controller: %w", err)
 	}
 
 	if err := (&operator.SiteReconciler{
@@ -238,7 +297,6 @@ func run(ctx context.Context, cfg config) error {
 			Client:            mgr.GetClient(),
 			APIReader:         mgr.GetAPIReader(),
 			TargetNamespace:   namespace,
-			LegacyNamespaces:  operator.LegacyNamespaces,
 			SkipSecretNames:   map[string]struct{}{"unbounded-net-serving-cert": {}},
 			CopyConfigMaps:    []string{"machina-config", "unbounded-net-config"},
 			APIServerEndpoint: cfg.apiServerEndpoint,
@@ -255,6 +313,10 @@ func run(ctx context.Context, cfg config) error {
 
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		return fmt.Errorf("add readyz check: %w", err)
+	}
+
+	if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+		return fmt.Errorf("add webhook readyz check: %w", err)
 	}
 
 	ctrl.Log.Info("starting unbounded-operator")
@@ -277,6 +339,7 @@ func runtimeScheme() *runtime.Scheme {
 	utilruntime.Must(apiregistrationv1.AddToScheme(scheme))
 	utilruntime.Must(unboundedv1alpha3.AddToScheme(scheme))
 	utilruntime.Must(unboundednetv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(racerv1alpha1.AddToScheme(scheme))
 
 	return scheme
 }

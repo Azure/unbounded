@@ -23,9 +23,6 @@ permissions:
   contents: read
   packages: write
 
-env:
-  CONTAINER_REGISTRY: ghcr.io/${{ github.repository_owner }}
-
 jobs:
   # ---------------------------------------------------------------------------
   # Resolve the image name and tag from the trigger context.
@@ -62,12 +59,6 @@ jobs:
 
           file="images/${name}/Containerfile"
 
-          if [[ ( "$name" == playpen || "$name" == playpen-* ) && "${{ github.event_name }}" != "workflow_dispatch" ]]; then
-            echo "::notice::Skipping ${name}; playpen images are manual-only. Dispatch this workflow with image=${name}."
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           if [[ ! -f "$file" ]]; then
             echo "::error::No Containerfile found at ${file}"
             exit 1
@@ -75,6 +66,12 @@ jobs:
 
           if [[ -n "$INPUT_PLATFORMS" ]]; then
             platforms="$INPUT_PLATFORMS"
+          elif [[ "$name" == host-azurelinux3-mshv ]]; then
+            # The Microsoft Hypervisor packages are x86_64 only.
+            platforms="linux/amd64"
+          elif [[ "$name" == host-ubuntu2404-nvidia ]]; then
+            # The NVIDIA HGX image targets x86_64 servers only.
+            platforms="linux/amd64"
           else
             platforms="linux/amd64,linux/arm64"
           fi
@@ -90,53 +87,46 @@ jobs:
           echo "Platforms: ${platforms}"
 
   # ---------------------------------------------------------------------------
-  # Build and push multi-arch container image.
+  # metalman is stamped with the netboot images of the same tag, so publish
+  # those first.
+  # ---------------------------------------------------------------------------
+  netboot:
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true' && needs.resolve.outputs.name == 'metalman'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: netboot
+            kernel: ubuntu
+          - name: netboot-azurelinux
+            kernel: azurelinux
+    uses: ./.github/workflows/multiarch-image.yaml
+    with:
+      name: ${{ matrix.name }}
+      file: images/netboot/Containerfile
+      platforms: ${{ needs.resolve.outputs.platforms }}
+      tags: ${{ needs.resolve.outputs.tag }}
+      build-args: |
+        INSTALLER_KERNEL=${{ matrix.kernel }}
+
+  # ---------------------------------------------------------------------------
+  # Build and push the multi-arch container image, each arch on its own native
+  # runner; see multiarch-image.yaml.
   # ---------------------------------------------------------------------------
   build:
-    needs: resolve
-    if: needs.resolve.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Normalize container registry
-        run: echo "CONTAINER_REGISTRY=${CONTAINER_REGISTRY,,}" >> "$GITHUB_ENV"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
-        with:
-          platforms: linux/amd64,linux/arm64
-
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
-
-      - name: Log in to ghcr.io
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push netboot dependency
-        if: needs.resolve.outputs.name == 'metalman'
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: images/netboot/Containerfile
-          platforms: ${{ needs.resolve.outputs.platforms }}
-          push: true
-          tags: ${{ env.CONTAINER_REGISTRY }}/netboot:${{ needs.resolve.outputs.tag }}
-          cache-from: type=gha,scope=netboot
-          cache-to: type=gha,scope=netboot,mode=max
-
-      - name: Build and push
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: ${{ needs.resolve.outputs.file }}
-          platforms: ${{ needs.resolve.outputs.platforms }}
-          push: true
-          tags: ${{ env.CONTAINER_REGISTRY }}/${{ needs.resolve.outputs.name }}:${{ needs.resolve.outputs.tag }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          build-args: |
-            VERSION=${{ needs.resolve.outputs.tag }}
-            CONTAINER_REGISTRY=${{ env.CONTAINER_REGISTRY }}
+    needs: [resolve, netboot]
+    # Runs when netboot was skipped (any image but metalman), not only when it
+    # succeeded.
+    if: >-
+      !cancelled() &&
+      needs.resolve.outputs.should_build == 'true' &&
+      (needs.netboot.result == 'success' || needs.netboot.result == 'skipped')
+    uses: ./.github/workflows/multiarch-image.yaml
+    with:
+      name: ${{ needs.resolve.outputs.name }}
+      file: ${{ needs.resolve.outputs.file }}
+      platforms: ${{ needs.resolve.outputs.platforms }}
+      tags: ${{ needs.resolve.outputs.tag }}
+      build-args: |
+        VERSION=${{ needs.resolve.outputs.tag }}

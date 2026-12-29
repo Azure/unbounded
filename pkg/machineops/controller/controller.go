@@ -13,28 +13,49 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	internalmachineops "github.com/Azure/unbounded/internal/machineops"
 	"github.com/Azure/unbounded/pkg/machineops"
+	"github.com/Azure/unbounded/pkg/machineops/controller/internal/reconcilers"
 )
 
 // ClusterInfo contains bootstrap data used by host replacement operations.
-type ClusterInfo = internalmachineops.ClusterInfo
+type ClusterInfo = reconcilers.ClusterInfo
 
 // Options scopes and tunes a MachineOperation provider controller.
+//
+// The controller never times a long-running operation out. It retries
+// ordinary Begin and Poll errors without limit, and it only reports a stalled
+// operation and polls it more slowly. The provider owns deadlines: it ends an
+// operation by returning a machineops.PermanentError or a Failed PollResult.
 type Options struct {
-	SiteName                    string
-	ProviderName                string
-	MaxConcurrentReconciles     int
-	ProviderPollInterval        time.Duration
-	ProviderStallAfter          time.Duration
+	SiteName                string
+	ProviderName            string
+	MaxConcurrentReconciles int
+	// ProviderPollInterval is the wait between Polls when a BeginResult or
+	// PollResult sets no RequeueAfter, and the wait before Begin or Poll is
+	// called again after an ordinary error. 0 means 15s.
+	ProviderPollInterval time.Duration
+	// ProviderStallAfter is how long after its handle was stored an
+	// operation may stay in progress before it is stalled. A stalled
+	// operation gets the ProviderOperationStalled condition on its target
+	// and is polled at ProviderStalledPollInterval, whatever RequeueAfter
+	// the provider returns. It is never ended. 0 means 75m.
+	ProviderStallAfter time.Duration
+	// ProviderStalledPollInterval is the wait between Polls of a stalled
+	// operation. 0 means 5m.
 	ProviderStalledPollInterval time.Duration
 	APIServerEndpoint           string
 	CredentialSecretNamespace   string
 	ClusterInfo                 *ClusterInfo
+	// ExperimentalContainerIsolation enables the experimental container
+	// isolation mode for HostReplace. See
+	// reconcilers.MachineOperationReconciler.
+	ExperimentalContainerIsolation bool
 }
 
 // AddToManager validates provider registrations and adds one MachineOperation
-// reconciler to mgr.
+// reconciler to mgr. When a selected registration declares capacity, the
+// reconciler also runs that registration's HostAllocate and HostRelease
+// operations for the MachineAllocation controller.
 func AddToManager(mgr ctrl.Manager, providers []*machineops.Provider, options Options) error {
 	if mgr == nil {
 		return fmt.Errorf("controller-runtime manager is required")
@@ -57,7 +78,7 @@ func AddToManager(mgr ctrl.Manager, providers []*machineops.Provider, options Op
 		return fmt.Errorf("create Kubernetes client: %w", err)
 	}
 
-	reconciler := &internalmachineops.MachineOperationReconciler{
+	reconciler := &reconcilers.MachineOperationReconciler{
 		Client:                      directClient,
 		RESTMapper:                  mgr.GetRESTMapper(),
 		Providers:                   providers,
@@ -71,13 +92,39 @@ func AddToManager(mgr ctrl.Manager, providers []*machineops.Provider, options Op
 		KubeClient:                  kubeClient,
 		APIServerEndpoint:           options.APIServerEndpoint,
 		CredentialSecretNamespace:   options.CredentialSecretNamespace,
+
+		ExperimentalContainerIsolation: options.ExperimentalContainerIsolation,
 	}
 
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup MachineOperation controller: %w", err)
 	}
 
+	if !allocationPathEnabled(providers, options.ProviderName) {
+		return nil
+	}
+
+	if err := reconciler.SetupAllocationWithManager(mgr); err != nil {
+		return fmt.Errorf("setup MachineOperation allocation controller: %w", err)
+	}
+
 	return nil
+}
+
+// allocationPathEnabled reports whether a selected registration declares
+// capacity. With scopedProvider set, only that registration is selected.
+func allocationPathEnabled(providers []*machineops.Provider, scopedProvider string) bool {
+	for _, provider := range providers {
+		if scopedProvider != "" && provider.Name() != scopedProvider {
+			continue
+		}
+
+		if _, ok := provider.Capacity(); ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 func validateProviders(providers []*machineops.Provider, scopedProvider string) error {

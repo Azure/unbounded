@@ -98,6 +98,62 @@ change. A private or air-gapped install sets `--image-registry` (e.g.
 already), so a private or air-gapped setup runs `install --image-registry ...`
 first, then `site init`.
 
+The operator objects are defined once, as the Helm chart in
+`deploy/unbounded-operator/chart`. `install` applies manifests rendered from
+that chart at build time (`make unbounded-operator-manifests`), and the same
+render is published with each release as `unbounded-operator-<tag>.yaml`. Platforms
+that manage cluster add-ons with Helm, such as AKS cluster extensions, can
+install the chart directly; `imageRegistry`, `image.tag`,
+`apiServerEndpoint` and `reapLegacyResources` correspond to the flags above.
+Install it into the operator namespace:
+
+```bash
+helm install unbounded-operator deploy/unbounded-operator/chart \
+  --namespace unbounded-system --create-namespace \
+  --set image.tag=<release>
+```
+
+Use one method per cluster. Each refuses to take over the other: the chart
+won't install over an operator that `install` created, and `install` won't
+apply over an operator Deployment or ClusterRoleBinding owned by a Helm release
+(including the AKS flex operator extension). To switch methods, remove the
+existing install first, as below.
+
+The chart always runs the operator from `imageRegistry`, like its components;
+`image.reference` and `image.name` are fixed for Helm installs, the same way
+`--operator-image` can't carry a registry.
+
+#### Switching install methods
+
+From `install` to the chart, delete the operator objects but keep the
+namespace. Every component the operator deployed, including unbounded-net,
+runs in it, so `kubectl delete -f unbounded-operator-<tag>.yaml` (which
+includes the Namespace) would take networking down on attached nodes.
+
+```bash
+NS=unbounded-system
+# Carry UNBOUNDED_API_SERVER_ENDPOINT and UNBOUNDED_REAP_LEGACY_RESOURCES over
+# to the chart values (apiServerEndpoint, reapLegacyResources) first.
+kubectl -n "$NS" get configmap unbounded-operator-config -o yaml
+
+kubectl -n "$NS" delete deployment/unbounded-operator serviceaccount/unbounded-operator \
+  configmap/unbounded-operator-config \
+  role/unbounded-operator-registry-auth-migration \
+  rolebinding/unbounded-operator-registry-auth-migration \
+  role/unbounded-operator-racer-cutover \
+  rolebinding/unbounded-operator-racer-cutover
+kubectl delete clusterrolebinding/unbounded-operator clusterrole/unbounded-operator
+# Do not delete the namespace.
+```
+
+Then `helm install` into the same namespace. From the chart to `install`,
+`helm uninstall` is enough; it leaves the namespace alone.
+
+`helm uninstall` removes the operator, its RBAC and its ConfigMap. The chart
+never creates the release namespace (`--create-namespace` does), so Helm leaves
+the namespace alone, and the CRDs, Sites and the components the operator
+reconciled into it, including unbounded-net, keep running.
+
 > **Breaking change:** `--image-registry` is now a full image-repository prefix
 > (registry host plus org/namespace), not a bare host the operator appends
 > `/azure/` to. `--operator-image` is now a `name:tag` with no registry (the
@@ -127,8 +183,8 @@ Initialize a new Unbounded site. This command:
 > not yet rolled out, `site init` warns and proceeds (the operator reconciles the
 > Site once ready).
 
-Global components (`unbounded-net`, `machina`, and `unbounded-storage`) are
-enabled on the cluster Site. `metalman` is per-site and is enabled on the remote
+Global components (`unbounded-net` and `machina`) are required and deployed
+whenever at least one Site exists. `metalman` is per-site and is enabled on the remote
 Site when `--enable-metalman` is set.
 
 #### Required Flags
@@ -147,14 +203,17 @@ Site when `--enable-metalman` is set.
 |------|------|---------|-------------|
 | `--kubeconfig` | `string` | `$KUBECONFIG` or default | Path to kubeconfig file |
 | `--manage-cni-plugin` | `bool` | `true` | Whether unbounded-net manages the CNI plugin |
-| `--enable-machina` | `bool` | `true` | Enable machina in `Site.spec.components` |
 | `--enable-metalman` | `bool` | `false` | Enable metalman in `Site.spec.components` |
-| `--enable-storage` | `bool` | `false` | Enable unbounded-storage in `Site.spec.components` |
 
 > **Breaking change:** the `--skip-install` and `--install-timeout` flags have
 > been removed. `site init` no longer installs the operator, so there is nothing
 > to skip or time out. Run `kubectl unbounded install` first. Automation passing
 > `--skip-install` must drop it.
+
+The `--enable-machina` flag has also been removed. Machina is required for
+machine configuration and daemon credentials, not just SSH provisioning.
+The deprecated `Site.spec.components.machina` field is ignored, including
+`enabled: false`; Machina cannot be disabled.
 
 #### Validation
 
@@ -185,7 +244,6 @@ kubectl unbounded site init \
   --node-cidr 10.200.0.0/24 \
   --pod-cidr 10.201.0.0/24 \
   --enable-metalman \
-  --enable-storage \
   --kubeconfig ~/.kube/config
 ```
 
@@ -197,6 +255,10 @@ Manage Unbounded machines.
 
 This is a command group with no action of its own. Use one of the subcommands
 below.
+
+| Command | Description |
+|---------|-------------|
+| `kubectl unbounded machine trust NAME` | Reviews the observed BMC certificate and pins it into the Machine spec. |
 
 ---
 
@@ -297,6 +359,60 @@ kubectl unbounded machine register \
 
 ---
 
+### `kubectl unbounded machine manual-bootstrap`
+
+Generate the bootstrap script or cloud-init payload for a host. Run
+`kubectl unbounded machine manual-bootstrap --help` for all flags; the one that
+selects where the node stack runs is:
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--isolation` | string | empty (`nspawn`) | `nspawn`, `none`, or `container`. Other values are rejected; `container` needs `--experimental-container-isolation`. |
+| `--experimental-container-isolation` | bool | `false` | Opts the generated agent configuration in to the experimental `container` mode (`Experimental.ContainerIsolation`), for `--isolation container` or a later change to it. |
+
+See [Selecting a mode](https://unbounded-cloud.io/reference/agent/isolation/#selecting-a-mode).
+
+---
+
+### `kubectl unbounded machine trust NAME`
+
+Review the Redfish BMC certificate fingerprint observed by metalman, then pin
+it into the Machine spec as a trust anchor. Metalman no longer trusts a
+first-seen certificate.
+
+```bash
+kubectl unbounded machine trust server-01
+```
+
+The command shows the observed value and asks for confirmation. Use `--yes` to
+skip the prompt. The value comes from
+`status.redfish.observedCertFingerprint` when present.
+
+#### Optional Flags
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--redfish-cert-fingerprint` | string | none | Manually verified, colon-separated SHA-256 Redfish certificate fingerprint. |
+| `--yes` | bool | `false` | Skip the confirmation prompt. |
+| `--replace` | bool | `false` | Replace a different trusted fingerprint. |
+| `--timeout` | duration | `2m` | Time to wait for the `RedfishReachable` condition after pinning Redfish. `0` waits indefinitely. |
+| `--kubeconfig` | string | `$KUBECONFIG` or default | Path to kubeconfig file. |
+
+If a manual value differs from the observed value, the command fails. To
+replace a different trusted fingerprint:
+
+```bash
+kubectl unbounded machine trust server-01 --replace
+```
+
+The trust anchor is written to
+`spec.host.netboot.redfish.certFingerprint`. The legacy
+`status.redfish.certFingerprint` field is auto-migrated and deprecated.
+
+This command does not reboot the machine.
+
+---
+
 ### `kubectl unbounded machine operation`
 
 Create and watch `MachineOperation` resources.
@@ -316,7 +432,7 @@ Create a `MachineOperation`.
 | Name | Type | Description |
 |------|------|-------------|
 | `NAME` | argument | Name of the `MachineOperation` resource |
-| `--kind` | string | Operation kind: `NodeReboot`, `AgentUpgrade`, `AgentReset`, `HostReboot`, `HostPowerOff`, `HostPowerOn`, or `HostReplace` |
+| `--kind` | string | Operation kind: `NodeReboot`, `AgentUpgrade`, `AgentReset`, `HostHardReboot`, `HostSoftReboot`, `HostPowerOff`, `HostPowerOn`, or `HostReplace` |
 | `--machine` or `--selector` | string | Target one Machine by name or select Machines by label selector |
 
 `AgentUpgrade` requires `--param downloadURL=<url>` and optionally accepts `--param sha256=<archive-sha256>`.
@@ -343,7 +459,7 @@ Create a host reboot operation:
 
 ```bash
 kubectl unbounded machine operation create reboot-worker-01 \
-  --kind HostReboot \
+  --kind HostHardReboot \
   --machine worker-01
 ```
 
@@ -408,8 +524,9 @@ name, default `--ttl 300`, and `--wait=true`.
 
 | Command | Operation kind | Notes |
 |---------|----------------|-------|
-| `kubectl unbounded machine node-reboot NAME` | `NodeReboot` | Restarts the nspawn-backed Kubernetes node. |
-| `kubectl unbounded machine host-reboot NAME` | `HostReboot` | Reboots or power-cycles the host through the owning backend. |
+| `kubectl unbounded machine node-reboot NAME` | `NodeReboot` | Restarts the node stack (the nspawn machine, the host units in `none` mode, or the container in `container` mode). The host does not reboot. |
+| `kubectl unbounded machine host-hard-reboot NAME` | `HostHardReboot` | Reboots or power-cycles the host through the owning backend. |
+| `kubectl unbounded machine host-soft-reboot NAME` | `HostSoftReboot` | Reboots the host OS through the in-host agent (`systemctl reboot`). |
 | `kubectl unbounded machine power-off NAME` | `HostPowerOff` | Powers off the host. |
 | `kubectl unbounded machine power-on NAME` | `HostPowerOn` | Powers on the host. |
 | `kubectl unbounded machine agent-upgrade NAME --download-url URL [--sha256 DIGEST]` | `AgentUpgrade` | Upgrades the host-side agent binary. |
@@ -445,7 +562,7 @@ These commands do not create `MachineOperation` resources.
 
 Inspect the component workload overrides the operator reads from the
 `unbounded-component-overrides` ConfigMap. See
-**[Workload Overrides]({{< relref "reference/workload-overrides" >}})** for the
+**[Workload Overrides](https://unbounded-cloud.io/reference/workload-overrides/)** for the
 document format and the security model.
 
 | Command | Description |
@@ -478,13 +595,28 @@ kubectl unbounded overrides status
 |----------|-------------|
 | `KUBECONFIG` | Fallback kubeconfig path when `--kubeconfig` is not provided |
 
+## Agent subcommands for node access
+
+Two `unbounded-agent` subcommands, run on the host, reach the node stack in every
+isolation mode:
+
+| Command | Description |
+|---------|-------------|
+| `unbounded-agent exec -- <cmd...>` | Run a command in the node stack. |
+| `unbounded-agent logs [--unit NAME] [--follow] [--lines N]` | Stream the journal of a unit in the node stack. |
+| `unbounded-agent supports-isolation MODE` | Exit zero if this agent binary can operate the isolation mode. Agent upgrades and the daemon's recovery use it. |
+
+See [Running commands and reading logs](https://unbounded-cloud.io/reference/agent/isolation/#running-commands-and-reading-logs).
+
 ## See Also
 
-- **[Getting Started]({{< relref "guides/getting-started" >}})** -- Walks
+- **[Isolation Modes](https://unbounded-cloud.io/reference/agent/isolation/)** -- Where the
+  node stack runs, and how to choose and change between modes.
+- **[Getting Started](https://unbounded-cloud.io/guides/getting-started/)** -- Walks
   through `site init` and `machine register` step by step.
-- **[SSH Guide]({{< relref "guides/ssh" >}})** -- Detailed SSH provisioning
+- **[SSH Guide](https://unbounded-cloud.io/guides/ssh/)** -- Detailed SSH provisioning
   walkthrough with examples.
-- **[Workload Overrides]({{< relref "reference/workload-overrides" >}})** --
+- **[Workload Overrides](https://unbounded-cloud.io/reference/workload-overrides/)** --
   Customizing the Deployments and DaemonSets the operator generates.
-- **[CRD Reference]({{< relref "reference/machina-crd" >}})** -- Full Machine
+- **[CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)** -- Full Machine
   and Image API specification.

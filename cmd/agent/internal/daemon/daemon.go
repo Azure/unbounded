@@ -6,21 +6,28 @@ package daemon
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	netv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
+	"github.com/Azure/unbounded/cmd/agent/internal/installstate"
+	"github.com/Azure/unbounded/internal/bootstraptoken"
 	"github.com/Azure/unbounded/internal/provision"
+	"github.com/Azure/unbounded/pkg/agent/config"
+	daemon "github.com/Azure/unbounded/pkg/agent/daemon"
 	"github.com/Azure/unbounded/pkg/agent/daemoncred"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 )
@@ -29,7 +36,42 @@ const (
 	daemonControllerCertificateName = "unbounded-agent-daemon-controller"
 	daemonControllerGroup           = "unbounded-agent-daemons"
 	daemonControllerCertWaitTimeout = 2 * time.Minute
+
+	// installationLockWaitTimeout bounds how long daemon startup waits for the
+	// launching bootstrap or activation to release installation ownership.
+	installationLockWaitTimeout = 30 * time.Second
+
+	// DeferredExitCode is returned when the daemon has no work because an
+	// installation owns the host. It is not a failure, and the daemon unit
+	// names it in both SuccessExitStatus and RestartPreventExitStatus so
+	// systemd leaves the unit inactive instead of restarting it, exhausting the
+	// start limit, and running OnFailure recovery. Those two directives and this
+	// constant have to agree; TestDaemonUnitDeclaresDeferredExitCode pins that.
+	//
+	// 69 is EX_UNAVAILABLE: the service is correct but cannot run yet.
+	DeferredExitCode = 69
 )
+
+// ErrDeferred reports that the daemon cannot run because an installation owns
+// the host, and that this is expected rather than a fault. The command layer
+// turns it into DeferredExitCode without printing an error.
+//
+// Run wraps it with context, so callers must test with errors.Is.
+var ErrDeferred = errors.New("daemon deferred until installation completes")
+
+// ErrRestartRequested reports that the daemon stopped so it can be started
+// again: it staged an AgentUpgrade, or moved its files to the host root, and the
+// unit now runs a different binary or a different path. The command layer
+// re-executes the binary the unit runs in the same process. If it cannot, it
+// exits 0, and the unit's Restart=always starts the daemon again after
+// RestartSec.
+//
+// The daemon does not ask systemd to restart it. A systemctl it runs is in the
+// daemon's cgroup, and stopping the daemon kills everything in that cgroup.
+// When the kill lands before systemctl exits, the daemon sees a failed command
+// for a restart already under way. Re-executing or exiting leaves nothing to
+// kill.
+var ErrRestartRequested = errors.New("daemon stopping to be restarted")
 
 // kubeClientFunc constructs a controller-runtime client from a rest.Config.
 // The production implementation is client.NewWithWatch; tests can supply a fake.
@@ -37,6 +79,7 @@ type kubeClientFunc func(cfg *rest.Config, opts client.Options) (client.WithWatc
 
 // runOptions configures daemon runtime behavior.
 type runOptions struct {
+	installation *installstate.Store
 	// DaemonCredentialDir stores the daemon-controller client certificate and key.
 	// When empty, the default path under the agent config directory is used.
 	DaemonCredentialDir string
@@ -44,8 +87,18 @@ type runOptions struct {
 	// NewClient constructs controller-runtime clients. Defaults to client.NewWithWatch.
 	NewClient kubeClientFunc
 
-	// NodeOperator performs host-local nspawn operations. Defaults to nspawnNodeOperator.
+	// NodeOperator performs host-local node operations. Run sets it to the
+	// dispatcher over the mode operators it is given; it is required.
 	NodeOperator nodeOperator
+
+	// Migration is where isolation mode changes live on the host. Nil is the
+	// real host.
+	Migration *migrationEnv
+
+	// Backends is the backend of every isolation mode this agent can operate.
+	// The registry-auth reconciler uses it to reach the active node stack
+	// (Exec/Status/Logs) for verification and bounded restart.
+	Backends ModeBackends
 }
 
 func (o *runOptions) validate() error {
@@ -58,7 +111,15 @@ func (o *runOptions) validate() error {
 	}
 
 	if o.NodeOperator == nil {
-		o.NodeOperator = nspawnNodeOperator{}
+		return errors.New("run options need a node operator")
+	}
+
+	if o.installation == nil {
+		o.installation = installstate.DefaultStore()
+	}
+
+	if o.Migration == nil {
+		o.Migration = &migrationEnv{}
 	}
 
 	if o.DaemonCredentialDir == "" {
@@ -68,11 +129,22 @@ func (o *runOptions) validate() error {
 	return nil
 }
 
-// Run is the main daemon entry point. It discovers the active nspawn
-// machine, builds a Kubernetes client, registers the Machine CR if needed,
-// and blocks until the context is canceled.
-func Run(ctx context.Context, log *slog.Logger) error {
-	return run(ctx, log, runOptions{})
+// Run is the main daemon entry point. It discovers the active node, builds a
+// Kubernetes client, registers the Machine CR if needed, and blocks until the
+// context is canceled. modes is the operator, and backends the backend, of
+// every isolation mode this agent can operate, from the agent's mode
+// composition table.
+func Run(ctx context.Context, log *slog.Logger, modes ModeOperators, backends ModeBackends) error {
+	// After an AgentUpgrade from a release that predates the host root, this is
+	// the first time the new agent runs on the host.
+	if err := MigrateHostRoot(log); err != nil {
+		return err
+	}
+
+	return run(ctx, log, runOptions{
+		NodeOperator: newDispatchOperator(newHostOperator(backends), modes),
+		Backends:     backends,
+	})
 }
 
 // run is the inner loop. Tests can override external dependencies through opts.
@@ -82,21 +154,19 @@ func run(ctx context.Context, log *slog.Logger, opts runOptions) error {
 		return err
 	}
 
-	// Find the active machine and its applied config.
-	active, err := runOpts.NodeOperator.FindActiveMachine(log)
+	// Discovery and migration share ownership. Read once after the launcher
+	// releases its lock rather than mutating a previously discovered snapshot.
+	active, settled, err := discoverAndMigrate(ctx, log, runOpts.installation, runOpts.NodeOperator, runOpts.Migration)
 	if err != nil {
 		return fmt.Errorf("find active machine: %w", err)
 	}
 
-	log.Info("daemon starting",
+	log.Info(
+		"daemon starting",
 		"machine_cr", active.Config.MachineName,
 		"nspawn_machine", active.Name,
 		"applied_version", active.Config.Cluster.Version,
 	)
-
-	if err := runOpts.NodeOperator.EnsureLifecycleMigration(ctx, log, active); err != nil {
-		return fmt.Errorf("ensure nspawn lifecycle migration: %w", err)
-	}
 
 	controllerCfg, stopControllerCreds, err := daemonControllerCredentials(ctx, log, active.Config, runOpts)
 	if err != nil {
@@ -109,7 +179,8 @@ func run(ctx context.Context, log *slog.Logger, opts runOptions) error {
 		return fmt.Errorf("build kube client: %w", err)
 	}
 
-	log.Info("daemon controller kube client ready",
+	log.Info(
+		"daemon controller kube client ready",
 		"api_server", active.Config.Kubelet.ApiServer,
 	)
 
@@ -120,11 +191,121 @@ func run(ctx context.Context, log *slog.Logger, opts runOptions) error {
 		return fmt.Errorf("register machine: %w", err)
 	}
 
+	// The mode changes discovery resolved are reported now that there is a
+	// client, and their journals cleared once reported.
+	handoff := &handoffState{}
+	if reportStartupIsolationChanges(ctx, log, kubeClient, runOpts, active.Config.MachineName, settled).handedOff {
+		handoff.set()
+	}
+
 	if err := publishAndClearAgentUpgradeSignals(ctx, log, kubeClient); err != nil {
 		log.Warn("failed to publish and clear AgentUpgrade daemon signals", "error", err)
 	}
 
-	return runController(ctx, log, controllerCfg, active.Config.MachineName, active.Config.NodeName, runOpts.NodeOperator)
+	// Ask once, with the uncached client, before the manager builds its cache:
+	// when the API server accepts spec.machineRef selection, the cache and
+	// every live list are narrowed to this machine's operations, so the
+	// traffic to one agent stays independent of the size of the fleet.
+	machineRefSelectable, err := daemon.MachineRefSelectable(ctx, kubeClient, active.Config.MachineName)
+	if err != nil {
+		return fmt.Errorf("check MachineOperation spec.machineRef selection: %w", err)
+	}
+
+	if !machineRefSelectable {
+		log.Warn("the API server does not support selecting MachineOperations by spec.machineRef; the agent is watching all of them, which does not scale")
+	}
+
+	rebootHandler, err := daemon.NewHostSoftRebootHandler(
+		kubeClient,
+		kubeClient,
+		log,
+		hostSoftRebootTarget{machineName: active.Config.MachineName},
+		runOpts.NodeOperator,
+		&atomic.Bool{},
+		machineRefSelectable,
+	)
+	if err == nil {
+		err = rebootHandler.PublishStartup(ctx)
+	}
+
+	if err != nil {
+		log.Warn("failed to report HostSoftReboot operations", "error", err)
+	}
+
+	// After the upgrade is reported, so a move never runs before this binary
+	// has shown it can start, and so the signal it waits for is gone.
+	if reconcileHostRootUnderLock(ctx, log, runOpts.installation, runOpts.NodeOperator, active) {
+		// The units now name the moved files. The daemon that starts in this
+		// one's place runs from them, and runs the controller.
+		return ErrRestartRequested
+	}
+
+	return runController(ctx, log, controllerCfg, active.Config.MachineName, active.Config.NodeName, runOpts.NodeOperator, runOpts.installation, handoff, machineRefSelectable, runOpts.Backends)
+}
+
+// discoverAndMigrate finds the active node under installation ownership and
+// brings its lifecycle files up to date. A mode change a previous daemon left
+// unfinished is resolved first, on the host alone: an interrupted in-place
+// change is resumed or rolled back before anything reads which slot is active,
+// and before the daemon needs credentials or the API server, so a node is
+// never left half changed because the cluster cannot be reached. What it
+// resolved is returned for reporting once the daemon has a client.
+func discoverAndMigrate(
+	ctx context.Context,
+	log *slog.Logger,
+	store *installstate.Store,
+	operator nodeOperator,
+	migration *migrationEnv,
+) (*ActiveMachine, []settledJournal, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, installationLockWaitTimeout)
+	defer cancel()
+
+	for {
+		lock, err := store.AcquireMutationLock()
+		if err == nil {
+			defer releaseInstallationLock(log, lock)
+
+			settled := migration.resolveJournals(ctx, log)
+
+			active, err := operator.FindActiveMachine(log)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if err := operator.EnsureLifecycleMigration(ctx, log, active); err != nil {
+				return nil, nil, err
+			}
+
+			return active, settled, nil
+		}
+
+		// An installation owns this host and has not finished. Nothing here can
+		// finish it: only a bootstrap run can, and that run starts the daemon
+		// when it succeeds. Stand down rather than fail.
+		if errors.Is(err, installstate.ErrInstallationInProgress) {
+			log.Warn("installation has not finished; daemon is standing down until bootstrap completes", "error", err)
+
+			return nil, nil, ErrDeferred
+		}
+
+		if !errors.Is(err, installstate.ErrLockHeld) {
+			return nil, nil, err
+		}
+
+		select {
+		case <-waitCtx.Done():
+			// A bootstrap is holding ownership for longer than a normal handoff.
+			// It starts the daemon again when it finishes, so waiting longer
+			// buys nothing and exiting as a failure would look like a crash.
+			log.Warn(
+				"bootstrap still holds installation ownership; daemon is standing down until it completes",
+				"waited", installationLockWaitTimeout,
+			)
+
+			return nil, nil, ErrDeferred
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 func daemonControllerCredentials(
@@ -211,16 +392,31 @@ func registerMachine(ctx context.Context, log *slog.Logger, c client.Client, cfg
 
 	var machine v1alpha3.Machine
 	if err := c.Get(ctx, client.ObjectKey{Name: machineName}, &machine); err == nil {
-		log.Info("Machine CR already exists, skipping registration",
+		log.Info(
+			"Machine CR already exists, skipping registration",
 			slog.String("machine", machineName),
 			slog.String("machineID", string(machine.UID)),
 		)
 
-		return nil
+		return reportMachineObservations(ctx, log, c, cfg)
 	} else if apimeta.IsNoMatchError(err) {
 		return fmt.Errorf("machine CRD is not installed (machina not deployed?): %w", err)
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("get Machine CR %q: %w", machineName, err)
+	}
+
+	// An allocation host's Machine is created for its allocation by the
+	// cluster. A Machine the agent created would carry no allocationRef and
+	// could never authorize this host, so the agent leaves it absent and every
+	// node start refuses.
+	if uid, backed := AllocationUID(cfg); backed {
+		log.Warn(
+			"Machine CR not found; an allocation host does not register its Machine",
+			slog.String("machine", machineName),
+			slog.String("allocation_uid", uid),
+		)
+
+		return nil
 	}
 
 	// Machine CR does not exist; create a minimal one.
@@ -229,17 +425,51 @@ func registerMachine(ctx context.Context, log *slog.Logger, c client.Client, cfg
 	machine = buildMachineCR(cfg)
 	if err := c.Create(ctx, &machine); apierrors.IsAlreadyExists(err) {
 		log.Info("Machine CR was created by another client", slog.String("machine", machineName))
-		return nil
+		return reportMachineObservations(ctx, log, c, cfg)
 	} else if err != nil {
 		return fmt.Errorf("create Machine CR %q: %w", machineName, err)
 	}
 
-	log.Info("Machine CR created",
+	log.Info(
+		"Machine CR created",
 		slog.String("machine", machineName),
 		slog.String("machineID", string(machine.UID)),
 	)
 
-	return nil
+	return reportMachineObservations(ctx, log, c, cfg)
+}
+
+// Report only explicit installation observations, using existing status
+// permissions and optimistic locking without changing desired replacement spec.
+func reportProvisioningFormat(ctx context.Context, c client.Client, cfg *provision.AgentConfig) error {
+	var format v1alpha3.ProvisioningFormat
+
+	switch strings.TrimSpace(cfg.ProvisioningFormat) {
+	case "":
+		return nil
+	case config.ProvisioningFormatCloudInit:
+		format = v1alpha3.ProvisioningFormatCloudInit
+	case config.ProvisioningFormatIgnition:
+		format = v1alpha3.ProvisioningFormatIgnition
+	default:
+		return config.ValidateProvisioningFormat(cfg.ProvisioningFormat)
+	}
+
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var machine v1alpha3.Machine
+		if err := c.Get(ctx, client.ObjectKey{Name: cfg.MachineName}, &machine); err != nil {
+			return err
+		}
+
+		if machine.Status.ObservedProvisioningFormat == format {
+			return nil
+		}
+
+		before := machine.DeepCopy()
+		machine.Status.ObservedProvisioningFormat = format
+
+		return c.Status().Patch(ctx, &machine, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	})
 }
 
 // buildMachineCR constructs a minimal Machine CR from the applied config.
@@ -257,11 +487,16 @@ func buildMachineCR(cfg *provision.AgentConfig) v1alpha3.Machine {
 		Spec: v1alpha3.MachineSpec{
 			Kubernetes: &v1alpha3.KubernetesSpec{
 				BootstrapTokenRef: &v1alpha3.LocalObjectReference{
-					Name: "bootstrap-token-" + tokenID,
+					Name: bootstraptoken.SecretName(tokenID),
 				},
 				NodeLabels:         cfg.Kubelet.Labels,
 				RegisterWithTaints: cfg.Kubelet.RegisterWithTaints,
 			},
+			// The agent registers a Machine nobody created. Its spec says the
+			// mode the agent runs, or IsolationDrift would be True from the
+			// first reconcile. This create is the only time the agent writes
+			// spec.isolation; it never writes the spec of an existing Machine.
+			Isolation: v1alpha3.IsolationMode(cfg.Isolation),
 		},
 	}
 

@@ -1,0 +1,2349 @@
+//! Shared authenticated peer fixtures and scenario suites.
+use super::*;
+use crate::admission::AdmissionPolicy;
+use crate::admission::ResourceClass;
+#[cfg(test)]
+use crate::lifecycle::Service;
+use crate::memory::BufferPool;
+use crate::model::MetadataSelector;
+use crate::model::Nonce;
+use crate::model::*;
+use crate::peer::forwarding::Forwarding;
+use crate::peer::protocol::FetchMode;
+use crate::peer::protocol::Operation;
+use crate::peer::protocol::PeerRequest;
+use crate::peer::protocol::PeerResponse;
+use crate::peer::protocol::SecurityCodec;
+use crate::peer::protocol::Signatures;
+use crate::runtime::RequestScope;
+use crate::security::EncryptedAuthorization;
+use crate::security::PeerOriginContext;
+use crate::topology::RouteBudget;
+use peer_wire::decode_envelope;
+use peer_wire::encode_envelope;
+use racer_crypto::identity::Certificates;
+use racer_crypto::identity::Keyring;
+use racer_io::deadline::Deadline;
+use racer_io::ring::IoBuffer;
+use racer_wire::control::CacheId;
+use racer_wire::control::ClusterId;
+use racer_wire::control::KeyId;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+/// Point a response at another request.
+fn unbind(response: &mut crate::peer::protocol::AuthenticatedResponse) {
+    std::sync::Arc::get_mut(&mut response.authentication.original)
+        .unwrap()
+        .head
+        .headers
+        .iter_mut()
+        .find(|h| h.name == "racer-request-binding")
+        .unwrap()
+        .value = peer_wire::binary(&[0; 32]).into_bytes();
+}
+
+mod body_progress {
+    use super::*;
+    use crate::http::Codec;
+    use crate::http::Endpoint;
+    use crate::http::HttpIo;
+    use crate::http::HttpPool;
+    use crate::model::ExpiresAt;
+    use crate::model::ObjectMetadata;
+    use crate::model::PageEnvelope;
+    use crate::runtime::Reactor;
+    use crate::telemetry::Telemetry;
+    use std::cell::Cell;
+    use std::net::TcpListener;
+    use std::task::Context;
+    use std::task::Poll;
+
+    #[test]
+    fn progressing_body_diagnostics_success_share_expiry_cancel_and_eof() {
+        let env = racer_io::Env::host();
+        body_cases(&env, &["success", "share", "cancel", "eof"]);
+    }
+
+    #[test]
+    fn progressing_body_completes_past_share_stall_and_trickle_are_bounded() {
+        let env = racer_io::Env::host();
+        body_cases(&env, &["progress", "stall", "hard", "idle_cancel"]);
+    }
+
+    #[test]
+    fn known_body_reserve_keeps_healthy_progress_but_bounds_slow_progress() {
+        let env = racer_io::Env::host();
+        body_cases(&env, &["reserved_progress", "reserved_slow"]);
+    }
+
+    #[test]
+    fn local_total_cap_bounds_progress_and_pending_body_without_shortening_wire_authority() {
+        let env = racer_io::Env::host();
+        body_cases(&env, &["capped_progress", "capped_trickle", "capped_stall"]);
+    }
+
+    fn body_cases(env: &racer_io::Env, cases: &[&str]) {
+        for &case in cases {
+            BodyFixture::new(env, case).run(case);
+        }
+    }
+
+    struct BodyFixture {
+        idle: bool,
+        telemetry: Telemetry,
+        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        reactor: Rc<Reactor>,
+        io: Rc<HttpIo>,
+        pool: Rc<HttpPool>,
+        signers: Vec<Rc<Signatures>>,
+        transfers: transport::Transfers,
+        listener: TcpListener,
+        start: Instant,
+        original: Instant,
+        share: Instant,
+        signed_deadline: Instant,
+        scope: RequestScope,
+        server_scope: RequestScope,
+        auth: Forwarding,
+        signed: protocol::AuthenticatedRequest,
+        binding: crate::peer::forwarding::RequestBinding,
+    }
+
+    impl BodyFixture {
+        fn new(env: &racer_io::Env, case: &str) -> Self {
+            let idle = matches!(
+                case,
+                "progress"
+                    | "stall"
+                    | "hard"
+                    | "idle_cancel"
+                    | "reserved_progress"
+                    | "reserved_slow"
+                    | "capped_progress"
+                    | "capped_trickle"
+                    | "capped_stall"
+            );
+            let telemetry = Telemetry::default();
+            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+                crate::test_support::cluster::config(false).limits,
+            )));
+            admission
+                .policy()
+                .set_observer(telemetry.failures.observer(WorkerId(2)));
+            let reactor = Rc::new(Reactor::new(admission.clone(), env));
+            let io = Rc::new(crate::http::new_io(
+                reactor.clone(),
+                Codec::new(protocol::MAX_ENVELOPE_HEAD),
+                admission.clone(),
+                crate::model::PAGE_BYTES + 16,
+            ));
+            let pool = Rc::new(crate::http::new_pool(reactor.clone(), admission.clone(), 1));
+            let signers = signers(env);
+            let transfers = transport::Transfers::new(
+                pool.clone(),
+                io.clone(),
+                admission.clone(),
+                Rc::new(codec(&admission)),
+                signers[0].clone(),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let start = Instant::now();
+            let original = start
+                + if case == "hard" {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(3)
+                };
+            // Only cases that assert on the share's expiry use the short share.
+            // Success, cancel, and EOF end on their own terms, so their share is
+            // far enough out that setup and paced writes on a loaded host cannot
+            // reach it and turn the expected outcome into `DeadlineExceeded`.
+            let share = start
+                + if matches!(case, "success" | "cancel" | "eof") {
+                    Duration::from_millis(2500)
+                } else {
+                    Duration::from_millis(250)
+                };
+            let mut local = request(env, &admission, 9);
+            let signed_deadline = if idle { original } else { share };
+            local.route.deadline = Deadline(signed_deadline);
+            local.origin.scope.deadline = Deadline(signed_deadline);
+            local.operation = Operation::Page {
+                page: PageId {
+                    version: ObjectVersion {
+                        object: local.origin.object.clone(),
+                        etag: StrongEtag::test_value("secret-etag"),
+                    },
+                    number: PageNumber(0),
+                },
+                mode: FetchMode::CopyOnly,
+            };
+            let mut scope = local.origin.scope().clone();
+            scope.body_deadlines = Some((original, share));
+            if idle {
+                scope.set_candidate_idle(share - start).unwrap();
+            }
+            if matches!(case, "reserved_progress" | "reserved_slow") {
+                scope
+                    .set_candidate_body_budget(share - start, start + Duration::from_millis(700))
+                    .unwrap();
+            }
+            if matches!(case, "capped_progress" | "capped_trickle" | "capped_stall") {
+                scope
+                    .set_candidate_total(start + Duration::from_millis(500))
+                    .unwrap();
+                // The capped stall starts near the cap, before its idle alarm expires.
+                // Other cases retain their original idle/projection policy.
+            }
+            let auth = Forwarding::new(signers[0].clone());
+            let (signed, binding) = auth.authenticate_request(local).unwrap();
+            // The requester owns the deadline under test. Keep the fixture server
+            // alive until the outer watchdog so crossing that deadline between
+            // client and server polls cannot fail an otherwise valid assertion.
+            let server_scope =
+                RequestScope::host(scope.request, start + Duration::from_secs(5)).unwrap();
+            Self {
+                idle,
+                telemetry,
+                admission,
+                reactor,
+                io,
+                pool,
+                signers,
+                transfers,
+                listener,
+                start,
+                original,
+                share,
+                signed_deadline,
+                scope,
+                server_scope,
+                auth,
+                signed,
+                binding,
+            }
+        }
+
+        fn run(self, case: &str) {
+            let Self {
+                idle,
+                telemetry,
+                admission,
+                reactor,
+                io,
+                pool,
+                signers,
+                transfers,
+                listener,
+                start,
+                original,
+                share,
+                signed_deadline,
+                scope,
+                server_scope,
+                auth,
+                signed,
+                binding,
+            } = self;
+            let mut timing =
+                super::super::PageTiming::new(&telemetry.metrics, racer_io::Clock::host());
+            let address = listener.local_addr().unwrap();
+            let fixture_end = start + Duration::from_secs(5);
+            let sent = Cell::new(0usize);
+            let server = async {
+                let fd = reactor
+                    .accept(Rc::new(listener.into()), &server_scope)
+                    .await?;
+                let conn = crate::http::from_accepted(fd, &admission)?;
+                let conn = peer_wire::accept(&io, conn, signers[2].clone(), &server_scope).await?;
+                let received = io.receive_head(conn, &server_scope).await?;
+                let (head, _) = decode_envelope(
+                    received.value,
+                    false,
+                    crate::peer::protocol::carrier(&received.connection)?,
+                )?;
+                let remote_auth = Forwarding::new(signers[2].clone());
+                let req =
+                    remote_auth.verify_request(codec(&admission).request(head, &server_scope)?)?;
+                // Wire rounding is sub-millisecond; remote authority is the original
+                // ceiling, established before signing, never a locally extended share.
+                let remote_deadline = req.request().route.deadline.0;
+                assert!(
+                    signed_deadline.saturating_duration_since(remote_deadline)
+                        < Duration::from_millis(1)
+                );
+                assert!(remote_deadline <= signed_deadline);
+                assert!(
+                    req.request()
+                        .origin
+                        .scope()
+                        .deadline
+                        .0
+                        .saturating_duration_since(remote_deadline)
+                        < Duration::from_millis(1)
+                );
+                let Operation::Page { page, .. } = &req.request().operation else {
+                    panic!()
+                };
+                let length = 8192usize;
+                let bytes = vec![0x9a; length + 16];
+                let ciphertext = BufferPool::new(admission.clone()).ciphertext(
+                    admission.reserve(
+                        Some(&page.version.object.cache),
+                        ResourceClass::Ciphertext,
+                        bytes.len(),
+                    )?,
+                    PageEnvelope {
+                        page_size: racer_wire::object::PageSize::DEFAULT,
+                        cipher: crate::model::PageCipher::Xaes256Gcm,
+                        page: page.clone(),
+                        key_id: KeyId([1; 16]),
+                        nonce: Nonce([2; 24]),
+                        plaintext_length: length as u32,
+                        ciphertext_length: bytes.len() as u32,
+                    },
+                    bytes,
+                )?;
+                let response = remote_auth.authenticate_response(
+                    req.binding(),
+                    PeerResponse::Page {
+                        metadata: ObjectMetadata {
+                            content_type: None,
+                            version: page.version.clone(),
+                            length: length as u64,
+                            expires_at: ExpiresAt::test_time(
+                                std::time::SystemTime::now() + Duration::from_secs(60),
+                            ),
+                        },
+                        ciphertext: ciphertext.clone(),
+                    },
+                )?;
+                let mut conn = io
+                    .send_head(
+                        received.connection,
+                        encode_envelope(&response.authentication, true, length + 16)?,
+                        &server_scope,
+                    )
+                    .await?
+                    .connection;
+                let mut next = Instant::now();
+                while sent.get() < length + 16 {
+                    if case != "success" {
+                        futures::future::poll_fn(|_| {
+                            if Instant::now() >= next {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                    }
+                    let offset = sent.get();
+                    let end = (offset + 256).min(length + 16);
+                    let done = io
+                        .write_body_range(conn, ciphertext.clone(), offset..end, &server_scope)
+                        .await?;
+                    conn = done.lease;
+                    sent.set(end);
+                    if end == 4096 && matches!(case, "cancel" | "idle_cancel") {
+                        scope.cancel()?;
+                    }
+                    if end == 4096 && case == "eof" {
+                        return Ok::<_, Error>(());
+                    }
+                    if (end == 4096 && case == "stall") || (end == 8192 && case == "capped_stall") {
+                        futures::future::pending::<()>().await;
+                    }
+                    next = Instant::now()
+                        + Duration::from_millis(
+                            if matches!(case, "hard" | "reserved_slow" | "capped_trickle") {
+                                30
+                            } else {
+                                10
+                            },
+                        );
+                }
+                Ok::<_, Error>(())
+            };
+            let mut server: crate::error::Operation<'_, ()> = Box::pin(server);
+            let mut client = transfers.exchange_timed(
+                Endpoint::Peer(address.to_string()),
+                signed,
+                crate::rdma::TransportPlan::Http,
+                None,
+                None,
+                Rc::new(Cell::new(false)),
+                Some(&mut timing),
+                &scope,
+            );
+            let result = loop {
+                let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+                if let Poll::Ready(result) = client.as_mut().poll(&mut cx) {
+                    break result;
+                }
+                if let Poll::Ready(result) = server.as_mut().poll(&mut cx) {
+                    assert!(result.is_ok(), "{case}: server {result:?}");
+                    // Completed futures must not be polled again.
+                    server = Box::pin(futures::future::pending());
+                }
+                reactor.poll_budgeted(128).unwrap();
+                assert!(Instant::now() < fixture_end, "bounded body fixture");
+                std::thread::sleep(Duration::from_micros(100));
+            };
+            drop(client);
+            if matches!(
+                case,
+                "success" | "progress" | "reserved_progress" | "capped_progress"
+            ) {
+                let transport::RelayResponse::Complete(response) = result.unwrap();
+                let response = auth.verify_response(response, &binding).unwrap();
+                timing.success(&response);
+                assert!(
+                    matches!(response.response(), PeerResponse::Page { ciphertext, .. } if ciphertext.bytes().len() == 8208)
+                );
+                if matches!(case, "progress" | "reserved_progress" | "capped_progress") {
+                    assert!(Instant::now() > share && Instant::now() < original);
+                }
+            } else {
+                assert!(
+                    matches!(result, Err(e) if e == match case { "share" | "stall" | "hard" | "reserved_slow" | "capped_trickle" | "capped_stall" => Error::DeadlineExceeded, "cancel" | "idle_cancel" => Error::Canceled, _ => Error::Io }),
+                    "{case}"
+                );
+            }
+            drop(timing);
+            drop(server);
+            let mut text = String::new();
+            telemetry.failures.write(&mut text).unwrap();
+            if matches!(
+                case,
+                "success" | "progress" | "reserved_progress" | "capped_progress"
+            ) {
+                assert_eq!(text, "total=0 retained=0 capacity=128\n");
+            } else {
+                assert!(
+                    text.starts_with("total=1 retained=1 capacity=128\n"),
+                    "{text}"
+                );
+                assert!(text.contains("stage=PeerReceiveBody"));
+                assert!(text.contains("attempt=09090909090909090909090909090909"));
+                assert!(text.contains(&format!("remote={C}")));
+                assert!(text.contains(&format!(">{address}")));
+                let field = |name: &str| {
+                    u64::from_str_radix(
+                        text.split_whitespace()
+                            .find_map(|s| s.strip_prefix(name))
+                            .unwrap(),
+                        if name == "n=" { 10 } else { 16 },
+                    )
+                    .unwrap()
+                };
+                let rx = text
+                    .split("rx=")
+                    .nth(1)
+                    .unwrap()
+                    .split('/')
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                assert!(rx > 0 && rx < 8208, "{text}");
+                assert!(field("n=") >= 3);
+                assert!(field("f=") < field("l="));
+                assert!(field("l=") <= field("now="));
+                if case == "hard" {
+                    assert!(field("now=") >= field("orig="));
+                    assert!(field("now=") - field("l=") < 100);
+                } else {
+                    assert!(field("now=") < field("orig="));
+                }
+                assert_eq!(field(if idle { "orig=" } else { "share=" }), field("sig="));
+                if case == "stall" {
+                    assert!(field("now=") - field("l=") >= 250);
+                }
+                if matches!(case, "capped_trickle" | "capped_stall") {
+                    assert!(Instant::now() >= start + Duration::from_millis(500));
+                    assert!(Instant::now() < original);
+                    // The stalled body's last chunk precedes expiry by less than
+                    // the idle allowance, proving total-cap rather than idle expiry.
+                    assert!(field("now=") - field("l=") < 250, "{text}");
+                }
+                if case == "share" {
+                    assert!(field("now=") >= field("share="));
+                    assert!(field("now=") - field("l=") < 50, "{text}");
+                }
+                for secret in [
+                    "secret-etag",
+                    "authorization",
+                    "racer-signature",
+                    "ciphertext",
+                    "nonce",
+                ] {
+                    assert!(!text.contains(secret));
+                }
+            }
+            drop(transfers);
+            drop(pool);
+            let mut drain = reactor.drain();
+            while drain
+                .as_mut()
+                .poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
+                .is_pending()
+            {
+                reactor.poll_budgeted(128).unwrap();
+                assert!(Instant::now() < fixture_end);
+            }
+            drop(drain);
+            drop(io);
+            drop(binding);
+            assert_eq!(reactor.in_flight(), 0);
+            drop(reactor);
+            for class in [
+                ResourceClass::Connection,
+                ResourceClass::Ciphertext,
+                ResourceClass::RequestContext,
+                ResourceClass::ControlProgress,
+            ] {
+                assert_eq!(admission.used(class), 0, "{case} {class:?}");
+            }
+            let success = matches!(
+                case,
+                "success" | "progress" | "reserved_progress" | "capped_progress"
+            );
+            for (count, sum) in super::super::STAGES {
+                assert_eq!(telemetry.metrics.count(count), u64::from(success), "{case}");
+                if !success {
+                    assert_eq!(telemetry.metrics.count(sum), 0, "{case}");
+                }
+            }
+            assert_eq!(
+                telemetry
+                    .metrics
+                    .count(crate::telemetry::Event::PeerPageCensored),
+                u64::from(!success),
+                "{case}"
+            );
+        }
+    }
+}
+mod destination_disconnect {
+    //! Real destination HTTP ingress with an independently owned, pending page flight.
+    use super::*;
+    use crate::http::Codec;
+    use crate::http::HttpIo;
+    use crate::memory::AcquiredPage;
+    use crate::read::flight::AcquisitionBudget;
+    use crate::read::flight::Flights;
+    use crate::read::flight::Joined;
+    use crate::runtime::Reactor;
+    use crate::security::OriginContext;
+
+    use crate::topology::Member;
+    use crate::topology::Membership;
+
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::net::Shutdown;
+    use std::net::TcpListener;
+    use std::net::TcpStream;
+    use std::task::Context;
+    use std::task::Poll;
+
+    struct PendingPage {
+        flights: Rc<Flights>,
+        page: PageId,
+        entered: Cell<usize>,
+    }
+    impl server::LocalPageService for PendingPage {
+        fn serve_peer<'a>(
+            &'a self,
+            request: crate::peer::forwarding::VerifiedRequest,
+            _: std::sync::Arc<crate::topology::Membership>,
+            scope: &'a RequestScope,
+        ) -> crate::error::Operation<'a, PeerResponse> {
+            Box::pin(async move {
+                assert_eq!(scope.deadline.0, request.request().route.deadline.0);
+                let Some(mut waiter) = self.flights.join_copy(&self.page, scope)? else {
+                    panic!("must join the pending shared acquisition")
+                };
+                self.entered.set(self.entered.get() + 1);
+                let copy = waiter.wait().await?.copy();
+                Ok(PeerResponse::Page {
+                    metadata: copy.metadata,
+                    ciphertext: copy.ciphertext,
+                })
+            })
+        }
+    }
+    fn poll<F: Future + ?Sized>(work: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        work.poll(&mut Context::from_waker(futures::task::noop_waker_ref()))
+    }
+    fn drive<T>(reactor: &Reactor, work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        let end = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Poll::Ready(result) = poll(work.as_mut()) {
+                return result;
+            }
+            assert!(
+                Instant::now() < end,
+                "destination waiter did not detach promptly"
+            );
+            reactor.poll_budgeted(128).unwrap();
+            reactor.wait(Duration::from_millis(1)).unwrap();
+        }
+    }
+
+    #[test]
+    fn destination_fin_detaches_only_its_waiter_from_pending_acquisition() {
+        let env = racer_io::Env::host();
+        destination_exchange(&env, CompletionOrder::FailureAfterFin);
+    }
+
+    #[test]
+    fn destination_success_fences_watch_and_delivers_shared_page() {
+        let env = racer_io::Env::host();
+        destination_exchange(&env, CompletionOrder::Success);
+    }
+
+    #[test]
+    fn destination_completion_fin_race_preserves_independent_callers() {
+        let env = racer_io::Env::host();
+        for order in [
+            CompletionOrder::FinThenComplete,
+            CompletionOrder::CompleteThenFin,
+            CompletionOrder::FinWhileCompletionFences,
+            CompletionOrder::SuccessAfterFin,
+        ] {
+            destination_exchange(&env, order);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum CompletionOrder {
+        FailureAfterFin,
+        Success,
+        FinThenComplete,
+        CompleteThenFin,
+        FinWhileCompletionFences,
+        SuccessAfterFin,
+    }
+
+    fn page_result(
+        admission: &flow_control::Quotas<AdmissionPolicy>,
+        page: &PageId,
+    ) -> crate::memory::PageResult {
+        use crate::memory::CiphertextBytes;
+        use crate::memory::CiphertextPage;
+        use crate::memory::VerifiedBytes;
+        use crate::memory::VerifiedPage;
+        use crate::model::ExpiresAt;
+        use crate::model::ObjectMetadata;
+        use crate::model::PageEnvelope;
+        crate::memory::PageResult {
+            metadata: ObjectMetadata {
+                content_type: None,
+                version: page.version.clone(),
+                length: 3,
+                expires_at: ExpiresAt::from_system_time(std::time::UNIX_EPOCH).unwrap(),
+            },
+            plaintext: VerifiedPage {
+                inner: Arc::new(VerifiedBytes {
+                    page: page.clone(),
+                    storage: crate::memory::fixture_plaintext(admission, None, &[1, 2, 3]),
+                }),
+            },
+            ciphertext: CiphertextPage {
+                pinned: true,
+                provenance: None,
+                inner: Arc::new(CiphertextBytes {
+                    pins: Default::default(),
+                    envelope: PageEnvelope {
+                        page_size: racer_wire::object::PageSize::DEFAULT,
+                        cipher: crate::model::PageCipher::Xaes256Gcm,
+                        page: page.clone(),
+                        key_id: KeyId([1; 16]),
+                        nonce: Nonce([0; 24]),
+                        plaintext_length: 3,
+                        ciphertext_length: 19,
+                    },
+                    storage: crate::memory::fixture_ciphertext_storage(admission, None, &[7; 19]),
+                }),
+            },
+        }
+    }
+
+    fn destination_exchange(env: &racer_io::Env, order: CompletionOrder) {
+        DestinationFixture::new(env).run(env, order);
+    }
+
+    struct DestinationFixture {
+        outbound: NoOutbound,
+        admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+        reactor: Rc<Reactor>,
+        io: Rc<HttpIo>,
+        signers: Vec<Rc<Signatures>>,
+        membership: std::sync::Arc<crate::topology::Membership>,
+        page: PageId,
+        flights: Rc<Flights>,
+        service: Rc<PendingPage>,
+        server: server::PeerServer,
+        parent: RequestScope,
+    }
+
+    impl DestinationFixture {
+        fn new(env: &racer_io::Env) -> Self {
+            let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+                crate::test_support::cluster::config(false).limits,
+            )));
+            let reactor = Rc::new(Reactor::new(admission.clone(), env));
+            reactor.init().unwrap();
+            let io = Rc::new(crate::http::new_io(
+                reactor.clone(),
+                Codec::new(protocol::MAX_ENVELOPE_HEAD),
+                admission.clone(),
+                crate::model::PAGE_BYTES + 16,
+            ));
+            let signers = signers(env);
+            let forwarding = Rc::new(Forwarding::new(signers[2].clone()));
+            let membership = Arc::new(
+                Membership::validate(
+                    MembershipVersion(1),
+                    [A, C]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| Member {
+                            node: NodeId((*n).into()),
+                            shares: std::num::NonZeroU32::new(1).unwrap(),
+                            peer_endpoint: format!("127.0.0.1:{}", 9000 + i),
+                            rails: vec![],
+                            site: String::new(),
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+            );
+            let network = Rc::new(
+                PeerNetwork::new(
+                    NodeId(C.into()),
+                    crate::test_support::published_membership(membership.clone()),
+                    racer_io::Clock::host(),
+                )
+                .unwrap(),
+            );
+            let page = PageId {
+                version: ObjectVersion {
+                    object: ObjectId {
+                        cache: CacheId(CACHE.into()),
+                        key: CacheKey([3; 32]),
+                    },
+                    etag: StrongEtag::test_value("pending"),
+                },
+                number: PageNumber(0),
+            };
+            let flights = Rc::new(Flights::new(
+                admission.clone(),
+                crate::test_support::availability_for(env, vec![CacheId(CACHE.into())]),
+                racer_io::Clock::host(),
+                Rc::new(crate::drivers::DriverQueue::new(1024)),
+                crate::test_support::timers(env),
+            ));
+            let service = Rc::new(PendingPage {
+                flights: flights.clone(),
+                page: page.clone(),
+                entered: Cell::new(0),
+            });
+            let outbound = NoOutbound::new(env, signers[2].clone(), network.clone());
+            let relay = network.clone();
+            let server = server::PeerServer::for_test(
+                io.clone(),
+                forwarding,
+                admission.clone(),
+                service.clone(),
+                relay,
+                Rc::new(codec(&admission)),
+                signers[2].clone(),
+            );
+            let parent =
+                RequestScope::host(RequestId([9; 16]), Instant::now() + Duration::from_secs(60))
+                    .unwrap();
+            Self {
+                outbound,
+                admission,
+                reactor,
+                io,
+                signers,
+                membership,
+                page,
+                flights,
+                service,
+                server,
+                parent,
+            }
+        }
+
+        fn run(self, env: &racer_io::Env, order: CompletionOrder) {
+            let Self {
+                outbound: _outbound,
+                admission,
+                reactor,
+                io,
+                signers,
+                membership,
+                page,
+                flights,
+                service,
+                server,
+                parent,
+            } = self;
+            let independent = RequestScope::host(RequestId([8; 16]), parent.deadline.0).unwrap();
+            let origin = OriginContext {
+                object: page.version.object.clone(),
+                metadata: None,
+                authorization: None,
+            };
+            let _ = membership;
+            let budget = AcquisitionBudget::new(independent.deadline.0, 3);
+            let Joined::Lead(mut leader, mut supplier) = flights
+                .join(page.clone(), &origin, &independent, &budget)
+                .unwrap()
+            else {
+                panic!("new flight")
+            };
+            leader
+                .retain(
+                    crate::telemetry::Metrics::default()
+                        .lease(crate::telemetry::Gauge::ActiveFills)
+                        .unwrap(),
+                )
+                .unwrap();
+            let mut other = flights.join_copy(&page, &independent).unwrap().unwrap();
+            let mut leader = Some(leader);
+            let result = page_result(&admission, &page);
+            let publish = |leader: &mut Option<crate::read::flight::FlightLeader>| {
+                leader
+                    .take()
+                    .unwrap()
+                    .publish(result.clone().into())
+                    .unwrap();
+            };
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let upstream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let client =
+                crate::http::from_accepted(upstream.try_clone().unwrap().into(), &admission)
+                    .unwrap();
+            let connection = crate::http::from_accepted(socket.into(), &admission).unwrap();
+            let mut work = server.serve_connection(connection, &parent);
+            let sender = Forwarding::new(signers[0].clone());
+            let mut request = request(env, &admission, 41);
+            request.operation = Operation::Page {
+                page: page.clone(),
+                mode: FetchMode::CopyOnly,
+            };
+            let (signed, binding) = sender.authenticate_request(request).unwrap();
+            let head = encode_envelope(&signed.authentication, false, 0).unwrap();
+            let client = drive(&reactor, async {
+                let sending = async {
+                    let client = peer_wire::connect(
+                        &io,
+                        client,
+                        signers[0].clone(),
+                        signers[2].node(),
+                        &parent,
+                    )
+                    .await?;
+                    io.send_head(client, head, &parent).await
+                };
+                let mut sending = std::pin::pin!(sending);
+                std::future::poll_fn(|cx| {
+                    assert!(poll(work.as_mut()).is_pending());
+                    sending.as_mut().poll(cx)
+                })
+                .await
+            })
+            .unwrap();
+            drive(
+                &reactor,
+                std::future::poll_fn(|_| {
+                    assert!(poll(work.as_mut()).is_pending());
+                    if service.entered.get() == 1 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            );
+            assert_eq!(admission.used(ResourceClass::Waiter), 4);
+            if !matches!(order, CompletionOrder::FailureAfterFin) {
+                assert!(poll(std::pin::pin!(other.wait())).is_pending());
+                assert!(poll(work.as_mut()).is_pending());
+                assert_eq!(admission.used(ResourceClass::Flight), 1);
+
+                match order {
+                    CompletionOrder::Success => publish(&mut leader),
+                    CompletionOrder::FinThenComplete => {
+                        upstream.shutdown(Shutdown::Write).unwrap();
+                        publish(&mut leader);
+                    }
+                    CompletionOrder::CompleteThenFin => {
+                        publish(&mut leader);
+                        upstream.shutdown(Shutdown::Write).unwrap();
+                    }
+                    CompletionOrder::FinWhileCompletionFences => {
+                        publish(&mut leader);
+                        // Let dispatch consume the page before FIN, while the watch's
+                        // cancellation completion still prevents returning the connection.
+                        assert!(poll(work.as_mut()).is_pending());
+                        assert_eq!(admission.used(ResourceClass::Waiter), 2);
+                        assert!(reactor.in_flight() > 0);
+                        upstream.shutdown(Shutdown::Write).unwrap();
+                    }
+                    CompletionOrder::SuccessAfterFin => {
+                        upstream.shutdown(Shutdown::Write).unwrap();
+                        assert!(matches!(
+                            drive(&reactor, work.as_mut()),
+                            Err(Error::Canceled)
+                        ));
+                        assert_eq!(admission.used(ResourceClass::Waiter), 2);
+                        assert_eq!(admission.used(ResourceClass::Flight), 1);
+                        assert_eq!(reactor.in_flight(), 0);
+                        assert!(poll(std::pin::pin!(other.wait())).is_pending());
+                        publish(&mut leader);
+                    }
+                    CompletionOrder::FailureAfterFin => unreachable!(),
+                }
+                if matches!(
+                    order,
+                    CompletionOrder::Success | CompletionOrder::FinWhileCompletionFences
+                ) {
+                    let returned = drive(&reactor, work.as_mut()).unwrap();
+                    assert_eq!(reactor.in_flight(), 0, "success must fence the FIN watch");
+                    let received =
+                        drive(&reactor, io.receive_head(client.connection, &parent)).unwrap();
+                    let (head, length) = decode_envelope(
+                        received.value,
+                        true,
+                        crate::peer::protocol::carrier(&received.connection).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(length, result.ciphertext.bytes().len());
+                    let mut connection = received.connection;
+                    let mut bytes = Vec::new();
+                    while bytes.len() < length {
+                        let done = drive(
+                            &reactor,
+                            io.read_body(
+                                connection,
+                                io.buffer(length - bytes.len()).unwrap(),
+                                &parent,
+                            ),
+                        )
+                        .unwrap();
+                        assert!(done.bytes > 0);
+                        bytes.extend_from_slice(&done.buffer.bytes().unwrap()[..done.bytes]);
+                        connection = done.lease;
+                    }
+                    assert_eq!(bytes, result.ciphertext.bytes());
+                    let decoded = codec(&admission).response(head, bytes, &parent).unwrap();
+                    let verified = sender.verify_response(decoded, &binding).unwrap();
+                    let PeerResponse::Page {
+                        metadata,
+                        ciphertext,
+                    } = verified.response()
+                    else {
+                        panic!("expected a successful page response")
+                    };
+                    assert_eq!(metadata.version, page.version);
+                    assert_eq!(ciphertext.bytes(), result.ciphertext.bytes());
+                    drop(connection);
+                    drop(returned);
+                } else {
+                    if !matches!(order, CompletionOrder::SuccessAfterFin) {
+                        assert!(matches!(
+                            drive(&reactor, work.as_mut()),
+                            Err(Error::Canceled)
+                        ));
+                    }
+                    drop(client);
+                }
+                drop(work);
+                assert_eq!(parent.check(), Ok(()));
+                assert_eq!(independent.check(), Ok(()));
+                assert_eq!(reactor.in_flight(), 0);
+                let shared = match poll(std::pin::pin!(other.wait())) {
+                    Poll::Ready(Ok(shared)) => shared.copy(),
+                    _ => panic!("independent copy waiter must receive successful publication"),
+                };
+                assert!(Arc::ptr_eq(
+                    &shared.ciphertext.inner,
+                    &result.ciphertext.inner
+                ));
+                let supplied = match poll(std::pin::pin!(supplier.wait())) {
+                    Poll::Ready(Ok(AcquiredPage::Plaintext(page))) => page,
+                    _ => panic!("independent supplier must receive successful publication"),
+                };
+                assert!(Arc::ptr_eq(
+                    &supplied.plaintext.inner,
+                    &result.plaintext.inner
+                ));
+                drop(shared);
+                drop(supplied);
+                drop(result);
+                drop(other);
+                drop(supplier);
+                assert_eq!(admission.used(ResourceClass::Waiter), 0);
+                assert_eq!(admission.used(ResourceClass::Flight), 0);
+                assert_eq!(admission.used(ResourceClass::Connection), 0);
+                assert_eq!(admission.used(ResourceClass::Plaintext), 0);
+                assert_eq!(admission.used(ResourceClass::Ciphertext), 0);
+                return;
+            }
+            upstream.shutdown(Shutdown::Write).unwrap();
+            assert!(matches!(
+                drive(&reactor, work.as_mut()),
+                Err(Error::Canceled)
+            ));
+            drop(work);
+            assert_eq!(parent.check(), Ok(()));
+            assert_eq!(independent.check(), Ok(()));
+            assert_eq!(admission.used(ResourceClass::Waiter), 2);
+            assert_eq!(admission.used(ResourceClass::Flight), 1);
+            assert_eq!(reactor.in_flight(), 0, "FIN watch must be fenced");
+            assert!(poll(std::pin::pin!(other.wait())).is_pending());
+            // Accepted work remains owned until it finishes, not socket cancellation.
+            assert_eq!(admission.used(ResourceClass::Flight), 1);
+            leader.take().unwrap().fail(Error::NotFound);
+            assert_eq!(admission.used(ResourceClass::Flight), 0);
+            assert!(matches!(
+                poll(std::pin::pin!(other.wait())),
+                Poll::Ready(Err(Error::NotFound))
+            ));
+            drop(other);
+            drop(supplier);
+            drop(client);
+            assert_eq!(admission.used(ResourceClass::Waiter), 0);
+            assert_eq!(admission.used(ResourceClass::Flight), 0);
+            assert_eq!(admission.used(ResourceClass::Connection), 0);
+        }
+    }
+}
+mod encrypted_http {
+    //! Production page AEAD across independent keyrings and the authenticated HTTP transport.
+    use super::*;
+    use crate::http::Codec;
+    use crate::http::Endpoint;
+    use crate::memory::CiphertextPage;
+    use crate::runtime::Reactor;
+    use crate::security;
+    use crate::security::CryptoClient;
+    use crate::worker::CryptoRuntime;
+
+    use crate::rdma::TransportPlan;
+    use crate::security::PageCrypto;
+    use crate::security::PageCryptoEngine;
+    use crate::telemetry::Event;
+    use crate::telemetry::Metrics;
+    use racer_wire::control::CacheEncryptionKey;
+    use racer_wire::control::CacheKeyPurpose;
+    use racer_wire::control::CacheKeyRef;
+    use racer_wire::control::CacheKeyState;
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::net::TcpListener;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::time::SystemTime;
+
+    fn drive<T>(
+        future: impl Future<Output = T>,
+        reactor: &Reactor,
+        engines: &mut [PageCryptoEngine],
+        clients: &[Rc<CryptoClient>],
+    ) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+                return result;
+            }
+            assert!(Instant::now() < until, "encrypted HTTP regression watchdog");
+            for engine in engines.iter_mut() {
+                engine.poll_budgeted(&mut cx, 8).unwrap();
+            }
+            for client in clients {
+                client.poll_budgeted(8).unwrap();
+            }
+            reactor.poll_budgeted(128).unwrap();
+            reactor.wait(Duration::from_millis(1)).unwrap();
+        }
+    }
+
+    #[test]
+    fn production_aad_http_roundtrip_cancel_reuse_and_mismatched_body() {
+        let env = racer_io::Env::host();
+        // Each identity owns a different KeyEpochs store, populated from equal bundles.
+        let identities = crate::test_support::security::identities(
+            &env,
+            ClusterId(CLUSTER.into()),
+            &[NodeId(A.into()), NodeId(C.into())],
+            || {
+                let mut keys = crate::test_support::security::mac_test_key(CACHE);
+                keys.push(CacheEncryptionKey::new(
+                    CacheKeyRef {
+                        cache: CacheId(CACHE.into()),
+                        id: crate::model::key_id_from_generation(1, 7).unwrap(),
+                        purpose: CacheKeyPurpose::Page,
+                    },
+                    CacheKeyState::Active,
+                    zeroize::Zeroizing::new([19; 32]),
+                ));
+                keys
+            },
+        );
+        assert!(!Rc::ptr_eq(&identities[0].keys, &identities[1].keys));
+        let admissions: Vec<_> = (0..2)
+            .map(|_| {
+                Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+                    crate::test_support::cluster::config(false).limits,
+                )))
+            })
+            .collect();
+        let reactor = Rc::new(Reactor::new(admissions[0].clone(), &env));
+        let mut engines = Vec::new();
+        let mut clients = Vec::new();
+        let mut cryptos = Vec::new();
+        let metrics = Metrics::default();
+        for (i, identity) in identities.iter().enumerate() {
+            let (io, port) = security::pair(
+                WorkerId(i as u16),
+                1,
+                std::num::NonZeroUsize::new(4).unwrap(),
+            );
+            let client = Rc::new(CryptoClient::new(io));
+            if i == 0 {
+                client.set_metrics(metrics.clone());
+            }
+            cryptos.push(PageCrypto::new(
+                identity.keys.clone(),
+                client.clone(),
+                BufferPool::new(admissions[i].clone()),
+            ));
+            clients.push(client);
+            engines.push(PageCryptoEngine::new(CryptoRuntime {
+                port,
+                ctx: racer_io::WorkerCtx::host(),
+            }));
+        }
+        let ios: Vec<_> = admissions
+            .iter()
+            .map(|admission| {
+                Rc::new(crate::http::new_io(
+                    reactor.clone(),
+                    Codec::new(protocol::MAX_ENVELOPE_HEAD),
+                    admission.clone(),
+                    PAGE_BYTES + 16,
+                ))
+            })
+            .collect();
+        let pool = Rc::new(crate::http::new_pool(
+            reactor.clone(),
+            admissions[0].clone(),
+            1,
+        ));
+        let transfers = transport::Transfers::new(
+            pool.clone(),
+            ios[0].clone(),
+            admissions[0].clone(),
+            Rc::new(codec(&admissions[0])),
+            identities[0].signatures.clone(),
+        );
+        let scope =
+            RequestScope::host(RequestId([8; 16]), Instant::now() + Duration::from_secs(20))
+                .unwrap();
+        let length = 1 << 20; // Enter the production recycled-payload pool.
+        let mut pages: Vec<CiphertextPage> = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..2u8 {
+            let page = PageId {
+                version: ObjectVersion {
+                    object: ObjectId {
+                        cache: CacheId(CACHE.into()),
+                        key: CacheKey([3 + i; 32]),
+                    },
+                    etag: StrongEtag::parse(if i == 0 {
+                        b"\"a,\\literal\""
+                    } else {
+                        b"\"b,\\literal\""
+                    })
+                    .unwrap(),
+                },
+                number: PageNumber(0),
+            };
+            let bytes: Vec<_> = (0..length)
+                .map(|offset| ((offset + usize::from(i) * 31) % 251) as u8)
+                .collect();
+            let cache = &page.version.object.cache;
+            let mut plaintext = BufferPool::new(admissions[1].clone())
+                .plaintext(
+                    admissions[1]
+                        .reserve(Some(cache), ResourceClass::Plaintext, length)
+                        .unwrap(),
+                    length,
+                )
+                .unwrap();
+            plaintext.bytes_mut().unwrap().copy_from_slice(&bytes);
+            let output = admissions[1]
+                .reserve(Some(cache), ResourceClass::Ciphertext, length + 16)
+                .unwrap();
+            let (verified, ciphertext) = drive(
+                cryptos[1].encrypt(
+                    page,
+                    racer_wire::object::PageSize::DEFAULT,
+                    plaintext,
+                    output,
+                    &scope,
+                ),
+                &reactor,
+                &mut engines,
+                &clients,
+            )
+            .unwrap();
+            assert_eq!(verified.bytes(), bytes);
+            drop(verified);
+            pages.push(ciphertext);
+            expected.push(bytes);
+        }
+        assert_ne!(pages[0].envelope().nonce, pages[1].envelope().nonce);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Endpoint::Peer(listener.local_addr().unwrap().to_string());
+        let listener = Rc::new(racer_io::ring::Descriptor::from(listener));
+        let canceled = RequestScope::host(RequestId([9; 16]), scope.deadline.0).unwrap();
+        let accepts = Cell::new(0);
+        let prefix_sent = Cell::new(false);
+        let server = async {
+            let auth = Forwarding::new(identities[1].signatures.clone());
+            let mut connection = None;
+            for attempt in 0..5 {
+                let conn = match connection.take() {
+                    Some(conn) => conn,
+                    None => {
+                        accepts.set(accepts.get() + 1);
+                        let fd = reactor.accept(listener.clone(), &scope).await?;
+                        let conn = crate::http::from_accepted(fd, &admissions[1])?;
+                        peer_wire::accept(&ios[1], conn, identities[1].signatures.clone(), &scope)
+                            .await?
+                    }
+                };
+                let received = ios[1].receive_head(conn, &scope).await?;
+                let (head, _) = decode_envelope(
+                    received.value,
+                    false,
+                    crate::peer::protocol::carrier(&received.connection)?,
+                )?;
+                let request = auth.verify_request(codec(&admissions[1]).request(head, &scope)?)?;
+                let index = usize::from(attempt == 2 || attempt == 4);
+                let ciphertext = &pages[index];
+                let response = auth.authenticate_response(
+                    request.binding(),
+                    PeerResponse::Page {
+                        metadata: ObjectMetadata {
+                            content_type: None,
+                            version: ciphertext.envelope().page.version.clone(),
+                            length: length as u64,
+                            expires_at: ExpiresAt::test_time(
+                                SystemTime::now() + Duration::from_secs(60),
+                            ),
+                        },
+                        ciphertext: ciphertext.clone(),
+                    },
+                )?;
+                let mut conn = ios[1]
+                    .send_head(
+                        received.connection,
+                        encode_envelope(&response.authentication, true, length + 16)?,
+                        &scope,
+                    )
+                    .await?
+                    .connection;
+                // Negative control: preserve A's valid signed descriptor, send B's
+                // independently valid equal-length body. Neither body is bit-flipped.
+                let body = if attempt == 3 { &pages[1] } else { ciphertext };
+                for offset in (0..length + 16).step_by(16381) {
+                    let end = (offset + 16381).min(length + 16);
+                    conn = ios[1]
+                        .write_body_range(conn, body.clone(), offset..end, &scope)
+                        .await?
+                        .lease;
+                    if attempt == 0 {
+                        prefix_sent.set(true);
+                        // Do not let cancellation race ahead of receive admission:
+                        // the partial exchange must own a full aligned ciphertext
+                        // allocation, charged for its whole granule-rounded capacity.
+                        futures::future::poll_fn(|_| {
+                            if admissions[0].used(ResourceClass::Ciphertext)
+                                == (length + 16).next_multiple_of(page_alloc::buf::GRANULE)
+                            {
+                                Poll::Ready(())
+                            } else {
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        canceled.cancel()?;
+                        break;
+                    }
+                }
+                if attempt != 0 {
+                    conn.finish_exchange()?;
+                    connection = Some(conn);
+                } // A canceled partial exchange must close, never return to the pool.
+            }
+            Ok::<(), Error>(())
+        };
+        let client = async {
+            let auth = Forwarding::new(identities[0].signatures.clone());
+            let mut reused = None;
+            for attempt in 0..5u8 {
+                let index = usize::from(attempt == 2 || attempt == 4);
+                let page = &pages[index];
+                let mut request = request(&env, &admissions[0], attempt);
+                request.origin.authorization = None;
+                request.origin.object = page.envelope().page.version.object.clone();
+                request.operation = Operation::Page {
+                    page: page.envelope().page.clone(),
+                    mode: FetchMode::CopyOnly,
+                };
+                let turn = if attempt == 0 { &canceled } else { &scope };
+                request.route.request = turn.request;
+                request.route.deadline = turn.deadline;
+                request.origin.request = turn.request;
+                request.origin.scope = turn.clone();
+                let (signed, binding) = auth.authenticate_request(request)?;
+                let response = transfers
+                    .exchange_timed(
+                        endpoint.clone(),
+                        signed,
+                        TransportPlan::Http,
+                        None,
+                        None,
+                        Rc::new(Cell::new(false)),
+                        None,
+                        turn,
+                    )
+                    .await;
+                if attempt == 0 {
+                    assert!(prefix_sent.get());
+                    assert!(matches!(response, Err(Error::Canceled)));
+                    assert_eq!(metrics.count(Event::CryptoDecryptStarted), 0);
+                    continue;
+                }
+                let transport::RelayResponse::Complete(response) = response?;
+                let response = auth.verify_response(response, &binding)?;
+                let PeerResponse::Page { ciphertext, .. } = response.response() else {
+                    panic!("page required")
+                };
+                assert_eq!(ciphertext.envelope(), page.envelope());
+                assert_eq!(
+                    ciphertext.bytes(),
+                    pages[if attempt == 3 { 1 } else { index }].bytes()
+                );
+                // TCP receive lands in a zero-padded, disk-aligned body.
+                assert!(ciphertext.is_disk_aligned(crate::memory::default_disk_alignment()));
+                let pointer = ciphertext.bytes().as_ptr();
+                if let Some(previous) = reused {
+                    assert_eq!(
+                        pointer, previous,
+                        "receive allocation must actually be reused"
+                    );
+                }
+                reused = Some(pointer);
+                let successes = metrics.count(Event::CryptoDecryptSuccess);
+                let clear = cryptos[0]
+                    .decrypt(
+                        ciphertext.clone(),
+                        crate::memory::fixture_plaintext(
+                            &admissions[0],
+                            Some(&CacheId(CACHE.into())),
+                            &vec![0; length],
+                        ),
+                        turn,
+                    )
+                    .await;
+                if attempt == 3 {
+                    assert!(matches!(clear, Err(Error::CorruptRecord)));
+                    assert_eq!(
+                        metrics.count(Event::CryptoDecryptSuccess),
+                        successes,
+                        "mismatch cannot produce publishable plaintext"
+                    );
+                    assert_eq!(metrics.count(Event::CryptoDecryptAeadRejected), 1);
+                } else {
+                    let clear = clear?;
+                    assert_eq!(clear.page(), &page.envelope().page);
+                    assert_eq!(clear.bytes(), expected[index]);
+                    drop(clear);
+                }
+                drop(response);
+            }
+            Ok::<(), Error>(())
+        };
+        drive(
+            async { futures::try_join!(server, client) },
+            &reactor,
+            &mut engines,
+            &clients,
+        )
+        .unwrap();
+        assert_eq!(
+            accepts.get(),
+            2,
+            "cancel closes the first socket; later exchanges reuse one socket"
+        );
+        assert_eq!(metrics.count(Event::CryptoDecryptSuccess), 3);
+        assert_eq!(metrics.count(Event::CryptoDecryptAeadRejected), 1);
+        assert!(clients.iter().all(|client| client.outstanding() == 0));
+        drive(reactor.drain(), &reactor, &mut engines, &clients).unwrap();
+        assert_eq!(reactor.in_flight(), 0);
+    }
+}
+mod protocol_socket;
+mod server_fixture;
+mod requester_safety {
+    //! Real socket exchange with peer health limits attached to routing/requester.
+    use crate::peer::Outcome;
+    use crate::peer::protocol::PeerResponse;
+    use crate::peer::transport::RelayResponse;
+    use crate::peer::*;
+    use crate::telemetry::Event;
+    use crate::telemetry::Gauge;
+    use crate::telemetry::Metrics;
+    use crate::topology::LinkHealth;
+    use crate::topology::Member;
+    use crate::topology::Membership;
+    use peer_wire as connection;
+    use peer_wire::decode_envelope;
+    use peer_wire::encode_envelope;
+    use racer_wire::control::MembershipVersion;
+    use std::sync::Arc;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    #[test]
+    fn attached_requester_verification_and_outcome_gate_real_probe_recovery() {
+        let env = racer_io::Env::host();
+        for case in ["overloaded", "corrupt", "miss"] {
+            probe_exchange(&env, case);
+        }
+    }
+
+    fn probe_exchange(env: &racer_io::Env, case: &str) {
+        let signers = crate::peer::tests::signers(env);
+        let fixture = super::SocketFixture::with_body_limit(env, 2, 0);
+        let transfers = fixture.transfers(signers[0].clone());
+        let super::SocketFixture {
+            admission,
+            reactor,
+            io,
+            codec,
+            ..
+        } = fixture;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let membership = Arc::new(
+            Membership::validate(
+                MembershipVersion(1),
+                [0, 2]
+                    .iter()
+                    .map(|i| Member {
+                        node: signers[*i].node().clone(),
+                        shares: std::num::NonZeroU32::new(1).unwrap(),
+                        peer_endpoint: address.clone(),
+                        rails: vec![],
+                        site: String::new(),
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let metrics = Metrics::default();
+        let health = Rc::new(
+            LinkHealth::on(env.ctx.clock.clone()).with_limits(
+                crate::peer::Config {
+                    total: 4,
+                    per_peer: 1,
+                    ..Default::default()
+                }
+                .per_worker(1),
+                metrics.clone(),
+            ),
+        );
+        let node = signers[2].node().clone();
+        let failed = health.acquire(&node).unwrap();
+        failed.observe(Outcome::PeerFailure);
+        drop(failed);
+        std::thread::sleep(Duration::from_millis(260));
+        let paths = Rc::new(Paths::new(health.clone()));
+        let forwarding = Rc::new(Forwarding::new(signers[0].clone()));
+        let requester = Requester::new(
+            paths,
+            forwarding.clone(),
+            transfers,
+            Rc::new(
+                crate::peer::PeerNetwork::new(
+                    signers[0].node().clone(),
+                    crate::test_support::published_membership(membership.clone()),
+                    racer_io::Clock::host(),
+                )
+                .unwrap(),
+            ),
+        );
+        let mut request = crate::peer::tests::request(env, &admission, 91);
+        let scope = RequestScope::host(
+            request.route.request,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap();
+        request.route.deadline = scope.deadline;
+        request.origin.scope = scope.clone();
+        request.operation = crate::peer::protocol::Operation::Metadata {
+            object: request.origin.object.clone(),
+            selector: crate::model::MetadataSelector::Fresh,
+            mode: crate::peer::protocol::FetchMode::CopyOnly,
+        };
+        let signed = forwarding.authenticate_request(request).unwrap().0;
+        let server = async {
+            let fd = reactor
+                .accept(Rc::new(racer_io::ring::Descriptor::from(listener)), &scope)
+                .await?;
+            let conn = crate::http::from_accepted(fd, &admission)?;
+            let conn = connection::accept(&io, conn, signers[2].clone(), &scope).await?;
+            let received = io.receive_head(conn, &scope).await?;
+            let (head, length) = decode_envelope(
+                received.value,
+                false,
+                crate::peer::protocol::carrier(&received.connection)?,
+            )?;
+            assert_eq!(length, 0);
+            let auth = Forwarding::new(signers[2].clone());
+            let request = auth.verify_request(codec.request(head, &scope)?)?;
+            let outcome = if case == "overloaded" {
+                PeerResponse::Overloaded
+            } else {
+                PeerResponse::Miss
+            };
+            let mut response = auth.authenticate_response(request.binding(), outcome)?;
+            if case == "corrupt" {
+                // The session authenticates the outer frame, but the proof
+                // answers another request.
+                super::unbind(&mut response);
+            }
+            let head = encode_envelope(&response.authentication, true, 0)?;
+            let sent = io.send_head(received.connection, head, &scope).await?;
+            drop(sent);
+            Ok::<_, Error>(())
+        };
+        let client = async {
+            requester
+                .exchange(signed, membership, &scope)
+                .await
+                .map(RelayResponse::Complete)
+        };
+        let mut work = Box::pin(async { futures::join!(client, server) });
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let (result, served) = loop {
+            assert!(
+                Instant::now() < scope.deadline.0,
+                "real peer safety watchdog"
+            );
+            if let Poll::Ready(result) = work.as_mut().poll(&mut cx) {
+                break result;
+            }
+            reactor.poll_budgeted(128).unwrap();
+            reactor.wait(Duration::from_millis(1)).unwrap();
+        };
+        served.unwrap();
+        drop(work);
+        if case == "corrupt" {
+            assert!(result.is_err());
+        } else {
+            match result.unwrap() {
+                RelayResponse::Complete(response) => assert_eq!(
+                    matches!(response.response(), PeerResponse::Overloaded),
+                    case == "overloaded"
+                ),
+            }
+        }
+        assert_eq!(metrics.count(Event::PeerProbe), 1);
+        assert_eq!(
+            metrics.count(Event::PeerVerified),
+            u64::from(case == "miss")
+        );
+        // An authenticated overload proves the peer answers: it closes the circuit
+        // without raising the limit.
+        assert_eq!(health.available(&node).unwrap(), case != "corrupt");
+        assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
+    }
+}
+mod timing {
+    use super::*;
+    use crate::peer::PageTiming;
+    use crate::peer::STAGES;
+    use crate::rdma::TransportPlan;
+    use crate::telemetry::Event;
+    use crate::telemetry::Metrics;
+    use racer_wire::control::RailId;
+
+    fn page_request(
+        env: &racer_io::Env,
+        admission: &flow_control::Quotas<AdmissionPolicy>,
+        attempt: u8,
+    ) -> PeerRequest {
+        let mut local = request(env, admission, attempt);
+        local.operation = Operation::Page {
+            page: PageId {
+                version: ObjectVersion {
+                    object: local.origin.object.clone(),
+                    etag: StrongEtag::test_value("timing"),
+                },
+                number: PageNumber(0),
+            },
+            mode: FetchMode::CopyOnly,
+        };
+        local
+    }
+
+    fn page_response(
+        env: &racer_io::Env,
+        admission: &Rc<flow_control::Quotas<AdmissionPolicy>>,
+        request: &PeerRequest,
+    ) -> PeerResponse {
+        let Operation::Page { page, .. } = &request.operation else {
+            panic!()
+        };
+        PeerResponse::Page {
+            metadata: crate::model::ObjectMetadata {
+                content_type: None,
+                version: page.version.clone(),
+                length: 3,
+                expires_at: crate::model::ExpiresAt::test_time(
+                    env.ctx.clock.wall_now() + Duration::from_secs(60),
+                ),
+            },
+            // Intentionally not AEAD-valid: forwarding verification does not decrypt.
+            ciphertext: BufferPool::new(admission.clone())
+                .ciphertext(
+                    admission
+                        .reserve(
+                            Some(&page.version.object.cache),
+                            ResourceClass::Ciphertext,
+                            19,
+                        )
+                        .unwrap(),
+                    crate::model::PageEnvelope {
+                        page_size: racer_wire::object::PageSize::DEFAULT,
+                        cipher: crate::model::PageCipher::Xaes256Gcm,
+                        page: page.clone(),
+                        key_id: KeyId([1; 16]),
+                        nonce: Nonce([2; 24]),
+                        plaintext_length: 3,
+                        ciphertext_length: 19,
+                    },
+                    vec![9; 19],
+                )
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn page_timing_deterministic_delays_publish_once_only_after_verified_page() {
+        let env = racer_io::Env::host();
+        let signers = signers(&env);
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let sender = Forwarding::new(signers[0].clone());
+        let receiver = Forwarding::new(signers[2].clone());
+        let local = page_request(&env, &admission, 1);
+        let metrics = Metrics::default();
+        let clock = racer_io::SimClock::new_at(7, Instant::now(), std::time::SystemTime::now());
+        let sim_env = clock.ctx(1);
+        let env = racer_io::Env::new(env.driver.clone(), sim_env.clone());
+        let sim_ctx = sim_env.clone();
+        let mut timing = PageTiming::new(&metrics, sim_ctx.clock.clone());
+        timing.enable(&local, TransportPlan::Http);
+        for stage in 0..4 {
+            if stage > 0 {
+                timing.begin();
+            }
+            clock.advance(Duration::from_nanos((stage + 1) as u64 * 11));
+            timing.end(stage);
+            for (count, sum) in STAGES {
+                assert_eq!(metrics.count(count), 0);
+                assert_eq!(metrics.count(sum), 0);
+            }
+        }
+        let (signed, binding) = sender.authenticate_request(local).unwrap();
+        let admitted = receiver.verify_request(signed).unwrap();
+        let response = receiver
+            .authenticate_response(
+                admitted.binding(),
+                page_response(&env, &admission, admitted.request()),
+            )
+            .unwrap();
+        let verified = sender.verify_response(response, &binding).unwrap();
+        timing.success(&verified);
+        timing.success(&verified);
+        drop(timing);
+        for (stage, (count, sum)) in STAGES.into_iter().enumerate() {
+            assert_eq!(metrics.count(count), 1);
+            assert_eq!(metrics.count(sum), (stage + 1) as u64 * 11);
+        }
+        assert_eq!(metrics.count(Event::PeerPageCensored), 0);
+    }
+
+    #[test]
+    fn page_timing_excludes_metadata_and_native() {
+        let env = racer_io::Env::host();
+        let admission = flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        ));
+        let metrics = Metrics::default();
+        for case in ["metadata", "native"] {
+            let mut local = page_request(&env, &admission, 1);
+            if case == "metadata" {
+                local = request(&env, &admission, 1);
+            }
+            let plan = if case == "native" {
+                TransportPlan::Rdma { rail: RailId(0) }
+            } else {
+                TransportPlan::Http
+            };
+            let mut timing = PageTiming::new(&metrics, racer_io::Clock::host());
+            timing.enable(&local, plan);
+            for stage in 0..4 {
+                timing.begin();
+                timing.end(stage);
+            }
+            drop(timing);
+        }
+        assert_eq!(metrics.count(Event::PeerPageCensored), 0);
+        for (count, sum) in STAGES {
+            assert_eq!(metrics.count(count), 0);
+            assert_eq!(metrics.count(sum), 0);
+        }
+    }
+
+    #[test]
+    fn page_timing_pending_future_drop_counts_once_without_partial_samples() {
+        use std::task::Context;
+        use std::task::Poll;
+        let env = racer_io::Env::host();
+        let admission = flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        ));
+        let metrics = Metrics::default();
+        let local = page_request(&env, &admission, 1);
+        let clock = racer_io::SimClock::new_at(8, Instant::now(), std::time::SystemTime::now());
+        let sim_env = clock.ctx(1);
+        let sim_ctx = sim_env.clone();
+        let mut work = Box::pin(async {
+            let mut timing = PageTiming::new(&metrics, sim_ctx.clock.clone());
+            timing.enable(&local, TransportPlan::Http);
+            clock.advance(Duration::from_nanos(17));
+            timing.end(0);
+            futures::future::pending::<()>().await;
+            drop(timing);
+        });
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        for _ in 0..3 {
+            assert!(matches!(work.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(metrics.count(Event::PeerPageCensored), 0);
+        }
+        drop(work);
+        assert_eq!(metrics.count(Event::PeerPageCensored), 1);
+        for (count, sum) in STAGES {
+            assert_eq!(metrics.count(count), 0);
+            assert_eq!(metrics.count(sum), 0);
+        }
+    }
+
+    #[test]
+    fn page_timing_invalid_response_miss_and_drop_censor_without_partial_success() {
+        let env = racer_io::Env::host();
+        let signers = signers(&env);
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let sender = Forwarding::new(signers[0].clone());
+        let receiver = Forwarding::new(signers[2].clone());
+        let metrics = Metrics::default();
+        for (attempt, case) in ["invalid", "miss", "drop"].into_iter().enumerate() {
+            let local = page_request(&env, &admission, attempt as u8);
+            let mut timing = PageTiming::new(&metrics, racer_io::Clock::host());
+            timing.enable(&local, TransportPlan::Http);
+            for stage in 0..4 {
+                timing.begin();
+                timing.end(stage);
+            }
+            let (signed, binding) = sender.authenticate_request(local).unwrap();
+            let admitted = receiver.verify_request(signed).unwrap();
+            let response = if case == "miss" {
+                PeerResponse::Miss
+            } else {
+                page_response(&env, &admission, admitted.request())
+            };
+            let mut response = receiver
+                .authenticate_response(admitted.binding(), response)
+                .unwrap();
+            if case == "invalid" {
+                super::unbind(&mut response);
+                assert!(sender.verify_response(response, &binding).is_err());
+            } else if case == "miss" {
+                timing.success(&sender.verify_response(response, &binding).unwrap());
+            }
+            drop(timing);
+            assert_eq!(metrics.count(Event::PeerPageCensored), attempt as u64 + 1);
+            for (count, sum) in STAGES {
+                assert_eq!(metrics.count(count), 0);
+                assert_eq!(metrics.count(sum), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn page_timing_requester_reuses_authenticated_session_and_rejects_bad_signature() {
+        use crate::topology::LinkHealth;
+        use crate::topology::Member;
+        use crate::topology::Membership;
+        use crate::topology::Paths;
+        use std::net::TcpListener;
+        use std::task::Context;
+        use std::task::Poll;
+        let env = racer_io::Env::host();
+        let signers = signers(&env);
+        let fixture = SocketFixture::new(&env, 1);
+        let transfers = fixture.transfers(signers[0].clone());
+        let SocketFixture {
+            admission,
+            reactor,
+            io,
+            pool,
+            ..
+        } = fixture;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let members = Arc::new(
+            Membership::validate(
+                MembershipVersion(1),
+                [A, C]
+                    .into_iter()
+                    .map(|name| Member {
+                        node: NodeId(name.into()),
+                        shares: std::num::NonZeroU32::new(1).unwrap(),
+                        peer_endpoint: address.to_string(),
+                        rails: vec![],
+                        site: String::new(),
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let metrics = Metrics::default();
+        let requester = Requester::new(
+            Rc::new(Paths::new(Rc::new(
+                LinkHealth::on(env.ctx.clock.clone()).with_limits(
+                    crate::peer::Config::default().per_worker(1),
+                    metrics.clone(),
+                ),
+            ))),
+            Rc::new(Forwarding::new(signers[0].clone())),
+            transfers,
+            Rc::new(
+                PeerNetwork::new(
+                    NodeId(A.into()),
+                    crate::test_support::published_membership(members.clone()),
+                    racer_io::Clock::host(),
+                )
+                .unwrap(),
+            ),
+        )
+        .with_metrics(metrics.clone());
+        let scope = RequestScope::host(RequestId([1; 16]), Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let client = async {
+            for attempt in 0..3 {
+                let response = requester
+                    .request(
+                        page_request(&env, &admission, attempt),
+                        members.clone(),
+                        &scope,
+                    )
+                    .await;
+                if attempt < 2 {
+                    assert!(matches!(
+                        response.unwrap().response(),
+                        PeerResponse::Page { .. }
+                    ));
+                } else {
+                    assert!(matches!(response, Err(Error::Unauthorized)));
+                }
+                for (count, _) in STAGES {
+                    assert_eq!(metrics.count(count), (attempt as u64 + 1).min(2));
+                }
+            }
+            assert_eq!(metrics.count(Event::PeerPageCensored), 1);
+            Ok::<_, Error>(())
+        };
+        let server = async {
+            // Only one accept and handshake: all three exchanges must reuse this session.
+            let fd = reactor.accept(Rc::new(listener.into()), &scope).await?;
+            let connection = crate::http::from_accepted(fd, &admission)?;
+            let mut connection =
+                peer_wire::accept(&io, connection, signers[2].clone(), &scope).await?;
+            let auth = Forwarding::new(signers[2].clone());
+            for attempt in 0..3 {
+                let received = io.receive_head(connection, &scope).await?;
+                let (head, _) = decode_envelope(
+                    received.value,
+                    false,
+                    crate::peer::protocol::carrier(&received.connection)?,
+                )?;
+                let request = auth.verify_request(codec(&admission).request(head, &scope)?)?;
+                let mut response = auth.authenticate_response(
+                    request.binding(),
+                    page_response(&env, &admission, request.request()),
+                )?;
+                if attempt == 2 {
+                    super::unbind(&mut response);
+                }
+                let PeerResponse::Page { ciphertext, .. } = response.response else {
+                    panic!()
+                };
+                let sent = io
+                    .send_head(
+                        received.connection,
+                        encode_envelope(&response.authentication, true, 19)?,
+                        &scope,
+                    )
+                    .await?;
+                let sent = io
+                    .write_body_range(sent.connection, ciphertext, 0..19, &scope)
+                    .await?;
+                connection = sent.lease;
+                connection.finish_exchange()?;
+            }
+            Ok::<_, Error>(())
+        };
+        let mut work = Box::pin(async { futures::try_join!(client, server) });
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        loop {
+            if let Poll::Ready(result) = work.as_mut().poll(&mut cx) {
+                result.unwrap();
+                break;
+            }
+            scope.check().unwrap();
+            reactor.poll_budgeted(128).unwrap();
+            reactor.wait(Duration::from_millis(1)).unwrap();
+        }
+        drop(work);
+        drop(requester);
+        drop(pool);
+        let mut drain = reactor.drain();
+        while drain.as_mut().poll(&mut cx).is_pending() {
+            scope.check().unwrap();
+            reactor.poll_budgeted(128).unwrap();
+        }
+        drop(drain);
+        assert_eq!(reactor.in_flight(), 0);
+        drop(io);
+        drop(reactor);
+        for class in [
+            ResourceClass::Connection,
+            ResourceClass::IngressConnection,
+            ResourceClass::Ciphertext,
+            ResourceClass::RequestContext,
+            ResourceClass::ControlProgress,
+        ] {
+            assert_eq!(admission.used(class), 0, "{class:?}");
+        }
+    }
+}
+
+const A: &str = "00000001-1111-4111-8111-111111111111";
+const B: &str = "00000002-1111-4111-8111-111111111111";
+const C: &str = "00000003-1111-4111-8111-111111111111";
+const CACHE: &str = "cccccccc-1111-4111-8111-111111111111";
+const CLUSTER: &str = "dddddddd-1111-4111-8111-111111111111";
+type Discovery = (Rc<Keyring>, Rc<Certificates>);
+fn identities(env: &racer_io::Env) -> (Vec<Rc<Signatures>>, Vec<Discovery>) {
+    crate::test_support::security::identities(
+        env,
+        ClusterId(CLUSTER.into()),
+        &[A, B, C].map(|name| NodeId(name.into())),
+        || crate::test_support::security::mac_test_key(CACHE),
+    )
+    .into_iter()
+    .map(|identity| (identity.signatures, (identity.keys, identity.certificates)))
+    .unzip()
+}
+pub(super) fn signers(env: &racer_io::Env) -> Vec<Rc<Signatures>> {
+    let (signers, _) = identities(env);
+    signers
+}
+pub(super) fn request(
+    env: &racer_io::Env,
+    admission: &flow_control::Quotas<AdmissionPolicy>,
+    attempt: u8,
+) -> PeerRequest {
+    let scope = RequestScope::on(
+        &env.ctx.clock,
+        RequestId([1; 16]),
+        Instant::now() + Duration::from_secs(30),
+    )
+    .unwrap();
+    let object = ObjectId {
+        cache: CacheId(CACHE.into()),
+        key: CacheKey([3; 32]),
+    };
+    let route = RouteBudget {
+        membership: MembershipVersion(1),
+        request: scope.request,
+        attempt: AttemptId([attempt; 16]),
+        destination: NodeId(C.into()),
+        remaining_attempts: 0,
+        deadline: scope.deadline,
+    };
+    let origin = PeerOriginContext {
+        object: object.clone(),
+        request: scope.request,
+        attempt: route.attempt,
+        metadata: None,
+        authorization: Some(EncryptedAuthorization {
+            key_id: KeyId([2; 16]),
+            nonce: Nonce([4; 24]),
+            ciphertext: vec![5; 32],
+        }),
+        reservation: admission
+            .reserve(None, ResourceClass::RequestContext, 4096)
+            .unwrap(),
+        scope,
+    };
+    PeerRequest {
+        operation: Operation::Metadata {
+            object,
+            selector: MetadataSelector::Fresh,
+            mode: FetchMode::CopyOnly,
+        },
+        origin,
+        route,
+    }
+}
+pub(super) fn codec(admission: &Rc<flow_control::Quotas<AdmissionPolicy>>) -> SecurityCodec {
+    SecurityCodec::new(admission.clone(), BufferPool::new(admission.clone()))
+}
+
+/// Common authenticated HTTP plumbing. Scenarios retain their own membership and service.
+pub(crate) struct SocketFixture {
+    pub admission: Rc<flow_control::Quotas<AdmissionPolicy>>,
+    pub reactor: Rc<crate::runtime::Reactor>,
+    pub io: Rc<crate::http::HttpIo>,
+    pub codec: Rc<SecurityCodec>,
+    pub pool: Rc<crate::http::HttpPool>,
+}
+
+impl SocketFixture {
+    pub fn new(env: &racer_io::Env, pool_limit: usize) -> Self {
+        Self::with_body_limit(env, pool_limit, PAGE_BYTES + 16)
+    }
+    pub fn with_body_limit(env: &racer_io::Env, pool_limit: usize, body_limit: u64) -> Self {
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let reactor = Rc::new(crate::runtime::Reactor::new(admission.clone(), env));
+        let io = Rc::new(crate::http::new_io(
+            reactor.clone(),
+            crate::http::Codec::new(protocol::MAX_ENVELOPE_HEAD),
+            admission.clone(),
+            body_limit,
+        ));
+        Self {
+            codec: Rc::new(codec(&admission)),
+            pool: Rc::new(crate::http::new_pool(
+                reactor.clone(),
+                admission.clone(),
+                pool_limit,
+            )),
+            admission,
+            reactor,
+            io,
+        }
+    }
+
+    pub fn transfers(&self, signer: Rc<Signatures>) -> Rc<transport::Transfers> {
+        Rc::new(transport::Transfers::new(
+            self.pool.clone(),
+            self.io.clone(),
+            self.admission.clone(),
+            self.codec.clone(),
+            signer,
+        ))
+    }
+}
+
+/// Real outbound stack for destination-only tests. Count attempts even when a
+/// route would fail before opening a socket, rather than relying on bad endpoints.
+pub(crate) struct NoOutbound {
+    pub requester: Rc<Requester>,
+    _socket: SocketFixture,
+}
+pub(crate) fn authenticated_fixture_response(
+    env: &racer_io::Env,
+) -> protocol::AuthenticatedResponse {
+    let admission = flow_control::Quotas::new(AdmissionPolicy::new(
+        crate::test_support::cluster::config(false).limits,
+    ));
+    let signers = signers(env);
+    let sender = Forwarding::new(signers[0].clone());
+    let receiver = Forwarding::new(signers[2].clone());
+    let (signed, _) = sender
+        .authenticate_request(request(env, &admission, 42))
+        .unwrap();
+    let admitted = receiver.verify_request(signed).unwrap();
+    receiver
+        .authenticate_response(admitted.binding(), PeerResponse::Miss)
+        .unwrap()
+}
+impl NoOutbound {
+    pub fn new(env: &racer_io::Env, signer: Rc<Signatures>, network: Rc<PeerNetwork>) -> Self {
+        let socket = SocketFixture::new(env, 2);
+        let requester = Rc::new(Requester::new(
+            Rc::new(crate::topology::Paths::new(Rc::new(
+                crate::topology::LinkHealth::on(env.ctx.clock.clone()),
+            ))),
+            Rc::new(Forwarding::new(signer.clone())),
+            socket.transfers(signer),
+            network,
+        ));
+        Self {
+            requester,
+            _socket: socket,
+        }
+    }
+}
+impl Drop for NoOutbound {
+    fn drop(&mut self) {
+        // A second panic while unwinding aborts the whole test binary and
+        // hides the original failure.
+        if std::thread::panicking() {
+            return;
+        }
+        assert_eq!(
+            self.requester.outbound_requests(),
+            0,
+            "destination must issue zero outbound requests"
+        );
+        assert_eq!(
+            self._socket.reactor.in_flight(),
+            0,
+            "destination outbound stack must have no pending submissions"
+        );
+    }
+}
+#[test]
+fn page_timing_duration_conversion_saturates_and_reversed_clock_is_zero() {
+    use crate::peer::Event;
+    use crate::peer::Metrics;
+    use crate::peer::PageTiming;
+
+    use std::time::Duration;
+    let metrics = Metrics::default();
+    let clock = racer_io::SimClock::new(9);
+    let sim_env = clock.ctx(1);
+    let sim_ctx = sim_env.clone();
+    let mut timing = PageTiming::new(&metrics, sim_ctx.clock.clone());
+    timing.active = true;
+    timing.begin();
+    clock.advance(Duration::from_secs(u64::MAX / 1_000_000_000 + 1));
+    timing.end(0);
+    assert_eq!(timing.durations[0], u64::MAX);
+    timing.start = Some(timing.clock.now() + Duration::from_secs(1));
+    timing.end(1);
+    assert_eq!(timing.durations[1], 0);
+    drop(timing);
+    assert_eq!(metrics.count(Event::PeerPageCensored), 1);
+    assert_eq!(metrics.count(Event::PeerPageCheckoutNs), 0);
+}
+mod peer_limits {
+    //! Peer admission limits in each worker's peer health.
+    use crate::peer::*;
+    use crate::telemetry::Event;
+    use crate::telemetry::Gauge;
+    use crate::topology::LINK_HEALTH_CAPACITY;
+    use crate::topology::LinkHealth;
+
+    fn limited(
+        clock: racer_io::Clock,
+        total: usize,
+        per_peer: usize,
+        metrics: &Metrics,
+    ) -> LinkHealth {
+        LinkHealth::new(LINK_HEALTH_CAPACITY, clock).with_limits(
+            Config {
+                total,
+                per_peer,
+                ..Default::default()
+            }
+            .per_worker(1),
+            metrics.clone(),
+        )
+    }
+
+    #[test]
+    fn node_limits_split_evenly_across_workers() {
+        let config = Config {
+            total: 4096,
+            per_peer: 512,
+            recovery: Duration::from_secs(2),
+        };
+        let share = config.per_worker(3);
+        assert_eq!((share.total, share.per_peer), (1366, 171));
+        assert_eq!(share.recovery, Duration::from_secs(2));
+        let tiny = Config {
+            total: 1,
+            per_peer: 1,
+            ..config
+        };
+        assert_eq!(tiny.per_worker(8).per_peer, 1);
+        assert_eq!(tiny.per_worker(0).total, 1);
+    }
+
+    #[test]
+    fn caps_and_completion_fences() {
+        let metrics = Metrics::default();
+        let health = limited(racer_io::Clock::host(), 2, 1, &metrics);
+        let a = NodeId("a".into());
+        let b = NodeId("b".into());
+        let permit = Rc::new(health.acquire(&a).unwrap());
+        assert_eq!(health.acquire(&a).err(), Some(Error::Overloaded));
+        let io = permit.clone();
+        drop(permit);
+        assert_eq!(health.acquire(&a).err(), Some(Error::Overloaded));
+        let second = health.acquire(&b).unwrap();
+        assert_eq!(
+            health.acquire(&NodeId("c".into())).err(),
+            Some(Error::Overloaded)
+        );
+        assert_eq!(metrics.gauge(Gauge::PeerExchanges), 2);
+        assert_eq!(metrics.count(Event::PeerAdmissionAccepted), 2);
+        assert_eq!(metrics.count(Event::PeerAdmissionRejected), 3);
+        drop((io, second));
+        assert_eq!(metrics.gauge(Gauge::PeerExchanges), 0);
+        assert!(health.available(&a).unwrap());
+        assert_eq!(metrics.count(Event::PeerLinkFailure), 0);
+    }
+
+    #[test]
+    fn recovery_requires_exclusive_verified_probe_and_old_success_cannot_clear_failure() {
+        let clock = racer_io::SimClock::new(779);
+        let ctx = clock.ctx(0);
+        let metrics = Metrics::default();
+        let health = limited(ctx.clock.clone(), 4, 4, &metrics);
+        let node = NodeId("a".into());
+        let old = health.acquire(&node).unwrap();
+        let failed = health.acquire(&node).unwrap();
+        failed.observe(Outcome::PeerFailure);
+        old.observe(Outcome::Verified);
+        assert!(!health.available(&node).unwrap());
+        assert_eq!(health.limit(&node), 2);
+        drop((old, failed));
+        assert_eq!(
+            health.acquire(&node).err(),
+            Some(Error::Unavailable),
+            "backoff holds while time stands still"
+        );
+        assert_eq!(metrics.count(Event::PeerCircuitRejected), 1);
+        clock.advance(health.backoff(&node, 1));
+        let probe = health.acquire(&node).unwrap();
+        assert_eq!(metrics.count(Event::PeerProbe), 1);
+        assert_eq!(health.acquire(&node).err(), Some(Error::Unavailable));
+        drop(probe); // An unverified completion renews the backoff.
+        assert!(!health.available(&node).unwrap());
+        clock.advance(health.backoff(&node, 1));
+        let probe = health.acquire(&node).unwrap();
+        probe.observe(Outcome::Verified);
+        drop(probe);
+        assert!(health.available(&node).unwrap());
+        // Every report counts, stale or not.
+        assert_eq!(metrics.count(Event::PeerVerified), 2);
+        assert_eq!(health.limit(&node), 2);
+        let held: Vec<_> = (0..2).map(|_| health.acquire(&node).unwrap()).collect();
+        assert_eq!(health.acquire(&node).err(), Some(Error::Overloaded));
+        drop(held);
+    }
+
+    #[test]
+    fn capacity_never_evicts_live_permits() {
+        let metrics = Metrics::default();
+        let health = limited(
+            racer_io::Clock::host(),
+            2 * LINK_HEALTH_CAPACITY,
+            1,
+            &metrics,
+        );
+        let permits: Vec<_> = (0..LINK_HEALTH_CAPACITY)
+            .map(|i| health.acquire(&NodeId(i.to_string())).unwrap())
+            .collect();
+        assert_eq!(
+            health.acquire(&NodeId("new".into())).err(),
+            Some(Error::Overloaded)
+        );
+        drop(permits);
+        // Returned work leaves no record, so a new peer fits at once.
+        assert_eq!(health.tracked_links(), 0);
+        let _permit = health.acquire(&NodeId("new".into())).unwrap();
+    }
+
+    #[test]
+    fn link_health_acquires_at_the_supplied_time() {
+        let health = LinkHealth::new(1, racer_io::Clock::host());
+        let node = NodeId("b".into());
+        let start = std::time::Instant::now();
+        health
+            .observe_at(&node, Outcome::PeerFailure, start)
+            .unwrap();
+        assert!(health.acquire_at(&node, start).is_err());
+        let later = start + Duration::from_secs(3600);
+        drop(health.acquire_at(&node, later).unwrap());
+    }
+}
+
+/// Bodyless page modes never select an RDMA rail, so a ping is sent
+/// over HTTP without waiting for a link, window grant, or landing slot.
+#[test]
+fn bodyless_page_modes_have_no_rail_hint() {
+    let page = PageId {
+        version: ObjectVersion {
+            object: crate::topology::tests::fixtures::object(),
+            etag: StrongEtag::test_value("rail"),
+        },
+        number: PageNumber(9),
+    };
+    for (mode, expected) in [
+        (FetchMode::Ping, None),
+        (FetchMode::CopyOnly, Some(page.clone())),
+        (FetchMode::Acquire, Some(page.clone())),
+    ] {
+        let operation = Operation::Page {
+            page: page.clone(),
+            mode,
+        };
+        assert_eq!(crate::peer::rail_hint(&operation), expected);
+    }
+}

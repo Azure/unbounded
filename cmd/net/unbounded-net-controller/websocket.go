@@ -1,0 +1,439 @@
+// Copyright (c) Microsoft Corporation.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"k8s.io/klog/v2"
+)
+
+// ---- WebSocket types and broadcaster ----
+type WSMessage struct {
+	Type     string      `json:"type"`
+	Data     interface{} `json:"data,omitempty"`
+	Message  string      `json:"message,omitempty"`
+	NodeName string      `json:"nodeName,omitempty"`
+}
+
+// WSClientMessage is the client->server message
+type WSClientMessage struct {
+	Type         string `json:"type"`
+	Enabled      bool   `json:"enabled,omitempty"`  // for set_pull_enabled
+	NodeName     string `json:"nodeName,omitempty"` // for node_detail_request / subscribe / unsubscribe
+	ForceRefresh bool   `json:"forceRefresh,omitempty"`
+}
+
+// WSClient represents a single WebSocket connection
+type WSClient struct {
+	conn   *websocket.Conn
+	send   chan []byte // buffered outbound messages
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// summarySubscribed and closed are protected by WSBroadcaster.mu.
+	summarySubscribed bool
+	closed            bool
+	broadcaster       *WSBroadcaster
+	detailMu          sync.Mutex
+	detailWatches     map[string]*viewerDetailWatch
+}
+
+// WSBroadcaster manages all WebSocket clients and broadcasts updates
+type WSBroadcaster struct {
+	mu          sync.RWMutex
+	clients     map[*WSClient]struct{}
+	health      *healthState
+	notify      chan struct{}   // buffered 1, coalesces notifications
+	seq         uint64          // monotonic broadcast counter
+	lastSummary *ClusterSummary // previous summary for delta computation
+}
+
+// NewWSBroadcaster creates a new WebSocket broadcaster
+func NewWSBroadcaster(health *healthState) *WSBroadcaster {
+	return &WSBroadcaster{
+		clients: make(map[*WSClient]struct{}),
+		health:  health,
+		notify:  make(chan struct{}, 1),
+	}
+}
+
+// getSeq returns the current broadcast sequence number (thread-safe)
+func (b *WSBroadcaster) getSeq() uint64 {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	return b.seq
+}
+
+// Register adds a client to the broadcaster
+func (b *WSBroadcaster) Register(client *WSClient) {
+	b.mu.Lock()
+
+	if client.closed {
+		b.mu.Unlock()
+		klog.Warning("WebSocket: cannot register a closed client")
+
+		return
+	}
+
+	b.clients[client] = struct{}{}
+	client.broadcaster = b
+	count := len(b.clients)
+	b.mu.Unlock()
+
+	b.subscribeSummary(client)
+	klog.V(3).Infof("WebSocket client registered in summary mode (total: %d)", count)
+}
+
+// Unregister removes a client from the broadcaster and closes its send channel
+func (b *WSBroadcaster) Unregister(client *WSClient) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if _, ok := b.clients[client]; ok {
+		delete(b.clients, client)
+		client.closed = true
+
+		if client.cancel != nil {
+			client.cancel()
+		}
+
+		close(client.send)
+		klog.V(3).Infof("WebSocket client unregistered (total: %d)", len(b.clients))
+	}
+}
+
+// Notify signals that new data is available (non-blocking, coalesces duplicates)
+func (b *WSBroadcaster) Notify() {
+	select {
+	case b.notify <- struct{}{}:
+	default:
+		// Already notified, skip
+	}
+}
+
+// ClientCount returns the number of connected clients
+func (b *WSBroadcaster) ClientCount() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	return len(b.clients)
+}
+
+// Run is the main broadcast loop
+func (b *WSBroadcaster) Run(ctx context.Context) {
+	defer func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+
+		b.lastSummary = nil
+
+		for client := range b.clients {
+			if client.cancel != nil {
+				client.cancel()
+			}
+		}
+	}()
+
+	coalesceTicker := time.NewTicker(2 * time.Second)
+	defer coalesceTicker.Stop()
+
+	maxTicker := time.NewTicker(10 * time.Second)
+	defer maxTicker.Stop()
+
+	dirty := false
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-b.notify:
+			dirty = true
+		case <-coalesceTicker.C:
+			if dirty && b.ClientCount() > 0 {
+				b.broadcastUpdate(ctx)
+
+				dirty = false
+			}
+		case <-maxTicker.C:
+			if b.ClientCount() > 0 {
+				b.broadcastUpdate(ctx)
+
+				dirty = false
+			}
+		}
+	}
+}
+
+// computeNodeDelta returns a partial JSON object containing only the top-level fields
+// that differ between prev and curr. Always includes nodeInfo for identification.
+func computeNodeDelta(prev, curr []byte) json.RawMessage {
+	var prevMap, currMap map[string]json.RawMessage
+	if err := json.Unmarshal(prev, &prevMap); err != nil {
+		return json.RawMessage(curr)
+	}
+
+	if err := json.Unmarshal(curr, &currMap); err != nil {
+		return json.RawMessage(curr)
+	}
+
+	delta := make(map[string]json.RawMessage)
+	// Always include nodeInfo for identification
+	if ni, ok := currMap["nodeInfo"]; ok {
+		delta["nodeInfo"] = ni
+	}
+
+	for key, currVal := range currMap {
+		if key == "nodeInfo" {
+			continue
+		}
+
+		prevVal, existed := prevMap[key]
+		if !existed || !bytes.Equal(prevVal, currVal) {
+			delta[key] = currVal
+		}
+	}
+	// Handle removed keys
+	for key := range prevMap {
+		if key == "nodeInfo" {
+			continue
+		}
+
+		if _, exists := currMap[key]; !exists {
+			delta[key] = json.RawMessage("null")
+		}
+	}
+
+	result, err := json.Marshal(delta)
+	if err != nil {
+		return json.RawMessage(curr)
+	}
+
+	return result
+}
+
+// broadcastUpdate sends only overview snapshots/deltas, including to clients
+// that never subscribed to the summary protocol. History never contains details.
+func (b *WSBroadcaster) broadcastUpdate(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	status := b.getCachedStatus()
+	if status == nil {
+		return
+	}
+
+	summary := buildClusterSummary(status)
+
+	b.mu.Lock()
+	b.seq++
+	summary.Seq = b.seq
+	previous := b.lastSummary
+	b.mu.Unlock()
+
+	message := WSMessage{Type: "cluster_summary", Data: summary}
+	if previous != nil {
+		delta := computeClusterSummaryDelta(previous, summary)
+		if delta == nil {
+			return
+		}
+
+		message = WSMessage{Type: "cluster_summary_delta", Data: delta}
+	}
+
+	data, err := json.Marshal(message)
+	if err != nil {
+		klog.Errorf("WebSocket: failed to marshal cluster overview: %v", err)
+
+		return
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.lastSummary = summary
+
+	for client := range b.clients {
+		select {
+		case client.send <- data:
+		default:
+			klog.V(4).Info("WebSocket: client send buffer full, dropping cluster overview")
+		}
+	}
+}
+
+// sendToClient sends a single message to a specific client (non-blocking)
+func (b *WSBroadcaster) sendToClient(client *WSClient, msg WSMessage) {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		klog.Errorf("WebSocket: failed to encode client response: %v", err)
+		return
+	}
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+
+	if client.closed {
+		return
+	}
+
+	select {
+	case client.send <- data:
+	default:
+		klog.V(4).Info("WebSocket: client send buffer full, dropping response")
+
+		if msg.Type == "node_detail_response" && client.cancel != nil {
+			client.cancel()
+		}
+	}
+}
+
+func (b *WSBroadcaster) subscribeSummary(client *WSClient) {
+	b.mu.Lock()
+	client.summarySubscribed = true
+	summary := b.lastSummary
+	b.mu.Unlock()
+
+	if summary != nil {
+		b.sendToClient(client, WSMessage{Type: "cluster_summary", Data: summary})
+		return
+	}
+
+	b.Notify()
+}
+
+// getCachedStatus returns the current pre-built cluster status, or nil if unavailable.
+func (b *WSBroadcaster) getCachedStatus() *ClusterStatusResponse {
+	if b.health == nil {
+		return nil
+	}
+
+	if b.health.clusterStatusCache != nil {
+		if s := b.health.clusterStatusCache.Get(); s != nil {
+			return s
+		}
+	}
+
+	return nil
+}
+
+// readPump reads messages from the client
+func (c *WSClient) readPump(b *WSBroadcaster) {
+	defer func() {
+		b.Unregister(c)
+
+		if err := c.conn.CloseNow(); err != nil {
+			klog.V(4).Infof("WebSocket close failed: %v", err)
+		}
+	}()
+
+	for {
+		_, data, err := c.conn.Read(c.ctx)
+		if err != nil {
+			return
+		}
+
+		var msg WSClientMessage
+		if err := json.Unmarshal(data, &msg); err != nil {
+			continue
+		}
+
+		switch msg.Type {
+		case "refresh":
+			// Send immediate cluster status snapshot to this client only
+			var status *ClusterStatusResponse
+			if b.health.clusterStatusCache != nil {
+				status = b.health.clusterStatusCache.Get()
+			}
+
+			if status == nil {
+				fetchCtx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
+				status = fetchClusterStatus(fetchCtx, b.health, b.health.pullEnabled.Load())
+
+				cancel()
+			}
+
+			status.Seq = b.getSeq()
+			b.sendToClient(c, WSMessage{Type: "cluster_summary", Data: buildClusterSummary(status)})
+		case "set_pull_enabled":
+			b.health.pullEnabled.Store(msg.Enabled)
+
+			enabledStr := "disabled"
+			if msg.Enabled {
+				enabledStr = "enabled"
+			}
+
+			klog.V(3).Infof("WebSocket: pull fallback %s by client", enabledStr)
+			// Trigger a broadcast so all clients see the updated pullEnabled state
+			b.Notify()
+		case "cluster_summary_subscribe":
+			b.subscribeSummary(c)
+			klog.V(4).Info("WebSocket: client subscribed to cluster_summary")
+		case "cluster_summary_unsubscribe":
+			klog.V(4).Info("WebSocket: ignored retired cluster_summary unsubscribe")
+		case "node_detail_request":
+			if msg.NodeName == "" {
+				continue
+			}
+
+			b.requestNodeDetails(c, msg.NodeName, msg.ForceRefresh)
+		case "node_detail_subscribe":
+			if msg.NodeName == "" {
+				continue
+			}
+
+			b.rejectAutomaticDetails(c, msg.NodeName)
+		case "node_detail_unsubscribe":
+			if msg.NodeName == "" {
+				continue
+			}
+
+			c.cancelDetailWatch(msg.NodeName)
+		}
+	}
+}
+
+// writePump writes messages from the send channel to the WebSocket connection
+func (c *WSClient) writePump() {
+	defer func() {
+		if err := c.conn.CloseNow(); err != nil {
+			klog.V(4).Infof("WebSocket close failed: %v", err)
+		}
+	}()
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case msg, ok := <-c.send:
+			if !ok {
+				// Channel closed
+				_ = c.conn.Close(websocket.StatusNormalClosure, "closing") //nolint:errcheck
+				return
+			}
+
+			payload, writeCtx, cleanup, err := c.prepareWrite(msg)
+			if err != nil {
+				klog.Errorf("WebSocket: failed to prepare response: %v", err)
+
+				return
+			}
+
+			err = c.conn.Write(writeCtx, websocket.MessageText, payload)
+
+			cleanup()
+
+			if err != nil {
+				return
+			}
+		}
+	}
+}

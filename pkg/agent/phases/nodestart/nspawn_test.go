@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
+	"github.com/Azure/unbounded/pkg/agent/isolation/nspawn"
 )
 
 // silentLogger returns a logger that drops all output. Tests use it so the
@@ -22,7 +23,9 @@ func silentLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 // fakeRunner is a scriptable machinectlRunner for exercising the
 // startWithRecovery state machine without touching real binaries.
 type fakeRunner struct {
-	mu sync.Mutex
+	running    bool
+	runningErr error
+	mu         sync.Mutex
 
 	// startResults are returned by successive calls to Start.
 	// If the slice is exhausted, the test fails.
@@ -97,6 +100,8 @@ func (f *fakeRunner) Exists(_ context.Context, _ string) bool {
 	return f.existsAfterStart
 }
 
+func (f *fakeRunner) Running(context.Context, string) (bool, error) { return f.running, f.runningErr }
+
 func (f *fakeRunner) ResetFailed(_ context.Context, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -122,6 +127,26 @@ func runStart(t *testing.T, runner *fakeRunner) error {
 }
 
 // TestStartWithRecovery_HappyPath: clean start, no recovery needed.
+func TestStartWithRecoveryPreservesRunningMachine(t *testing.T) {
+	t.Parallel()
+
+	r := &fakeRunner{running: true, existsAfterStart: true}
+	require.NoError(t, runStart(t, r))
+	require.Zero(t, r.startCalls)
+	require.Zero(t, r.terminateCalls)
+	require.Zero(t, r.resetFailedCalls)
+}
+
+func TestStartWithRecoveryRejectsInspectionFailure(t *testing.T) {
+	t.Parallel()
+
+	injected := errors.New("inspection denied")
+	r := &fakeRunner{runningErr: injected}
+	require.ErrorIs(t, runStart(t, r), injected)
+	require.Zero(t, r.startCalls)
+	require.Zero(t, r.terminateCalls)
+}
+
 func TestStartWithRecovery_HappyPath(t *testing.T) {
 	t.Parallel()
 
@@ -243,7 +268,45 @@ func TestIsAlreadyExistsErr(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tc.want, isAlreadyExistsErr(tc.err))
+			require.Equal(t, tc.want, nspawn.IsAlreadyExists(tc.err))
+		})
+	}
+}
+
+// TestStartRecordsWhetherMachineWasAlreadyRunning pins the handoff to
+// restartReconfigured. That task decides whether to restart a service whose
+// configuration changed, and the only thing it has to go on is what this task
+// observed before it touched the machine.
+//
+// Without this, the two halves can drift silently: restartReconfigured keeps
+// reading the field correctly while nothing ever sets it, and a reapply against
+// a live node stops restarting the services it just reconfigured.
+func TestStartRecordsWhetherMachineWasAlreadyRunning(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		running      bool
+		startResults []error
+	}{
+		{name: "already running", running: true},
+		{name: "booted by this run", running: false, startResults: []error{nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &startNSpawnMachine{
+				log:       silentLogger(),
+				goalState: &goalstates.NodeStart{MachineName: "kube1"},
+				runner: &fakeRunner{
+					running:          tc.running,
+					startResults:     tc.startResults,
+					existsAfterStart: true,
+				},
+			}
+
+			require.NoError(t, s.startWithRecovery(context.Background(), "kube1"))
+			require.Equal(t, tc.running, s.wasRunning)
 		})
 	}
 }

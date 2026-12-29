@@ -26,6 +26,10 @@ set -eo pipefail
 #   AGENT_URL             - fully qualified download URL for the agent tarball.
 #                           When set it overrides AGENT_VERSION and
 #                           AGENT_BASE_URL entirely.
+#   AGENT_SHA256          - lowercase hex SHA-256 digest of the agent tarball.
+#                           When set, the tarball is downloaded to a file and
+#                           verified before it is extracted, and the install
+#                           fails on a mismatch.
 #   AGENT_DEBUG           - enable debug mode for unbounded-agent
 #                           (e.g. "1", "true", "yes").
 #   AGENT_PREFLIGHT       - run unbounded-agent preflight before start.
@@ -69,13 +73,51 @@ if [ -z "${AGENT_URL}" ]; then
 else
     _version_desc="${AGENT_VERSION:-custom}"
 fi
-AGENT_BIN="/usr/local/bin/unbounded-agent"
-
 echo "Downloading unbounded-agent ${_version_desc} for ${arch} from ${AGENT_URL}..."
-tmp_dir="$(mktemp -d)"
+# Staged under /var/lib rather than the default temporary directory because the
+# staged binary is executed, not just copied: admission runs from it below.
+# Hardened hosts commonly mount /tmp noexec, which would fail the run outright,
+# and image-based hosts are the ones most likely to do so.
+staging_root="/var/lib/unbounded"
+mkdir -p "${staging_root}"
+tmp_dir="$(mktemp -d "${staging_root}/install.XXXXXX")"
 trap 'rm -rf "${tmp_dir}"' EXIT
-curl -fsSL "${AGENT_URL}" | tar -xz -C "${tmp_dir}" unbounded-agent
-install -m 0755 "${tmp_dir}/unbounded-agent" "${AGENT_BIN}"
+if [ -n "${AGENT_SHA256:-}" ]; then
+    agent_archive="${tmp_dir}/unbounded-agent.tar.gz"
+    curl -fsSL -o "${agent_archive}" "${AGENT_URL}"
+    echo "${AGENT_SHA256}  ${agent_archive}" | sha256sum -c --quiet -
+    tar -xz -C "${tmp_dir}" -f "${agent_archive}" unbounded-agent
+else
+    curl -fsSL "${AGENT_URL}" | tar -xz -C "${tmp_dir}" unbounded-agent
+fi
+# Run admission from the staged executable. Bootstrap installs the daemon binary
+# only after acquiring installation ownership; retries cannot overwrite a live
+# current/compatibility binary link before their intent has been accepted.
+AGENT_BIN="${tmp_dir}/unbounded-agent"
+chmod 0755 "${AGENT_BIN}"
+
+# Seed the daemon binary path used by agents released before
+# /opt/unbounded/agent. The agent version is selected independently of this
+# script - by AGENT_VERSION, by AGENT_URL, or by the default of tracking the
+# latest published release - so it may be one that never writes its own binary
+# and looks for it here. Newer agents install under
+# /opt/unbounded/agent and remove a lone seed, and a read-only /usr/local/bin
+# only means the host cannot run the older agents.
+#
+# The test follows symlinks on purpose. On a host an older agent installed, or
+# one linked to it, the path resolves through the compatibility symlink to a
+# live blue-green slot, so it is left untouched and admission still runs from
+# the staged executable above. A dangling link resolves to nothing and is
+# replaced, because install would otherwise write through it to a stale
+# location. On a host installed under /opt/unbounded/agent the daemon has
+# removed the seed, so running this again seeds it again, and the daemon
+# removes it again.
+AGENT_BIN_TARGET="/usr/local/bin/unbounded-agent"
+if [ ! -x "${AGENT_BIN_TARGET}" ]; then
+    if ! { rm -f "${AGENT_BIN_TARGET}" && install -m 0755 "${AGENT_BIN}" "${AGENT_BIN_TARGET}"; } 2>/dev/null; then
+        echo "Not seeding ${AGENT_BIN_TARGET}: it is not writable. Only agents released before /opt/unbounded/agent use it."
+    fi
+fi
 
 _START_ARGS=""
 case "${AGENT_DEBUG}" in

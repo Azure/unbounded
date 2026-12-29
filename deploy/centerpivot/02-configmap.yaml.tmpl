@@ -1,0 +1,17 @@
+{{- $prefix := default "centerpivot.unbounded-cloud.io" .TridentAnnotationPrefix -}}
+{{- if or (gt (len $prefix) 253) (not (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $prefix)) -}}
+{{- fail "TridentAnnotationPrefix must be a DNS subdomain" -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: centerpivot
+  namespace: {{ default "unbounded-system" .Namespace }}
+  labels:
+    app.kubernetes.io/name: centerpivot
+data:
+  config.yaml: |
+    metricsAddr: ":8080"
+    probeAddr: ":8081"
+    enableLeaderElection: true
+    tridentAnnotationPrefix: {{ $prefix | quote }}

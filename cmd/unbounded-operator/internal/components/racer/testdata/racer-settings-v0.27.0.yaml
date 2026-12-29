@@ -1,0 +1,19 @@
+# Default racer-settings data rendered by the v0.27.0 dataplane config
+# template. Commented-out settings are not included. The template's
+# metadata.namespace placeholder is omitted because the upgrade test reads
+# only data.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: racer-settings
+data:
+  RACER_CONTROL_SEATS: "auto"
+  RACER_ENABLE_RDMA: "auto"
+  RACER_SHARES: "4"
+  RACER_METADATA_ENTRIES: "4096"
+  RACER_DISK_PAGE_ENTRIES: "65536"
+  RACER_CHECKPOINT_BYTES: "67108864"
+  RACER_RETAINED_SEGMENT_PERCENT: "50"
+  RACER_SLAB_BYTES_PER_WORKER: "4294967296"
+  RACER_SEGMENT_BYTES: "1073741824"
+  RACER_FREE_SEGMENT_RESERVE_PER_WORKER: "2"

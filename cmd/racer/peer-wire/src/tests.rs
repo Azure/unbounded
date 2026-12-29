@@ -1,0 +1,979 @@
+//! Mechanism fixtures and byte/authentication regression tests.
+
+use super::*;
+use racer_crypto::identity::{
+    KeyEpochs,
+    test_util::{ca, issue},
+};
+use racer_wire::control::{BundleGeneration, ClusterId, KeyringBundle};
+
+/// Deterministic canonical fixture identity.
+fn wall_clock(ctx: &racer_io::WorkerCtx) -> racer_crypto::identity::WallClock {
+    let clock = ctx.clock.clone();
+    racer_crypto::identity::WallClock::new(move || clock.wall_now())
+}
+
+pub(crate) fn node(n: usize) -> NodeId {
+    NodeId(format!("{n:08x}-1111-4111-8111-111111111111"))
+}
+
+/// Independent certificate network without application credential policy.
+/// Signing identities whose wall clocks and signatures read `ctx`.
+pub(crate) fn network(count: usize, ctx: &racer_io::WorkerCtx) -> Vec<Rc<Signatures>> {
+    let (ca, key) = ca();
+    let roots = vec![ca.der().to_vec()];
+    let cluster = ClusterId(node(99).0);
+    (0..count)
+        .map(|i| {
+            let node = node(i);
+            let (pending, chain) = issue(&ca, &key, &cluster, &node, |_| {});
+            let identity = pending
+                .accept(
+                    cluster.clone(),
+                    node.clone(),
+                    chain,
+                    &roots,
+                    &wall_clock(ctx),
+                )
+                .unwrap();
+            let keys = Rc::new(Keyring::new(
+                cluster.clone(),
+                node,
+                Arc::new(KeyEpochs::with_clock(wall_clock(ctx))),
+            ));
+            keys.install(KeyringBundle {
+                schema_version: racer_wire::control::KEYRING_SCHEMA_VERSION,
+                cluster: cluster.clone(),
+                generation: BundleGeneration(1),
+                peer_trust_roots: roots.clone(),
+                cache_keys: vec![],
+            })
+            .unwrap();
+            keys.install_signing_identity(Arc::new(identity)).unwrap();
+            let certificates = Rc::new(Certificates::new(cluster.clone(), keys.clone()));
+            Rc::new(Signatures::new(keys, certificates, ctx.clone()))
+        })
+        .collect()
+}
+
+fn head() -> MessageHead {
+    let mut head = MessageHead {
+        start: StartLine::Request {
+            method: "POST".into(),
+            target: "/racer/peer/v1".into(),
+        },
+        headers: vec![],
+    };
+    push(&mut head, "host", "");
+    push(&mut head, "racer-receiver", node(1).0);
+    push(&mut head, "content-length", 0);
+    push(&mut head, "racer-kind", "test");
+    head
+}
+
+fn canonical_fixture(response: bool, fields: usize, value_bytes: usize) -> MessageHead {
+    let mut head = head();
+    if response {
+        head.start = StartLine::Response { status: 200 };
+    }
+    push(&mut head, "racer-timestamp", "1700000000123");
+    push(&mut head, "racer-signer", node(0).0);
+    for i in (0..fields).rev() {
+        push(
+            &mut head,
+            &format!("x-fixture-{i:02}"),
+            "a".repeat(value_bytes),
+        );
+    }
+    let input = signature_input(&head).unwrap();
+    push(&mut head, "signature-input", format!("racer={input}"));
+    push(&mut head, "signature", "racer=:fixture:");
+    head
+}
+
+#[test]
+fn auth_field_recognizes_reserved_names_in_any_ascii_case() {
+    for name in [
+        "signature-input",
+        "signature",
+        "racer-profile",
+        "racer-cluster",
+        "racer-signer",
+        "racer-receiver",
+        "racer-certificates",
+        "racer-sequence",
+        "racer-mac",
+        "racer-timestamp",
+    ] {
+        let mixed: String = name
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        for spelling in [name.to_owned(), name.to_ascii_uppercase(), mixed] {
+            assert!(is_auth_field(&spelling), "{spelling}");
+            for unknown in [
+                format!("x-{spelling}"),
+                format!("{spelling}-extra"),
+                format!(" {spelling}"),
+                format!("{spelling} "),
+            ] {
+                assert!(!is_auth_field(&unknown), "{unknown:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn auth_field_leaves_other_names_unrecognized() {
+    for name in [
+        "",
+        "authorization",
+        "content-length",
+        "host",
+        "racer-kind",
+        "racer-metadata",
+        "racer-route-deadline",
+        "racer-unknown",
+        "ſignature",
+    ] {
+        assert!(!is_auth_field(name), "{name:?}");
+        assert!(!is_auth_field(&name.to_ascii_uppercase()), "{name:?}");
+    }
+}
+
+#[test]
+fn signature_base_preserves_order_case_and_rejects_invalid_components() {
+    for response in [false, true] {
+        let mut head = canonical_fixture(response, 8, 16);
+        let expected = signature_base(&head).unwrap();
+        assert_ne!(expected.last(), Some(&b'\n'));
+        head.headers.reverse();
+        for h in &mut head.headers {
+            h.name = h.name.to_ascii_uppercase();
+        }
+        assert_eq!(signature_base(&head).unwrap(), expected);
+        for fault in [
+            "duplicate",
+            "duplicate-input",
+            "duplicate-signature",
+            "leading",
+            "trailing",
+            "control",
+            "newline",
+            "bad-name",
+            "timestamp",
+            "signer",
+            "missing-input",
+            "coverage",
+            "oversized",
+        ] {
+            let mut head = canonical_fixture(response, 8, 16);
+            match fault {
+                "duplicate" => push(&mut head, "X-Fixture-00", "duplicate"),
+                "duplicate-input" => push(&mut head, "Signature-Input", "duplicate"),
+                "duplicate-signature" => push(&mut head, "Signature", "duplicate"),
+                "missing-input" => head.headers.retain(|h| h.name != "signature-input"),
+                _ => {
+                    let (name, value) = match fault {
+                        "leading" => ("x-fixture-00", b" leading".to_vec()),
+                        "trailing" => ("x-fixture-00", b"trailing\t".to_vec()),
+                        "control" => ("x-fixture-00", vec![0x7f]),
+                        "newline" => ("x-fixture-00", b"x\r\ny".to_vec()),
+                        "timestamp" => ("racer-timestamp", b"01700000000123".to_vec()),
+                        "signer" => ("racer-signer", b"not-a-uuid".to_vec()),
+                        "coverage" => ("signature-input", b"racer=()".to_vec()),
+                        "oversized" => ("x-fixture-00", vec![b'a'; MAX_ENVELOPE_HEAD]),
+                        "bad-name" => ("x-fixture-00", b"valid".to_vec()),
+                        _ => unreachable!(),
+                    };
+                    let field = head.headers.iter_mut().find(|h| h.name == name).unwrap();
+                    field.value = value;
+                    if fault == "bad-name" {
+                        field.name = "invalid name".into();
+                    }
+                }
+            }
+            assert!(
+                signature_base(&head).is_err(),
+                "response={response} fault={fault}"
+            );
+        }
+    }
+}
+
+#[test]
+fn signature_base_preserves_obs_text_and_rejects_controls() {
+    for response in [false, true] {
+        for byte in 0..=u8::MAX {
+            let mut head = canonical_fixture(response, 1, 1);
+            head.headers
+                .iter_mut()
+                .find(|h| h.name == "x-fixture-00")
+                .unwrap()
+                .value = vec![b'a', byte, b'z'];
+            let base = signature_base(&head);
+            if byte.is_ascii_control() {
+                assert!(base.is_err(), "response={response} byte={byte}");
+            } else {
+                let expected = [b"\"x-fixture-00\": a".as_slice(), &[byte], b"z\n"].concat();
+                assert!(
+                    base.unwrap().windows(expected.len()).any(|v| v == expected),
+                    "response={response} byte={byte}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn object_context_signature_base_vector_and_proof_preserve_opaque_bytes() {
+    use racer_wire::object::{CacheKey, client::RequestParser, origin};
+
+    let metadata = b"a,\\b\x80";
+    let authorization = b"Bearer \xff";
+    let mut head = origin::request(
+        &CacheKey([0xab; 32]),
+        "GET",
+        Some(metadata),
+        Some(authorization),
+    )
+    .unwrap();
+    let encoded = Codec::new(MAX_HEAD).encode_head(&head).unwrap();
+    let (mut decoded, consumed) = Codec::new(MAX_HEAD).decode_head(&encoded).unwrap().unwrap();
+    assert_eq!(consumed, encoded.len());
+    decoded.start = StartLine::Request {
+        method: "HEAD".into(),
+        target: format!("/v1/objects/{}", CacheKey([0xab; 32]).to_hex()),
+    };
+    let parsed = RequestParser::new(MAX_HEAD).parse(&decoded).unwrap();
+    assert_eq!(parsed.metadata, Some(metadata.as_slice()));
+    assert_eq!(parsed.authorization, Some(authorization.as_slice()));
+
+    push(&mut head, "racer-timestamp", "1700000000123");
+    push(&mut head, "racer-signer", node(0).0);
+    let params = "(\"@method\" \"@request-target\" \"authorization\" \"content-length\" \"host\" \"racer-metadata\" \"racer-signer\" \"racer-timestamp\");created=1700000000;keyid=\"00000000-1111-4111-8111-111111111111\";alg=\"ed25519\";tag=\"racer-peer-v3\"";
+    push(&mut head, "signature-input", format!("racer={params}"));
+    let mut expected = b"\"@method\": GET\n\"@request-target\": /v1/objects/abababababababababababababababababababababababababababababababab\n\"authorization\": Bearer \xff\n\"content-length\": 0\n\"host\": racer\n\"racer-metadata\": a,\\b\x80\n\"racer-signer\": 00000000-1111-4111-8111-111111111111\n\"racer-timestamp\": 1700000000123\n\"@signature-params\": ".to_vec();
+    expected.extend_from_slice(params.as_bytes());
+    assert_eq!(signature_base(&head).unwrap(), expected);
+
+    head.headers.retain(|h| !is_auth_field(&h.name));
+    push(&mut head, "racer-receiver", node(1).0);
+    let n = network(2, &racer_io::WorkerCtx::host());
+    let signed = n[0].authenticate(head).unwrap();
+    let digest = proof_digest(&signed).unwrap();
+    let encoded = encode_proof(&signed).unwrap();
+    let mut decoded = decode_proof(&encoded).unwrap();
+    assert!(
+        n[1].verify_proof(decode_proof(&encoded).unwrap()).is_err(),
+        "unattributed proof"
+    );
+    resolve(&mut decoded, &test_util::AnyPeer).unwrap();
+    assert_eq!(proof_digest(&decoded).unwrap(), digest);
+    let verified = n[1].verify_proof(decoded).unwrap();
+    assert_eq!(
+        verified
+            .authenticated()
+            .head
+            .unique("racer-metadata")
+            .unwrap(),
+        Some(metadata.as_slice())
+    );
+    assert_eq!(
+        verified
+            .authenticated()
+            .head
+            .unique("authorization")
+            .unwrap(),
+        Some(authorization.as_slice())
+    );
+    for name in ["racer-metadata", "authorization"] {
+        let mut tampered = decode_proof(&encoded).unwrap();
+        resolve(&mut tampered, &test_util::AnyPeer).unwrap();
+        let value = &mut tampered
+            .head
+            .headers
+            .iter_mut()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .unwrap()
+            .value;
+        *value.last_mut().unwrap() ^= 1;
+        assert_ne!(proof_digest(&tampered).unwrap(), digest);
+    }
+}
+
+#[test]
+fn rfc9421_exact_request_and_response_signature_base_vectors() {
+    let mut request = MessageHead {
+        start: StartLine::Request {
+            method: "POST".into(),
+            target: "/racer/peer/v1?attempt=1".into(),
+        },
+        headers: vec![],
+    };
+    push(&mut request, "host", "");
+    push(&mut request, "racer-timestamp", "1700000000123");
+    push(&mut request, "racer-signer", node(0).0);
+    push(&mut request, "content-length", "0");
+    let params = "(\"@method\" \"@request-target\" \"content-length\" \"host\" \"racer-signer\" \"racer-timestamp\");created=1700000000;keyid=\"00000000-1111-4111-8111-111111111111\";alg=\"ed25519\";tag=\"racer-peer-v3\"";
+    push(&mut request, "signature-input", format!("racer={params}"));
+    assert_eq!(signature_base(&request).unwrap(), format!("\"@method\": POST\n\"@request-target\": /racer/peer/v1?attempt=1\n\"content-length\": 0\n\"host\": \n\"racer-signer\": 00000000-1111-4111-8111-111111111111\n\"racer-timestamp\": 1700000000123\n\"@signature-params\": {params}").as_bytes());
+    request.start = StartLine::Response { status: 200 };
+    request
+        .headers
+        .retain(|h| h.name != "signature-input" && h.name != "host");
+    let params = "(\"@status\" \"content-length\" \"racer-signer\" \"racer-timestamp\");created=1700000000;keyid=\"00000000-1111-4111-8111-111111111111\";alg=\"ed25519\";tag=\"racer-peer-v3\"";
+    push(&mut request, "signature-input", format!("racer={params}"));
+    assert_eq!(signature_base(&request).unwrap(), format!("\"@status\": 200\n\"content-length\": 0\n\"racer-signer\": 00000000-1111-4111-8111-111111111111\n\"racer-timestamp\": 1700000000123\n\"@signature-params\": {params}").as_bytes());
+}
+
+#[test]
+fn handshake_signature_rejects_any_field_mutation() {
+    let n = network(3, &racer_io::WorkerCtx::host());
+    let mut unsigned = head();
+    unsigned.headers.retain(|h| h.name != "racer-receiver");
+    push(&mut unsigned, "racer-receiver", &n[1].node().0);
+    let signed = n[0].sign_handshake(unsigned).unwrap();
+    let chain = |h: &MessageHead| {
+        Chain::decode(&decode_binary(field(h, "racer-certificates").unwrap().as_bytes()).unwrap())
+            .unwrap()
+    };
+    let signature = |h: &MessageHead| {
+        let value = field(h, "signature").unwrap();
+        decode_binary(
+            value
+                .strip_prefix("racer=:")
+                .and_then(|v| v.strip_suffix(':'))
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap()
+    };
+    let verify = |h: &MessageHead| n[1].verify_handshake(h, &signature(&signed), &chain(&signed));
+    assert_eq!(verify(&signed).unwrap().node(), n[0].node());
+    let base = String::from_utf8(signature_base(&signed).unwrap()).unwrap();
+    assert!(base.starts_with(
+        "\"@method\": POST\n\"@request-target\": /racer/peer/v1\n\"content-length\": 0\n"
+    ));
+    assert!(base.ends_with(";alg=\"ed25519\";tag=\"racer-peer-v3\""));
+    for h in &signed.headers {
+        if matches!(h.name.as_str(), "signature" | "racer-certificates") {
+            continue;
+        }
+        let mut tamper = copy(&signed);
+        tamper
+            .headers
+            .iter_mut()
+            .find(|v| v.name == h.name)
+            .unwrap()
+            .value
+            .push(b'x');
+        assert!(verify(&tamper).is_err(), "accepted {} mutation", h.name);
+    }
+    let mut target = copy(&signed);
+    target.start = StartLine::Request {
+        method: "GET".into(),
+        target: "/racer/peer/v1".into(),
+    };
+    assert!(verify(&target).is_err());
+    // The certificate verifies only its own signer.
+    let mut other = copy(&signed);
+    other.headers.retain(|h| h.name != "racer-signer");
+    push(&mut other, "racer-signer", &n[2].node().0);
+    assert!(verify(&other).is_err());
+}
+
+#[test]
+fn proofs_are_attributed_to_their_carrier_and_addressed_receiver() {
+    struct Only(NodeId);
+    impl Carrier for Only {
+        fn attribute(&self, signer: &NodeId) -> Option<Peer> {
+            (signer == &self.0).then(|| Peer::new(signer.clone()))
+        }
+    }
+    let n = network(3, &racer_io::WorkerCtx::host());
+    let original = n[0].authenticate(head()).unwrap();
+    assert_eq!(original.peer.as_ref().unwrap().node(), n[0].node());
+    let encoded = encode_proof(&original).unwrap();
+    let decode = || decode_proof(&encoded).unwrap();
+    // A carrier whose peer is not the proof's signer rejects it.
+    assert_eq!(
+        resolve(&mut decode(), &Only(n[2].node().clone())),
+        Err(Error::Unauthorized)
+    );
+    let clone = || {
+        let mut copy = decode();
+        resolve(&mut copy, &Only(n[0].node().clone())).unwrap();
+        copy
+    };
+    // A proof whose signer field differs from its attribution is rejected.
+    let mut renamed = clone();
+    renamed.head.headers.retain(|h| h.name != "racer-signer");
+    push(&mut renamed.head, "racer-signer", &n[2].node().0);
+    assert!(n[1].verify_historical(&renamed).is_err());
+    assert!(n[1].verify_historical(&decode()).is_err(), "unattributed");
+    assert!(n[2].verify_proof(clone()).is_err(), "wrong receiver");
+    assert_eq!(
+        n[1].verify_proof(clone()).unwrap().peer().node(),
+        n[0].node()
+    );
+    n[2].verify_historical(&original).unwrap();
+    // Callers may not stamp authentication fields themselves.
+    let mut forged = head();
+    push(&mut forged, "racer-signer", &n[2].node().0);
+    assert_eq!(n[0].authenticate(forged).err(), Some(Error::InvalidRequest));
+}
+
+#[test]
+fn retained_request_deadline_bounds_authority() {
+    let clock = racer_io::SimClock::new_at(87, std::time::Instant::now(), SystemTime::now());
+    let sim_ctx = clock.ctx(0);
+    let n = network(2, &sim_ctx);
+    let mut head = head();
+    head.headers.retain(|h| h.name != "racer-kind");
+    push(&mut head, "racer-kind", "request");
+    let deadline = millis(sim_ctx.clock.wall_now()).unwrap() + 120_000;
+    push(&mut head, "racer-route-deadline", deadline);
+    let signed = n[0].authenticate(head).unwrap();
+    clock.advance(Duration::from_secs(60));
+    n[1].verify_retained_request(&signed, deadline).unwrap();
+    assert!(matches!(
+        n[1].verify_retained_request(&signed, deadline + 1),
+        Err(Error::Unauthorized)
+    ));
+    clock.advance(Duration::from_secs(60));
+    assert!(matches!(
+        n[1].verify_retained_request(&signed, deadline),
+        Err(Error::DeadlineExceeded)
+    ));
+}
+
+#[test]
+fn envelope_limits_and_canonical_fields_preserve_exact_bytes() {
+    let n = network(2, &racer_io::WorkerCtx::host());
+    let signed = n[0].authenticate(head()).unwrap();
+    let encoded = encode_proof(&signed).unwrap();
+    let auth = ForwardedHead {
+        original: Arc::new(signed),
+    };
+    for length in [0, MAX_BODY] {
+        let (decoded, actual) = decode_envelope(
+            encode_envelope(&auth, true, length).unwrap(),
+            true,
+            &test_util::AnyPeer,
+        )
+        .unwrap();
+        assert_eq!(actual, length);
+        assert_eq!(encode_proof(&decoded.original).unwrap(), encoded);
+    }
+    assert!(encode_envelope(&auth, true, MAX_BODY + 1).is_err());
+    assert!(encode_envelope(&auth, false, 1).is_err());
+    for (name, value) in [
+        ("content-length", "00"),
+        ("racer-peer-version", "1"),
+        ("racer-hop-1", "AAAA"),
+    ] {
+        let mut bad = encode_envelope(&auth, false, 0).unwrap();
+        bad.headers.retain(|h| h.name != name);
+        push(&mut bad, name, value);
+        assert!(decode_envelope(bad, false, &test_util::AnyPeer).is_err());
+    }
+    let mut duplicate = encode_envelope(&auth, false, 0).unwrap();
+    push(&mut duplicate, "Content-Length", 0);
+    assert!(decode_envelope(duplicate, false, &test_util::AnyPeer).is_err());
+    let mut trailing = STANDARD.decode(&encoded).unwrap();
+    trailing.extend_from_slice(b"extra");
+    assert!(decode_proof(STANDARD.encode(trailing).as_bytes()).is_err());
+    for value in [b"YQ".as_slice(), b"YR=="] {
+        assert_eq!(decode_binary(value), Err(Error::Unauthorized));
+    }
+    assert_eq!(binary(&[0, 1, 255]), "AAH/");
+    let duplicate_nodes = b"\x00\x00\x00\x2400000001-1111-4111-8111-111111111111".repeat(2);
+    assert_eq!(
+        decode_nodes(binary(&duplicate_nodes).as_bytes()),
+        Err(Error::Unauthorized)
+    );
+}
+
+#[test]
+fn unique_node_lists_roundtrip_preserving_order_and_framing() {
+    for length in [0, 1, MAX_PATH] {
+        let input: Vec<_> = (0..length).rev().map(node).collect();
+        let encoded = nodes(&input).unwrap();
+        let mut expected = Vec::new();
+        for node in &input {
+            expected.extend_from_slice(&36u32.to_be_bytes());
+            expected.extend_from_slice(node.0.as_bytes());
+        }
+        assert_eq!(encoded, binary(&expected));
+        assert_eq!(decode_nodes(encoded.as_bytes()).unwrap(), input);
+    }
+}
+
+#[test]
+fn node_list_decoding_rejects_truncated_and_empty_entries() {
+    let encoded = STANDARD
+        .decode(nodes(&[node(0), node(1)]).unwrap())
+        .unwrap();
+    for end in 1..encoded.len() {
+        if end == 40 {
+            continue;
+        }
+        assert_eq!(
+            decode_nodes(binary(&encoded[..end]).as_bytes()),
+            Err(Error::Unauthorized),
+            "{end}"
+        );
+    }
+    assert_eq!(
+        decode_nodes(binary(&[0; 4]).as_bytes()),
+        Err(Error::Unauthorized)
+    );
+    let mut oversize = 257u32.to_be_bytes().to_vec();
+    oversize.extend_from_slice(&[b'a'; 257]);
+    assert_eq!(
+        decode_nodes(binary(&oversize).as_bytes()),
+        Err(Error::Unauthorized)
+    );
+}
+
+#[test]
+fn node_list_encoding_rejects_duplicates_invalid_ids_and_excess_hops() {
+    for input in [vec![node(1), node(1)], vec![NodeId("not-a-uuid".into())]] {
+        assert_eq!(nodes(&input), Err(Error::InvalidRequest));
+    }
+    let too_many: Vec<_> = (0..MAX_PATH + 1).map(node).collect();
+    assert_eq!(nodes(&too_many), Err(Error::HopBudgetExhausted));
+}
+
+#[test]
+fn control_chain_rejects_phase_previous_identity_and_extension_substitution() {
+    use crate::control::{Binding, Phase};
+    let n = network(3, &racer_io::WorkerCtx::host());
+    let binding = Binding {
+        request: [1; 32],
+        response: [2; 32],
+        transfer: [3; 16],
+        membership: 1,
+        deadline: encode_deadline(
+            &racer_io::Clock::host(),
+            racer_io::Clock::host().now() + Duration::from_secs(30),
+        )
+        .unwrap(),
+        rail: racer_wire::control::RailId(1),
+    };
+    let grant = || {
+        vec![Header::new(
+            "racer-rdma-grant",
+            binary(&[7; 38]).into_bytes(),
+        )]
+    };
+    assert!(
+        binding
+            .authenticate(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, vec![])
+            .is_err(),
+        "accept names a grant"
+    );
+    let accept = binding
+        .authenticate(&n[0], n[1].node(), Phase::Accept, &[0; 32], 0, grant())
+        .unwrap();
+    assert_eq!(Binding::parse_accept(&accept).unwrap(), binding);
+    let previous = proof_digest(&accept).unwrap();
+    binding
+        .verify(&n[1], n[0].node(), accept, &[Phase::Accept], &[0; 32], 0)
+        .unwrap();
+    for fault in 0..4 {
+        let signed = binding
+            .authenticate(&n[0], n[1].node(), Phase::Finish, &previous, 0, vec![])
+            .unwrap();
+        let allowed = if fault == 0 {
+            Phase::Complete
+        } else {
+            Phase::Finish
+        };
+        let from = if fault == 1 { n[2].node() } else { n[0].node() };
+        let previous = if fault == 2 { [0; 32] } else { previous };
+        let length = usize::from(fault == 3);
+        assert!(
+            binding
+                .verify(&n[1], from, signed, &[allowed], &previous, length)
+                .is_err()
+        );
+    }
+    assert!(
+        binding
+            .head(
+                &racer_io::Clock::host(),
+                Phase::Accept,
+                &previous,
+                0,
+                vec![]
+            )
+            .is_err()
+    );
+    assert!(
+        binding
+            .head(
+                &racer_io::Clock::host(),
+                Phase::Finish,
+                &previous,
+                MAX_BODY,
+                vec![]
+            )
+            .is_ok()
+    );
+    assert!(
+        binding
+            .head(
+                &racer_io::Clock::host(),
+                Phase::Finish,
+                &previous,
+                MAX_BODY + 1,
+                vec![]
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn request_builders_supply_host_for_strict_http_codec() {
+    use crate::control::{Binding, Phase};
+    let n = network(2, &racer_io::WorkerCtx::host());
+    let original = n[0].authenticate(head()).unwrap();
+    let auth = ForwardedHead {
+        original: Arc::new(original),
+    };
+    let envelope = encode_envelope(&auth, false, 0).unwrap();
+    assert_eq!(envelope.unique("host").unwrap(), Some(b"".as_slice()));
+    decode_envelope(envelope, false, &test_util::AnyPeer).unwrap();
+    let binding = Binding {
+        request: [1; 32],
+        response: [2; 32],
+        transfer: [3; 16],
+        membership: 1,
+        deadline: 1,
+        rail: racer_wire::control::RailId(1),
+    };
+    let grant = vec![Header::new(
+        "racer-rdma-grant",
+        binary(&[7; 38]).into_bytes(),
+    )];
+    for (phase, extensions) in [(Phase::Accept, grant), (Phase::Finish, vec![])] {
+        let head = binding
+            .head(&racer_io::Clock::host(), phase, &[0; 32], 0, extensions)
+            .unwrap();
+        assert_eq!(
+            head.unique("host").unwrap(),
+            (!phase.response()).then_some(b"".as_slice())
+        );
+        Codec::new(MAX_HEAD).encode_head(&head).unwrap();
+    }
+
+    let mut duplicate = head();
+    push(&mut duplicate, "Host", "");
+    assert!(n[0].authenticate(duplicate).is_err());
+}
+
+#[test]
+fn rdma_link_request_and_response_roundtrip_and_reject_substitution() {
+    use crate::link::{BINDING_FIELD, KIND, MAX_SETUP, RdmaLink, SETUP_FIELD, TARGET};
+    let n = network(3, &racer_io::WorkerCtx::host());
+    let request = RdmaLink {
+        setup: vec![7; 74],
+        binding: None,
+    };
+    let response = RdmaLink {
+        setup: vec![9; 74],
+        binding: Some([5; 32]),
+    };
+    let head = request.head().unwrap();
+    assert!(matches!(&head.start, StartLine::Request { method, target }
+        if method == "POST" && target == TARGET));
+    assert_eq!(field(&head, "racer-kind").unwrap(), KIND);
+    assert_eq!(field(&head, "content-length").unwrap(), "0");
+    assert!(head.unique(BINDING_FIELD).unwrap().is_none());
+    assert!(matches!(
+        response.head().unwrap().start,
+        StartLine::Response { status: 200 }
+    ));
+
+    // Success: both directions, with and without a known signer.
+    let signed = request.authenticate(&n[0], n[1].node()).unwrap();
+    let (verified, parsed) = RdmaLink::verify(
+        &n[1],
+        None,
+        request.authenticate(&n[0], n[1].node()).unwrap(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(parsed, request);
+    assert_eq!(verified.peer().node(), n[0].node());
+    assert!(signed.head.unique(SETUP_FIELD).unwrap().is_some());
+    let signed = response.authenticate(&n[1], n[0].node()).unwrap();
+    let (_, parsed) = RdmaLink::verify(
+        &n[0],
+        Some(n[1].node()),
+        response.authenticate(&n[1], n[0].node()).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(parsed, response);
+    assert!(signed.head.unique(BINDING_FIELD).unwrap().is_some());
+
+    // Failure: wrong direction, signer, or receiver. The carrying session MAC
+    // protects the setup bytes.
+    assert!(
+        RdmaLink::verify(
+            &n[0],
+            None,
+            response.authenticate(&n[1], n[0].node()).unwrap(),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        RdmaLink::verify(
+            &n[0],
+            Some(n[2].node()),
+            response.authenticate(&n[1], n[0].node()).unwrap(),
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        RdmaLink::verify(
+            &n[2],
+            None,
+            response.authenticate(&n[1], n[0].node()).unwrap(),
+            true
+        )
+        .is_err()
+    );
+
+    // Edge: setup bounds, malformed binding, wrong kind, extra fields.
+    for setup in [vec![], vec![1; MAX_SETUP + 1]] {
+        assert!(
+            RdmaLink {
+                setup,
+                binding: None
+            }
+            .head()
+            .is_err()
+        );
+    }
+    assert!(
+        RdmaLink {
+            setup: vec![1; MAX_SETUP],
+            binding: None
+        }
+        .head()
+        .is_ok()
+    );
+    let mut bad = response.head().unwrap();
+    for h in &mut bad.headers {
+        if h.name == BINDING_FIELD {
+            h.value = binary(&[5; 31]).into_bytes();
+        }
+    }
+    assert!(RdmaLink::parse(&bad).is_err());
+    let mut bad = response.head().unwrap();
+    bad.headers.retain(|h| h.name != BINDING_FIELD);
+    assert!(RdmaLink::parse(&bad).is_err());
+    let mut bad = request.head().unwrap();
+    for h in &mut bad.headers {
+        if h.name == "racer-kind" {
+            h.value = b"request".to_vec();
+        }
+    }
+    assert!(RdmaLink::parse(&bad).is_err());
+    let mut bad = request.head().unwrap();
+    for h in &mut bad.headers {
+        if h.name == SETUP_FIELD {
+            h.value = b"not base64!".to_vec();
+        }
+    }
+    assert!(RdmaLink::parse(&bad).is_err());
+    let mut extra = request.head().unwrap();
+    push(&mut extra, "racer-extra", "1");
+    push(&mut extra, "racer-receiver", &n[1].node().0);
+    let signed = n[0].authenticate(extra).unwrap();
+    assert!(RdmaLink::verify(&n[1], None, signed, false).is_err());
+}
+
+#[test]
+fn route_state_parses_direct_fields_and_rejects_bad_identifiers() {
+    use crate::forwarding::RouteState;
+    let route = |membership: u64, request: &[u8]| {
+        let mut h = head();
+        push(&mut h, "racer-route-membership", membership);
+        push_binary(&mut h, "racer-route-request", request);
+        push_binary(&mut h, "racer-route-attempt", &[2; 16]);
+        push(&mut h, "racer-route-destination", node(20).0);
+        push(&mut h, "racer-route-attempts", 1);
+        push(&mut h, "racer-route-deadline", 100);
+        RouteState::from_head(&h)
+    };
+    let state = route(1, &[1; 16]).unwrap();
+    assert_eq!(state.destination(), &node(20));
+    assert_eq!((state.attempts, state.deadline), (1, 100));
+    assert_eq!(route(0, &[1; 16]).err(), Some(Error::Unauthorized));
+    assert_eq!(route(1, &[1; 15]).err(), Some(Error::Unauthorized));
+}
+
+#[test]
+fn overloaded_head_is_exact_and_bodiless() {
+    let head = overloaded_head();
+    assert!(is_overloaded(&head));
+    // The encoded answer carries nothing but the status and an empty body.
+    let bytes = Codec::new(MAX_HEAD).encode_head(&head).unwrap();
+    assert_eq!(
+        bytes,
+        b"HTTP/1.1 429 \r\ncontent-length: 0\r\n\r\n".to_vec()
+    );
+    let mut other = overloaded_head();
+    other.start = StartLine::Response { status: 503 };
+    assert!(!is_overloaded(&other));
+    let mut body = overloaded_head();
+    body.headers[0].value = b"1".to_vec();
+    assert!(!is_overloaded(&body));
+    let mut extra = overloaded_head();
+    extra.headers.push(Header {
+        name: "racer-peer-version".into(),
+        value: VERSION.as_bytes().to_vec(),
+    });
+    assert!(!is_overloaded(&extra));
+    // A signed envelope is never mistaken for it, and it never decodes as one.
+    assert!(decode_envelope(overloaded_head(), true, &test_util::AnyPeer).is_err());
+}
+
+/// Previous allocation-heavy implementation, kept as a byte-for-byte oracle.
+mod legacy {
+    use super::*;
+
+    fn components(head: &MessageHead) -> Result<Vec<String>> {
+        Codec::new(MAX_ENVELOPE_HEAD).encode_head(head)?;
+        let mut names = BTreeSet::new();
+        for h in &head.headers {
+            let name = h.name.to_ascii_lowercase();
+            if !names.insert(name)
+                || h.value.first().is_some_and(|b| b.is_ascii_whitespace())
+                || h.value.last().is_some_and(|b| b.is_ascii_whitespace())
+                || h.value.iter().any(u8::is_ascii_control)
+            {
+                return Err(Error::Unauthorized);
+            }
+        }
+        names.remove("signature");
+        names.remove("signature-input");
+        let mut components = match head.start {
+            StartLine::Request { .. } => vec!["@method".into(), "@request-target".into()],
+            StartLine::Response { .. } => vec!["@status".into()],
+        };
+        components.extend(names);
+        Ok(components)
+    }
+
+    pub(super) fn signature_input(head: &MessageHead) -> Result<String> {
+        let components = components(head)?
+            .iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let timestamp = number(head, "racer-timestamp")? / 1000;
+        let keyid = field(head, "racer-signer")?;
+        uuid(&keyid)?;
+        Ok(format!(
+            "({components});created={timestamp};keyid=\"{keyid}\";alg=\"ed25519\";tag=\"{}\"",
+            PROFILE
+        ))
+    }
+
+    pub(super) fn signature_base(head: &MessageHead) -> Result<Vec<u8>> {
+        let components = components(head)?;
+        let input = signature_input(head)?;
+        if field(head, "signature-input")? != format!("racer={input}") {
+            return Err(Error::Unauthorized);
+        }
+        let mut base = Vec::new();
+        for name in components {
+            base.extend_from_slice(format!("\"{name}\": ").as_bytes());
+            match (name.as_str(), &head.start) {
+                ("@method", StartLine::Request { method, .. }) => {
+                    base.extend_from_slice(method.as_bytes())
+                }
+                ("@request-target", StartLine::Request { target, .. }) => {
+                    base.extend_from_slice(target.as_bytes())
+                }
+                ("@status", StartLine::Response { status }) => {
+                    base.extend_from_slice(status.to_string().as_bytes())
+                }
+                _ => base.extend_from_slice(head.unique(&name)?.ok_or(Error::Unauthorized)?),
+            }
+            base.push(b'\n');
+        }
+        base.extend_from_slice(format!("\"@signature-params\": {input}").as_bytes());
+        Ok(base)
+    }
+}
+
+fn copy(head: &MessageHead) -> MessageHead {
+    MessageHead {
+        start: match &head.start {
+            StartLine::Request { method, target } => StartLine::Request {
+                method: method.clone(),
+                target: target.clone(),
+            },
+            StartLine::Response { status } => StartLine::Response { status: *status },
+        },
+        headers: head
+            .headers
+            .iter()
+            .map(|h| Header {
+                name: h.name.clone(),
+                value: h.value.clone(),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn signature_bases_match_legacy_implementation_bytes() {
+    for response in [false, true] {
+        for (fields, value_bytes) in [(0, 0), (1, 1), (8, 16), (40, 3)] {
+            let mut head = canonical_fixture(response, fields, value_bytes);
+            head.headers.push(Header {
+                name: "X-Obs".into(),
+                value: vec![b'a', 0x80, b'z'],
+            });
+            // Refresh signature-input to cover the added fields.
+            head.headers
+                .retain(|h| !h.name.eq_ignore_ascii_case("signature-input"));
+            let input = signature_input(&head).unwrap();
+            assert_eq!(input, legacy::signature_input(&head).unwrap());
+            push(&mut head, "signature-input", format!("racer={input}"));
+            for mixed in [false, true] {
+                let mut head = copy(&head);
+                if mixed {
+                    head.headers.reverse();
+                    for h in &mut head.headers {
+                        h.name = h.name.to_ascii_uppercase();
+                    }
+                }
+                assert_eq!(
+                    signature_base(&head).unwrap(),
+                    legacy::signature_base(&head).unwrap()
+                );
+            }
+            let mut dup = copy(&head);
+            push(&mut dup, "x-obs", "again");
+            assert!(signature_base(&dup).is_err() && legacy::signature_base(&dup).is_err());
+        }
+    }
+}

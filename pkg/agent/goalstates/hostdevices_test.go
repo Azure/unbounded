@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/Azure/unbounded/pkg/agent/config"
 )
 
 func TestDiscoverKVMDevicePath_Present(t *testing.T) {
@@ -120,34 +122,41 @@ func TestDiscoverBlockDevicePaths_MissingDir(t *testing.T) {
 	require.Nil(t, discoverBlockDevicePaths("/nonexistent/sys/class/block", "/dev"))
 }
 
-func TestDiscoverInfinibandDevicePaths(t *testing.T) {
+func TestDiscoverInfinibandDeviceDirectories(t *testing.T) {
 	t.Parallel()
 
+	missing := filepath.Join(t.TempDir(), "missing")
+
+	// An empty directory is still mounted so later devices appear.
 	ibDir := t.TempDir()
 
-	for _, name := range []string{"uverbs0", "umad0", "rdma_cm"} {
-		f, err := os.Create(filepath.Join(ibDir, name))
-		require.NoError(t, err)
-		require.NoError(t, f.Close())
-	}
+	got := discoverInfinibandDeviceDirectories(ibDir, missing, false)
+	require.Len(t, got, 1)
+	require.Equal(t, ibDir, got[0].Source)
+	require.Equal(t, ibDir, got[0].Target)
+	require.False(t, got[0].ReadOnly)
+	require.Contains(t, got[0].DeviceAllow, "char-infiniband_verbs")
+	require.Contains(t, got[0].DeviceAllow, "char-infiniband_mad")
+	require.Contains(t, got[0].DeviceAllow, infinibandDir+"/rdma_cm")
 
-	// A subdirectory must be skipped.
-	require.NoError(t, os.Mkdir(filepath.Join(ibDir, "subdir"), 0o755))
-
-	got := discoverInfinibandDevicePaths(ibDir, filepath.Join(t.TempDir(), "missing"), false)
-
-	want := []string{
-		filepath.Join(ibDir, "rdma_cm"),
-		filepath.Join(ibDir, "umad0"),
-		filepath.Join(ibDir, "uverbs0"),
-	}
-	require.Equal(t, want, got)
+	// Populating the directory does not change the mount: the directory
+	// itself is bound, not its children.
+	require.NoError(t, os.WriteFile(filepath.Join(ibDir, "uverbs0"), nil, 0o644))
+	require.Equal(t, got, discoverInfinibandDeviceDirectories(ibDir, missing, false))
 }
 
-func TestDiscoverInfinibandDevicePaths_MissingDir(t *testing.T) {
+func TestDiscoverInfinibandDeviceDirectories_MissingDir(t *testing.T) {
 	t.Parallel()
 
-	require.Nil(t, discoverInfinibandDevicePaths("/nonexistent/dev/infiniband", filepath.Join(t.TempDir(), "missing"), false))
+	require.Nil(t, discoverInfinibandDeviceDirectories("/nonexistent/dev/infiniband", filepath.Join(t.TempDir(), "missing"), false))
+}
+
+func TestDiscoverInfinibandDeviceDirectories_FileNotDir(t *testing.T) {
+	t.Parallel()
+
+	f := filepath.Join(t.TempDir(), "infiniband")
+	require.NoError(t, os.WriteFile(f, nil, 0o644))
+	require.Nil(t, discoverInfinibandDeviceDirectories(f, filepath.Join(t.TempDir(), "missing"), false))
 }
 
 func TestRDMACMDeviceNumber(t *testing.T) {
@@ -218,16 +227,17 @@ func TestHostDevices_Paths_MergesDedupesSorts(t *testing.T) {
 	t.Parallel()
 
 	d := HostDevices{
-		KVM:        []string{"/dev/kvm"},
-		Network:    []string{"/dev/net/tun", "/dev/vhost-net"},
-		Block:      []string{"/dev/sdb", "/dev/sda", "/dev/kvm"},
-		Infiniband: []string{"/dev/infiniband/uverbs0"},
-		Additional: []string{"/dev/uinput", "/dev/net/tun"},
+		KVM:               []string{"/dev/kvm"},
+		MSHV:              []string{"/dev/mshv", "/dev/kvm"},
+		Network:           []string{"/dev/net/tun", "/dev/vhost-net"},
+		Block:             []string{"/dev/sdb", "/dev/sda", "/dev/kvm"},
+		DeviceDirectories: []config.AdditionalHostMount{{Source: "/dev/infiniband"}},
+		Additional:        []string{"/dev/uinput", "/dev/net/tun"},
 	}
 
 	want := []string{
-		"/dev/infiniband/uverbs0",
 		"/dev/kvm",
+		"/dev/mshv",
 		"/dev/net/tun",
 		"/dev/sda",
 		"/dev/sdb",
@@ -263,4 +273,76 @@ func TestHostDevices_Paths_Empty(t *testing.T) {
 	t.Parallel()
 
 	require.Nil(t, HostDevices{}.Paths())
+}
+
+// newTestHostDeviceProbe returns a probe rooted at a fresh temporary
+// directory. No device nodes exist until the test creates them.
+func newTestHostDeviceProbe(t *testing.T) hostDeviceProbe {
+	t.Helper()
+
+	root := t.TempDir()
+
+	return hostDeviceProbe{
+		kvm:              filepath.Join(root, "dev", "kvm"),
+		mshv:             filepath.Join(root, "dev", "mshv"),
+		tun:              filepath.Join(root, "dev", "net", "tun"),
+		vhostNet:         filepath.Join(root, "dev", "vhost-net"),
+		sysClassBlockDir: filepath.Join(root, "sys", "class", "block"),
+		devDir:           filepath.Join(root, "dev"),
+		infinibandDir:    filepath.Join(root, "dev", "infiniband"),
+		rdmaCMMiscDev:    filepath.Join(root, "sys", "class", "misc", "rdma_cm", "dev"),
+	}
+}
+
+func createFakeDevice(t *testing.T, path string) {
+	t.Helper()
+
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+}
+
+func TestDiscoverHostDevices_MSHVPresent(t *testing.T) {
+	t.Parallel()
+
+	probe := newTestHostDeviceProbe(t)
+	createFakeDevice(t, probe.mshv)
+
+	got := discoverHostDevices(probe, nil)
+
+	require.Equal(t, []string{probe.mshv}, got.MSHV)
+	require.Nil(t, got.KVM, "an MSHV root partition does not expose /dev/kvm")
+	require.Equal(t, []string{probe.mshv}, got.Paths())
+}
+
+func TestDiscoverHostDevices_MSHVAbsent(t *testing.T) {
+	t.Parallel()
+
+	probe := newTestHostDeviceProbe(t)
+	createFakeDevice(t, probe.kvm)
+
+	got := discoverHostDevices(probe, nil)
+
+	require.Nil(t, got.MSHV)
+	require.Equal(t, []string{probe.kvm}, got.KVM)
+	require.NotContains(t, got.Paths(), probe.mshv)
+}
+
+func TestDiscoverHostDevices_MSHVWithKVMAndNetwork(t *testing.T) {
+	t.Parallel()
+
+	probe := newTestHostDeviceProbe(t)
+	for _, path := range []string{probe.kvm, probe.mshv, probe.tun, probe.vhostNet} {
+		createFakeDevice(t, path)
+	}
+
+	got := discoverHostDevices(probe, []string{probe.mshv})
+
+	require.Equal(t, []string{probe.kvm}, got.KVM)
+	require.Equal(t, []string{probe.mshv}, got.MSHV)
+	require.Equal(t, []string{probe.tun, probe.vhostNet}, got.Network)
+	// /dev/mshv also listed in Additional is bind-mounted only once.
+	require.Equal(t, []string{probe.kvm, probe.mshv, probe.tun, probe.vhostNet}, got.Paths())
 }

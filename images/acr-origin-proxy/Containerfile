@@ -1,4 +1,6 @@
-FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.0-trixie AS builder
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.4-trixie AS builder
+
+ENV GOTOOLCHAIN=auto
 
 WORKDIR /src
 
@@ -10,7 +12,7 @@ COPY . .
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w" -o /out/acr-origin-proxy ./hack/cmd/acr-origin-proxy
+    go build -trimpath -ldflags="-s -w" -o /out/acr-origin-proxy ./cmd/gantry/hack/acr-origin-proxy
 
 FROM gcr.io/distroless/static-debian12:nonroot
 

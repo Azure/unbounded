@@ -1,109 +1,188 @@
-// Copyright (c) Microsoft Corporation.
-// SPDX-License-Identifier: Apache-2.0
+//! Process entry point. Configuration and application lifecycle own all resources.
+//!
+//! In managed deployments the embedded authority service starts first, on
+//! its own bounded thread, and the dataplane waits for its bootstrap before any
+//! worker is assembled. Standalone fixtures set a static endpoint instead.
 
-use std::path::Path;
+use racer::app::{Application, StopSignals};
+use racer::config::Config;
+use racer::control::managed::{BootstrapError, Bootstrapped, ClusterControl};
+use racer::error::Error;
+use std::sync::Arc;
+use std::time::Duration;
 
-use racer::config::{self, Config};
-use racer::layout;
-use racer::metrics;
-use racer::runtime;
-use racer::server::{self, SERVER};
+fn main() -> std::process::ExitCode {
+    tune_allocator();
+    racer::telemetry::init_tracing();
 
-fn usage() -> ! {
-    eprintln!("usage: racer serve <config>");
-    std::process::exit(2)
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err((stage, error)) => {
+            // Workers log their own failing stage first; this names the lifecycle phase.
+            eprintln!("racer: fatal stage={stage} error={error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
-fn main() -> std::io::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let path = match (args.next().as_deref(), args.next()) {
-        (Some("serve"), Some(p)) => p,
-        _ => usage(),
-    };
-    let cfg = Config::load(Path::new(&path))?;
-    cfg.validate()?;
+/// Cluster-control handle adapted to the dataplane startup contract.
+struct Embedded(racer_authority::Handle);
 
-    if args.next().is_some() {
-        usage();
-    }
-    let metrics = std::env::var("METRICS_ADDR").unwrap_or_else(|_| ":9090".into());
-    serve(cfg, path, metrics)
-}
-
-fn serve(cfg: Config, path: String, metrics: String) -> std::io::Result<()> {
-    let dev = Path::new(&cfg.node.device);
-    layout::format_if_needed(dev, &cfg)?;
-
-    // A config that has outgrown the device gets the extra slots here, before the
-    // allocator sizes its shards from the geometry. Fails the start rather than running
-    // short: a device that cannot be grown is an operator's problem, not an ENOSPC an
-    // hour later.
-    layout::grow_if_needed(dev, &cfg)?;
-
-    // Block the shutdown signals before any thread exists, so every thread inherits the
-    // mask and `sigwait` below is the only place they are delivered.
-    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-    }
-
-    // Bind before the runtime exists: an address we cannot have is a startup error, not
-    // a thread that dies later. An early scrape waits in the backlog.
-    let listener = metrics::listen(&metrics)?;
-    println!("metrics -> {}", listener.local_addr()?);
-
-    // Consensus and allocator for this node; sim.rs holds one per simulated node.
-    let rt = runtime::start(&SERVER)?;
-    let node = std::sync::Arc::new(server::Node::new());
-    let first = cfg.clone();
-    let boot = node.clone();
-    rt.reload(move |c| {
-        let d = boot.attach(c, first)?;
-        if d.quarantined() > 0 {
-            eprintln!("racer: {} metadata blocks quarantined", d.quarantined());
-        }
-        for (id, p) in d.devices() {
-            println!("volume {} -> {}", id, p.display());
-        }
-        // The control plane publishes this one through nvmet, and the kernel picks the
-        // ublk minor, so it has to be told which device it is.
-        println!("fabric -> {}", d.fabric().display());
-        Ok(d)
-    })?;
-
-    // Only now: the first configuration allocates the metric rows, since that is when
-    // the worker count is settled.
-    std::thread::Builder::new()
-        .name("racer-metrics".into())
-        .spawn(move || metrics::serve(listener))?;
-
-    // The control plane replaces the file by rename; inotify reports it and every
-    // accepted generation is applied whole. A rejected one leaves the running config
-    // alone and only bumps `racer_config_rejected_total`.
-    let watcher = rt.clone();
-    std::thread::Builder::new()
-        .name("racer-cfg".into())
-        .spawn(move || {
-            let apply = move |c: Config| {
-                let n = node.clone();
-                watcher.reload(move |cfgr| n.attach(cfgr, c))?;
-                println!("racer: configuration applied");
-                Ok(())
-            };
-            if let Err(e) = config::watch(Path::new(&path), cfg, apply) {
-                // A node that can no longer see the file is one the control plane has lost:
-                // it would serve the generation it happens to hold and ignore every later
-                // one, silently. Leaving says so — the supervisor restarts it, and a start
-                // reads the file again.
-                eprintln!("racer: config watch stopped: {e}");
-                std::process::exit(1);
+impl ClusterControl for Embedded {
+    fn bootstrap(&self, timeout: Duration) -> Result<Bootstrapped, BootstrapError> {
+        match self.0.bootstrap(timeout) {
+            Ok(bootstrap) => Ok(Bootstrapped {
+                cluster: bootstrap.cluster,
+            }),
+            Err(racer_authority::Error::Unavailable) => Err(BootstrapError::Retry),
+            Err(racer_authority::Error::Timeout) => Err(BootstrapError::Pending),
+            Err(error) => {
+                eprintln!("racer: stage=cluster-bootstrap control error={error}");
+                Err(BootstrapError::Fatal)
             }
-        })?;
+        }
+    }
 
-    let mut sig = 0i32;
-    unsafe { libc::sigwait(&set, &mut sig) };
-    rt.shutdown()
+    fn endpoints(&self) -> racer::control::rest::DiscoveredEndpoints {
+        self.0.endpoints()
+    }
+
+    fn report(&self, capacity_bytes: u64, rails: Vec<racer_wire::control::RailMapping>) {
+        // Reports are retried by control; a refused enqueue is logged, never fatal.
+        if let Err(error) = self.0.report(capacity_bytes, rails) {
+            eprintln!("racer: stage=cluster-report error={error}");
+        }
+    }
+}
+
+fn run() -> std::result::Result<(), (&'static str, Error)> {
+    // The only process-environment read: everything else gets an explicit Config.
+    let mut config = Config::from_env().map_err(|error| {
+        eprintln!("racer: stage=config error={error}");
+        ("config", Error::from(error))
+    })?;
+    // Held across cluster bootstrap and the application so SIGTERM/SIGINT stop a
+    // managed bootstrap wait; the application shares, never resets, this state.
+    let signals = StopSignals::install().map_err(|error| ("signals", error))?;
+    let control = config.authority.take();
+    // Retained until the application stops; dropping it stops control boundedly.
+    // The concrete handle is kept beside the trait object for fatal diagnostics.
+    let control = match (control, config.managed()) {
+        (None, false) => None,
+        (Some(control), true) => {
+            let handle = racer_authority::start(control).map_err(|error| {
+                eprintln!("racer: stage=authority-start error={error}");
+                ("authority-start", Error::Unavailable)
+            })?;
+            let concrete = Arc::new(Embedded(handle));
+            let embedded: Arc<dyn ClusterControl> = concrete.clone();
+            match racer::control::managed::start(&mut config, embedded, &|| signals.requested()) {
+                Ok(()) => {}
+                // A requested stop during bootstrap is a clean exit; dropping the
+                // handle stops embedded control boundedly.
+                Err(Error::Canceled) if signals.requested() => {
+                    eprintln!("racer: stage=cluster-bootstrap stopped by signal");
+                    return Ok(());
+                }
+                Err(error) => return Err(fatal(&concrete, ("cluster-bootstrap", error))),
+            }
+            Some(concrete)
+        }
+        (Some(_), false) => {
+            eprintln!(
+                "racer: RACER_CLUSTER_ID and RACER_CONTROL_ENDPOINT must be unset when RACER_NAMESPACE selects managed control"
+            );
+            return Err(("config", Error::InvalidConfiguration));
+        }
+        (None, true) => {
+            eprintln!(
+                "racer: set RACER_NAMESPACE for managed control, or both RACER_CLUSTER_ID and RACER_CONTROL_ENDPOINT for standalone control"
+            );
+            return Err(("config", Error::InvalidConfiguration));
+        }
+    };
+    let report = |failure| match &control {
+        Some(control) => fatal(control, failure),
+        None => failure,
+    };
+    // Reverse scope order drops control before `signals`, so handlers stay
+    // installed until embedded control has shut down.
+    Application::run(config).map_err(|error| report(("run", error)))
+}
+
+/// Log payload-free embedded control state for a fatal lifecycle failure.
+fn fatal(control: &Embedded, failure: (&'static str, Error)) -> (&'static str, Error) {
+    let state = control.0.diagnostics();
+    let last_error = state
+        .last_error
+        .map_or_else(|| "none".to_owned(), |error| error.to_string());
+    eprintln!(
+        "racer: stage={} control role={:?} sequence={} ready={} tasks={} last_error={last_error}",
+        failure.0, state.role, state.sequence, state.ready, state.tasks
+    );
+    failure
+}
+
+/// Environment variable glibc reads at startup to fix the mmap threshold. When an operator sets
+/// it, glibc has already applied that value and this process leaves it alone.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MALLOC_MMAP_THRESHOLD_ENV: &str = "MALLOC_MMAP_THRESHOLD_";
+
+/// Fixed glibc mmap threshold applied at startup: 1 MiB.
+///
+/// Recycled page buffers (16 MiB) are allocated through the global allocator. glibc raises its
+/// dynamic mmap threshold after the first large free (up to 32 MiB on 64-bit), so later page
+/// buffers would come from heap arenas and freeing them may not return memory to the kernel.
+/// Setting the threshold explicitly disables that dynamic adjustment, so every allocation of
+/// 1 MiB or more is a private mapping that is unmapped on free.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MMAP_THRESHOLD_BYTES: libc::c_int = 1 << 20;
+
+/// Returns whether the process should set the glibc mmap threshold, given the value of
+/// `MALLOC_MMAP_THRESHOLD_` from the environment. An operator override always wins.
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
+fn should_set_mmap_threshold(env: Option<&std::ffi::OsStr>) -> bool {
+    env.is_none()
+}
+
+/// Applies glibc allocator tuning. Runs first in `main`, before any worker thread starts.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_allocator() {
+    let env = std::env::var_os(MALLOC_MMAP_THRESHOLD_ENV);
+    if !should_set_mmap_threshold(env.as_deref()) {
+        eprintln!("racer: malloc mmap threshold left to {MALLOC_MMAP_THRESHOLD_ENV}");
+        return;
+    }
+
+    // SAFETY: mallopt only adjusts allocator parameters and is called before other threads exist.
+    let applied = unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, MMAP_THRESHOLD_BYTES) };
+    if applied == 1 {
+        eprintln!("racer: malloc mmap threshold set bytes={MMAP_THRESHOLD_BYTES}");
+    } else {
+        eprintln!("racer: malloc mmap threshold not applied bytes={MMAP_THRESHOLD_BYTES}");
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_allocator() {}
+
+#[cfg(test)]
+mod tests {
+    use super::should_set_mmap_threshold;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn sets_mmap_threshold_when_env_unset() {
+        assert!(should_set_mmap_threshold(None));
+    }
+
+    #[test]
+    fn respects_operator_mmap_threshold_override() {
+        assert!(!should_set_mmap_threshold(Some(OsStr::new("4194304"))));
+    }
+
+    #[test]
+    fn respects_empty_operator_mmap_threshold_override() {
+        assert!(!should_set_mmap_threshold(Some(OsStr::new(""))));
+    }
 }

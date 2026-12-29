@@ -1,0 +1,940 @@
+//! Outbound TLS for pooled connections, preferring kernel TLS.
+//!
+//! A fresh TCP connection completes a rustls handshake on the caller's reactor
+//! (nonblocking sends and receives driven by readiness). Then, by default:
+//!
+//! - Kernel TLS: the socket switches to the `tls` upper-layer protocol and the
+//!   negotiated traffic secrets are installed with `TLS_TX` and `TLS_RX`. The
+//!   descriptor then carries plaintext like any TCP socket, so body receives
+//!   decrypt directly into the caller's buffer. Receives use `recvmsg` with a
+//!   control buffer so TLS 1.3 post-handshake records (NewSessionTicket) are
+//!   reported instead of failing with `EIO`; tickets are discarded and any other
+//!   handshake message (KeyUpdate) or alert closes the connection.
+//! - Userspace fallback: if the kernel `tls` module is unavailable, the
+//!   connection keeps its rustls session and the TCP socket carries
+//!   ciphertext. Receives and sends go through the same reactor operations as
+//!   plain TCP on per-connection ciphertext buffers, and rustls encrypts and
+//!   decrypts in the calling task: no thread, socket pair, or blocking wait.
+//!   Kernel TLS support is probed once at startup. A ULP attach failure falls
+//!   back to userspace on that connection; a key-install failure after the
+//!   socket switched to the `tls` ULP fails the connection, since the socket
+//!   cannot be reused.
+//!
+//! The handshake reads one TLS record at a time so no bytes beyond the final
+//! handshake record are buffered in userspace before the secrets move to the
+//! kernel. Only cipher suites supported by Linux kernel TLS are offered:
+//! AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305 for TLS 1.2 and 1.3.
+//! Session resumption is disabled.
+//!
+//! [`stats`] reports how many connections used each path, and the first use of
+//! each path is logged once to standard error.
+
+use crate::connection::{ConnectionLease, Context, OwnedBuffer};
+use racer_io::{Scope as _, ring::Descriptor};
+use rustls::{
+    ClientConfig, ClientConnection, ConnectionTrafficSecrets, ProtocolVersion, RootCertStore,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
+use std::{
+    io::{Read, Write},
+    ops::Range,
+    os::fd::{AsRawFd, RawFd},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+use zeroize::Zeroizing;
+
+pub use rustls;
+
+/// Default PEM trust bundle (Debian and Ubuntu `ca-certificates`).
+pub const DEFAULT_TRUST_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+
+/// Largest trust bundle accepted.
+pub const MAX_TRUST_BUNDLE: u64 = 8 << 20;
+
+/// Largest post-handshake handshake message accepted under kernel TLS.
+const MAX_CONTROL_BYTES: usize = 64 * 1024;
+
+const SOL_TCP: libc::c_int = 6;
+const TCP_ULP: libc::c_int = 31;
+const SOL_TLS: libc::c_int = 282;
+const TLS_TX: libc::c_int = 1;
+const TLS_RX: libc::c_int = 2;
+const TLS_RX_EXPECT_NO_PAD: libc::c_int = 4;
+const TLS_1_2_VERSION: u16 = 0x0303;
+const TLS_1_3_VERSION: u16 = 0x0304;
+const TLS_CIPHER_AES_GCM_128: u16 = 51;
+const TLS_CIPHER_AES_GCM_256: u16 = 52;
+const TLS_CIPHER_CHACHA20_POLY1305: u16 = 54;
+
+/// Server identity and client policy for one HTTPS endpoint.
+#[derive(Clone)]
+pub struct TlsClient {
+    config: Arc<ClientConfig>,
+
+    name: ServerName<'static>,
+
+    /// Test-only forced record-layer placement.
+    #[cfg(any(test, feature = "test-util"))]
+    test_kernel: Option<bool>,
+}
+
+impl std::fmt::Debug for TlsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsClient")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+impl TlsClient {
+    /// Verify `host` (a DNS name or IP literal, without brackets) as SNI and
+    /// certificate identity, using a configuration from [`client_config`].
+    pub fn new(config: Arc<ClientConfig>, host: &str) -> std::io::Result<Self> {
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "server name"))?;
+        Ok(Self {
+            config,
+            name,
+            #[cfg(any(test, feature = "test-util"))]
+            test_kernel: None,
+        })
+    }
+
+    /// Force the record-layer placement for tests.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_test_kernel(mut self, kernel: bool) -> Self {
+        self.test_kernel = Some(kernel);
+        self
+    }
+
+    /// Test-only forced placement, for pool-key identity.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_kernel(&self) -> Option<bool> {
+        self.test_kernel
+    }
+
+    /// The client configuration.
+    pub fn config(&self) -> &Arc<ClientConfig> {
+        &self.config
+    }
+
+    /// The verified server name.
+    pub fn server_name(&self) -> &ServerName<'static> {
+        &self.name
+    }
+}
+
+/// Parse every certificate in a PEM bundle into a root store. Fails if the file
+/// is unreadable, larger than [`MAX_TRUST_BUNDLE`], or yields no usable root.
+pub fn load_trust_bundle(path: &Path) -> std::io::Result<RootCertStore> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TRUST_BUNDLE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TRUST_BUNDLE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "trust bundle too large",
+        ));
+    }
+    trust_store_from_pem(&bytes)
+}
+
+/// Parse a PEM bundle into a root store, skipping certificates rustls rejects.
+pub fn trust_store_from_pem(pem: &[u8]) -> std::io::Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    let certificates = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "trust bundle PEM"))?;
+    let (added, _) = roots.add_parsable_certificates(certificates);
+    if added == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "trust bundle has no usable certificates",
+        ));
+    }
+    Ok(roots)
+}
+
+/// Client configuration restricted to kernel-TLS-capable suites, with secret
+/// extraction enabled, resumption disabled, and ALPN `http/1.1`.
+pub fn client_config(roots: RootCertStore) -> Arc<ClientConfig> {
+    let mut config = ClientConfig::builder_with_provider(Arc::new(kernel_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .expect("aws-lc-rs supports TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    prepare_client_config(&mut config);
+    Arc::new(config)
+}
+
+/// Apply the pooled-connection requirements to a caller-built configuration:
+/// secret extraction for kernel TLS, no resumption, and ALPN `http/1.1`.
+///
+/// Callers with their own verifier or client certificate (for example pinned
+/// mutual TLS) build on [`kernel_provider`] and then call this.
+pub fn prepare_client_config(config: &mut ClientConfig) {
+    config.enable_secret_extraction = true;
+    config.resumption = rustls::client::Resumption::disabled();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+}
+
+/// The aws-lc-rs provider restricted to cipher suites Linux kernel TLS supports.
+pub fn kernel_provider() -> rustls::crypto::CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.cipher_suites.retain(|suite| {
+        use rustls::CipherSuite::*;
+        matches!(
+            suite.suite(),
+            TLS13_AES_128_GCM_SHA256
+                | TLS13_AES_256_GCM_SHA384
+                | TLS13_CHACHA20_POLY1305_SHA256
+                | TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                | TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                | TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                | TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                | TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                | TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        )
+    });
+    provider
+}
+
+/// Process-wide record-layer placement counters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TlsStats {
+    /// Connections established with kernel TLS.
+    pub kernel: u64,
+
+    /// Connections established with userspace TLS.
+    pub userspace: u64,
+
+    /// Connections whose kernel TLS setup failed.
+    pub kernel_failures: u64,
+
+    /// TLS 1.3 session tickets received and discarded under kernel TLS.
+    pub discarded_tickets: u64,
+}
+
+static KERNEL: AtomicU64 = AtomicU64::new(0);
+static USERSPACE: AtomicU64 = AtomicU64::new(0);
+static KERNEL_FAILURES: AtomicU64 = AtomicU64::new(0);
+static TICKETS: AtomicU64 = AtomicU64::new(0);
+static KERNEL_LOGGED: AtomicBool = AtomicBool::new(false);
+static USERSPACE_LOGGED: AtomicBool = AtomicBool::new(false);
+static KERNEL_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Snapshot the process-wide record-layer counters.
+pub fn stats() -> TlsStats {
+    TlsStats {
+        kernel: KERNEL.load(Ordering::Relaxed),
+        userspace: USERSPACE.load(Ordering::Relaxed),
+        kernel_failures: KERNEL_FAILURES.load(Ordering::Relaxed),
+        discarded_tickets: TICKETS.load(Ordering::Relaxed),
+    }
+}
+
+/// Whether `/proc/sys/net/ipv4/tcp_available_ulp` lists `tls` (module loaded).
+/// A missing module may still autoload on first use.
+pub fn kernel_tls_loaded() -> bool {
+    std::fs::read_to_string("/proc/sys/net/ipv4/tcp_available_ulp")
+        .is_ok_and(|ulps| ulps.split_whitespace().any(|ulp| ulp == "tls"))
+}
+
+/// Probe kernel TLS once for this process. Call at startup; later calls are
+/// cheap. A failed probe selects userspace TLS for every connection.
+pub fn probe_kernel_tls() -> bool {
+    *KERNEL_PROBE.get_or_init(|| {
+        // TCP_ULP requires a connected TCP socket, so connect a loopback
+        // pair and probe the client end.
+        // SAFETY: plain socket calls with initialized addresses.
+        unsafe {
+            let listener = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            if listener < 0 {
+                return false;
+            }
+            let mut address: libc::sockaddr_in = std::mem::zeroed();
+            address.sin_family = libc::AF_INET as libc::sa_family_t;
+            address.sin_addr.s_addr = libc::htonl(libc::INADDR_LOOPBACK);
+            let mut length = std::mem::size_of_val(&address) as libc::socklen_t;
+            let bound = libc::bind(
+                listener,
+                (&address as *const libc::sockaddr_in).cast(),
+                length,
+            ) == 0
+                && libc::listen(listener, 1) == 0
+                && libc::getsockname(
+                    listener,
+                    (&mut address as *mut libc::sockaddr_in).cast(),
+                    &mut length,
+                ) == 0;
+            let client = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let connected = bound
+                && client >= 0
+                && libc::connect(
+                    client,
+                    (&address as *const libc::sockaddr_in).cast(),
+                    length,
+                ) == 0;
+            let accepted = if connected {
+                libc::accept4(listener, std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            } else {
+                -1
+            };
+            let result = connected
+                && libc::setsockopt(client, SOL_TCP, TCP_ULP, b"tls".as_ptr().cast(), 3) == 0;
+            if accepted >= 0 {
+                libc::close(accepted);
+            }
+            if client >= 0 {
+                libc::close(client);
+            }
+            libc::close(listener);
+            result
+        }
+    })
+}
+
+/// Whether new connections should attempt kernel TLS.
+fn kernel_available() -> bool {
+    probe_kernel_tls()
+}
+
+/// Outcome of [`establish`].
+pub(crate) enum Established<C: Context> {
+    /// The lease carries a usable record layer.
+    Ready(ConnectionLease<C>),
+}
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static FAIL_KEY_INSTALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static FAIL_ULP: std::cell::Cell<(u32, i32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Make the next `count` `tls` ULP attaches on this thread fail with `errno`.
+#[cfg(feature = "test-util")]
+pub fn fail_next_ulp_attaches(count: u32, errno: i32) {
+    FAIL_ULP.with(|c| c.set((count, errno)));
+}
+
+/// Injected ULP attach failures not yet consumed on this thread.
+#[cfg(feature = "test-util")]
+pub fn pending_ulp_failures() -> u32 {
+    FAIL_ULP.with(|c| c.get().0)
+}
+
+/// Make the next `count` kernel TLS key installations on this thread fail with
+/// `EOPNOTSUPP` after the `tls` ULP attaches, as an unsupported cipher would.
+#[cfg(feature = "test-util")]
+pub fn fail_next_key_installs(count: u32) {
+    FAIL_KEY_INSTALL.with(|c| c.set(count));
+}
+
+/// Complete the handshake on a freshly connected lease and place its record
+/// layer.
+pub(crate) async fn establish<C: Context>(
+    reactor: &C::Reactor,
+    context: &C,
+    mut connection: ConnectionLease<C>,
+    tls: &TlsClient,
+    scope: &C::Scope,
+) -> crate::connection::Result<C, Established<C>> {
+    let mut session = ClientConnection::new(tls.config.clone(), tls.name.clone())
+        .map_err(|_| racer_io::Error::InvalidConfiguration)?;
+    let fd = connection.socket();
+    let mut reader = RecordReader::default();
+    loop {
+        while session.wants_write() {
+            match session.write_tls(&mut Socket(&fd)) {
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    wait::<C>(reactor, &connection, libc::POLLOUT, scope).await?;
+                }
+                Err(_) => return Err(racer_io::Error::Io.into()),
+            }
+        }
+        if !session.is_handshaking() {
+            break;
+        }
+        match session.read_tls(&mut reader.over(&fd)) {
+            Ok(0) => return Err(racer_io::Error::Io.into()),
+            Ok(_) => {
+                if let Err(error) = session.process_new_packets() {
+                    // Send any alert rustls queued, best effort.
+                    let _ = session.write_tls(&mut Socket(&fd));
+                    // A peer reporting its own internal error (for example
+                    // admission saturation) is retryable; everything else,
+                    // including certificate rejection, is a protocol failure.
+                    return Err(match error {
+                        rustls::Error::AlertReceived(rustls::AlertDescription::InternalError) => {
+                            racer_io::Error::Unavailable
+                        }
+                        _ => racer_io::Error::Os(libc::EPROTO),
+                    }
+                    .into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                wait::<C>(reactor, &connection, libc::POLLIN, scope).await?;
+            }
+            Err(_) => return Err(racer_io::Error::Io.into()),
+        }
+    }
+    scope.check()?;
+    drop(fd);
+    #[cfg(any(test, feature = "test-util"))]
+    let kernel = tls.test_kernel.unwrap_or_else(kernel_available);
+    #[cfg(not(any(test, feature = "test-util")))]
+    let kernel = kernel_available();
+    if kernel {
+        let fd = connection.socket();
+        let raw = fd.as_raw_fd();
+        if let Err(error) = set_ulp(raw) {
+            KERNEL_FAILURES.fetch_add(1, Ordering::Relaxed);
+            log_once(
+                &USERSPACE_LOGGED,
+                &format!("racer: kernel TLS unavailable ({error}); using userspace TLS"),
+            );
+        } else {
+            let version = session.protocol_version();
+            let secrets = session
+                .dangerous_extract_secrets()
+                .map_err(|_| racer_io::Error::Os(libc::EPROTO))?;
+            #[cfg(any(test, feature = "test-util"))]
+            let injected = FAIL_KEY_INSTALL.with(|c| {
+                let count = c.get();
+                c.set(count.saturating_sub(1));
+                count > 0
+            });
+            #[cfg(not(any(test, feature = "test-util")))]
+            let injected = false;
+            let installed = if injected {
+                Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            } else {
+                install(raw, version, secrets.tx, TLS_TX)
+                    .and_then(|()| install(raw, version, secrets.rx, TLS_RX))
+            };
+            if let Err(error) = installed {
+                // The socket is half switched and cannot be reused.
+                KERNEL_FAILURES.fetch_add(1, Ordering::Relaxed);
+                log_once(
+                    &USERSPACE_LOGGED,
+                    &format!("racer: kernel TLS key install failed ({error})"),
+                );
+                return Err(racer_io::Error::Unavailable.into());
+            }
+            if version == Some(ProtocolVersion::TLSv1_3) {
+                // Lets the kernel decrypt in place; it retries if a record is padded.
+                let one: libc::c_int = 1;
+                // SAFETY: setsockopt reads one live integer.
+                unsafe {
+                    libc::setsockopt(
+                        raw,
+                        SOL_TLS,
+                        TLS_RX_EXPECT_NO_PAD,
+                        (&one as *const libc::c_int).cast(),
+                        std::mem::size_of_val(&one) as libc::socklen_t,
+                    )
+                };
+            }
+            KERNEL.fetch_add(1, Ordering::Relaxed);
+            log_once(&KERNEL_LOGGED, "racer: origin HTTPS uses kernel TLS");
+            connection.enable_kernel_tls();
+            return Ok(Established::Ready(connection));
+        }
+    }
+    // The userspace record layer's buffers are payload copies outside
+    // `HttpIo` buffers; admit them so they count against the budget.
+    connection.attach_userspace_tls(Box::new(Userspace::new(session, context)?));
+    USERSPACE.fetch_add(1, Ordering::Relaxed);
+    log_once(&USERSPACE_LOGGED, "racer: origin HTTPS uses userspace TLS");
+    Ok(Established::Ready(connection))
+}
+
+/// Wait for socket readiness, retaining the connection's admission slot.
+async fn wait<C: Context>(
+    reactor: &C::Reactor,
+    connection: &ConnectionLease<C>,
+    interest: libc::c_short,
+    scope: &C::Scope,
+) -> crate::connection::Result<C, ()> {
+    reactor
+        .readiness_with_lease(
+            connection.socket(),
+            interest as u32,
+            connection.slot().cloned(),
+            scope,
+        )
+        .await?;
+    scope.check()
+}
+
+fn log_once(flag: &AtomicBool, message: &str) {
+    if !flag.swap(true, Ordering::Relaxed) {
+        eprintln!("{message}");
+    }
+}
+
+fn set_ulp(fd: RawFd) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-util"))]
+    if let Some(errno) = FAIL_ULP.with(|c| {
+        let (count, errno) = c.get();
+        (count > 0).then(|| {
+            c.set((count - 1, errno));
+            errno
+        })
+    }) {
+        return Err(std::io::Error::from_raw_os_error(errno));
+    }
+    // SAFETY: setsockopt reads the three-byte name.
+    let result = unsafe { libc::setsockopt(fd, SOL_TCP, TCP_ULP, b"tls".as_ptr().cast(), 3) };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Install one direction's traffic secret as a Linux `tls12_crypto_info_*`.
+fn install(
+    fd: RawFd,
+    version: Option<ProtocolVersion>,
+    (sequence, secrets): (u64, ConnectionTrafficSecrets),
+    direction: libc::c_int,
+) -> std::io::Result<()> {
+    let version = match version {
+        Some(ProtocolVersion::TLSv1_2) => TLS_1_2_VERSION,
+        Some(ProtocolVersion::TLSv1_3) => TLS_1_3_VERSION,
+        _ => return Err(std::io::Error::from_raw_os_error(libc::EPROTONOSUPPORT)),
+    };
+    let info = crypto_info(version, sequence, &secrets)?;
+    // SAFETY: setsockopt reads the complete initialized structure.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            SOL_TLS,
+            direction,
+            info.as_ptr().cast(),
+            info.len() as libc::socklen_t,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Serialize a packed Linux crypto info structure. Key bytes are zeroized on drop.
+fn crypto_info(
+    version: u16,
+    sequence: u64,
+    secrets: &ConnectionTrafficSecrets,
+) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let (cipher, key, iv): (u16, &[u8], &[u8]) = match secrets {
+        ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+            (TLS_CIPHER_AES_GCM_128, key.as_ref(), iv.as_ref())
+        }
+        ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+            (TLS_CIPHER_AES_GCM_256, key.as_ref(), iv.as_ref())
+        }
+        ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+            (TLS_CIPHER_CHACHA20_POLY1305, key.as_ref(), iv.as_ref())
+        }
+        _ => return Err(std::io::Error::from_raw_os_error(libc::EPROTONOSUPPORT)),
+    };
+    let key_length = if cipher == TLS_CIPHER_AES_GCM_128 {
+        16
+    } else {
+        32
+    };
+    if iv.len() != 12 || key.len() != key_length {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let mut info = Zeroizing::new(Vec::with_capacity(56));
+    info.extend_from_slice(&version.to_ne_bytes());
+    info.extend_from_slice(&cipher.to_ne_bytes());
+    if cipher == TLS_CIPHER_CHACHA20_POLY1305 {
+        // iv[12], key[32], salt[0], rec_seq[8]
+        info.extend_from_slice(iv);
+        info.extend_from_slice(key);
+    } else {
+        // iv[8], key[16|32], salt[4], rec_seq[8]
+        info.extend_from_slice(&iv[4..]);
+        info.extend_from_slice(key);
+        info.extend_from_slice(&iv[..4]);
+    }
+    info.extend_from_slice(&sequence.to_be_bytes());
+    Ok(info)
+}
+
+/// Nonblocking `Read`/`Write` over a borrowed descriptor.
+struct Socket<'a>(&'a Descriptor);
+
+impl Read for Socket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.try_recv(buf)
+    }
+}
+
+impl Write for Socket<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.try_send(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads never cross a TLS record boundary, so nothing past the final
+/// handshake record is consumed from the socket.
+#[derive(Default)]
+struct RecordReader {
+    header: [u8; 5],
+
+    have: usize,
+
+    body: usize,
+}
+
+struct BoundedRead<'a, 'b> {
+    state: &'a mut RecordReader,
+
+    fd: &'b Descriptor,
+}
+
+impl RecordReader {
+    fn over<'a, 'b>(&'a mut self, fd: &'b Descriptor) -> BoundedRead<'a, 'b> {
+        BoundedRead { state: self, fd }
+    }
+
+    /// Account for bytes delivered, advancing the record-boundary state.
+    fn advance(&mut self, bytes: &[u8]) {
+        if self.have < 5 {
+            self.header[self.have..self.have + bytes.len()].copy_from_slice(bytes);
+            self.have += bytes.len();
+            if self.have == 5 {
+                self.body = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                if self.body == 0 {
+                    self.have = 0;
+                }
+            }
+        } else {
+            self.body -= bytes.len();
+            if self.body == 0 {
+                self.have = 0;
+            }
+        }
+    }
+
+    fn next(&self) -> usize {
+        if self.have < 5 {
+            5 - self.have
+        } else {
+            self.body
+        }
+    }
+}
+
+impl Read for BoundedRead<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let limit = self.state.next().min(buf.len());
+        let n = self.fd.try_recv(&mut buf[..limit])?;
+        self.state.advance(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Post-handshake records received on a kernel TLS socket.
+///
+/// Ticket bodies are skipped rather than buffered, so a pooled connection
+/// holds only a fixed few bytes of parser state and needs no admission charge.
+#[derive(Default)]
+pub(crate) struct ControlRecords {
+    /// Partial four-byte handshake message header.
+    header: [u8; 4],
+
+    /// Header bytes collected so far.
+    have: usize,
+
+    /// Body bytes of the current ticket still to skip.
+    skip: usize,
+}
+
+impl ControlRecords {
+    /// Accept a non-application record fragment. Complete NewSessionTicket
+    /// messages are discarded; anything else ends the connection.
+    pub(crate) fn absorb(&mut self, kind: u8, mut bytes: &[u8]) -> std::result::Result<(), ()> {
+        const HANDSHAKE: u8 = 22;
+        const NEW_SESSION_TICKET: u8 = 4;
+        if kind != HANDSHAKE {
+            // Alerts (including close_notify), KeyUpdate handling, and unknown
+            // record types are not supported on a pooled connection.
+            return Err(());
+        }
+        while !bytes.is_empty() {
+            if self.skip > 0 {
+                let n = self.skip.min(bytes.len());
+                self.skip -= n;
+                bytes = &bytes[n..];
+                if self.skip == 0 {
+                    TICKETS.fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let n = (4 - self.have).min(bytes.len());
+            self.header[self.have..self.have + n].copy_from_slice(&bytes[..n]);
+            self.have += n;
+            bytes = &bytes[n..];
+            if self.have < 4 {
+                break;
+            }
+            self.have = 0;
+            if self.header[0] != NEW_SESSION_TICKET {
+                return Err(());
+            }
+            let length = (usize::from(self.header[1]) << 16)
+                | (usize::from(self.header[2]) << 8)
+                | usize::from(self.header[3]);
+            if 4 + length > MAX_CONTROL_BYTES {
+                return Err(());
+            }
+            if length == 0 {
+                TICKETS.fetch_add(1, Ordering::Relaxed);
+            }
+            self.skip = length;
+        }
+        Ok(())
+    }
+
+    /// Whether no partial message is outstanding.
+    #[cfg(test)]
+    fn idle(&self) -> bool {
+        self.have == 0 && self.skip == 0
+    }
+}
+
+/// Bytes of each per-connection ciphertext buffer (receive and send).
+const USERSPACE_BUFFER: usize = 64 * 1024;
+
+/// Estimated rustls session storage: the record deframer, the received
+/// plaintext queue, and the pending ciphertext queue.
+const USERSPACE_SESSION: usize = 64 * 1024;
+
+/// Largest plaintext slice handed to rustls per send round. Four full records
+/// plus their overhead fit in the send buffer.
+const USERSPACE_PLAINTEXT: usize = 48 * 1024;
+
+/// Bytes charged per userspace TLS connection: both ciphertext buffers and the
+/// session estimate. The charge is held while the connection idles in the pool.
+pub const USERSPACE_ALLOCATION: usize = 2 * USERSPACE_BUFFER + USERSPACE_SESSION;
+
+/// A rustls record layer driven on the connection's reactor.
+///
+/// The TCP socket carries ciphertext. Receives fill `rx` through the reactor
+/// and decrypt in place into the caller's buffer; sends encrypt into `tx` and
+/// submit it through the reactor. No thread or extra descriptor is involved,
+/// and dropping the connection drops the session with it.
+pub(crate) struct Userspace<C: Context> {
+    session: ClientConnection,
+
+    /// Ciphertext receive buffer; `None` while a receive owns it.
+    rx: Option<OwnedBuffer<C>>,
+
+    /// Received ciphertext in `rx` not yet passed to rustls.
+    pending: Range<usize>,
+
+    /// Ciphertext send buffer; `None` while a send owns it.
+    tx: Option<OwnedBuffer<C>>,
+
+    _charge: C::Charge,
+}
+
+impl<C: Context> Userspace<C> {
+    fn new(session: ClientConnection, context: &C) -> crate::connection::Result<C, Self> {
+        let charge = context.charge(USERSPACE_SESSION)?;
+        Ok(Self {
+            session,
+            rx: Some(OwnedBuffer::new(context, USERSPACE_BUFFER)?),
+            pending: 0..0,
+            tx: Some(OwnedBuffer::new(context, USERSPACE_BUFFER)?),
+            _charge: charge,
+        })
+    }
+
+    /// Copy decrypted plaintext into `out` until it is full or the buffered
+    /// ciphertext is exhausted. `Ok(0)` is a close_notify (or an empty `out`);
+    /// `WouldBlock` asks for more ciphertext.
+    pub(crate) fn read_plain(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let mut filled = 0;
+        while filled < out.len() {
+            match self.session.reader().read(&mut out[filled..]) {
+                Ok(0) => return Ok(filled),
+                Ok(n) => {
+                    filled += n;
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(filled),
+                Err(e) => return Err(e),
+            }
+            if self.pending.is_empty() {
+                if filled > 0 {
+                    break;
+                }
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            let rx = self.rx.as_ref().ok_or(std::io::ErrorKind::BrokenPipe)?;
+            let mut ciphertext = &rx.bytes[self.pending.clone()];
+            let n = self.session.read_tls(&mut ciphertext)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            self.pending.start += n;
+            self.session
+                .process_new_packets()
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        }
+        Ok(filled)
+    }
+
+    /// Take the receive buffer for a reactor receive.
+    pub(crate) fn take_rx(&mut self) -> Option<OwnedBuffer<C>> {
+        debug_assert!(self.pending.is_empty());
+        self.rx.take()
+    }
+
+    /// Return the receive buffer holding `received` new ciphertext bytes.
+    pub(crate) fn restore_rx(&mut self, rx: OwnedBuffer<C>, received: usize) {
+        self.pending = 0..received.min(rx.bytes.len());
+        self.rx = Some(rx);
+    }
+
+    /// Mutable receive buffer for a nonblocking probe.
+    pub(crate) fn rx_mut(&mut self) -> Option<&mut [u8]> {
+        self.rx.as_mut().map(|rx| rx.bytes.as_mut_slice())
+    }
+
+    /// Queue plaintext for encryption, returning how many bytes rustls took.
+    pub(crate) fn write_plain(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let bytes = &bytes[..bytes.len().min(USERSPACE_PLAINTEXT)];
+        self.session.writer().write(bytes)
+    }
+
+    /// Whether ciphertext is waiting to be sent.
+    pub(crate) fn wants_write(&self) -> bool {
+        self.session.wants_write()
+    }
+
+    /// Take the send buffer filled with queued ciphertext and its length.
+    pub(crate) fn take_tx(&mut self) -> std::io::Result<(OwnedBuffer<C>, usize)> {
+        let mut tx = self.tx.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        let total = tx.bytes.len();
+        let mut out = tx.bytes.as_mut_slice();
+        while self.session.wants_write() && !out.is_empty() {
+            if self.session.write_tls(&mut out)? == 0 {
+                break;
+            }
+        }
+        let used = total - out.len();
+        Ok((tx, used))
+    }
+
+    /// Return the send buffer after its ciphertext was sent.
+    pub(crate) fn restore_tx(&mut self, tx: OwnedBuffer<C>) {
+        self.tx = Some(tx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_reader_never_crosses_record_boundaries() {
+        let mut reader = RecordReader::default();
+        assert_eq!(reader.next(), 5);
+        reader.advance(&[22, 3, 3]);
+        assert_eq!(reader.next(), 2);
+        reader.advance(&[0, 3]);
+        assert_eq!(reader.next(), 3);
+        reader.advance(&[1, 2]);
+        assert_eq!(reader.next(), 1);
+        reader.advance(&[3]);
+        assert_eq!(reader.next(), 5);
+        reader.advance(&[23, 3, 3, 0, 0]);
+        assert_eq!(reader.next(), 5);
+    }
+
+    #[test]
+    fn control_records_discard_tickets_and_reject_others() {
+        let mut control = ControlRecords::default();
+        // A ticket split across two fragments, followed by a second ticket.
+        assert!(control.absorb(22, &[4, 0, 0, 3, 1]).is_ok());
+        assert!(!control.idle());
+        assert!(control.absorb(22, &[2, 3, 4, 0, 0, 0]).is_ok());
+        assert!(control.idle());
+        // KeyUpdate.
+        assert!(control.absorb(22, &[24, 0, 0, 1, 0]).is_err());
+        // Alert.
+        assert!(ControlRecords::default().absorb(21, &[1, 0]).is_err());
+        // Oversized, rejected from the header alone.
+        let length = MAX_CONTROL_BYTES - 3;
+        let header = [4, (length >> 16) as u8, (length >> 8) as u8, length as u8];
+        assert!(ControlRecords::default().absorb(22, &header).is_err());
+    }
+
+    #[test]
+    fn control_records_hold_no_ticket_bytes() {
+        // The largest accepted ticket, delivered one byte at a time, with the
+        // header split across fragments; state stays fixed size throughout.
+        let length = MAX_CONTROL_BYTES - 4;
+        let mut control = ControlRecords::default();
+        let header = [4, (length >> 16) as u8, (length >> 8) as u8, length as u8];
+        assert!(control.absorb(22, &header[..1]).is_ok());
+        assert!(control.absorb(22, &header[1..]).is_ok());
+        for _ in 0..length {
+            assert!(!control.idle());
+            assert!(control.absorb(22, &[0xaa]).is_ok());
+        }
+        assert!(control.idle());
+        // Empty ticket bodies and empty fragments are accepted.
+        assert!(control.absorb(22, &[4, 0, 0, 0]).is_ok());
+        assert!(control.absorb(22, &[]).is_ok());
+        assert!(control.idle());
+        // A non-ticket header after a ticket in the same fragment fails.
+        assert!(control.absorb(22, &[4, 0, 0, 1, 9, 2, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn crypto_info_layouts_match_linux() {
+        use rustls::crypto::cipher::{AeadKey, Iv};
+        let iv: [u8; 12] = std::array::from_fn(|i| i as u8);
+        // AeadKey::from always holds 32 bytes, which the 128-bit layout rejects.
+        let short = ConnectionTrafficSecrets::Aes128Gcm {
+            key: AeadKey::from([7u8; 32]),
+            iv: Iv::new(iv),
+        };
+        assert!(crypto_info(TLS_1_3_VERSION, 5, &short).is_err());
+        let aes = ConnectionTrafficSecrets::Aes256Gcm {
+            key: AeadKey::from([7u8; 32]),
+            iv: Iv::new(iv),
+        };
+        let info = crypto_info(TLS_1_3_VERSION, 5, &aes).unwrap();
+        assert_eq!(info.len(), 4 + 8 + 32 + 4 + 8);
+        assert_eq!(&info[..4], &[0x04, 0x03, 52, 0][..]);
+        assert_eq!(&info[4..12], &iv[4..]);
+        assert_eq!(&info[info.len() - 12..info.len() - 8], &iv[..4]);
+        assert_eq!(&info[info.len() - 8..], &5u64.to_be_bytes());
+        let chacha = ConnectionTrafficSecrets::Chacha20Poly1305 {
+            key: AeadKey::from([9u8; 32]),
+            iv: Iv::new(iv),
+        };
+        let info = crypto_info(TLS_1_2_VERSION, 1, &chacha).unwrap();
+        assert_eq!(info.len(), 4 + 12 + 32 + 8);
+        assert_eq!(&info[4..16], &iv);
+    }
+}

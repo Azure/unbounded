@@ -7,7 +7,7 @@ description: "Specifications for all 7 unbounded-net CRDs."
 unbounded-net uses the shared `Site` resource in the `unbounded-cloud.io` API
 group plus network resources in the `net.unbounded-cloud.io` API group. For a
 conceptual introduction to Sites and GatewayPools, see
-[Networking Concepts]({{< relref "concepts/networking" >}}).
+[Networking Concepts](https://unbounded-cloud.io/concepts/networking/).
 
 ## Site
 
@@ -57,7 +57,7 @@ spec:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `assignmentEnabled` | `*bool` | No | Enables this assignment (default: `true`). |
+| `assignmentEnabled` | `*bool` | No | Enables this assignment. When omitted, inherits `manageCniPlugin` (default: `true`). Explicit `true` or `false` overrides that default. |
 | `cidrBlocks` | `[]string` | No | CIDR pools to allocate from (IPv4 and/or IPv6). |
 | `nodeBlockSizes.ipv4` | `int` | No | IPv4 subnet size for node allocations (default: `/24`). |
 | `nodeBlockSizes.ipv6` | `int` | No | IPv6 subnet size for node allocations (default: pool prefix + 16). |
@@ -80,6 +80,12 @@ spec:
 
 Set to `false` when using an external CNI plugin (e.g., Cilium, Calico) for
 intra-site networking while unbounded-net handles only cross-site routing.
+
+With `manageCniPlugin: false`, omitted `assignmentEnabled` values resolve to
+`false`. Set `podCidrAssignments[].assignmentEnabled: true` to allocate Node
+PodCIDRs without managing the external CNI. Explicit `false` always disables a
+rule. Inherited values are not persisted and follow changes to `manageCniPlugin`;
+existing explicit values remain unchanged.
 
 ### Admission Validation
 
@@ -199,6 +205,14 @@ A node is included in the pool status when it:
 1. Matches the `nodeSelector` labels.
 2. Has a WireGuard public key annotation.
 
+A node that matches the `nodeSelector` of any GatewayPool is left out of
+SiteNodeSlices, even when a SitePeering with `meshNodes: true` covers its Site.
+Other nodes can reach it only as a gateway peer of the pool it is assigned to.
+A node that matches several pools is assigned to the first one by name. A
+selector that matches every node of a Site therefore leaves the Site with no
+SiteNodeSlices and no mesh peers. Select gateway nodes with a dedicated label, such as
+`unbounded-cloud.io/unbounded-net-gateway: "true"`.
+
 ### Gateway Peer IP Resolution
 
 | Condition | IP Used |
@@ -228,7 +242,15 @@ advertisements and heartbeat timestamps.
 | `spec.gatewayPool` | `string` | Yes | Parent GatewayPool. |
 | `spec.site` | `string` | No | Site name (from node labels). |
 | `status.lastUpdated` | `string` | -- | Last heartbeat timestamp. |
+| `status.forwardingMTU` | `integer` | No | Effective local forwarding MTU in bytes after successful dataplane reconciliation. |
 | `status.routes` | `map[string]GatewayNodeRoute` | -- | Route advertisements keyed by CIDR. |
+
+Workers honor this MTU on the next-hop gateway and candidate gateways in
+intermediate pools on accepted paths. Gateways do not consume other gateways'
+published MTUs, avoiding feedback between advertised minima. Install the updated
+CRD before upgrading agents; older gateways without the field retain
+topology-derived caps but do not provide this additional shared-interface limit.
+Gateways without a GatewayPoolNode object are not used as route destinations.
 
 ---
 
@@ -253,8 +275,8 @@ spec:
   healthCheckSettings:
     enabled: true
     detectMultiplier: 3
-    receiveInterval: 300ms
-    transmitInterval: 300ms
+    receiveInterval: 15s
+    transmitInterval: 15s
   tunnelProtocol: Auto
 ```
 
@@ -384,15 +406,20 @@ GatewayPool, SiteGatewayPoolAssignment, and GatewayPoolPeering:
 |-------|------|---------|-------------|
 | `enabled` | `*bool` | `true` | Enable health checks for routes in this scope. |
 | `detectMultiplier` | `*int32` | 3 | Number of consecutive failures before marking unhealthy. |
-| `receiveInterval` | `string` | `300ms` | Expected interval between received probes. |
-| `transmitInterval` | `string` | `300ms` | Interval between sent probes. |
+| `receiveInterval` | `string` | `15s` | Expected interval between received probes. |
+| `transmitInterval` | `string` | `15s` | Interval between sent probes. |
 
 ### Precedence
 
-- **Same-site routes**: `Site.spec.healthCheckSettings`
-- **Peered-site routes**: `SitePeering.spec.healthCheckSettings`
-- **Gateway pool routes**: `SiteGatewayPoolAssignment.spec.healthCheckSettings`
-  → `GatewayPool.spec.healthCheckSettings` → `Site.spec.healthCheckSettings`
+- `Site.spec.healthCheckSettings` applies to node-to-node routes within the same site.
+- `SitePeering.spec.healthCheckSettings` applies to node-to-node routes between sites in that peering.
+- `GatewayPool.spec.healthCheckSettings` governs same-pool gateway peers.
+- `GatewayPoolPeering.spec.healthCheckSettings` applies to routes between gateway pools in that peering.
+
+For mesh peers, an explicit gateway-pool or pool-peering profile wins, followed by a `SiteGatewayPoolAssignment`, a `SitePeering`, and then the peer's `Site`.
+For node-to-gateway peers, the node's site/pool assignment governs; gateway nodes use their explicit peer profile or the peer's pool profile, with a remote-site/pool assignment as fallback.
+Shared-tunnel gateway peers may fall back to the local site's profile when no governing association exists; WireGuard gateway peers do not use that site fallback.
+An explicitly disabled governing profile blocks every fallback.
 
 If multiple peerings define conflicting settings, peerings are processed in
 deterministic name order and the first profile is kept.
@@ -441,9 +468,9 @@ deterministic name order and the first profile is kept.
 
 ## Next Steps
 
-- **[Architecture]({{< relref "reference/networking/architecture" >}})** --
+- **[Architecture](https://unbounded-cloud.io/reference/networking/architecture/)** --
   System internals and data flows.
-- **[Configuration]({{< relref "reference/networking/configuration" >}})** --
+- **[Configuration](https://unbounded-cloud.io/reference/networking/configuration/)** --
   All flags and tuning options.
-- **[Operations]({{< relref "reference/networking/operations" >}})** --
+- **[Operations](https://unbounded-cloud.io/reference/networking/operations/)** --
   Deployment and troubleshooting.

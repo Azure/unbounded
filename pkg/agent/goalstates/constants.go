@@ -26,13 +26,44 @@ const (
 	// DaemonRecoveryUnit is the systemd recovery unit for the agent daemon.
 	DaemonRecoveryUnit = "unbounded-agent-daemon-recovery.service"
 
-	DaemonBinaryPath             = "/usr/local/bin/unbounded-agent"
-	DaemonBinaryBluePath         = "/usr/local/bin/unbounded-agent-blue"
-	DaemonBinaryGreenPath        = "/usr/local/bin/unbounded-agent-green"
-	DaemonBinaryCurrentPath      = "/usr/local/bin/unbounded-agent-current"
-	DaemonBinaryLastGoodPath     = "/usr/local/bin/unbounded-agent-last-good"
-	NSpawnLifecycleBinaryPath    = "/usr/local/bin/unbounded-agent-nspawn-lifecycle"
-	DaemonRecoveryScriptPath     = "/usr/local/bin/unbounded-agent-daemon-recovery.sh"
+	// NFTablesFlushUnit is the oneshot unit that flushes the host's nftables
+	// ruleset before the node starts, on every boot while it is enabled.
+	NFTablesFlushUnit = "nftables-flush.service"
+	// NFTablesClearPath is the rules file NFTablesFlushUnit loads.
+	NFTablesClearPath = ConfigDir + "/nftables-clear.nft"
+
+	// The agent's host-side files under hostroot.LegacyPath, where agents
+	// released before hostroot.Path installed them.
+	//
+	// Deprecated: on hosts installed since, these files are elsewhere. Use
+	// ResolvedAgentUpgradePaths and ResolveHostPaths, which follow the host root.
+	DaemonBinaryPath = "/usr/local/bin/unbounded-agent"
+	// Deprecated: use ResolvedAgentUpgradePaths.
+	DaemonBinaryBluePath = "/usr/local/bin/unbounded-agent-blue"
+	// Deprecated: use ResolvedAgentUpgradePaths.
+	DaemonBinaryGreenPath = "/usr/local/bin/unbounded-agent-green"
+	// Deprecated: use ResolvedAgentUpgradePaths.
+	DaemonBinaryCurrentPath = "/usr/local/bin/unbounded-agent-current"
+	// Deprecated: use ResolvedAgentUpgradePaths.
+	DaemonBinaryLastGoodPath = "/usr/local/bin/unbounded-agent-last-good"
+	// Deprecated: use ResolveHostPaths.
+	NSpawnLifecycleBinaryPath = "/usr/local/bin/unbounded-agent-nspawn-lifecycle"
+	// Deprecated: use ResolveHostPaths.
+	DaemonRecoveryScriptPath = "/usr/local/bin/unbounded-agent-daemon-recovery.sh"
+
+	// AllocationLaunchRefusedExitCode is the code the agent's start guards,
+	// the nspawn pre-start and the none-mode kubelet launch check, exit with
+	// when the allocation launch guard refuses for good. Both guard units name
+	// it in RestartPreventExitStatus= so a refused start fails rather than
+	// loops. It must never be in SuccessExitStatus=: the node would then start.
+	//
+	// 77 is EX_NOPERM.
+	AllocationLaunchRefusedExitCode = 77
+
+	// NSpawnPreStartRefusedExitCode is AllocationLaunchRefusedExitCode, as the
+	// nspawn pre-start exits with it.
+	NSpawnPreStartRefusedExitCode = AllocationLaunchRefusedExitCode
+
 	DaemonAgentUpgradeSignalPath = AgentConfigDir + "/agent-upgrade-signal"
 	DaemonAgentUpgradeLockPath   = "/run/unbounded-agent-upgrade.lock"
 
@@ -88,12 +119,6 @@ func AppliedConfigPath(machineName string) string {
 	return fmt.Sprintf("%s/%s-applied-config.json", AgentConfigDir, machineName)
 }
 
-// ContainerImageArchivePath returns the path inside the nspawn machine where a
-// preloaded container image archive is staged before importing into containerd.
-func ContainerImageArchivePath(index int) string {
-	return fmt.Sprintf("%s/image-%d.tar", ContainerImageArchiveDir, index)
-}
-
 func KubeProxyImage(kubernetesVersion string) string {
 	kubernetesVersion = strings.TrimSpace(kubernetesVersion)
 	if kubernetesVersion == "" {
@@ -106,7 +131,7 @@ func KubeProxyImage(kubernetesVersion string) string {
 }
 
 const (
-	ContainerdVersion = "2.1.8"
+	ContainerdVersion = "2.3.7"
 	RunCVersion       = "1.5.0"
 	CNIPluginVersion  = "1.5.1"
 
@@ -149,6 +174,13 @@ const (
 	// device plugins inside the nspawn machine.
 	NvidiaDriverDir = "/run/nvidia/driver"
 
+	// HostMachineIDPath is where the host's /etc/machine-id is bound,
+	// read-only, in an Azure Container Linux host's nspawn machines, which
+	// have their own /etc/machine-id. Pods on the node read the host's
+	// identity from it, such as centerpivot's node-info, which works out the
+	// host's Nebraska instance ID.
+	HostMachineIDPath = "/run/unbounded/host/machine-id"
+
 	NvidiaContainerRuntimePath = "/usr/bin/nvidia-container-runtime"
 	NvidiaRuntimeClassName     = "nvidia"
 	NvidiaCTKPath              = "/usr/bin/nvidia-ctk"
@@ -163,12 +195,12 @@ const (
 
 	// Default OCI images for the nspawn rootfs when no image is explicitly
 	// configured or set via AGENT_OCI_IMAGE.
-	DefaultOCIImage                  = "ghcr.io/azure/agent-ubuntu2404:v20260619"
-	DefaultNvidiaOCIImage            = "ghcr.io/azure/agent-ubuntu2404-nvidia:v20260619"
-	DefaultUbuntu2604OCIImage        = "ghcr.io/azure/agent-ubuntu2604:v20260619"
-	DefaultUbuntu2604NvidiaOCIImage  = "ghcr.io/azure/agent-ubuntu2604-nvidia:v20260619"
-	DefaultAzureLinux3OCIImage       = "ghcr.io/azure/agent-azlinux3:v20260619"
-	DefaultAzureLinux3NvidiaOCIImage = "ghcr.io/azure/agent-azlinux3-nvidia:v20260626"
+	DefaultOCIImage                  = "ghcr.io/azure/agent-ubuntu2404:v20261031"
+	DefaultNvidiaOCIImage            = "ghcr.io/azure/agent-ubuntu2404-nvidia:v20261031"
+	DefaultUbuntu2604OCIImage        = "ghcr.io/azure/agent-ubuntu2604:v20261031"
+	DefaultUbuntu2604NvidiaOCIImage  = "ghcr.io/azure/agent-ubuntu2604-nvidia:v20261031"
+	DefaultAzureLinux3OCIImage       = "ghcr.io/azure/agent-azlinux3:v20261031"
+	DefaultAzureLinux3NvidiaOCIImage = "ghcr.io/azure/agent-azlinux3-nvidia:v20261031"
 
 	SystemdUnitContainerd      = "containerd.service"
 	ContainerdConfigPath       = "/etc/containerd/config.toml"
@@ -177,6 +209,35 @@ const (
 	ContainerdCertsDir         = "/etc/containerd/certs.d"
 	ContainerdDefaultHostsDir  = ContainerdCertsDir + "/_default"
 	ContainerdDefaultHostsPath = ContainerdDefaultHostsDir + "/hosts.toml"
+
+	// RegistryAuthProviderDir is where the managed ACR credential provider and
+	// its configuration live in the node stack. The agent owns the directory;
+	// it is co-located with the kubelet's image-credential-provider-bin-dir so
+	// the provider is self-contained.
+	RegistryAuthProviderDir = "/opt/unbounded/registry-auth"
+
+	// RegistryAuthProviderBinDir is the directory the kubelet's
+	// --image-credential-provider-bin-dir points at; it contains the provider
+	// binary.
+	RegistryAuthProviderBinDir = RegistryAuthProviderDir + "/bin"
+
+	// RegistryAuthProviderName is the provider binary name the kubelet looks up
+	// inside RegistryAuthProviderBinDir.
+	RegistryAuthProviderName = "acr-credential-provider"
+
+	// RegistryAuthCredentialConfigPath is the credential-provider config the
+	// kubelet's --image-credential-provider-config points at.
+	RegistryAuthCredentialConfigPath = RegistryAuthProviderDir + "/credential-provider.json"
+
+	// RegistryAuthProxyCAPath is the fixed AKS path the stock credential
+	// provider reads the identity-binding token proxy CA from. Other node
+	// tooling may own a file there, so the agent records the certificate it
+	// placed at RegistryAuthOwnedProxyCAPath.
+	RegistryAuthProxyCAPath = "/etc/kubernetes/certs/ca.crt"
+
+	// RegistryAuthOwnedProxyCAPath records the CA the agent wrote to
+	// RegistryAuthProxyCAPath, so it replaces or removes only its own file.
+	RegistryAuthOwnedProxyCAPath = RegistryAuthProviderDir + "/proxy-ca.crt"
 
 	SystemdUnitKubelet             = "kubelet.service"
 	KubeletConfigurationPath       = "/var/lib/kubelet/config.yaml"

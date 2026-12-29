@@ -16,9 +16,11 @@ import (
 	"syscall"
 
 	"github.com/Azure/unbounded/internal/executil"
+	"github.com/Azure/unbounded/internal/fsutil"
 	"github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/internal/utilio"
+	"github.com/Azure/unbounded/pkg/agent/isolation"
 	"github.com/Azure/unbounded/pkg/agent/preflight"
 )
 
@@ -27,6 +29,7 @@ const (
 	checkHostPackagesName        = "host-packages"
 	checkHostOSConfigurationName = "host-os-configuration"
 	checkNSpawnRuntimeName       = "nspawn-runtime"
+	checkIsolationModeName       = "isolation-mode"
 	checkDockerActiveName        = "docker-active"
 	checkContainerdActiveName    = "containerd-active"
 	checkKubeletActiveName       = "kubelet-active"
@@ -45,18 +48,22 @@ type hostCheckDeps struct {
 	readFile             func(string) ([]byte, error)
 	stat                 func(string) (fs.FileInfo, error)
 	writeProbe           func(string) error
-	outputCmd            func(context.Context, *slog.Logger, string, ...string) (string, error)
+	// noexec reports whether the filesystem holding a path is mounted without
+	// permission to run programs from it.
+	noexec    func(string) (bool, error)
+	outputCmd func(context.Context, *slog.Logger, string, ...string) (string, error)
 }
 
 func defaultHostCheckDeps() hostCheckDeps {
 	return hostCheckDeps{
 		lookupPath:           exec.LookPath,
-		detectPackageManager: detectHostPackageManager,
+		detectPackageManager: detectHostPackageManagerForMode(isolation.DefaultMode),
 		uid:                  os.Geteuid,
 		statfs:               syscall.Statfs,
 		readFile:             os.ReadFile,
 		stat:                 os.Stat,
 		writeProbe:           utilio.ProbeWritableDir,
+		noexec:               fsutil.MountedNoexec,
 		outputCmd:            executil.OutputCmd,
 	}
 }
@@ -72,13 +79,44 @@ func (c simpleHostChecker) Check(ctx context.Context) []preflight.Result { retur
 
 // Preflight returns the standard host environment checks required before
 // provisioning an nspawn machine.
+//
+// The mode comes from cfg. For nspawn the list is the one this package has
+// always returned. For none the nspawn runtime check is replaced by the none
+// backend's own preflight, which refuses a host that already runs a kubelet or
+// containerd the agent does not own, or whose /etc, /opt or /var is read only,
+// and the systemd-container package is not required. The kubelet and
+// containerd "active" checks stay: they report the same conflict early with the
+// check names operators already know.
 func Preflight(log *slog.Logger, cfg config.AgentConfig, _ *goalstates.MachineGoalState) []preflight.Checker {
+	mode, err := cfg.IsolationMode()
+	if err != nil {
+		// Validation rejects this before preflight runs; report it rather than
+		// guessing a mode.
+		return []preflight.Checker{simpleHostChecker{name: checkIsolationModeName, check: func(context.Context) []preflight.Result {
+			return preflight.ResultsError(checkIsolationModeName, "isolation mode", "%s", err.Error())
+		}}}
+	}
+
+	deps := defaultHostCheckDeps()
+	deps.detectPackageManager = detectHostPackageManagerForMode(mode)
+
 	checks := []preflight.Checker{
 		CheckIsPrivilegedUser(log),
-		CheckExistingDeployment(log),
-		checkHostPackages(log, cfg.OfflineArtifactsConfigured(), defaultHostCheckDeps()),
+		CheckExistingDeploymentFor(log, mode),
+		checkHostPackages(log, cfg.OfflineArtifactsConfigured(), deps),
 		CheckHostOSConfiguration(log),
-		CheckNSpawnRuntime(log),
+	}
+
+	switch mode {
+	case isolation.ModeNone:
+		checks = append(checks, CheckNoneBackend(log))
+	case isolation.ModeContainer:
+		checks = append(checks, CheckContainerBackend(log))
+	case isolation.ModeNSpawn:
+		checks = append(checks, CheckNSpawnRuntime(log))
+	}
+
+	return append(checks,
 		CheckDockerActive(log),
 		CheckContainerdActive(log),
 		CheckKubeletActive(log),
@@ -87,9 +125,7 @@ func Preflight(log *slog.Logger, cfg config.AgentConfig, _ *goalstates.MachineGo
 		CheckCgroups(log),
 		CheckNvidiaDriver(log),
 		checkLocalDNSConntrack(log, cfg, defaultLocalDNSConntrackDeps()),
-	}
-
-	return checks
+	)
 }
 
 // CheckIsPrivilegedUser verifies preflight is running as root.
@@ -110,21 +146,25 @@ func checkIsPrivilegedUser(log *slog.Logger, deps hostCheckDeps) preflight.Check
 	}}
 }
 
-// CheckHostPackages verifies all required host packages are already installed.
-func CheckHostPackages(log *slog.Logger) preflight.Checker {
-	return checkHostPackages(log, false, defaultHostCheckDeps())
-}
-
+// checkHostPackages verifies all required host packages are already installed.
+// A missing package is a warning, because bootstrap may install it, unless
+// failMissing is set.
 func checkHostPackages(log *slog.Logger, failMissing bool, deps hostCheckDeps) preflight.Checker {
 	return simpleHostChecker{name: checkHostPackagesName, check: func(ctx context.Context) []preflight.Result {
 		pm, err := deps.detectPackageManager(deps.lookupPath)
 		if err != nil {
 			log.Debug("host package manager detection failed")
 
+			// Report the detection error itself. On a host with no package
+			// manager it names the specific tools that are missing, which is
+			// actionable; the older message claimed a package manager was
+			// required, which is not true of immutable hosts that ship the
+			// tools directly.
 			return preflight.ResultsError(
 				checkHostPackagesName,
 				"host packages",
-				"supported host package manager is required: apt-get, tdnf, or dnf",
+				"host packages cannot be verified: %s",
+				err.Error(),
 			)
 		}
 
@@ -200,6 +240,8 @@ func checkHostOSConfiguration(log *slog.Logger, deps hostCheckDeps) preflight.Ch
 			))
 		}
 
+		results = append(results, installDirResults(log, agentInstallDirs(), deps)...)
+
 		if len(results) > 0 {
 			return results
 		}
@@ -210,6 +252,70 @@ func checkHostOSConfiguration(log *slog.Logger, deps hostCheckDeps) preflight.Ch
 			"host OS configuration can be applied",
 		)
 	}}
+}
+
+// agentInstallDirs returns the host directories the agent writes its own files
+// into. Derived from the host layout rather than restated, so the check cannot
+// drift from where the agent actually installs. Planned rather than resolved,
+// because preflight does not migrate the host root.
+func agentInstallDirs() []string {
+	return []string{goalstates.PlannedHostPaths().BinDir}
+}
+
+// installDirResults verifies the agent can write its own host-side files, and
+// run them from there.
+//
+// The agent creates these directories during bootstrap, so on a host that has
+// never been bootstrapped they do not exist yet. Probing the nearest existing
+// ancestor asks the question the check actually means, which is whether the
+// agent can create and write them, not whether they are already there. The
+// directories it creates are on that ancestor's filesystem, unless something
+// is mounted there later.
+//
+// Both fail rather than warn. A directory the agent cannot write is not a
+// degraded mode: installing the bootstrap binary is the first thing that
+// happens to the host, and it would fail there anyway with a worse message.
+// Nor is one it cannot run from: systemd could not start the daemon, and
+// bootstrap would fail late, after the node has started.
+func installDirResults(log *slog.Logger, dirs []string, deps hostCheckDeps) []preflight.Result {
+	var results []preflight.Result
+
+	for _, dir := range dirs {
+		log.Debug("checking agent install directory", "path", dir)
+
+		probeDir := utilio.NearestExistingDir(deps.stat, dir)
+		if err := deps.writeProbe(probeDir); err != nil {
+			results = append(results, preflight.Error(
+				checkHostOSConfigurationName,
+				"host OS configuration",
+				"agent install directory %s cannot be created under %s, which is required to install the agent",
+				dir, probeDir,
+			))
+
+			continue
+		}
+
+		noexec, err := deps.noexec(probeDir)
+
+		switch {
+		case err != nil:
+			results = append(results, preflight.Warning(
+				checkHostOSConfigurationName,
+				"host OS configuration",
+				"could not check whether programs can run from agent install directory %s: %v",
+				dir, err,
+			))
+		case noexec:
+			results = append(results, preflight.Error(
+				checkHostOSConfigurationName,
+				"host OS configuration",
+				"agent install directory %s is on a filesystem mounted noexec at %s, so the agent cannot run from it; remount it without noexec",
+				dir, probeDir,
+			))
+		}
+	}
+
+	return results
 }
 
 // CheckNSpawnRuntime verifies systemd-nspawn runtime tools are available.
@@ -292,15 +398,19 @@ func checkSystemdUnitActive(
 	serviceName string,
 ) preflight.Checker {
 	return simpleHostChecker{name: checkName, check: func(ctx context.Context) []preflight.Result {
-		out, err := deps.outputCmd(ctx, log, "systemctl", "is-active", unit)
+		// systemctl is-active exits non-zero for every state but active, an inactive
+		// or missing unit included, and its output is lost with the error. show
+		// exits 0 for those too, reporting a missing unit as inactive.
+		out, err := deps.outputCmd(ctx, log, "systemctl", "show", "--property=ActiveState", "--value", unit)
+		state := strings.TrimSpace(out)
 		log.Debug(
 			"checked host systemd unit state",
 			"unit", unit,
-			"state", strings.TrimSpace(out),
+			"state", state,
 			"error", err != nil,
 		)
 
-		if err != nil {
+		if err != nil || state == "" {
 			return preflight.ResultsWarning(
 				checkName,
 				unit,
@@ -309,7 +419,7 @@ func checkSystemdUnitActive(
 			)
 		}
 
-		if strings.TrimSpace(out) == "active" {
+		if state == "active" {
 			return preflight.ResultsWarning(
 				checkName,
 				unit,

@@ -3,9 +3,9 @@
 
 # Example component workload overrides.
 #
-# This file is an example, not something the operator installs. It is a plain
-# .yaml rather than a .yaml.tmpl so neither render-manifests nor go:embed picks
-# it up. Copy what you need; do not apply it as-is.
+# This file is an example, not something the operator installs. It lives
+# outside chart/ so neither the operator manifests nor go:embed pick it up.
+# Copy what you need; do not apply it as-is.
 #
 # SECURITY: write access to this ConfigMap is equivalent to root on every node
 # in every affected Site, and therefore to cluster-admin. The workloads it
@@ -29,17 +29,17 @@ data:
   resources.yaml: |
     apiVersion: overrides.unbounded-cloud.io/v1alpha1
     overrides:
-      # Raise the memory limit on the storage supervisor, on two Sites only.
+      # Raise the memory limit on metalman, on two Sites only.
       # Omit `sites` entirely to match every Site.
-      - component: storage
-        kind: DaemonSet
+      - component: metalman
+        kind: Deployment
         sites: [edge-west, edge-east]
         patch:
           spec:
             template:
               spec:
                 containers:
-                  - name: run
+                  - name: metalman
                     resources:
                       limits:
                         memory: 512Mi
@@ -48,13 +48,13 @@ data:
     apiVersion: overrides.unbounded-cloud.io/v1alpha1
     overrides:
       # Scheduling is added to the operator's own constraints, never replacing
-      # them: metalman and storage rely on a mandatory per-Site node affinity.
+      # them: metalman relies on a mandatory per-Site node affinity.
       #
       # Note that `kubectl patch --type=strategic` would replace where the
       # operator appends, so rehearsing a scheduling patch that way shows a more
       # destructive result than you get. Use `overrides validate` instead.
-      - component: storage
-        kind: DaemonSet
+      - component: metalman
+        kind: Deployment
         patch:
           spec:
             template:
@@ -100,3 +100,16 @@ data:
                     resources:
                       limits:
                         memory: 128Mi
+
+  kube-proxy.yaml: |
+    apiVersion: overrides.unbounded-cloud.io/v1alpha1
+    # The managed kube-proxy DaemonSets are created by the net controller, not
+    # the operator, so no patch can reach them. Their image is set here instead
+    # and passed to the controller as --managed-kube-proxy-image.
+    #
+    # Without a tag or digest, the image takes the tag kube-system/kube-proxy
+    # runs, or the API server's version when that DaemonSet does not exist.
+    # Add one, for example :v1.34.2, to pin it.
+    images:
+      kubeProxy:
+        image: myregistry.example.com/kube-proxy

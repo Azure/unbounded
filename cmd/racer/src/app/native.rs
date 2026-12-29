@@ -1,0 +1,2317 @@
+//! One RDMA owner per node on its own thread, pinned to the crypto CPU paired
+//! with the first I/O worker; every I/O worker gets a client
+//! (`designs/racer-rdma-sessions.md`, "Threading").
+
+use super::*;
+use crate::runtime::FixedHash;
+use indexmap::IndexMap;
+
+#[derive(Default)]
+pub(super) struct NativeNode {
+    clients: Mutex<IndexMap<WorkerId, rdma_verbs::Client, FixedHash>>,
+    owner: Mutex<Option<rdma_verbs::OwnerPort>>,
+    owner_worker: Mutex<Option<WorkerId>>,
+    links: Arc<crate::rdma::LinkNode>,
+    numa: Mutex<IndexMap<WorkerId, NativePlacement, FixedHash>>,
+}
+
+/// NUMA locality of the crypto role that first-touches registered allocations.
+#[derive(Clone, Copy)]
+pub(super) struct NativePlacement {
+    pub(super) numa_node: Option<usize>,
+}
+
+/// Page buffers the node-wide registered budget funds.
+pub(super) fn buffer_count(limits: &Limits) -> usize {
+    crate::rdma::buffer_count(limits.registered_bytes.get())
+}
+
+impl NativeNode {
+    pub(super) fn place(&self, plan: &AffinityPlan) -> Result<()> {
+        let mut numa = self.numa.lock().map_err(|_| Error::Unavailable)?;
+        for pair in &plan.pairs {
+            numa.insert(
+                pair.worker,
+                NativePlacement {
+                    numa_node: pair.crypto.numa_node,
+                },
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn numa(&self, worker: WorkerId) -> Result<Option<NativePlacement>> {
+        Ok(self
+            .numa
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .get(&worker)
+            .copied())
+    }
+    /// Create the node owner and one client per worker. The first worker
+    /// drives activation; the owner runs on its own thread (see
+    /// [`Self::start_owner`]).
+    pub(super) fn prepare(
+        &self,
+        workers: impl Iterator<Item = WorkerId>,
+        limits: &Limits,
+    ) -> Result<()> {
+        // Insufficient optional native capacity uses HTTP without inventing quota.
+        if buffer_count(limits) == 0 {
+            return Ok(());
+        }
+        let workers: Vec<_> = workers.collect();
+        let Some(&first) = workers.first() else {
+            return Ok(());
+        };
+        let (clients, port) = rdma_verbs::node(workers.len())?;
+        let mut map = self.clients.lock().map_err(|_| Error::Unavailable)?;
+        map.extend(workers.into_iter().zip(clients));
+        *self.owner.lock().map_err(|_| Error::Unavailable)? = Some(port);
+        *self.owner_worker.lock().map_err(|_| Error::Unavailable)? = Some(first);
+        Ok(())
+    }
+    /// This worker's client, once.
+    pub(super) fn client(&self, worker: WorkerId) -> Result<Option<rdma_verbs::Client>> {
+        Ok(self
+            .clients
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .shift_remove(&worker))
+    }
+    /// The worker that drives activation. The owner thread runs on its paired
+    /// crypto CPU. Registered page pools do not follow it: each is first
+    /// touched under a policy preferring its device's NUMA node.
+    pub(super) fn owner_worker(&self) -> Option<WorkerId> {
+        *self
+            .owner_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(super) fn link_node(&self) -> Arc<crate::rdma::LinkNode> {
+        self.links.clone()
+    }
+    /// Start the owner thread on `cpu`, once. `None` without RDMA funding.
+    pub(super) fn start_owner(
+        &self,
+        cpu: usize,
+        ctx: racer_io::WorkerCtx,
+    ) -> Result<Option<OwnerThread>> {
+        let Some(port) = self.owner.lock().map_err(|_| Error::Unavailable)?.take() else {
+            return Ok(None);
+        };
+        OwnerThread::spawn(port, cpu, ctx).map(Some)
+    }
+
+    /// The owner, built on the calling thread, for tests that step it.
+    #[cfg(any(test, feature = "dst"))]
+    pub(super) fn take_owner(&self, ctx: racer_io::WorkerCtx) -> Option<rdma_verbs::Owner> {
+        let port = self.owner.lock().unwrap().take()?;
+        Some(rdma_verbs::Owner::new(port, ctx))
+    }
+}
+
+/// The owner thread's result. An exit before shutdown asked for it leaves
+/// the node serving over HTTP (the owner marks RDMA not alive as it drops),
+/// so log it now, when it happens, and do not fail a later clean shutdown
+/// with it. A failure while stopping is still returned.
+fn owner_exit(result: Result<()>, stop_requested: bool) -> Result<()> {
+    match result {
+        Err(error) if !stop_requested => {
+            eprintln!(
+                "racer: stage=rdma-owner state=exited error={error:?} rdma=disabled fallback=http"
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// The node's RDMA owner thread. Dropping it stops the owner and joins the
+/// thread once the owner drained: a page buffer still held elsewhere keeps
+/// it waiting (with a periodic diagnostic), so memory the NIC may write is
+/// never freed early.
+pub(super) struct OwnerThread {
+    stop: Arc<rdma_verbs::OwnerStop>,
+
+    handle: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl OwnerThread {
+    /// Spawn `racer-rdma-owner`, pinned to `cpu`, and build the owner there.
+    fn spawn(port: rdma_verbs::OwnerPort, cpu: usize, ctx: racer_io::WorkerCtx) -> Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::Builder::new()
+            .name("racer-rdma-owner".into())
+            .spawn(move || -> Result<()> {
+                let started = racer_io::pin::pin_cpu(cpu)
+                    .map_err(Error::from)
+                    .and_then(|()| {
+                        rdma_verbs::OwnerRole::new(rdma_verbs::Owner::new(port, ctx))
+                            .map_err(Error::from)
+                    });
+                let (mut role, stop) = match started {
+                    Ok((role, stop)) => {
+                        let _ = sender.send(Ok(stop.clone()));
+                        (role, stop)
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        return Err(error);
+                    }
+                };
+                let result = racer_io::exec::run(&mut role).map_err(Error::from);
+                owner_exit(result, stop.requested())
+            })
+            .map_err(|_| Error::Io)?;
+        match receiver.recv() {
+            Ok(Ok(stop)) => Ok(Self {
+                stop,
+                handle: Some(handle),
+            }),
+            Ok(Err(error)) => {
+                let _ = handle.join();
+                Err(error)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(Error::Io)
+            }
+        }
+    }
+
+    /// Times the owner woke from a park.
+    #[cfg(test)]
+    pub(super) fn wakes(&self) -> u64 {
+        self.stop.wakes()
+    }
+
+    /// Stop the owner and wait until it drained and its thread exited.
+    pub(super) fn shutdown(mut self) -> Result<()> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.stop.stop();
+        match self.handle.take().map(std::thread::JoinHandle::join) {
+            None => Ok(()),
+            Some(Ok(result)) => result,
+            Some(Err(_)) => Err(Error::Internal),
+        }
+    }
+}
+
+impl Drop for OwnerThread {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish() {
+            eprintln!("racer: stage=rdma-owner state=failed error={error:?}");
+        }
+    }
+}
+
+/// One worker's RDMA activation state.
+pub(super) struct WorkerRdma {
+    pub(super) discovered_nics: Vec<racer_wire::control::RailMapping>,
+
+    pub(super) actual_rails: Vec<racer_wire::control::RailMapping>,
+
+    pub(super) inventory_generation: u64,
+
+    pub(super) task: Option<Operation<'static, Vec<racer_wire::control::RailMapping>>>,
+
+    /// Earliest next activation.
+    pub(super) retry: std::time::Instant,
+
+    /// Consecutive failed activations, for the retry backoff.
+    pub(super) failures: u32,
+
+    /// Managed-mode report sink, so a failed native activation can
+    /// withdraw this node's RDMA rails instead of advertising rails it cannot
+    /// serve. `None` outside managed mode.
+    report: Option<crate::control::Report>,
+
+    /// The rails were withdrawn after a failed activation.
+    pub(super) withdrawn: bool,
+
+    /// The rails were advertised again after a withdrawal, and membership
+    /// may still list none for this node until the controller republishes.
+    readvertised: bool,
+
+    /// Device losses the owner reported so far (see
+    /// `rdma_verbs::Client::device_losses`), so only new ones close the round.
+    losses_seen: u64,
+
+    /// Rails lost to a removed device, as `(device, hardware key)`. Once
+    /// set, RDMA stays disabled until the process restarts.
+    pub(super) lost: Option<Vec<(String, String)>>,
+
+    /// What a pending activation last waited for, as logged, so each change
+    /// logs once.
+    pub(super) waiting: Option<String>,
+
+    /// Next sysfs presence probe of the active rails.
+    pub(super) rail_probe: std::time::Instant,
+
+    /// Where the presence probe reads RDMA devices (sysfs, or a test tree).
+    pub(super) sysfs: std::path::PathBuf,
+}
+
+impl WorkerRdma {
+    pub(super) fn new(
+        discovered_nics: Vec<racer_wire::control::RailMapping>,
+        report: Option<crate::control::Report>,
+        now: std::time::Instant,
+    ) -> Self {
+        Self {
+            discovered_nics,
+            actual_rails: Vec::new(),
+            inventory_generation: 0,
+            task: None,
+            retry: now,
+            failures: 0,
+            report,
+            withdrawn: false,
+            readvertised: false,
+            losses_seen: 0,
+            lost: None,
+            waiting: None,
+            rail_probe: now,
+            sysfs: crate::rdma::SYSFS_INFINIBAND.into(),
+        }
+    }
+}
+
+impl WorkerApplication {
+    fn native_owner(&self) -> bool {
+        self.links.is_some() && self.node.native.owner_worker() == Some(self.worker)
+    }
+    /// Close the node's links. Only the owner's worker closes: every worker sees
+    /// the same inventory and publication, and the owner drains.
+    pub(super) fn close_native(&mut self) {
+        if self.native_owner()
+            && let Some(links) = &self.links
+        {
+            links.close();
+        }
+    }
+    /// Inventory withdrawal/GID changes invalidate in-progress activation before
+    /// it can publish readiness. Existing links drain on the owner.
+    pub(super) fn refresh_inventory(&mut self) -> Result<()> {
+        if self.links.is_none()
+            || self.node.inventory.generation() == self.rdma.inventory_generation
+        {
+            return Ok(());
+        }
+        let snapshot = self.node.inventory.snapshot()?;
+        if snapshot.generation != self.rdma.inventory_generation {
+            if self.native_owner() && !self.rdma.actual_rails.is_empty() {
+                // Not a device loss: an inventory refresh (enrollment or
+                // renewal) changed this node's ports. Say so, or RDMA could
+                // go inactive here without a trace.
+                eprintln!(
+                    "racer: stage=rdma-inventory state=changed generation={} rails={}; restarting RDMA activation",
+                    snapshot.generation,
+                    snapshot.nics.len()
+                );
+            }
+            let active = !self.rdma.actual_rails.is_empty() || self.rdma.task.is_some();
+            self.rdma.task.take();
+            if active {
+                self.close_native();
+                self.rdma.actual_rails.clear();
+            }
+            self.rdma.discovered_nics = snapshot.nics;
+            self.rdma.inventory_generation = snapshot.generation;
+            self.rdma.retry = self.ctx().now();
+        }
+        Ok(())
+    }
+    /// The node's rails: one device per published rail, chosen near the owner.
+    ///
+    /// While this node's own rails are withdrawn (or advertised again but not
+    /// yet republished), membership lists none for it, so the discovered
+    /// rails stand in. Otherwise activation could never succeed, and only a
+    /// successful activation advertises the rails again.
+    pub(super) fn native_publication(&self) -> Result<Vec<racer_wire::control::RailMapping>> {
+        let snapshot = self.snapshots.current()?;
+        let member = snapshot.membership.member(self.keys.node())?;
+        let published =
+            if member.rails.is_empty() && (self.rdma.withdrawn || self.rdma.readvertised) {
+                &self.rdma.discovered_nics
+            } else {
+                &member.rails
+            };
+        let owner = self.node.native.owner_worker();
+        let numa = match owner {
+            Some(owner) => self.node.native.numa(owner)?.and_then(|p| p.numa_node),
+            None => None,
+        };
+        Ok(crate::rdma::select_worker(
+            published,
+            &self.rdma.discovered_nics,
+            0,
+            numa,
+            publication_capacity(self.links.is_some()),
+        ))
+    }
+    pub(super) fn poll_native(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        if self.stopping {
+            self.rdma.task.take();
+            return Ok(());
+        }
+        let Some(links) = self.links.clone() else {
+            return Ok(());
+        };
+        self.refresh_inventory()?;
+        if self.rdma.readvertised
+            && let Ok(snapshot) = self.snapshots.current()
+            && snapshot
+                .membership
+                .member(self.keys.node())
+                .is_ok_and(|member| !member.rails.is_empty())
+        {
+            // Membership lists the advertised rails again.
+            self.rdma.readvertised = false;
+        }
+        if let Some(task) = self.rdma.task.as_mut()
+            && let Poll::Ready(result) = task.as_mut().poll(cx)
+        {
+            self.rdma.task = None;
+            // An activation that selected no rail is a failure too: counted,
+            // logged, and retried, never a silent idle round.
+            let result = match result {
+                Ok(rails) if rails.is_empty() => {
+                    eprintln!("racer: stage=rdma-activation step=settle reason=no_rail_selected");
+                    Err(Error::Unavailable)
+                }
+                result => result,
+            };
+            match &result {
+                Err(error) => {
+                    self.rdma.failures = self.rdma.failures.saturating_add(1);
+                    self.native_activation_failed(*error);
+                }
+                Ok(rails) if !rails.is_empty() => {
+                    self.rdma.failures = 0;
+                    self.native_activation_succeeded();
+                }
+                Ok(_) => {}
+            }
+            self.rdma.retry = self.ctx().now() + activation_retry_delay(self.rdma.failures);
+        }
+        self.rdma.actual_rails = links.active();
+        if self.native_owner() {
+            self.watch_devices(&links);
+        }
+        if self.native_owner() {
+            let metrics = &self.telemetry.metrics;
+            metrics.set_gauge(
+                crate::telemetry::Gauge::RdmaActive,
+                u64::from(!self.rdma.actual_rails.is_empty()),
+            );
+            metrics.set_gauge(
+                crate::telemetry::Gauge::RdmaFreeBuffers,
+                links.free_buffers() as u64,
+            );
+            metrics.set_gauge(
+                crate::telemetry::Gauge::RdmaGrantWaiters,
+                links.grant_waiters() as u64,
+            );
+            links.sync_link_metrics();
+        }
+        if self.rdma.lost.is_some() {
+            // RDMA stays off until the process restarts.
+            return Ok(());
+        }
+        if !self.native_owner()
+            || self.rdma.task.is_some()
+            || !self.rdma.actual_rails.is_empty()
+            || self.ctx().now() < self.rdma.retry
+        {
+            return Ok(());
+        }
+        let publication = match self.native_publication() {
+            // Not a member yet: a new node joins only after it serves.
+            // Activate once a publication lists it.
+            Err(Error::IncompatibleMembership) => {
+                self.note_waiting(Some("membership_missing".into()));
+                return Ok(());
+            }
+            Err(error) => {
+                self.note_waiting(Some(format!("publication:{error:?}")));
+                return Err(error);
+            }
+            Ok(publication) => publication,
+        };
+        if publication.is_empty() {
+            self.note_waiting(Some(format!(
+                "publication_empty:discovered={}",
+                self.rdma.discovered_nics.len()
+            )));
+            return Ok(());
+        }
+        self.note_waiting(None);
+        eprintln!(
+            "racer: stage=rdma-activation state=starting rails={:?}",
+            publication
+                .iter()
+                .map(|m| m.device.as_str())
+                .collect::<Vec<_>>()
+        );
+        let admission = self.runtime.admission.clone();
+        let registered = admission.limit(crate::admission::ResourceClass::Registered);
+        let turn = scope(
+            &self.ctx().clock,
+            activation_turn(registered, publication.len()),
+        )?;
+        self.rdma.task = Some(Box::pin(async move {
+            links
+                .activate(publication, &admission, registered, &turn)
+                .await
+        }));
+        cx.waker().wake_by_ref();
+        Ok(())
+    }
+    pub(super) async fn activate_native(&mut self, startup: &RequestScope) -> Result<()> {
+        self.refresh_inventory()?;
+        let Some(links) = self.links.clone() else {
+            return Ok(());
+        };
+        if !self.native_owner() {
+            // Rails are node-wide; other workers read the owner's activation
+            // when it settles (see `poll_native`) and never wait for it here.
+            self.rdma.actual_rails = links.active();
+            return Ok(());
+        }
+        let publication = match self.native_publication() {
+            // Not a member yet: start serving over TCP and let
+            // `poll_native` activate once a publication lists this node.
+            Err(Error::IncompatibleMembership) => return Ok(()),
+            result => result?,
+        };
+        if publication.is_empty() {
+            return Ok(());
+        }
+        match links
+            .activate(
+                publication,
+                &self.runtime.admission,
+                self.runtime
+                    .admission
+                    .limit(crate::admission::ResourceClass::Registered),
+                startup,
+            )
+            .await
+        {
+            Ok(actual) => {
+                self.rdma.actual_rails = actual;
+            }
+            Err(Error::Canceled | Error::DeadlineExceeded) => {
+                startup.check()?;
+            }
+            Err(error) => {
+                self.native_activation_failed(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Time one native activation of `devices` rails may take: 5 s, plus 1 s per
+/// GiB of registered page buffers, because registering memory that is not
+/// huge-page backed costs up to about 0.75 s per GiB, plus 2 s per device for
+/// its implicit on-demand paging region, which takes about 1.5 s per mlx5
+/// device. Those regions are created in parallel, but the per-device term
+/// keeps activation within its turn even when the kernel serializes them. A
+/// fixed 5 s turn silently failed every retry on large pools, and a turn
+/// without the per-device term failed every retry on 8 rails with 8 GiB.
+pub(crate) fn activation_turn(registered_bytes: usize, devices: usize) -> Duration {
+    const GIB: usize = 1 << 30;
+    const PER_DEVICE: u64 = 2;
+    Duration::from_secs(
+        (5 + registered_bytes.div_ceil(GIB) as u64)
+            .saturating_add(PER_DEVICE.saturating_mul(devices as u64)),
+    )
+}
+
+/// How long to wait before the next activation after `failures` consecutive
+/// failed ones: 1 s, doubling per failure up to 60 s. Each attempt opens
+/// devices and registers memory from scratch, so a persistently failing
+/// activation must not retry in a tight loop.
+pub(crate) fn activation_retry_delay(failures: u32) -> Duration {
+    const MAX: Duration = Duration::from_secs(60);
+    let shift = failures.saturating_sub(1).min(6);
+    Duration::from_secs(1u64 << shift).min(MAX)
+}
+
+impl WorkerApplication {
+    /// Count and log a failed activation, and stop advertising this node's
+    /// rails so peers stop planning RDMA to it. Activation keeps retrying.
+    fn native_activation_failed(&mut self, error: Error) {
+        self.telemetry
+            .metrics
+            .record(crate::telemetry::Event::RdmaActivationFailure, 1);
+        if self.rdma.withdrawn {
+            // Retries log too, on the 1st, 2nd, 4th, 8th, ... consecutive
+            // failure, so a retry that keeps failing stays visible without
+            // one line per retry.
+            if self.rdma.failures.is_power_of_two() {
+                eprintln!(
+                    "racer: stage=rdma-activation state=failed error={error:?} failures={}; RDMA rails stay withdrawn, retrying",
+                    self.rdma.failures
+                );
+            }
+        } else {
+            eprintln!(
+                "racer: stage=rdma-activation state=failed error={error:?}; withdrawing RDMA rails and retrying"
+            );
+            if let Some(report) = &self.rdma.report {
+                report(self.node.disk_capacity.load(Ordering::Acquire), Vec::new());
+            }
+            self.rdma.withdrawn = true;
+        }
+    }
+
+    /// Advertise the discovered rails again after a withdrawal.
+    fn native_activation_succeeded(&mut self) {
+        if std::mem::take(&mut self.rdma.withdrawn) {
+            eprintln!("racer: stage=rdma-activation state=active; advertising RDMA rails again");
+            self.rdma.readvertised = true;
+            if let Some(report) = &self.rdma.report {
+                report(
+                    self.node.disk_capacity.load(Ordering::Acquire),
+                    self.rdma.discovered_nics.clone(),
+                );
+            }
+        }
+    }
+}
+
+/// How often the owner worker checks sysfs that every active rail's device
+/// is still there.
+pub(crate) const RAIL_PROBE: Duration = Duration::from_secs(2);
+
+impl WorkerApplication {
+    /// Close the round when an active rail's device is gone: the owner saw
+    /// it removed, or sysfs no longer lists it (or lists another device at
+    /// its name). Only PCI-keyed rails are probed in sysfs; name-keyed ones
+    /// (no PCI address known) rely on the owner's report.
+    fn watch_devices(&mut self, links: &crate::rdma::Links) {
+        let losses = links.device_losses();
+        let reported = losses != self.rdma.losses_seen;
+        self.rdma.losses_seen = losses;
+        if self.rdma.lost.is_some() || self.rdma.actual_rails.is_empty() {
+            return;
+        }
+        let now = self.ctx().now();
+        let mut missing = Vec::new();
+        if !reported && now >= self.rdma.rail_probe {
+            self.rdma.rail_probe = now + RAIL_PROBE;
+            missing = self
+                .rdma
+                .actual_rails
+                .iter()
+                .zip(self.rail_keys())
+                .filter(|(_, (device, key))| {
+                    key.starts_with("pci:")
+                        && crate::rdma::rail_presence(&self.rdma.sysfs, device, key)
+                            != crate::rdma::RailPresence::Present
+                })
+                .map(|(mapping, _)| mapping.rail)
+                .collect();
+        }
+        if reported || !missing.is_empty() {
+            // The owner learns of losses only sysfs shows, so the round does
+            // not wait for pages no NIC can reach any more.
+            for rail in missing {
+                links.report_lost(rail);
+            }
+            self.native_device_lost(links);
+        }
+    }
+
+    /// `(device, hardware key)` of each active rail.
+    fn rail_keys(&self) -> Vec<(String, String)> {
+        self.rdma
+            .actual_rails
+            .iter()
+            .map(|m| {
+                let key = self
+                    .node
+                    .inventory
+                    .device_key(&m.device, m.port)
+                    .unwrap_or_else(|| m.device.clone());
+                (m.device.clone(), key)
+            })
+            .collect()
+    }
+
+    /// Fall back to HTTP at once and wait for the device to come back:
+    /// close the round (readers stop planning RDMA as soon as the rails
+    /// deactivate, and every link's ops fail), withdraw the rails from
+    /// peers, and let activation retry once the device is back.
+    fn native_device_lost(&mut self, links: &crate::rdma::Links) {
+        let lost = self.rail_keys();
+        eprintln!(
+            "racer: stage=rdma-device state=lost devices={:?}; RDMA disabled until process restart, using HTTP",
+            lost.iter().map(|(device, _)| device).collect::<Vec<_>>()
+        );
+        self.telemetry
+            .metrics
+            .record(crate::telemetry::Event::RdmaDeviceLoss, 1);
+        self.rdma.task.take();
+        links.close();
+        self.rdma.actual_rails.clear();
+        if !self.rdma.withdrawn {
+            if let Some(report) = &self.rdma.report {
+                report(self.node.disk_capacity.load(Ordering::Acquire), Vec::new());
+            }
+            self.rdma.withdrawn = true;
+        }
+        self.rdma.lost = Some(lost);
+        self.rdma.waiting = None;
+        self.rdma.failures = 0;
+        self.rdma.retry = self.ctx().now() + RAIL_PROBE;
+    }
+
+    /// Log once per change why RDMA is not activating: after a device loss,
+    /// and otherwise too (an inventory refresh that found no port leaves RDMA
+    /// inactive with nothing else in the log).
+    fn note_waiting(&mut self, waiting: Option<String>) {
+        if waiting == self.rdma.waiting {
+            return;
+        }
+        let stage = if self.rdma.lost.is_some() {
+            "rdma-device"
+        } else {
+            "rdma-activation"
+        };
+        match &waiting {
+            Some(reason) => eprintln!(
+                "racer: stage={stage} state=waiting reason={reason}; activating once it clears"
+            ),
+            None => eprintln!("racer: stage={stage} state=ready; activating"),
+        }
+        self.rdma.waiting = waiting;
+    }
+}
+
+/// Rails discovery may select. Every rail is eligible when links exist;
+/// `funded_devices` in activation applies the node-wide buffer budget.
+fn publication_capacity(links: bool) -> usize {
+    if links { usize::MAX } else { 0 }
+}
+
+/// Whether active rails still match the publication activation would fund.
+/// Activation truncates the publication to the budget-funded prefix, so the
+/// comparison applies the same truncation before matching.
+pub(super) fn rails_compatible(
+    mut published: Vec<racer_wire::control::RailMapping>,
+    actual: &[racer_wire::control::RailMapping],
+    registered_bytes: usize,
+) -> bool {
+    crate::rdma::links::fund_publication(&mut published, registered_bytes);
+    published.len() == actual.len()
+        && actual.iter().all(|actual| {
+            published.iter().any(|published| {
+                published.rail == actual.rail
+                    && published.device == actual.device
+                    && published.port == actual.port
+                    && published.gid.is_none_or(|gid| actual.gid == Some(gid))
+                    && published
+                        .numa_node
+                        .is_none_or(|numa| actual.numa_node == Some(numa))
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_exit_before_stop_is_logged_not_fatal() {
+        assert_eq!(owner_exit(Err(Error::Io), false), Ok(()));
+        assert_eq!(owner_exit(Ok(()), false), Ok(()));
+        // Failures while stopping still fail the shutdown.
+        assert_eq!(owner_exit(Err(Error::Io), true), Err(Error::Io));
+        assert_eq!(owner_exit(Ok(()), true), Ok(()));
+    }
+
+    #[test]
+    fn rails_compatible_applies_registered_budget() {
+        use crate::rdma::links::BUFFER_LEN;
+        let nic = |device: &str, rail| racer_wire::control::RailMapping {
+            device: device.into(),
+            port: 1,
+            rail: RailId(rail),
+            gid: Some([1; 16]),
+            numa_node: Some(0),
+        };
+        let eligible = vec![nic("a", 1), nic("b", 2), nic("c", 3)];
+        // Budget funds two of three eligible rails: an unchanged refresh keeps links.
+        let funded = vec![nic("a", 1), nic("b", 2)];
+        assert!(rails_compatible(eligible.clone(), &funded, 2 * BUFFER_LEN));
+        // Full budget: all three rails must be active.
+        assert!(rails_compatible(
+            eligible.clone(),
+            &eligible,
+            3 * BUFFER_LEN
+        ));
+        assert!(!rails_compatible(eligible.clone(), &funded, 3 * BUFFER_LEN));
+        // A real change in a funded rail re-activates.
+        let mut moved = eligible.clone();
+        moved[1].device = "z".into();
+        assert!(!rails_compatible(moved, &funded, 2 * BUFFER_LEN));
+        let mut regid = eligible.clone();
+        regid[0].gid = Some([2; 16]);
+        assert!(!rails_compatible(regid, &funded, 2 * BUFFER_LEN));
+        // A rail removed from the snapshot re-activates.
+        assert!(!rails_compatible(
+            vec![nic("a", 1)],
+            &funded,
+            2 * BUFFER_LEN
+        ));
+        // Budget shrinking below the active set re-activates.
+        assert!(!rails_compatible(eligible.clone(), &funded, BUFFER_LEN));
+        // Budget funding nothing never matches active rails.
+        assert!(!rails_compatible(eligible.clone(), &funded, BUFFER_LEN - 1));
+        // Changes past the funded prefix do not tear down links.
+        let mut tail = eligible;
+        tail[2].device = "y".into();
+        assert!(rails_compatible(tail, &funded, 2 * BUFFER_LEN));
+    }
+    use crate::admission::ResourceClass;
+    use crate::security;
+    use crate::security::CryptoClient;
+    use racer_wire::control::MembershipVersion;
+    use racer_wire::control::Publication;
+    use racer_wire::control::PublicationSequence;
+    use racer_wire::control::RailId;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn publication_selects_every_rail_and_budget_limits_activation() {
+        use crate::rdma::links::{BUFFER_LEN, funded_devices};
+        let nic = |device: &str, rail| racer_wire::control::RailMapping {
+            device: device.into(),
+            port: 1,
+            rail: RailId(rail),
+            gid: Some([1; 16]),
+            numa_node: Some(0),
+        };
+        let nics = vec![nic("a", 1), nic("b", 2), nic("c", 3)];
+        let select = |links| {
+            crate::rdma::select_worker(&nics, &nics, 0, Some(0), publication_capacity(links))
+        };
+        assert_eq!(select(true).len(), 3);
+        assert!(select(false).is_empty());
+        // Budget funds every rail: all activate.
+        // One receive buffer per device suffices.
+        assert_eq!(funded_devices(3 * BUFFER_LEN, 3), 3);
+        assert_eq!(funded_devices(usize::MAX, 3), 3);
+        // Budget funds only some rails: only those activate.
+        assert_eq!(funded_devices(3 * BUFFER_LEN - 1, 3), 2);
+        assert_eq!(funded_devices(BUFFER_LEN, 3), 1);
+        assert_eq!(funded_devices(BUFFER_LEN - 1, 3), 0);
+    }
+
+    #[test]
+    fn shared_inventory_recovers_new_hardware_and_revokes_removed_or_changed_ports() {
+        use rdma_verbs::simulation::Device;
+        use rdma_verbs::simulation::Simulation;
+        let sim = Simulation::new()
+            .with_devices(vec![
+                Device::new("missing", [1; 16]),
+                Device::new("new", [2; 16]),
+            ])
+            .unwrap();
+        let _devices = sim.enter();
+        let env = racer_io::Env::host();
+        let app = configured();
+        let (mut worker, engine) = worker(&env, &app, true, true);
+        let mut service = test_owner(&app, engine);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut publication = racer_wire::control::Publication {
+            pools: Vec::new(),
+            schema_version: racer_wire::control::SCHEMA_VERSION,
+            cluster: app.config.cluster.clone(),
+            sequence: PublicationSequence(2),
+            membership_version: MembershipVersion(2),
+            members: vec![racer_wire::control::Member {
+                node: app.config.node.clone(),
+                shares: std::num::NonZeroU32::new(1).unwrap(),
+                peer_endpoint: "127.0.0.1:7443".into(),
+                rails: vec![racer_wire::control::RailMapping {
+                    device: "new".into(),
+                    port: 1,
+                    gid: None,
+                    rail: RailId(7),
+                    numa_node: None,
+                }],
+                site: "site1".into(),
+            }],
+            caches: vec![],
+        }
+        .with_default_pool();
+        worker.snapshots.apply(publication.clone()).unwrap();
+        app.node.inventory.update(vec![]).unwrap();
+        worker.poll_native(&mut cx).unwrap();
+        assert!(worker.native_publication().unwrap().is_empty());
+        let fresh = crate::rdma::inventory();
+        app.node.inventory.update(fresh.clone()).unwrap();
+        for _ in 0..20 {
+            worker.poll_native(&mut cx).unwrap();
+            service
+                .poll_budgeted(&mut Context::from_waker(futures::task::noop_waker_ref()), 8)
+                .unwrap();
+        }
+        assert_eq!(worker.rdma.actual_rails[0].device, "new");
+        assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        // No membership change is needed for local discovery withdrawal to revoke.
+        app.node.inventory.update(vec![]).unwrap();
+        worker.refresh_inventory().unwrap();
+        assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        service
+            .poll_budgeted(
+                &mut Context::from_waker(futures::task::noop_waker_ref()),
+                256,
+            )
+            .unwrap();
+        assert_eq!(worker.runtime.admission.used(ResourceClass::Registered), 0);
+        app.node.inventory.update(fresh.clone()).unwrap();
+        for _ in 0..20 {
+            worker.poll_native(&mut cx).unwrap();
+            service
+                .poll_budgeted(&mut Context::from_waker(futures::task::noop_waker_ref()), 8)
+                .unwrap();
+        }
+        assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        let mut changed = fresh;
+        changed.iter_mut().find(|n| n.device == "new").unwrap().gid = Some([3; 16]);
+        app.node.inventory.update(changed).unwrap();
+        worker.refresh_inventory().unwrap();
+        assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        service
+            .poll_budgeted(
+                &mut Context::from_waker(futures::task::noop_waker_ref()),
+                256,
+            )
+            .unwrap();
+        assert_eq!(worker.runtime.admission.used(ResourceClass::Registered), 0);
+        // Published GID must still match refreshed discovery, never bypass it.
+        publication.sequence.0 += 1;
+        publication.membership_version.0 += 1;
+        publication.members[0].rails[0].gid = Some([2; 16]);
+        worker.snapshots.apply(publication).unwrap();
+        assert!(worker.native_publication().unwrap().is_empty());
+        drop(service);
+        assert_eq!(sim.live_resources(), 0);
+    }
+
+    /// The node owner stepped by hand on the test thread, standing in for
+    /// its own thread.
+    struct TestOwner(rdma_verbs::Owner);
+
+    impl TestOwner {
+        fn poll_budgeted(&mut self, _: &mut Context<'_>, budget: usize) -> Result<()> {
+            Ok(self.0.poll_budgeted(budget)?)
+        }
+    }
+
+    fn test_owner(app: &Application, engine: CryptoRuntime) -> TestOwner {
+        TestOwner(app.node.native.take_owner(engine.ctx).unwrap())
+    }
+
+    fn default_config(rdma: bool) -> Config {
+        let mut config = Config::from_lookup(|name| {
+            Ok(match name {
+                "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                "RACER_ENABLE_RDMA" => Some(rdma.to_string()),
+                _ => None,
+            })
+        })
+        .unwrap();
+        fixture_storage(&mut config);
+        config
+    }
+
+    /// Startup sizes storage from the slab filesystem; these tests skip startup.
+    fn fixture_storage(config: &mut Config) {
+        let fixture = crate::test_support::cluster::config(false);
+        config.slab_bytes = fixture.slab_bytes;
+        config.segment_bytes = fixture.segment_bytes;
+        config.disk_page_entries = fixture.disk_page_entries;
+        config.checkpoint_bytes = fixture.checkpoint_bytes;
+    }
+
+    #[test]
+    fn operator_profile_reaches_runtime_admission_and_progress_floors() {
+        // Parse the actual deployed ConfigMap defaults, not a second test profile.
+        let manifest = include_str!("../../../../deploy/racer/dataplane-config.yaml.tmpl");
+        let values: std::collections::HashMap<_, _> = manifest
+            .lines()
+            .filter_map(|line| line.trim().split_once(": \""))
+            .filter(|(key, _)| key.starts_with("RACER_"))
+            .map(|(key, value)| (key, value.trim_end_matches('"')))
+            .collect();
+        // The operator seeds an empty ConfigMap. Anything it does seed must be
+        // an administrator setting, which the map parser below also checks.
+        assert!(manifest.contains("data: {}"), "{manifest}");
+        for key in values.keys() {
+            assert!(
+                crate::config::table::TABLE
+                    .iter()
+                    .any(|var| var.name == *key && var.tier == crate::config::spec::Tier::Setting),
+                "{key}"
+            );
+        }
+        // Through the map parser, so a stale or misspelled key fails here.
+        let mut environment: std::collections::BTreeMap<String, String> = values
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        environment.insert(
+            "RACER_CLUSTER_ID".into(),
+            "00000000-0000-4000-8000-000000000001".into(),
+        );
+        environment.insert(
+            "RACER_CONTROL_ENDPOINT".into(),
+            "https://control.example".into(),
+        );
+        let mut config = Config::from_map(&environment).unwrap();
+        assert_eq!(
+            config.enable_rdma,
+            cfg!(feature = "rdma") && rdma_verbs::inventory().is_ok_and(|ports| !ports.is_empty())
+        );
+        // The following assertions exercise the HTTP budget profile independently
+        // of whether the host has the optional native adapter installed.
+        config.enable_rdma = false;
+        assert_eq!(
+            config.max_threads,
+            values
+                .get("RACER_MAX_THREADS")
+                .map(|value| value.parse::<usize>().unwrap())
+                .unwrap_or(crate::config::DEFAULT_MAX_THREADS)
+        );
+        // Disk sizes stay unset so startup sizes them from the slab filesystem.
+        assert_eq!(config.slab_bytes, None);
+        assert_eq!(config.segment_bytes, None);
+        assert_eq!(config.disk_page_entries, None);
+        assert_eq!(config.checkpoint_bytes, None);
+        // Byte budgets stay unset so the runtime scales them per I/O worker.
+        for key in [
+            "RACER_PLAINTEXT_BYTES",
+            "RACER_CIPHERTEXT_BYTES",
+            "RACER_DIRTY_BYTES",
+            "RACER_REGISTERED_BYTES",
+            "RACER_REQUEST_CONTEXT_BYTES",
+        ] {
+            assert!(!values.contains_key(key), "{key}");
+        }
+        let per_worker = config.limits.clone();
+        let mut plan = four_pair_plan(&config);
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
+        let limits = size_workers(&config.limits, &mut plan, config.enable_rdma).unwrap();
+        assert_eq!(plan.pairs.len(), 5);
+        let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits.clone()));
+        let page = crate::model::PAGE_BYTES as usize;
+        // Progress floors hold one page more than the range window.
+        let pages = config.limits.range_window_pages.get() + 1;
+        for (class, floor) in [
+            (ResourceClass::Plaintext, pages * page),
+            (
+                ResourceClass::Ciphertext,
+                pages * (page + 16) + crate::store::MAX_HEADER_BYTES,
+            ),
+            (ResourceClass::DirtyCiphertext, page + 16),
+            (
+                ResourceClass::RequestContext,
+                crate::peer::protocol::MIN_REQUEST_CONTEXT_BYTES
+                    + 4 * limits.header_bytes.get().max(crate::model::MAX_FIELD_BYTES),
+            ),
+        ] {
+            let reservation = admission.reserve(None, class, floor).unwrap();
+            assert_eq!(admission.used(class), floor);
+            drop(reservation);
+            assert_eq!(admission.used(class), 0);
+        }
+        assert_eq!(limits.plaintext_bytes, per_worker.plaintext_bytes);
+        assert_eq!(limits.ciphertext_bytes, per_worker.ciphertext_bytes);
+        assert_eq!(limits.dirty_bytes, per_worker.dirty_bytes);
+        assert_eq!(
+            limits.request_context_bytes,
+            per_worker.request_context_bytes
+        );
+        assert_eq!(admission.used(ResourceClass::Registered), 0);
+        // Reducing thread cap or quotas keeps local groups and re-partitions the
+        // node budget. An impossible byte floor must fail rather than deadlock.
+        let mut too_small = config.limits.clone();
+        too_small.plaintext_bytes = NonZeroUsize::new(pages * page - 1).unwrap();
+        assert!(size_workers(&too_small, &mut plan, false).is_err());
+    }
+
+    fn operator_profile_config() -> Config {
+        let manifest = include_str!("../../../../deploy/racer/dataplane-config.yaml.tmpl");
+        let values: std::collections::HashMap<_, _> = manifest
+            .lines()
+            .filter_map(|line| line.trim().split_once(": \""))
+            .filter(|(key, _)| key.starts_with("RACER_"))
+            .map(|(key, value)| (key, value.trim_end_matches('"')))
+            .collect();
+        Config::from_lookup(|name| {
+            Ok(values
+                .get(name)
+                .map(|v| (*v).to_owned())
+                .or_else(|| match name {
+                    "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                    "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                    _ => None,
+                }))
+        })
+        .unwrap()
+    }
+
+    fn core_plan(config: &Config, cores: usize) -> AffinityPlan {
+        use crate::affinity::CpuLocation;
+        use crate::affinity::EffectiveTopology;
+        AffinityPlan::from_topology(
+            config,
+            EffectiveTopology {
+                cpus: (0..cores)
+                    .map(|cpu| CpuLocation {
+                        cpu,
+                        package: 0,
+                        core: cpu,
+                        numa_node: None,
+                    })
+                    .collect(),
+                quota: None,
+                nics: vec![],
+            },
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn operator_profile_funds_every_planned_worker_on_large_nodes() {
+        // A Standard_D64ds_v6 plans 21 I/O workers; fixed 256 MiB node-wide
+        // budgets could fund only five and crash-looped startup.
+        for rdma in [false, true] {
+            for cores in [2, 4, 8, 16, 32, 64, 96, 128, 192] {
+                let mut config = operator_profile_config();
+                config.enable_rdma = rdma;
+                let mut plan = core_plan(&config, cores);
+                let planned = plan.pairs.len();
+                assert!(
+                    cores < 64 || planned > 10,
+                    "cores={cores} planned={planned}"
+                );
+                config.limits = crate::sizing::scale(&config.limits, planned).unwrap();
+                size_workers(&config.limits, &mut plan, rdma)
+                    .unwrap_or_else(|error| panic!("cores={cores} rdma={rdma}: {error:?}"));
+                assert_eq!(plan.pairs.len(), planned, "cores={cores} rdma={rdma}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_small_node_budget_still_rejects_large_plan() {
+        // A 256 MiB node-wide plaintext budget must fail below the half floor.
+        let mut config = operator_profile_config();
+        config.enable_rdma = false;
+        let mut plan = core_plan(&config, 64);
+        assert!(plan.pairs.len() > 10);
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
+        config.limits.plaintext_bytes = NonZeroUsize::new(256 * 1024 * 1024).unwrap();
+        assert_eq!(
+            size_workers(&config.limits, &mut plan, false).unwrap_err(),
+            Error::InvalidConfiguration
+        );
+    }
+
+    fn four_pair_plan(config: &Config) -> AffinityPlan {
+        use crate::affinity::CpuLocation;
+        use crate::affinity::EffectiveTopology;
+        let plan = AffinityPlan::from_topology(
+            config,
+            EffectiveTopology {
+                cpus: (0..8)
+                    .map(|cpu| CpuLocation {
+                        cpu,
+                        package: 0,
+                        core: cpu,
+                        numa_node: None,
+                    })
+                    .collect(),
+                quota: None,
+                nics: vec![],
+            },
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan.pairs.len(), 5);
+        plan
+    }
+
+    #[test]
+    fn smt_startup_final_count_partitions_live_budgets_and_obeys_memory_floors() {
+        use crate::affinity::CpuLocation;
+        use crate::affinity::EffectiveTopology;
+        for (allow_smt, expected) in [(false, 3), (true, 5)] {
+            let mut config = Config::from_lookup(|name| {
+                Ok(match name {
+                    "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                    "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                    "RACER_NEIGHBOR_CONNECTIONS_PER_WORKER" => Some("16".into()),
+                    _ => None,
+                })
+            })
+            .unwrap();
+            config.allow_smt = allow_smt;
+            let make_plan = |config: &Config| {
+                AffinityPlan::from_topology(
+                    config,
+                    EffectiveTopology {
+                        cpus: (0..8)
+                            .map(|cpu| CpuLocation {
+                                cpu,
+                                package: 0,
+                                core: cpu % 4,
+                                numa_node: Some(0),
+                            })
+                            .collect(),
+                        quota: None,
+                        nics: vec![],
+                    },
+                    &[],
+                )
+                .unwrap()
+            };
+            let mut plan = make_plan(&config);
+            config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
+            config.limits.plaintext_bytes = NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap();
+            config.limits.ciphertext_bytes = NonZeroUsize::new(4 * 1024 * 1024 * 1024).unwrap();
+            config.limits.client_connections = NonZeroUsize::new(2048).unwrap();
+            config.limits.queue_entries = NonZeroUsize::new(1024).unwrap();
+            let limits = size_workers(&config.limits, &mut plan, config.enable_rdma).unwrap();
+            assert_eq!(plan.pairs.len(), expected);
+            for (partition, node) in [
+                (limits.plaintext_bytes, 4usize * 1024 * 1024 * 1024),
+                (limits.ciphertext_bytes, 4usize * 1024 * 1024 * 1024),
+                (limits.client_connections, 2048),
+                (limits.queue_entries, 1024),
+            ] {
+                assert_eq!(partition.get(), node / expected);
+            }
+            assert_eq!(limits.connections_per_neighbor.get(), 16);
+            let floor =
+                (config.limits.range_window_pages.get() + 1) * crate::model::PAGE_BYTES as usize;
+            config.limits.plaintext_bytes = NonZeroUsize::new(2 * floor).unwrap();
+            let mut plan = make_plan(&config);
+            let result = size_workers(&config.limits, &mut plan, false);
+            let limits = if allow_smt {
+                assert!(matches!(result, Err(Error::InvalidConfiguration)));
+                assert_eq!(plan.pairs.len(), expected);
+                super::super::partition_limits(&config.limits, 2, false).unwrap()
+            } else {
+                assert_eq!(plan.pairs.len(), 2);
+                assert_eq!(plan.crypto_groups(), vec![vec![0, 1]]);
+                result.unwrap()
+            };
+            assert_eq!(limits.plaintext_bytes.get(), floor);
+            assert_eq!(plan.crypto_groups().len(), if allow_smt { 3 } else { 1 });
+            assert!(
+                plan.pairs
+                    .iter()
+                    .all(|pair| pair.io.numa_node == pair.crypto.numa_node)
+            );
+            assert_eq!(
+                plan.pairs.iter().map(|p| p.worker).collect::<Vec<_>>(),
+                (0..if allow_smt { expected } else { 2 })
+                    .map(|id| WorkerId(id as u16))
+                    .collect::<Vec<_>>()
+            );
+            config.limits.plaintext_bytes = NonZeroUsize::new(floor - 1).unwrap();
+            assert!(size_workers(&config.limits, &mut make_plan(&config), false).is_err());
+        }
+    }
+
+    #[test]
+    fn resource_shortage_reduces_and_regroups_uneven_numa_workers() {
+        use crate::affinity::CpuLocation;
+        use crate::affinity::EffectiveTopology;
+        let mut config = default_config(false);
+        config.limits = crate::sizing::scale(&config.limits, 11).unwrap();
+        let floor =
+            (config.limits.range_window_pages.get() + 1) * crate::model::PAGE_BYTES as usize;
+        for supported in 1..=10 {
+            config.limits.plaintext_bytes = NonZeroUsize::new(supported * floor).unwrap();
+            config.limits.ciphertext_bytes = NonZeroUsize::new(1024 * 1024 * 1024).unwrap();
+            config.limits.dirty_bytes = NonZeroUsize::new(1024 * 1024 * 1024).unwrap();
+            config.limits.request_context_bytes = NonZeroUsize::new(1024 * 1024 * 1024).unwrap();
+            let mut plan = AffinityPlan::from_topology(
+                &config,
+                EffectiveTopology {
+                    cpus: (0..16)
+                        .map(|cpu| CpuLocation {
+                            cpu,
+                            core: cpu,
+                            package: 0,
+                            numa_node: Some(usize::from(cpu >= 7)),
+                        })
+                        .collect(),
+                    quota: None,
+                    nics: vec![],
+                },
+                &[],
+            )
+            .unwrap();
+            assert_eq!(plan.pairs.len(), 11);
+            let result = size_workers(&config.limits, &mut plan, false);
+            let limits = if supported < 6 {
+                assert!(matches!(result, Err(Error::InvalidConfiguration)));
+                assert_eq!(plan.pairs.len(), 11);
+                assert_eq!(
+                    super::super::partition_limits_with_cause(&config.limits, 6, false).err(),
+                    Some(("plaintext_bytes", Error::InvalidConfiguration))
+                );
+                // Partition and placement still support small plans; startup may not shed this far.
+                plan.reduce_workers(supported);
+                super::super::partition_limits(&config.limits, supported, false).unwrap()
+            } else {
+                result.unwrap()
+            };
+            assert_eq!(plan.pairs.len(), supported);
+            assert_eq!(limits.plaintext_bytes.get(), floor);
+            assert!(
+                plan.pairs
+                    .iter()
+                    .all(|pair| pair.io.numa_node == pair.crypto.numa_node)
+            );
+            for node in [Some(0), Some(1)] {
+                let io = plan
+                    .pairs
+                    .iter()
+                    .filter(|pair| pair.io.numa_node == node)
+                    .count();
+                let crypto = plan
+                    .crypto_groups()
+                    .iter()
+                    .filter(|group| plan.pairs[group[0]].crypto.numa_node == node)
+                    .count();
+                // The original seven-core node has two crypto CPUs; shrinking
+                // never invents more even when rounding five I/O shards upward.
+                assert_eq!(
+                    crypto,
+                    io.div_ceil(2).min(if node == Some(0) { 2 } else { 3 })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_node_has_one_owner_and_one_client_per_worker() {
+        let mut config = default_config(true);
+        let mut plan = four_pair_plan(&config);
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
+        let limits = size_workers(&config.limits, &mut plan, true).unwrap();
+        assert!(plan.crypto_groups().len() < plan.pairs.len());
+        let native = NativeNode::default();
+        native.place(&plan).unwrap();
+        native
+            .prepare(plan.pairs.iter().map(|pair| pair.worker), &limits)
+            .unwrap();
+        assert_eq!(native.owner_worker(), Some(plan.pairs[0].worker));
+        for pair in &plan.pairs {
+            assert_eq!(
+                native
+                    .numa(pair.worker)
+                    .unwrap()
+                    .map(|placement| placement.numa_node),
+                Some(pair.crypto.numa_node)
+            );
+            assert!(native.client(pair.worker).unwrap().is_some());
+            assert!(native.client(pair.worker).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    /// The owner runs on its own pinned thread: it sleeps without periodic
+    /// wakes while idle, a command wakes it and its op completes on the
+    /// worker side without a timer, and shutdown drains and joins it.
+    fn owner_thread_parks_idle_serves_commands_and_joins() {
+        let mut limits = default_config(true).limits;
+        limits.registered_bytes = NonZeroUsize::new(crate::rdma::BUFFER_LEN).unwrap();
+        let native = NativeNode::default();
+        native
+            .prepare(std::iter::once(WorkerId(0)), &limits)
+            .unwrap();
+        let client = native.client(WorkerId(0)).unwrap().unwrap();
+        let cpu = *racer_io::pin::current_cpus().unwrap().first().unwrap();
+        let owner = native
+            .start_owner(cpu, racer_io::WorkerCtx::host())
+            .unwrap()
+            .unwrap();
+        assert!(
+            native
+                .start_owner(cpu, racer_io::WorkerCtx::host())
+                .unwrap()
+                .is_none(),
+            "one owner per node"
+        );
+        let idle = owner.wakes();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(owner.wakes() - idle <= 1, "idle owner woke periodically");
+        // Not activated: the op fails, but the owner must still answer it.
+        let key = rdma_verbs::LinkKey {
+            peer: [1; 32],
+            rail: 0,
+        };
+        let opened = client.open(key);
+        let started = std::time::Instant::now();
+        let result = futures::executor::block_on(std::future::poll_fn(|cx| opened.poll(cx)));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(owner.wakes() > idle);
+        let started = std::time::Instant::now();
+        owner.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(client.closed() && client.drained());
+    }
+
+    #[test]
+    fn activation_turn_scales_with_registered_bytes() {
+        assert_eq!(activation_turn(0, 0), Duration::from_secs(5));
+        assert_eq!(activation_turn(1, 0), Duration::from_secs(6));
+        assert_eq!(activation_turn(1 << 30, 0), Duration::from_secs(6));
+        assert_eq!(activation_turn(32 << 30, 0), Duration::from_secs(37));
+    }
+
+    #[test]
+    /// 8 rails with 8 GiB took about 12 s of serial implicit MR creation
+    /// alone, past the old 13 s turn once pool registration was added. The
+    /// turn now leaves room for it even if the devices run serially.
+    fn activation_turn_covers_per_device_setup() {
+        assert_eq!(activation_turn(0, 1), Duration::from_secs(7));
+        assert_eq!(activation_turn(8 << 30, 8), Duration::from_secs(29));
+        let observed = Duration::from_millis(1500) * 8 + Duration::from_secs(8);
+        assert!(activation_turn(8 << 30, 8) > observed);
+        // Saturates rather than overflowing.
+        assert!(activation_turn(usize::MAX, usize::MAX) > Duration::from_secs(1 << 40));
+    }
+
+    #[test]
+    /// Failed activations back off exponentially to a cap instead of
+    /// retrying every second.
+    fn activation_retry_backs_off() {
+        assert_eq!(activation_retry_delay(0), Duration::from_secs(1));
+        assert_eq!(activation_retry_delay(1), Duration::from_secs(1));
+        assert_eq!(activation_retry_delay(2), Duration::from_secs(2));
+        assert_eq!(activation_retry_delay(3), Duration::from_secs(4));
+        assert_eq!(activation_retry_delay(7), Duration::from_secs(60));
+        assert_eq!(activation_retry_delay(u32::MAX), Duration::from_secs(60));
+        let total: Duration = (1..=20).map(activation_retry_delay).sum();
+        assert!(total > Duration::from_secs(20 * 30), "hot retry loop");
+    }
+
+    #[test]
+    fn default_worker_sizing_funds_node_wide_native_buffers() {
+        let mut config = default_config(true);
+        assert_eq!(config.limits.registered_bytes.get(), 384 * 1024 * 1024);
+        let mut plan = four_pair_plan(&config);
+        config.limits = crate::sizing::scale(&config.limits, plan.pairs.len()).unwrap();
+        let limits = size_workers(&config.limits, &mut plan, true).unwrap();
+        assert_eq!(plan.pairs.len(), 5);
+        // Threads of the budget are kept for the job thread, the Azure token
+        // refresher, diagnostics, and the RDMA owner.
+        assert_eq!(plan.max_threads, usize::MAX - 4);
+        for (worker, pair) in plan.pairs.iter().enumerate() {
+            assert_eq!(pair.worker, WorkerId(worker as u16));
+        }
+        for (partition, node) in [
+            (limits.plaintext_bytes, config.limits.plaintext_bytes),
+            (limits.ciphertext_bytes, config.limits.ciphertext_bytes),
+            (limits.dirty_bytes, config.limits.dirty_bytes),
+            (
+                limits.request_context_bytes,
+                config.limits.request_context_bytes,
+            ),
+            (limits.flights, config.limits.flights),
+            (limits.queue_entries, config.limits.queue_entries),
+            (limits.client_connections, config.limits.client_connections),
+            (limits.metadata_entries, config.limits.metadata_entries),
+        ] {
+            assert_eq!(partition.get(), node.get() / plan.pairs.len());
+            assert!(partition.get() * plan.pairs.len() <= node.get());
+        }
+        assert_eq!(limits.range_window_pages, config.limits.range_window_pages);
+        assert_eq!(
+            limits.connections_per_neighbor,
+            config.limits.connections_per_neighbor
+        );
+
+        // Registered memory is one node-wide pool, never divided per worker.
+        assert_eq!(limits.registered_bytes, config.limits.registered_bytes);
+        assert_eq!(
+            buffer_count(&limits),
+            5 * 384 * 1024 * 1024 / crate::rdma::BUFFER_LEN
+        );
+        let native = NativeNode::default();
+        native
+            .prepare(plan.pairs.iter().map(|p| p.worker), &limits)
+            .unwrap();
+        for pair in &plan.pairs {
+            assert!(native.client(pair.worker).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn native_worker_sizing_requires_one_node_wide_buffer() {
+        let mut config = default_config(true);
+        config.limits =
+            crate::sizing::scale(&config.limits, four_pair_plan(&config).pairs.len()).unwrap();
+        let buffer = crate::rdma::BUFFER_LEN;
+        for (budget, expected) in [
+            (1, 0),
+            (16 * 1024 * 1024 + 16, 0),
+            (buffer, 1),
+            (2 * buffer - 1, 1),
+            (2 * buffer, 2),
+            (3 * buffer + 3, 3),
+        ] {
+            config.limits.registered_bytes = NonZeroUsize::new(budget).unwrap();
+            let mut plan = four_pair_plan(&config);
+            let result = size_workers(&config.limits, &mut plan, true);
+            assert_eq!(plan.pairs.len(), 5, "budget={budget}");
+            if expected == 0 {
+                assert!(
+                    matches!(result, Err(Error::InvalidConfiguration)),
+                    "budget={budget}"
+                );
+                assert_eq!(
+                    super::super::partition_limits_with_cause(&config.limits, 1, true).err(),
+                    Some(("registered_bytes", Error::InvalidConfiguration))
+                );
+            } else {
+                let limits = result.unwrap();
+                assert_eq!(buffer_count(&limits), expected, "budget={budget}");
+                assert_eq!(limits.registered_bytes.get(), budget);
+            }
+        }
+        let mut plan = four_pair_plan(&config);
+        plan.pairs.clear();
+        assert!(matches!(
+            size_workers(&config.limits, &mut plan, true),
+            Err(Error::InvalidConfiguration)
+        ));
+    }
+
+    #[test]
+    fn http_worker_sizing_ignores_unused_native_capacity() {
+        let mut config = default_config(false);
+        config.limits =
+            crate::sizing::scale(&config.limits, four_pair_plan(&config).pairs.len()).unwrap();
+        for budget in [1, 128 * 1024 * 1024] {
+            config.limits.registered_bytes = NonZeroUsize::new(budget).unwrap();
+            let mut plan = four_pair_plan(&config);
+            let limits = size_workers(&config.limits, &mut plan, false).unwrap();
+            assert_eq!(plan.pairs.len(), 5);
+            assert_eq!(limits.registered_bytes, config.limits.registered_bytes);
+            assert_eq!(
+                limits.plaintext_bytes.get(),
+                config.limits.plaintext_bytes.get() / 5
+            );
+            // Native sizing must still honor all the existing non-native floors.
+            let metadata_entries = config.limits.metadata_entries;
+            config.limits.metadata_entries = NonZeroUsize::new(2).unwrap();
+            for rdma in [false, true] {
+                if rdma && budget == 1 {
+                    continue;
+                }
+                let mut plan = four_pair_plan(&config);
+                assert!(matches!(
+                    size_workers(&config.limits, &mut plan, rdma),
+                    Err(Error::InvalidConfiguration)
+                ));
+                assert_eq!(plan.pairs.len(), 5);
+                let limits = super::super::partition_limits(&config.limits, 2, rdma).unwrap();
+                assert_eq!(limits.metadata_entries.get(), 1);
+            }
+            config.limits.metadata_entries = metadata_entries;
+        }
+    }
+
+    #[test]
+    fn native_preparation_funds_one_buffer_or_falls_back_to_http() {
+        let mut limits = default_config(true).limits;
+        let buffer = crate::rdma::BUFFER_LEN;
+        for (budget, funded) in [(buffer - 1, false), (buffer, true), (2 * buffer, true)] {
+            limits.registered_bytes = NonZeroUsize::new(budget).unwrap();
+            let native = NativeNode::default();
+            native
+                .prepare([WorkerId(0), WorkerId(1)].into_iter(), &limits)
+                .unwrap();
+            assert_eq!(native.client(WorkerId(1)).unwrap().is_some(), funded);
+            assert_eq!(native.owner_worker(), funded.then_some(WorkerId(0)));
+        }
+    }
+
+    #[test]
+    fn native_activation_exhaustion_fails_closed_and_rolls_back_partial_quota() {
+        let mut limits = default_config(true).limits;
+        limits.registered_bytes = NonZeroUsize::new(4 * crate::rdma::BUFFER_LEN).unwrap();
+        let native = NativeNode::default();
+        native
+            .prepare(std::iter::once(WorkerId(0)), &limits)
+            .unwrap();
+        let links = crate::rdma::Links::new(
+            native.client(WorkerId(0)).unwrap().unwrap(),
+            native.link_node(),
+            NodeId("node".into()),
+            None,
+            racer_io::WorkerCtx::host(),
+        );
+        let admission = flow_control::Quotas::new(AdmissionPolicy::new(limits.clone()));
+        // Activation registers the whole pool of each rail, so hold enough
+        // that it does not fit.
+        let first = 4 * crate::rdma::BUFFER_LEN;
+        let held_bytes = limits.registered_bytes.get() - first + 1;
+        let held = admission
+            .reserve(None, ResourceClass::Registered, held_bytes)
+            .unwrap();
+        let startup = scope(&racer_io::Clock::host(), Duration::from_secs(10)).unwrap();
+        let publication = vec![racer_wire::control::RailMapping {
+            device: "missing".into(),
+            port: 1,
+            gid: None,
+            rail: RailId(0),
+            numa_node: None,
+        }];
+        assert!(matches!(
+            futures::executor::block_on(links.activate(
+                publication,
+                &admission,
+                limits.registered_bytes.get(),
+                &startup,
+            )),
+            Err(Error::Overloaded)
+        ));
+        assert_eq!(admission.used(ResourceClass::Registered), held_bytes);
+        assert!(!links.rail_ready(RailId(0)));
+        assert!(links.node().settled());
+        drop(held);
+        assert_eq!(admission.used(ResourceClass::Registered), 0);
+    }
+
+    fn configured() -> Application {
+        let mut config = Config::from_lookup(|name| {
+            Ok(match name {
+                "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                "RACER_ENABLE_RDMA" => Some("true".into()),
+                "RACER_MAX_THREADS" => Some("5".into()),
+                _ => None,
+            })
+        })
+        .unwrap();
+        // Stand in only for the identity returned by authenticated enrollment.
+        config.node = NodeId("00000000-0000-4000-8000-000000000002".into());
+        fixture_storage(&mut config);
+        let mut app = Application::assemble(config).unwrap();
+        app.discovered_nics = vec![racer_wire::control::RailMapping {
+            device: "missing".into(),
+            port: 1,
+            gid: Some([1; 16]),
+            rail: RailId(7),
+            numa_node: None,
+        }];
+        app
+    }
+
+    fn worker(
+        env: &racer_io::Env,
+        app: &Application,
+        aligned: bool,
+        published_rails: bool,
+    ) -> (WorkerApplication, CryptoRuntime) {
+        app.node
+            .native
+            .prepare(std::iter::once(WorkerId(0)), &app.limits)
+            .unwrap();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            app.limits.clone(),
+        )));
+        let (io, engine) = security::pair(WorkerId(0), 0, app.limits.queue_entries);
+        let runtime = WorkerRuntime {
+            reactor: Rc::new(Reactor::new(admission.clone(), env)),
+            admission,
+            crypto: Rc::new(CryptoClient::new(io)),
+        };
+        let mut worker = WorkerApplication::assemble(
+            &app.config,
+            app.node.clone(),
+            WorkerId(0),
+            runtime,
+            app.discovered_nics.clone(),
+        )
+        .unwrap();
+        worker.rdma.discovered_nics = app.discovered_nics.clone();
+        worker.rdma.sysfs = std::path::PathBuf::from("/nonexistent-racer-test-sysfs");
+        worker
+            .snapshots
+            .apply(
+                Publication {
+                    pools: Vec::new(),
+                    schema_version: racer_wire::control::SCHEMA_VERSION,
+                    cluster: app.config.cluster.clone(),
+                    sequence: PublicationSequence(1),
+                    membership_version: MembershipVersion(1),
+                    members: vec![racer_wire::control::Member {
+                        node: app.config.node.clone(),
+                        shares: std::num::NonZeroU32::new(1).unwrap(),
+                        peer_endpoint: "127.0.0.1:7443".into(),
+                        rails: if published_rails && aligned {
+                            app.discovered_nics.clone()
+                        } else {
+                            vec![]
+                        },
+                        site: "site1".into(),
+                    }],
+                    caches: vec![],
+                }
+                .with_default_pool(),
+            )
+            .unwrap();
+        (
+            worker,
+            CryptoRuntime {
+                port: engine,
+                ctx: racer_io::WorkerCtx::host(),
+            },
+        )
+    }
+
+    #[test]
+    fn native_worker_selects_only_funded_local_rails_and_recovers() {
+        use rdma_verbs::simulation::Device;
+        use rdma_verbs::simulation::Simulation;
+        let sim = Simulation::new();
+        let simulated = sim
+            .with_devices(vec![Device::new("test-device", [1; 16])])
+            .unwrap();
+        let _devices = simulated.enter();
+        let env = racer_io::Env::host();
+        let mut app = configured();
+        app.discovered_nics[0].device = "test-device".into();
+        let (mut worker, engine) = worker(&env, &app, true, true);
+        assert_eq!(worker.native_publication().unwrap().len(), 1);
+        let mut service = test_owner(&app, engine);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        for _ in 0..20 {
+            worker.poll_native(&mut cx).unwrap();
+            service
+                .poll_budgeted(&mut Context::from_waker(futures::task::noop_waker_ref()), 8)
+                .unwrap();
+        }
+        assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        let charged = worker.runtime.admission.used(ResourceClass::Registered);
+        assert!(charged > 0);
+        worker.links.as_ref().unwrap().close();
+        worker.rdma.actual_rails.clear();
+        service
+            .poll_budgeted(
+                &mut Context::from_waker(futures::task::noop_waker_ref()),
+                256,
+            )
+            .unwrap();
+        assert_eq!(worker.runtime.admission.used(ResourceClass::Registered), 0);
+        worker.rdma.retry = racer_io::Clock::host().now();
+        for _ in 0..20 {
+            worker.poll_native(&mut cx).unwrap();
+            service
+                .poll_budgeted(&mut Context::from_waker(futures::task::noop_waker_ref()), 8)
+                .unwrap();
+        }
+        assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        assert_eq!(
+            worker.runtime.admission.used(ResourceClass::Registered),
+            charged
+        );
+        worker
+            .snapshots
+            .apply(
+                Publication {
+                    pools: Vec::new(),
+                    schema_version: racer_wire::control::SCHEMA_VERSION,
+                    cluster: app.config.cluster.clone(),
+                    sequence: PublicationSequence(2),
+                    membership_version: MembershipVersion(2),
+                    members: vec![racer_wire::control::Member {
+                        node: app.config.node.clone(),
+                        shares: std::num::NonZeroU32::new(1).unwrap(),
+                        peer_endpoint: "127.0.0.1:7443".into(),
+                        rails: vec![],
+                        site: "site1".into(),
+                    }],
+                    caches: vec![],
+                }
+                .with_default_pool(),
+            )
+            .unwrap();
+        worker
+            .refresh_snapshot(&scope(&racer_io::Clock::host(), Duration::from_secs(1)).unwrap())
+            .unwrap();
+        assert!(worker.rdma.actual_rails.is_empty());
+        assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        service
+            .poll_budgeted(
+                &mut Context::from_waker(futures::task::noop_waker_ref()),
+                256,
+            )
+            .unwrap();
+        assert_eq!(worker.runtime.admission.used(ResourceClass::Registered), 0);
+        drop(service);
+        assert_eq!(sim.live_resources(), 0);
+    }
+    #[test]
+    /// Regression: a healthy rail is never reported lost when the node's
+    /// published rail number differs from the inventory's reservation for
+    /// its device (the inventory also holds ports the mapping excludes,
+    /// sorted first). The probe used to read another device's key by rail
+    /// number and looped between lost and active forever.
+    fn healthy_device_with_shifted_inventory_rail_is_not_lost() {
+        use crate::telemetry::Event;
+        use rdma_verbs::simulation::Device;
+        use rdma_verbs::simulation::Simulation;
+        use std::os::unix::fs::symlink;
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Scratch(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("shifted-rail-{}", std::process::id())),
+        );
+        let root = dir.0.join("infiniband");
+        let pci = dir.0.join("7870:00:00.0");
+        let other_pci = dir.0.join("0000:d2:00.0");
+        std::fs::create_dir_all(&pci).unwrap();
+        std::fs::create_dir_all(&other_pci).unwrap();
+        for (name, target) in [("test-device", &pci), ("ibp210s0f0", &other_pci)] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            symlink(target, root.join(name).join("device")).unwrap();
+        }
+        let sim = Simulation::new();
+        let simulated = sim
+            .with_devices(vec![Device::new("test-device", [1; 16])])
+            .unwrap();
+        let _devices = simulated.enter();
+        let env = racer_io::Env::host();
+        let mut app = configured();
+        app.discovered_nics[0].device = "test-device".into();
+        app.discovered_nics[0].rail = RailId(0);
+        let mut excluded = app.discovered_nics[0].clone();
+        excluded.device = "ibp210s0f0".into();
+        // The excluded port takes inventory rail 0; the published device
+        // gets inventory rail 1 but is published as rail 0.
+        app.node
+            .inventory
+            .update_keyed(vec![
+                (excluded, Some("0000:d2:00.0".into())),
+                (app.discovered_nics[0].clone(), Some("7870:00:00.0".into())),
+            ])
+            .unwrap();
+        let (mut worker, engine) = worker(&env, &app, true, true);
+        worker.rdma.sysfs = root.clone();
+        let mut service = test_owner(&app, engine);
+        let mut run = |worker: &mut WorkerApplication| {
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            for _ in 0..20 {
+                worker.poll_native(&mut cx).unwrap();
+                service.poll_budgeted(&mut cx, 64).unwrap();
+            }
+        };
+        run(&mut worker);
+        let links = worker.links.clone().unwrap();
+        assert!(links.rail_ready(RailId(0)));
+        let metrics = worker.telemetry.metrics.clone();
+        for _ in 0..3 {
+            worker.rdma.rail_probe = worker.ctx().now();
+            run(&mut worker);
+        }
+        assert!(links.rail_ready(RailId(0)));
+        assert!(worker.rdma.lost.is_none());
+        assert_eq!(metrics.count(Event::RdmaDeviceLoss), 0);
+    }
+
+    #[test]
+    /// An inventory refresh while a registration-mode (MANA) rail is active,
+    /// as enrollment renewal does, keeps listing the rail, so it neither
+    /// changes the inventory generation nor tears RDMA down. Discovery used
+    /// to start a second connection manager listener on the active address,
+    /// which fails, so the refresh published no rail and RDMA stayed
+    /// inactive until the process restarted.
+    fn inventory_refresh_keeps_an_active_registration_rail() {
+        use rdma_verbs::simulation::{Device, Profile, Simulation, default_profile};
+        let _profile = default_profile(Profile::Registration);
+        let sim = Simulation::new();
+        let simulated = sim
+            .with_devices(vec![Device::new(
+                "mana0",
+                [10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1],
+            )])
+            .unwrap();
+        let _devices = simulated.enter();
+        let env = racer_io::Env::host();
+        let mut app = configured();
+        let initial = app.node.inventory.refresh().unwrap();
+        assert_eq!(initial.nics.len(), 1);
+        app.discovered_nics = initial.nics.clone();
+        let (mut worker, engine) = worker(&env, &app, true, true);
+        let mut service = test_owner(&app, engine);
+        let mut run = |worker: &mut WorkerApplication| {
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            for _ in 0..20 {
+                worker.poll_native(&mut cx).unwrap();
+                service.poll_budgeted(&mut cx, 64).unwrap();
+            }
+        };
+        run(&mut worker);
+        let links = worker.links.clone().unwrap();
+        let rail = initial.nics[0].rail;
+        assert!(links.rail_ready(rail));
+        let refreshed = app.node.inventory.refresh().unwrap();
+        assert_eq!(refreshed.nics, initial.nics);
+        assert_eq!(refreshed.generation, initial.generation);
+        run(&mut worker);
+        assert!(links.rail_ready(rail));
+        assert!(!worker.rdma.actual_rails.is_empty());
+        assert_eq!(worker.rdma.waiting, None);
+    }
+
+    #[test]
+    /// An inventory refresh that finds no port leaves RDMA inactive; the
+    /// worker records why, so it is logged rather than silent.
+    fn inventory_refresh_without_ports_records_why_rdma_waits() {
+        use rdma_verbs::simulation::{Device, Simulation};
+        let sim = Simulation::new();
+        let simulated = sim
+            .with_devices(vec![Device::new("test-device", [1; 16])])
+            .unwrap();
+        let _devices = simulated.enter();
+        let env = racer_io::Env::host();
+        let mut app = configured();
+        let initial = app.node.inventory.refresh().unwrap();
+        assert_eq!(initial.nics.len(), 1);
+        app.discovered_nics = initial.nics.clone();
+        let (mut worker, engine) = worker(&env, &app, true, true);
+        let mut service = test_owner(&app, engine);
+        let mut run = |worker: &mut WorkerApplication| {
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            for _ in 0..20 {
+                worker.poll_native(&mut cx).unwrap();
+                service.poll_budgeted(&mut cx, 64).unwrap();
+            }
+        };
+        run(&mut worker);
+        assert!(!worker.rdma.actual_rails.is_empty());
+        app.node.inventory.update(Vec::new()).unwrap();
+        run(&mut worker);
+        assert!(worker.rdma.actual_rails.is_empty());
+        assert!(worker.rdma.lost.is_none());
+        assert_eq!(
+            worker.rdma.waiting.as_deref(),
+            Some("publication_empty:discovered=0")
+        );
+    }
+
+    /// Apply a publication listing this node with `rails`.
+    fn publish_rails(
+        worker: &mut WorkerApplication,
+        app: &Application,
+        sequence: u64,
+        rails: Vec<racer_wire::control::RailMapping>,
+    ) {
+        worker
+            .snapshots
+            .apply(
+                Publication {
+                    pools: Vec::new(),
+                    schema_version: racer_wire::control::SCHEMA_VERSION,
+                    cluster: app.config.cluster.clone(),
+                    sequence: PublicationSequence(sequence),
+                    membership_version: MembershipVersion(sequence),
+                    members: vec![racer_wire::control::Member {
+                        node: app.config.node.clone(),
+                        shares: std::num::NonZeroU32::new(1).unwrap(),
+                        peer_endpoint: "127.0.0.1:7443".into(),
+                        rails,
+                        site: "site1".into(),
+                    }],
+                    caches: vec![],
+                }
+                .with_default_pool(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    /// Regression: a failed activation withdraws the rails, and the retry
+    /// still activates once membership lists none for this node.
+    fn failed_activation_retries_after_membership_withdrawal() {
+        use rdma_verbs::simulation::Device;
+        use rdma_verbs::simulation::Simulation;
+        let sim = Simulation::new()
+            .with_devices(vec![Device::new("test-device", [1; 16])])
+            .unwrap();
+        let _devices = sim.enter();
+        let env = racer_io::Env::host();
+        let mut app = configured();
+        app.discovered_nics[0].device = "test-device".into();
+        let (mut worker, engine) = worker(&env, &app, true, true);
+        let mut service = test_owner(&app, engine);
+        sim.implicit_odp(false);
+        let mut run = |worker: &mut WorkerApplication| {
+            worker.rdma.retry = worker.ctx().now();
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            for _ in 0..20 {
+                worker.poll_native(&mut cx).unwrap();
+                service.poll_budgeted(&mut cx, 64).unwrap();
+            }
+        };
+        run(&mut worker);
+        assert!(worker.rdma.withdrawn);
+        publish_rails(&mut worker, &app, 2, Vec::new());
+        sim.implicit_odp(true);
+        run(&mut worker);
+        assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        assert!(!worker.rdma.withdrawn);
+    }
+
+    #[test]
+    /// A failed activation backs off exponentially before the next attempt
+    /// instead of retrying every second, and a success resets the backoff.
+    fn failed_activation_backs_off_and_success_resets() {
+        use rdma_verbs::simulation::Device;
+        use rdma_verbs::simulation::Simulation;
+        let sim = Simulation::new()
+            .with_devices(vec![Device::new("new", [2; 16])])
+            .unwrap();
+        let _devices = sim.enter();
+        let env = racer_io::Env::host();
+        let app = configured();
+        let (mut worker, engine) = worker(&env, &app, true, true);
+        let mut service = test_owner(&app, engine);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let publication = racer_wire::control::Publication {
+            pools: Vec::new(),
+            schema_version: racer_wire::control::SCHEMA_VERSION,
+            cluster: app.config.cluster.clone(),
+            sequence: PublicationSequence(2),
+            membership_version: MembershipVersion(2),
+            members: vec![racer_wire::control::Member {
+                node: app.config.node.clone(),
+                shares: std::num::NonZeroU32::new(1).unwrap(),
+                peer_endpoint: "127.0.0.1:7443".into(),
+                rails: vec![racer_wire::control::RailMapping {
+                    device: "new".into(),
+                    port: 1,
+                    gid: None,
+                    rail: RailId(7),
+                    numa_node: None,
+                }],
+                site: "site1".into(),
+            }],
+            caches: vec![],
+        }
+        .with_default_pool();
+        worker.snapshots.apply(publication).unwrap();
+        app.node.inventory.update(crate::rdma::inventory()).unwrap();
+        // Without implicit ODP every activation fails.
+        sim.implicit_odp(false);
+        let mut attempt = |worker: &mut WorkerApplication| {
+            worker.rdma.retry = racer_io::Clock::host().now();
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            for _ in 0..20 {
+                worker.poll_native(&mut cx).unwrap();
+                service.poll_budgeted(&mut cx, 8).unwrap();
+                if worker.rdma.task.is_none() && worker.rdma.retry > worker.ctx().now() {
+                    break;
+                }
+            }
+        };
+        for failures in 1..=3u32 {
+            attempt(&mut worker);
+            assert_eq!(worker.rdma.failures, failures);
+            let wait = worker.rdma.retry - worker.ctx().now();
+            assert!(wait > activation_retry_delay(failures) - Duration::from_millis(500));
+            assert!(wait <= activation_retry_delay(failures));
+            // Polling again before the retry time starts nothing.
+            worker.poll_native(&mut cx).unwrap();
+            assert!(worker.rdma.task.is_none(), "retried before the backoff");
+        }
+        assert!(worker.rdma.actual_rails.is_empty());
+        sim.implicit_odp(true);
+        attempt(&mut worker);
+        assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        assert_eq!(worker.rdma.failures, 0);
+    }
+
+    #[test]
+    fn duplicate_discovery_cannot_activate_a_binding() {
+        let mut app = configured();
+        app.discovered_nics.push(app.discovered_nics[0].clone());
+        assert!(
+            crate::rdma::select_worker(&app.discovered_nics[..1], &app.discovered_nics, 0, None, 1)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn local_configuration_does_not_enable_unaligned_or_unmapped_membership() {
+        let env = racer_io::Env::host();
+        for (aligned, mapped, published_rails) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut app = configured();
+            if !mapped {
+                app.discovered_nics.clear();
+            }
+            let (mut worker, _engine) = worker(&env, &app, aligned, published_rails);
+            futures::executor::block_on(worker.activate_native(
+                &scope(&racer_io::Clock::host(), Duration::from_secs(1)).unwrap(),
+            ))
+            .unwrap();
+            assert!(worker.rdma.actual_rails.is_empty());
+            assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+            assert_eq!(worker.runtime.admission.used(ResourceClass::Registered), 0);
+        }
+    }
+
+    #[test]
+    fn local_configuration_cannot_replace_missing_local_membership() {
+        let env = racer_io::Env::host();
+        let app = configured();
+        let (mut worker, _engine) = worker(&env, &app, true, true);
+        worker
+            .snapshots
+            .apply(
+                Publication {
+                    pools: Vec::new(),
+                    schema_version: racer_wire::control::SCHEMA_VERSION,
+                    cluster: app.config.cluster.clone(),
+                    sequence: PublicationSequence(2),
+                    membership_version: MembershipVersion(2),
+                    members: vec![],
+                    caches: vec![],
+                }
+                .with_default_pool(),
+            )
+            .unwrap();
+        // Not a member yet (a new node joins only once it serves): startup continues without native rails, and local
+        // configuration does not stand in for the missing membership.
+        assert_eq!(
+            futures::executor::block_on(worker.activate_native(
+                &scope(&racer_io::Clock::host(), Duration::from_secs(1)).unwrap()
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            worker.native_publication(),
+            Err(Error::IncompatibleMembership)
+        );
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        worker.rdma.retry = racer_io::Clock::host().now();
+        worker.poll_native(&mut cx).unwrap();
+        assert!(worker.rdma.task.is_none());
+        assert!(worker.rdma.actual_rails.is_empty());
+        assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        assert_eq!(worker.runtime.admission.used(ResourceClass::Registered), 0);
+    }
+
+    /// Readiness needs this node in its own membership: a new node is
+    /// listed only after it serves.
+    #[test]
+    fn membership_is_usable_only_when_it_lists_the_node() {
+        let env = racer_io::Env::host();
+        let app = configured();
+        let (mut worker, _engine) = worker(&env, &app, true, true);
+        let listed = worker.snapshots.current().unwrap();
+        worker.snapshot_sequence = Some(listed.sequence);
+        assert!(worker.membership_usable(Some(&listed)));
+        assert!(!worker.membership_usable(None));
+        worker
+            .snapshots
+            .apply(
+                Publication {
+                    pools: Vec::new(),
+                    schema_version: racer_wire::control::SCHEMA_VERSION,
+                    cluster: app.config.cluster.clone(),
+                    sequence: PublicationSequence(2),
+                    membership_version: MembershipVersion(2),
+                    members: vec![],
+                    caches: vec![],
+                }
+                .with_default_pool(),
+            )
+            .unwrap();
+        let unlisted = worker.snapshots.current().unwrap();
+        worker.snapshot_sequence = Some(unlisted.sequence);
+        assert!(!worker.membership_usable(Some(&unlisted)));
+        // A snapshot this worker has not applied is not usable either.
+        worker.snapshot_sequence = Some(unlisted.sequence);
+        assert!(!worker.membership_usable(Some(&listed)));
+    }
+
+    /// A node admitted after it started activates its rails from the
+    /// publication that first lists it.
+    #[test]
+    fn native_activates_once_membership_lists_the_node() {
+        use rdma_verbs::simulation::Device;
+        use rdma_verbs::simulation::Simulation;
+        let sim = Simulation::new();
+        let simulated = sim
+            .with_devices(vec![Device::new("test-device", [1; 16])])
+            .unwrap();
+        let _devices = simulated.enter();
+        let env = racer_io::Env::host();
+        let mut app = configured();
+        app.discovered_nics[0].device = "test-device".into();
+        let (mut worker, engine) = worker(&env, &app, true, true);
+        let listed = worker.snapshots.current().unwrap().membership.clone();
+        worker
+            .snapshots
+            .apply(
+                Publication {
+                    pools: Vec::new(),
+                    schema_version: racer_wire::control::SCHEMA_VERSION,
+                    cluster: app.config.cluster.clone(),
+                    sequence: PublicationSequence(2),
+                    membership_version: MembershipVersion(2),
+                    members: vec![],
+                    caches: vec![],
+                }
+                .with_default_pool(),
+            )
+            .unwrap();
+        assert_eq!(
+            futures::executor::block_on(worker.activate_native(
+                &scope(&racer_io::Clock::host(), Duration::from_secs(1)).unwrap()
+            )),
+            Ok(())
+        );
+        let mut service = test_owner(&app, engine);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        worker.rdma.retry = racer_io::Clock::host().now();
+        worker.poll_native(&mut cx).unwrap();
+        assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        let member = listed.member(&app.config.node).unwrap().clone();
+        worker
+            .snapshots
+            .apply(
+                Publication {
+                    pools: Vec::new(),
+                    schema_version: racer_wire::control::SCHEMA_VERSION,
+                    cluster: app.config.cluster.clone(),
+                    sequence: PublicationSequence(3),
+                    membership_version: MembershipVersion(3),
+                    members: vec![racer_wire::control::Member {
+                        node: app.config.node.clone(),
+                        shares: member.shares,
+                        peer_endpoint: member.peer_endpoint.clone(),
+                        rails: app.discovered_nics.clone(),
+                        site: member.site.clone(),
+                    }],
+                    caches: vec![],
+                }
+                .with_default_pool(),
+            )
+            .unwrap();
+        worker.rdma.retry = racer_io::Clock::host().now();
+        for _ in 0..20 {
+            worker.poll_native(&mut cx).unwrap();
+            service
+                .poll_budgeted(&mut Context::from_waker(futures::task::noop_waker_ref()), 8)
+                .unwrap();
+        }
+        assert!(worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+    }
+
+    fn activation_falls_back(env: &racer_io::Env) {
+        let app = configured();
+        assert_eq!(app.discovered_nics[0].device, "missing");
+        let (mut worker, engine) = worker(env, &app, true, true);
+        let admission = worker.runtime.admission.clone();
+        let startup = scope(&env.ctx.clock, Duration::from_secs(10)).unwrap();
+        let mut activation = Box::pin(worker.activate_native(&startup));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(
+            activation.as_mut().poll(&mut cx).is_pending(),
+            "explicit configuration must reach paired native provisioning"
+        );
+        assert!(admission.used(ResourceClass::Registered) > 0);
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    let mut service = test_owner(&app, engine);
+                    service
+                        .poll_budgeted(&mut Context::from_waker(futures::task::noop_waker_ref()), 1)
+                        .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+        assert!(matches!(
+            activation.as_mut().poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        drop(activation);
+        assert!(worker.rdma.actual_rails.is_empty());
+        assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        assert!(!worker.links.as_ref().unwrap().rail_ready(RailId(7)));
+        assert_eq!(admission.used(ResourceClass::Registered), 0);
+    }
+
+    #[cfg(not(feature = "rdma"))]
+    #[test]
+    fn configured_activation_without_loader_keeps_http_available() {
+        let env = racer_io::Env::host();
+        activation_falls_back(&env);
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    #[ignore = "requires actual ABI v11 libibverbs adapter and zero usable type-2B ports"]
+    fn configured_native_no_device_activation_keeps_http_available() {
+        // Enforce the environment before testing app fallback; missing libraries
+        // or a hardware-capable host must not masquerade as no-device coverage.
+        unsafe {
+            let library = libc::dlopen(
+                c"librdma_verbs.so.1".as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            );
+            assert!(!library.is_null(), "real native library must load");
+            let abi = libc::dlsym(library, c"rdma_verbs_abi".as_ptr());
+            let discover = libc::dlsym(library, c"rdma_verbs_discover".as_ptr());
+            assert!(!abi.is_null() && !discover.is_null());
+            let abi: unsafe extern "C" fn() -> u32 = std::mem::transmute(abi);
+            let discover: unsafe extern "C" fn(*mut libc::c_void, u32) -> libc::c_int =
+                std::mem::transmute(discover);
+            assert_eq!(abi(), 11, "native adapter ABI");
+            assert_eq!(
+                discover(std::ptr::null_mut(), 0),
+                0,
+                "test requires zero usable ports"
+            );
+            assert_eq!(libc::dlclose(library), 0);
+        }
+        activation_falls_back(&racer_io::Env::host());
+    }
+}

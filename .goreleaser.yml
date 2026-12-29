@@ -7,8 +7,8 @@ before:
     # goreleaser fans builds out across goos/goarch concurrently.
     - make machina-manifests VERSION={{ .Tag }}
     - make token-refresher-manifests VERSION={{ .Tag }}
+    - make centerpivot-manifests VERSION={{ .Tag }}
     - make net-manifests VERSION={{ .Tag }}
-    - make unbounded-storage-supervisor-manifests VERSION={{ .Tag }}
     - make unbounded-operator-manifests VERSION={{ .Tag }}
 
 builds:
@@ -46,7 +46,7 @@ builds:
       - arm64
 
   - id: agent-artifacts-builder
-    main: ./hack/cmd/agent-artifacts-builder
+    main: ./cmd/agent-artifacts-builder
     binary: agent-artifacts-builder
     env:
       - CGO_ENABLED=0
@@ -94,9 +94,21 @@ archives:
     formats:
       - tar.gz
     name_template: "unbounded-agent-{{ .Os }}-{{ .Arch }}"
+    # Only the binary until #1094: agents from before the fix for #1093 reject
+    # AgentUpgrade archives holding any other file. Leaving `files` out would
+    # add LICENSE* and README*; `none*` matches nothing.
     files:
-      - LICENSE
-      - NOTICE
+      - none*
+
+  # Direct-download consumers can use the agent without extracting an archive.
+  # These binaries are included in checksums.txt alongside the existing archives.
+  # Binary outputs carry no extra files.
+  - id: unbounded-agent-binary
+    ids:
+      - unbounded-agent
+    formats:
+      - binary
+    name_template: "unbounded-agent-{{ .Os }}-{{ .Arch }}"
 
   - id: agent-artifacts-builder
     ids:

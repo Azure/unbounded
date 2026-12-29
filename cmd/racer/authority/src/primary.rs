@@ -1,0 +1,860 @@
+//! The primary: one seat holder that observes the cluster, commits durable
+//! state, and maintains discovery.
+//!
+//! Holding the primary Lease does not authorize writes by itself. The first
+//! commit records this term in the state Secret. Every commit re-reads the
+//! Secret, checks the term, and checks the Lease is still fresh by the
+//! monotonic clock. Those decisions are made by the pure
+//! [`crate::rules::shell::Shell`]; this module interprets its effects.
+
+use crate::rules::primary::{Contend, Inventory, PassInputs, PassPlan, discovery, plan_pass};
+use crate::{
+    annotations,
+    kube::{KubeError, paths, str_at},
+    lease, limits,
+    rt::{self, Signal},
+    rules::{
+        catalog::CacheInfo,
+        election::{self, LeaseObservation, Observer},
+        keyring::Policy,
+        members::{NodeInfo, Ownership, PodInfo},
+        publication::Image,
+        shell::{Effect, Event, PutResult, Shell},
+        state::{self, StateError, StateRecord, Term},
+    },
+    seat::{self, install_record, state_markers_match},
+    shared::{Seat, SeatHolder, Shared},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+/// Reconcile at least this often.
+const RESYNC: Duration = Duration::from_secs(30);
+
+/// Coalesce bursts of changes.
+const DEBOUNCE: Duration = Duration::from_secs(1);
+
+fn unix_now() -> u64 {
+    crate::rt::wall_now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn seat_mine(shared: &Shared, seat: &Rc<Seat>) -> bool {
+    shared
+        .seat
+        .borrow()
+        .as_ref()
+        .is_some_and(|s| Rc::ptr_eq(s, seat))
+}
+
+/// Contend for the primary Lease while holding `seat`.
+pub async fn contend(shared: Rc<Shared>, seat: Rc<Seat>) {
+    let ns = shared.config.namespace.clone();
+    let mut contend = Contend::default();
+    while seat_mine(&shared, &seat) && !shared.stopping.get() {
+        if let Ok(object) = lease::get(&shared.lease_api, &ns, annotations::PRIMARY_LEASE).await {
+            let obs = lease::observe(&object);
+            if contend.observe(&obs, crate::rt::now(), seat_mine(&shared, &seat)) {
+                let spec = election::claim(
+                    &obs.spec,
+                    &shared.config.pod_name,
+                    &election::now_micro(crate::rt::wall_now()),
+                );
+                let started = crate::rt::now();
+                let body = lease::with(
+                    &object,
+                    &spec,
+                    &primary_annotations(&shared, &BTreeMap::new()),
+                );
+                if let Ok(v) = lease::put(&shared.lease_api, &ns, &body).await {
+                    lead(&shared, &seat, v, started).await;
+                    contend.term_ended();
+                }
+            }
+        }
+        let wait = Contend::wait(&mut **shared.rng.borrow_mut());
+        rt::sleep(wait).await;
+    }
+}
+
+fn primary_annotations(
+    shared: &Shared,
+    extra: &BTreeMap<&'static str, Option<String>>,
+) -> BTreeMap<&'static str, Option<String>> {
+    let mut a = BTreeMap::new();
+    a.insert(annotations::HOLDER_UID, Some(shared.config.pod_uid.clone()));
+    a.insert(
+        annotations::READS_CAPACITY,
+        Some(shared.config.pod_uid.clone()),
+    );
+    a.insert(annotations::HOLDER_NONCE, Some(shared.nonce.clone()));
+    a.insert(
+        annotations::HOLDER_NODE,
+        Some(shared.config.node_name.clone()),
+    );
+    a.insert(
+        annotations::CLUSTER_ID,
+        Some(shared.cluster.borrow().clone()),
+    );
+    a.insert(annotations::ENDPOINT, Some(seat::endpoint_url(shared)));
+    for (k, v) in extra {
+        a.insert(k, v.clone());
+    }
+    a
+}
+
+/// One primary term.
+struct Term_ {
+    shared: Rc<Shared>,
+    seat: Rc<Seat>,
+    /// Writer fencing, Lease freshness, and the commit protocol.
+    shell: RefCell<Shell>,
+    object: RefCell<Value>,
+    alive: Rc<Cell<bool>>,
+    inventory: Rc<RefCell<Inventory>>,
+    changed: Signal,
+    extra: RefCell<BTreeMap<&'static str, Option<String>>>,
+    /// Notified when `extra` changes, so renew publishes it without waiting
+    /// a full renew period.
+    publish: Signal,
+    seat_observer: RefCell<Observer>,
+    /// After a commit: (committed sequence, replaced sequence, grace end).
+    /// Seats still at the replaced sequence count as ready until then.
+    ready_floor: Cell<Option<(u64, u64, Instant)>>,
+    /// Wall time (Unix seconds) this term last committed a new membership
+    /// version; drives the join hold-down (`rules::primary::JOIN_HOLD_SECS`).
+    membership_changed: Cell<Option<u64>>,
+}
+
+/// How long after a commit seats still READY at the replaced sequence count
+/// as ready. Covers seats' rate-limited READY updates and pass debouncing so
+/// discovery does not briefly empty.
+const READY_FLOOR_GRACE: Duration = limits::LEASE_RENEW;
+
+/// The replaced sequence still accepted as ready, if the stored floor is for
+/// the sequence currently served and its grace has not ended.
+pub(crate) fn ready_floor(
+    stored: Option<(u64, u64, Instant)>,
+    current: Option<u64>,
+    now: Instant,
+) -> Option<u64> {
+    let (committed, previous, until) = stored?;
+    (current == Some(committed) && now < until).then_some(previous)
+}
+
+async fn lead(shared: &Rc<Shared>, seat: &Rc<Seat>, object: Value, started: Instant) {
+    let obs = lease::observe(&object);
+    let term = Term {
+        lease_uid: obs.uid.clone(),
+        transitions: obs.spec.transitions,
+        holder: shared.identity.clone(),
+    };
+    let t = Rc::new(Term_ {
+        shared: shared.clone(),
+        seat: seat.clone(),
+        shell: RefCell::new(Shell::new(term, started)),
+        object: RefCell::new(object),
+        alive: Rc::new(Cell::new(true)),
+        inventory: Rc::new(RefCell::new(Inventory::default())),
+        changed: Signal::default(),
+        extra: RefCell::new(BTreeMap::new()),
+        publish: Signal::default(),
+        seat_observer: RefCell::new(Observer::default()),
+        ready_floor: Cell::new(None),
+        membership_changed: Cell::new(None),
+    });
+    // Held for the whole term: shutdown waits until the loop exits and the
+    // release PUT below completes, even if the seat is cleared first.
+    let _releasing = shared.releasing();
+    *shared.term.borrow_mut() = Some((t.shell.borrow().term().clone(), t.shell.borrow().lease()));
+    shared.is_primary.set(true);
+    shared.changed.notify();
+    let _ = rt::spawn(renew(t.clone()));
+    for kind in [Kind::Nodes, Kind::Pods, Kind::Caches] {
+        let _ = rt::spawn(watch(t.clone(), kind));
+    }
+    let mut next = crate::rt::now();
+    while t.alive.get() && seat_mine(shared, seat) && !shared.stopping.get() {
+        let generation = t.changed.generation();
+        let _ = rt::deadline(next, wake(shared, seat, &t.changed, generation)).await;
+        if shared.stopping.get() || !seat_mine(shared, seat) {
+            break;
+        }
+        rt::sleep(DEBOUNCE).await;
+        if !t.alive.get() {
+            break;
+        }
+        if let Err(e) = reconcile(&t).await
+            && e.fails_closed()
+        {
+            // Fenced or durable state is unusable. Stop writing for good.
+            seat::fail_closed(shared);
+            t.alive.set(false);
+            break;
+        }
+        next = crate::rt::now() + limits::LEASE_RENEW;
+    }
+    t.alive.set(false);
+    shared.is_primary.set(false);
+    *shared.term.borrow_mut() = None;
+    shared.changed.notify();
+    if shared.stopping.get() || !seat_mine(shared, seat) {
+        let _ = rt::timeout(limits::API_TIMEOUT, release(&t)).await;
+    }
+}
+
+/// Release the primary Lease. A renewal still in flight when the term
+/// ended may have moved the Lease on: re-read it once, and release it only
+/// if it is still this term.
+async fn release(t: &Term_) {
+    let shared = &t.shared;
+    let ns = &shared.config.namespace;
+    let a: BTreeMap<_, _> = primary_annotations(shared, &t.extra.borrow())
+        .into_keys()
+        .map(|k| (k, None))
+        .collect();
+    let mut object = t.object.borrow().clone();
+    for _ in 0..2 {
+        let spec = election::release(&lease::observe(&object).spec);
+        match lease::put(&shared.lease_api, ns, &lease::with(&object, &spec, &a)).await {
+            Err(KubeError::Conflict) => {
+                match lease::get(&shared.lease_api, ns, annotations::PRIMARY_LEASE).await {
+                    Ok(v)
+                        if same_term(
+                            &lease::observe(&v),
+                            &shared.identity,
+                            t.shell.borrow().term(),
+                        ) =>
+                    {
+                        object = v
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Wait for `changed` past `generation`, or for shutdown or loss of `seat`,
+/// so the term ends promptly and releases the Lease.
+async fn wake(shared: &Shared, seat: &Rc<Seat>, changed: &Signal, generation: u64) {
+    loop {
+        let outer = shared.changed.generation();
+        if shared.stopping.get() || !seat_mine(shared, seat) {
+            return;
+        }
+        let ours = std::pin::pin!(changed.changed(generation));
+        let theirs = std::pin::pin!(shared.changed.changed(outer));
+        if let futures::future::Either::Left(_) = futures::future::select(ours, theirs).await {
+            return;
+        }
+    }
+}
+
+async fn renew(t: Rc<Term_>) {
+    let ns = t.shared.config.namespace.clone();
+    while t.alive.get() {
+        let started = crate::rt::now();
+        // Taken before reading `extra`: a change from here on renews again.
+        let publish = t.publish.generation();
+        let object = t.object.borrow().clone();
+        let spec = election::renew(
+            &lease::observe(&object).spec,
+            &election::now_micro(crate::rt::wall_now()),
+        );
+        let body = lease::with(
+            &object,
+            &spec,
+            &primary_annotations(&t.shared, &t.extra.borrow()),
+        );
+        match rt::timeout(
+            limits::LEASE_RENEW,
+            lease::put(&t.shared.lease_api, &ns, &body),
+        )
+        .await
+        {
+            Ok(Ok(v)) => {
+                *t.object.borrow_mut() = v;
+                t.shell.borrow_mut().renewed(started);
+                if let Some((term, lease)) = t.shared.term.borrow_mut().as_mut()
+                    && term == t.shell.borrow().term()
+                {
+                    *lease = t.shell.borrow().lease();
+                }
+            }
+            Ok(Err(KubeError::Conflict)) => {
+                match lease::get(&t.shared.lease_api, &ns, annotations::PRIMARY_LEASE).await {
+                    // Same holder key is not enough: a recreated Lease or a
+                    // new claim is another term.
+                    Ok(v)
+                        if same_term(
+                            &lease::observe(&v),
+                            &t.shared.identity,
+                            t.shell.borrow().term(),
+                        ) =>
+                    {
+                        *t.object.borrow_mut() = v;
+                        continue;
+                    }
+                    Ok(_) => t.alive.set(false),
+                    Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+        if !t.shell.borrow().lease().fresh(crate::rt::now()) || !seat_mine(&t.shared, &t.seat) {
+            t.alive.set(false);
+            t.changed.notify();
+            return;
+        }
+        // Renew on schedule, or early to publish changed discovery.
+        let _ = rt::deadline(Shell::next_renewal(started), t.publish.changed(publish)).await;
+    }
+}
+
+/// The live primary Lease UID, read only when `current` was stamped under
+/// another Lease, so a term on a recreated Lease can take the record over.
+/// Read after `current`: a UID read before it could predate the record.
+async fn live_lease_uid(
+    t: &Term_,
+    current: Option<&StateRecord>,
+) -> Result<Option<String>, StateError> {
+    if !t.shell.borrow().needs_live_uid(current) {
+        return Ok(None);
+    }
+    let ns = &t.shared.config.namespace;
+    match lease::get(&t.shared.lease_api, ns, annotations::PRIMARY_LEASE).await {
+        Ok(v) => Ok(Some(lease::observe(&v).uid)),
+        // Missing Lease: no UID is live, so the record is not ours to take.
+        Err(KubeError::NotFound) => Ok(None),
+        // Transient (non-fatal, like a failed Secret read): retry later
+        // rather than fence on an unknown answer.
+        Err(_) => Err(StateError::TooLarge),
+    }
+}
+
+/// Whether `o` is still the Lease term `term` held by `identity`.
+pub(crate) fn same_term(o: &LeaseObservation, identity: &str, term: &Term) -> bool {
+    lease::holder_key(o).as_deref() == Some(identity)
+        && o.uid == term.lease_uid
+        && o.spec.transitions == term.transitions
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Nodes,
+    Pods,
+    Caches,
+}
+
+fn collection(t: &Term_, kind: Kind) -> String {
+    match kind {
+        Kind::Nodes => paths::NODES.into(),
+        Kind::Pods => paths::pods(&t.shared.config.namespace),
+        Kind::Caches => paths::CACHES.into(),
+    }
+}
+
+fn apply(inv: &mut Inventory, kind: Kind, event: &str, v: &Value) {
+    let key = str_at(v, &["metadata", "uid"]).to_owned();
+    let deleted = event == "DELETED";
+    match kind {
+        Kind::Nodes => {
+            let n = NodeInfo::from_json(v);
+            let name = n.name.clone();
+            if deleted {
+                inv.nodes.remove(&name);
+            } else {
+                inv.nodes.insert(name, n);
+            }
+        }
+        Kind::Pods => {
+            if deleted {
+                inv.pods.remove(&key);
+            } else {
+                inv.pods.insert(key, PodInfo::from_json(v));
+            }
+        }
+        Kind::Caches => {
+            if deleted {
+                inv.caches.remove(&key);
+            } else {
+                inv.caches.insert(key, CacheInfo::from_json(v));
+            }
+        }
+    }
+}
+
+/// List then watch one collection, relisting on 410 or errors.
+async fn watch(t: Rc<Term_>, kind: Kind) {
+    let path = collection(&t, kind);
+    let mut backoff = 1u64;
+    while t.alive.get() {
+        let (items, mut rv) = match t.shared.api.list(&path, "").await {
+            Ok(r) => r,
+            Err(KubeError::NotFound) if kind == Kind::Caches => {
+                // CRD not installed: an empty catalog.
+                {
+                    let mut inv = t.inventory.borrow_mut();
+                    inv.caches.clear();
+                    inv.caches_synced = true;
+                }
+                t.changed.notify();
+                rt::sleep(RESYNC).await;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("racer: list {path} failed: {e:?}; retrying in {backoff}s");
+                rt::sleep(Duration::from_secs(backoff)).await;
+                backoff = (backoff * 2).min(30);
+                continue;
+            }
+        };
+        {
+            let mut inv = t.inventory.borrow_mut();
+            match kind {
+                Kind::Nodes => inv.nodes.clear(),
+                Kind::Pods => inv.pods.clear(),
+                Kind::Caches => inv.caches.clear(),
+            }
+            for v in &items {
+                apply(&mut inv, kind, "ADDED", v);
+            }
+            match kind {
+                Kind::Nodes => inv.nodes_synced = true,
+                Kind::Pods => inv.pods_synced = true,
+                Kind::Caches => inv.caches_synced = true,
+            }
+        }
+        drop(items);
+        t.changed.notify();
+        loop {
+            let mut w = match t.shared.api.watch(&path, "", &rv).await {
+                Ok(w) => w,
+                Err(e) => {
+                    // Back off before relisting so a watch that keeps
+                    // failing does not spin list requests.
+                    eprintln!("racer: watch {path} failed: {e:?}; relisting in {backoff}s");
+                    rt::sleep(Duration::from_secs(backoff)).await;
+                    backoff = (backoff * 2).min(30);
+                    break;
+                }
+            };
+            let mut relist = false;
+            loop {
+                if !t.alive.get() {
+                    return;
+                }
+                match w.next().await {
+                    Ok(Some(e)) => {
+                        backoff = 1;
+                        rv = str_at(&e.object, &["metadata", "resourceVersion"]).to_owned();
+                        if e.kind != "BOOKMARK" {
+                            apply(&mut t.inventory.borrow_mut(), kind, &e.kind, &e.object);
+                            t.changed.notify();
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("racer: watch {path} ended: {e:?}; relisting");
+                        relist = true;
+                        break;
+                    }
+                }
+            }
+            if relist || !t.alive.get() {
+                break;
+            }
+        }
+    }
+}
+
+/// Read, decode, and check the state Secret.
+async fn read_state(shared: &Shared) -> Result<(Value, Option<StateRecord>), StateError> {
+    let secret = shared
+        .lease_api
+        .get(&paths::state(&shared.config.namespace))
+        .await
+        .map_err(|_| StateError::TooLarge)?;
+    let uid = str_at(&secret, &["metadata", "uid"]).to_owned();
+    if uid != *shared.cluster.borrow() {
+        return Err(StateError::ClusterMismatch);
+    }
+    let initialized = !str_at(
+        &secret,
+        &["metadata", "annotations", annotations::INITIALIZED],
+    )
+    .is_empty();
+    if initialized && !state_markers_match(&secret, &uid) {
+        return Err(StateError::Invalid);
+    }
+    let data = match secret["data"][annotations::STATE_KEY].as_str() {
+        Some(s) => Some(zeroize::Zeroizing::new(
+            STANDARD.decode(s).map_err(|_| StateError::Invalid)?,
+        )),
+        None => None,
+    };
+    let record = state::decode(&uid, initialized, data.as_deref().map(Vec::as_slice))?;
+    Ok((secret, record))
+}
+
+/// Seats as seen by the primary.
+struct SeatSnapshot {
+    holders: BTreeMap<usize, (LeaseObservation, Value)>,
+}
+
+async fn read_seats(t: &Term_) -> SeatSnapshot {
+    let ns = &t.shared.config.namespace;
+    let mut holders = BTreeMap::new();
+    for i in 0..annotations::MAX_SEATS {
+        let Ok(v) = lease::get(&t.shared.lease_api, ns, &annotations::seat_lease(i)).await else {
+            continue;
+        };
+        let o = lease::observe(&v);
+        t.seat_observer.borrow_mut().observe(&o, crate::rt::now());
+        holders.insert(i, (o, v));
+    }
+    SeatSnapshot { holders }
+}
+
+fn live_seats(t: &Term_, s: &SeatSnapshot) -> BTreeMap<usize, LeaseObservation> {
+    let now = crate::rt::now();
+    let cluster = t.shared.cluster.borrow().clone();
+    s.holders
+        .iter()
+        .filter(|(_, (o, _))| {
+            o.spec.holder.is_some()
+                && !t.seat_observer.borrow().expired(o, now)
+                && o.annotations.get(annotations::CLUSTER_ID) == Some(&cluster)
+                && o.annotations.contains_key(annotations::HOLDER_UID)
+        })
+        .map(|(i, (o, _))| (*i, o.clone()))
+        .collect()
+}
+
+/// One reconcile pass and, when needed, one commit.
+async fn reconcile(t: &Rc<Term_>) -> Result<(), StateError> {
+    let shared = &t.shared;
+    let ready = {
+        let inv = t.inventory.borrow();
+        inv.nodes_synced && inv.pods_synced && inv.caches_synced
+    };
+    let seats = read_seats(t).await;
+    let live = live_seats(t, &seats);
+    *shared.seat_holders.borrow_mut() = live
+        .iter()
+        .map(|(i, o)| {
+            (
+                *i,
+                SeatHolder {
+                    pod_name: o.spec.holder.clone().unwrap_or_default(),
+                    pod_uid: o
+                        .annotations
+                        .get(annotations::HOLDER_UID)
+                        .cloned()
+                        .unwrap_or_default(),
+                },
+            )
+        })
+        .collect();
+    let ds = shared
+        .api
+        .get(&paths::daemonset(
+            &shared.config.namespace,
+            &shared.config.daemonset,
+        ))
+        .await;
+    let ownership = Ownership {
+        namespace: shared.config.namespace.clone(),
+        daemonset: shared.config.daemonset.clone(),
+        uid: match &ds {
+            Ok(v) if str_at(v, &["metadata", "deletionTimestamp"]).is_empty() => {
+                str_at(v, &["metadata", "uid"]).into()
+            }
+            Ok(_) | Err(KubeError::NotFound) => String::new(),
+            Err(e) => {
+                eprintln!("racer: reconcile skipped: get DaemonSet failed: {e:?}");
+                return Ok(());
+            }
+        },
+        service_account: shared.config.service_account.clone(),
+    };
+
+    let cluster = shared.cluster.borrow().clone();
+    let policy = Policy::from(shared.config.rotation);
+    let mut secret = Value::Null;
+    // (sequence, membership version) of the record the last read returned.
+    let mut read_counters: Option<(u64, u64)> = None;
+    let mut planned: Option<(Option<Image>, usize, usize)> = None;
+    let mut effect = t.shell.borrow_mut().begin();
+    loop {
+        effect = match effect {
+            Effect::ReadState => {
+                let started = crate::rt::now();
+                let read = read_state(shared).await;
+                let (object, current) = match read {
+                    Ok((object, current)) => (object, Ok(current)),
+                    Err(e) => (Value::Null, Err(e)),
+                };
+                secret = object;
+                read_counters = current
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|c| (c.sequence, c.membership_version));
+                let live_uid = match &current {
+                    Ok(c) => live_lease_uid(t, c.as_ref()).await?,
+                    Err(_) => None,
+                };
+                let high_water = shared.serving.borrow().high_water.clone();
+                t.shell.borrow_mut().on(Event::StateRead {
+                    started,
+                    current,
+                    high_water: high_water.as_ref(),
+                    live_lease_uid: live_uid.as_deref(),
+                })
+            }
+            Effect::Plan => {
+                let previous_image = shared.serving.borrow().image.clone();
+                let plan = {
+                    let inventory = t.inventory.borrow();
+                    let shell = t.shell.borrow();
+                    plan_pass(
+                        &PassInputs {
+                            cluster: &cluster,
+                            pod_uid: &shared.config.pod_uid,
+                            seats: shared.config.seats,
+                            peer_port: shared.config.peer_port,
+                            policy: &policy,
+                            inventory: &inventory,
+                            synced: ready,
+                            ownership: &ownership,
+                            current: shell.current(),
+                            previous_image: previous_image.as_ref(),
+                            live: &live,
+                            writer: shell.writer(),
+                            wall_unix: unix_now(),
+                            membership_changed_unix: t.membership_changed.get(),
+                        },
+                        &mut **shared.rng.borrow_mut(),
+                    )?
+                };
+                log_rejected_caches(&plan.rejected_caches);
+                let PassPlan {
+                    next,
+                    image,
+                    desired,
+                    eligible,
+                    changed,
+                    ..
+                } = plan;
+                planned = Some((image, desired, eligible));
+                t.shell.borrow_mut().on(Event::Planned {
+                    now: crate::rt::now(),
+                    next: changed.then_some(next),
+                })
+            }
+            Effect::Put(next) => {
+                let encoded = state::encode(&next)?;
+                let state_b64 = zeroize::Zeroizing::new(STANDARD.encode(&*encoded));
+                let mut body = secret.clone();
+                // TODO: the Secret body is a `serde_json::Value`, so the encoded
+                // state record is copied into non-zeroizing strings. Serialize the
+                // request body directly into a zeroizing buffer instead.
+                body["data"] = json!({
+                    annotations::CLUSTER_KEY: STANDARD.encode(cluster.as_bytes()),
+                    annotations::STATE_KEY: state_b64.as_str(),
+                });
+                if !body["metadata"]["annotations"].is_object() {
+                    body["metadata"]["annotations"] = json!({});
+                }
+                body["metadata"]["annotations"][annotations::INITIALIZED] = cluster.clone().into();
+                body["metadata"]["annotations"][annotations::CLUSTER_ID] = cluster.clone().into();
+                let started = crate::rt::now();
+                // Recheck right before the write.
+                t.shell.borrow().recheck(started)?;
+                let result = match shared
+                    .lease_api
+                    .put(&paths::state(&shared.config.namespace), &body)
+                    .await
+                {
+                    Ok(_) => PutResult::Ok,
+                    Err(KubeError::Conflict) => PutResult::Conflict,
+                    Err(_) => PutResult::Failed,
+                };
+                t.shell.borrow_mut().on(Event::PutDone { started, result })
+            }
+            Effect::Settle {
+                record,
+                confirmed,
+                committed,
+            } => {
+                let (image, desired, eligible) = planned.take().unwrap_or((None, 0, 0));
+                if let Some(record) = record {
+                    if committed {
+                        if read_counters.is_none_or(|(_, m)| m != record.membership_version) {
+                            t.membership_changed.set(Some(unix_now()));
+                        }
+                        // Seats learn the new record after this pass, so a seat
+                        // still at the sequence this commit replaced keeps serving.
+                        t.ready_floor.set(read_counters.map(|(sequence, _)| {
+                            (record.sequence, sequence, confirmed + READY_FLOOR_GRACE)
+                        }));
+                    }
+                    install_record(shared, *record, confirmed)?;
+                    install_image(shared, image);
+                }
+                update_discovery(t, &live, desired, eligible);
+                return Ok(());
+            }
+            Effect::Done => return Ok(()),
+            Effect::Abort(e) => return Err(e),
+        };
+    }
+}
+
+fn install_image(shared: &Shared, image: Option<Image>) {
+    let Some(image) = image else { return };
+    let mut s = shared.serving.borrow_mut();
+    let matches = s.record.as_ref().is_some_and(|r| {
+        r.sequence == image.record.sequence && r.content_hash == image.record.content_hash
+    });
+    if matches && s.image.as_ref().is_none_or(|i| i.record != image.record) {
+        s.image = Some(image);
+        drop(s);
+        shared.changed.notify();
+    }
+}
+
+/// Publish seat count, vacancies, and ready endpoints on the primary Lease.
+fn update_discovery(
+    t: &Term_,
+    live: &BTreeMap<usize, LeaseObservation>,
+    desired: usize,
+    eligible: usize,
+) {
+    let shared = &t.shared;
+    let sequence = shared.serving.borrow().record.as_ref().map(|r| r.sequence);
+    let previous = ready_floor(t.ready_floor.get(), sequence, crate::rt::now());
+    let ca = shared.roots().into_iter().next();
+    let d = discovery(live, desired, eligible, sequence, previous, ca.as_deref());
+    {
+        let mut extra = t.extra.borrow_mut();
+        let before = extra.clone();
+        extra.extend(d.extra);
+        if *extra != before {
+            drop(extra);
+            t.publish.notify();
+        }
+    }
+}
+
+/// Whether a seat's READY sequence counts as serving. A seat at the current
+/// sequence is ready; right after a commit, a seat still at the sequence the
+/// commit replaced also stays ready, since seats only learn new records after
+/// the commit and a stale-by-one seat serves a consistent older snapshot
+/// (clients ahead of it get Unavailable and retry elsewhere). Missing,
+/// malformed, older, or newer-than-current READY values are not ready.
+pub(crate) fn seat_ready(ready: Option<&str>, current: Option<u64>, previous: Option<u64>) -> bool {
+    let (Some(current), Some(seat)) = (current, ready.and_then(|r| r.parse::<u64>().ok())) else {
+        return false;
+    };
+    seat <= current && seat >= previous.unwrap_or(current).min(current)
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn ready_floor_grace() {
+        use super::ready_floor;
+        let now = crate::rt::now();
+        let later = now + std::time::Duration::from_secs(5);
+        assert_eq!(ready_floor(Some((7, 6, later)), Some(7), now), Some(6));
+        assert_eq!(ready_floor(Some((7, 6, now)), Some(7), later), None);
+        assert_eq!(ready_floor(Some((7, 6, later)), Some(8), now), None);
+        assert_eq!(ready_floor(None, Some(7), now), None);
+    }
+
+    use super::*;
+
+    #[test]
+    fn renew_conflict_requires_same_term() {
+        let term = Term {
+            lease_uid: "l1".into(),
+            transitions: 4,
+            holder: "p1/00".into(),
+        };
+        let o = |uid: &str, transitions: u64, nonce: &str| {
+            lease::observe(&json!({"metadata":{"name":"racer-primary","uid":uid,
+                "annotations":{annotations::HOLDER_NONCE: nonce}},
+                "spec":{"holderIdentity":"p1","leaseTransitions":transitions}}))
+        };
+        assert!(same_term(&o("l1", 4, "00"), "p1/00", &term));
+        assert!(
+            !same_term(&o("l2", 4, "00"), "p1/00", &term),
+            "recreated Lease"
+        );
+        assert!(!same_term(&o("l1", 5, "00"), "p1/00", &term), "new claim");
+        assert!(
+            !same_term(&o("l1", 4, "01"), "p1/00", &term),
+            "other process"
+        );
+    }
+}
+
+#[cfg(test)]
+mod seat_ready_tests {
+    use super::seat_ready;
+
+    #[test]
+    fn current_sequence_is_ready() {
+        assert!(seat_ready(Some("5"), Some(5), None));
+        assert!(!seat_ready(Some("4"), Some(5), None));
+    }
+
+    #[test]
+    fn seats_lagging_a_fresh_commit_stay_ready() {
+        assert!(seat_ready(Some("4"), Some(5), Some(4)));
+        assert!(seat_ready(Some("5"), Some(5), Some(4)));
+        assert!(!seat_ready(Some("3"), Some(5), Some(4)));
+    }
+
+    #[test]
+    fn missing_malformed_or_future_ready_is_excluded() {
+        assert!(!seat_ready(None, Some(5), Some(4)));
+        assert!(!seat_ready(Some(""), Some(5), Some(4)));
+        assert!(!seat_ready(Some("x"), Some(5), Some(4)));
+        assert!(!seat_ready(Some("6"), Some(5), Some(4)));
+        assert!(!seat_ready(Some("5"), None, Some(4)));
+    }
+}
+
+/// Report ClusterCaches left out for an invalid `spec.nodeSelector` or
+/// `spec.origin`, or an oversized pool, once per change of the set so a steady
+/// state does not repeat on every pass.
+fn log_rejected_caches(rejected: &[String]) {
+    thread_local! {
+        static LAST: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if last.as_slice() != rejected {
+            for name in rejected.iter().filter(|n| !last.contains(n)) {
+                eprintln!(
+                    "racer: ClusterCache {name} left out: invalid spec.nodeSelector or spec.origin, or more than {} nodes selected",
+                    crate::rules::pools::MAX_POOL_MEMBERS
+                );
+            }
+            *last = rejected.to_vec();
+        }
+    });
+}

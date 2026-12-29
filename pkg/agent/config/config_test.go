@@ -117,6 +117,115 @@ func TestCRIConfig_JSONRoundTrip(t *testing.T) {
 	assert.True(t, decoded.Gantry.Disabled)
 }
 
+func TestAgentConfig_RegistryMirrorJSONRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	cfg := AgentConfig{
+		MachineName:    "test",
+		RegistryMirror: "10.0.0.1:5000",
+	}
+
+	data, err := json.Marshal(cfg)
+	require.NoError(t, err)
+
+	var decoded AgentConfig
+	require.NoError(t, json.Unmarshal(data, &decoded))
+
+	assert.Equal(t, "10.0.0.1:5000", decoded.RegistryMirror)
+}
+
+func TestAgentConfig_MirrorReference(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		mirror string
+		ref    string
+		want   string
+	}{
+		{
+			name: "no mirror",
+			ref:  "ghcr.io/azure/agent:v1",
+			want: "ghcr.io/azure/agent:v1",
+		},
+		{
+			name:   "registry reference",
+			mirror: "10.0.0.1:5000",
+			ref:    "ghcr.io/azure/agent:v1",
+			want:   "10.0.0.1:5000/ghcr.io/azure/agent:v1",
+		},
+		{
+			name:   "oci reference",
+			mirror: "10.0.0.1:5000",
+			ref:    "oci://ghcr.io/azure/bundle:v1",
+			want:   "oci://10.0.0.1:5000/ghcr.io/azure/bundle:v1",
+		},
+		{
+			name:   "oci reference with path",
+			mirror: "10.0.0.1:5000",
+			ref:    "oci://ghcr.io/azure/bundle:v1#manifest.json",
+			want:   "oci://10.0.0.1:5000/ghcr.io/azure/bundle:v1#manifest.json",
+		},
+		{
+			name:   "file URL",
+			mirror: "10.0.0.1:5000",
+			ref:    "file:///var/lib/unbounded/bundle",
+			want:   "file:///var/lib/unbounded/bundle",
+		},
+		{
+			name:   "https URL",
+			mirror: "10.0.0.1:5000",
+			ref:    "https://example.test/bundle.tar.gz",
+			want:   "https://example.test/bundle.tar.gz",
+		},
+		{
+			name:   "mirror with http prefix",
+			mirror: "http://10.0.0.1:5000",
+			ref:    "ghcr.io/azure/agent:v1",
+			want:   "10.0.0.1:5000/ghcr.io/azure/agent:v1",
+		},
+		{
+			name:   "mirror with https prefix",
+			mirror: "https://registry.lan:5000",
+			ref:    "ghcr.io/azure/agent:v1",
+			want:   "registry.lan:5000/ghcr.io/azure/agent:v1",
+		},
+		{
+			name:   "mirror with trailing slash",
+			mirror: "http://10.0.0.1:5000/",
+			ref:    "ghcr.io/azure/agent:v1",
+			want:   "10.0.0.1:5000/ghcr.io/azure/agent:v1",
+		},
+		{
+			name:   "reference with its own host port",
+			mirror: "10.0.0.1:5000",
+			ref:    "registry.lan:5000/azure/agent:v1",
+			want:   "10.0.0.1:5000/registry.lan_5000/azure/agent:v1",
+		},
+		{
+			name:   "oci artifact source with a host port",
+			mirror: "10.0.0.1:5000",
+			ref:    "oci://registry.lan:5000/azure/bootstrap:tag",
+			want:   "oci://10.0.0.1:5000/registry.lan_5000/azure/bootstrap:tag",
+		},
+		{
+			name:   "empty reference",
+			mirror: "10.0.0.1:5000",
+			ref:    "",
+			want:   "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &AgentConfig{RegistryMirror: tt.mirror}
+			assert.Equal(t, tt.want, cfg.MirrorReference(tt.ref))
+		})
+	}
+}
+
 func TestIsSystemdDeviceGroupSpecifier(t *testing.T) {
 	t.Parallel()
 
@@ -216,6 +325,19 @@ func TestAgentConfig_Validate(t *testing.T) {
 			},
 		},
 		{
+			name: "additional host mount device allow",
+			mutate: func(cfg *AgentConfig) {
+				cfg.AdditionalHostMounts = []AdditionalHostMount{{Source: "/dev/dri", DeviceAllow: []string{"char-drm", "/dev/dri/card0"}}}
+			},
+		},
+		{
+			name: "additional host mount device allow outside dev",
+			mutate: func(cfg *AgentConfig) {
+				cfg.AdditionalHostMounts = []AdditionalHostMount{{Source: "/dev/dri", DeviceAllow: []string{"/etc/passwd"}}}
+			},
+			wantErr: "AdditionalHostMounts[0].DeviceAllow[0]",
+		},
+		{
 			name: "additional host device group with invalid characters",
 			mutate: func(cfg *AgentConfig) {
 				cfg.AdditionalHostDevices = []string{"char-input=all"}
@@ -251,6 +373,24 @@ func TestAgentConfig_Validate(t *testing.T) {
 				cfg.AdditionalHostMounts = []AdditionalHostMount{{Source: "opt/config"}}
 			},
 			wantErr: "AdditionalHostMounts[0].Source",
+		},
+		{
+			name: "nspawn lifecycle commands",
+			mutate: func(cfg *AgentConfig) {
+				cfg.NSpawnLifecycle = &NSpawnLifecycleConfig{
+					PreStartCommand:  "/usr/bin/systemctl start app-pre-start@%i.service",
+					PostStartCommand: "/usr/bin/systemctl start app-post-start@%i.service",
+				}
+			},
+		},
+		{
+			name: "nspawn lifecycle without post-start command",
+			mutate: func(cfg *AgentConfig) {
+				cfg.NSpawnLifecycle = &NSpawnLifecycleConfig{
+					PreStartCommand: "/usr/bin/systemctl start app-pre-start@%i.service",
+				}
+			},
+			wantErr: "NSpawnLifecycle.PostStartCommand",
 		},
 		{
 			name: "additional host mount unclean target",
@@ -346,6 +486,10 @@ func TestAgentConfig_DeepCopy(t *testing.T) {
 			Source: "/opt/config",
 		}},
 		Gantry: &GantryConfig{Disabled: true},
+		NSpawnLifecycle: &NSpawnLifecycleConfig{
+			PreStartCommand:  "/usr/bin/systemctl start app-pre-start@%i.service",
+			PostStartCommand: "/usr/bin/systemctl start app-post-start@%i.service",
+		},
 	}
 
 	copy := original.DeepCopy()
@@ -366,6 +510,7 @@ func TestAgentConfig_DeepCopy(t *testing.T) {
 	copy.AdditionalHostDevices[0] = "/dev/input/event0"
 	copy.AdditionalHostMounts[0].Source = "/opt/other"
 	copy.Gantry.Disabled = false
+	copy.NSpawnLifecycle.PreStartCommand = "/usr/bin/true"
 
 	require.Equal(t, "test", original.Kubelet.Labels["env"])
 	require.Equal(t, "dedicated=test:NoSchedule", original.Kubelet.RegisterWithTaints[0])
@@ -376,6 +521,7 @@ func TestAgentConfig_DeepCopy(t *testing.T) {
 	require.Equal(t, "/dev/uinput", original.AdditionalHostDevices[0])
 	require.Equal(t, "/opt/config", original.AdditionalHostMounts[0].Source)
 	require.True(t, original.Gantry.Disabled)
+	require.Equal(t, "/usr/bin/systemctl start app-pre-start@%i.service", original.NSpawnLifecycle.PreStartCommand)
 }
 
 func TestAgentKubeletConfigValidate(t *testing.T) {
@@ -445,6 +591,8 @@ func TestImageCredentialProviderValidate(t *testing.T) {
 		{name: "relative config path", provider: &ImageCredentialProvider{ConfigPath: "config.yaml", BinDir: "/usr/bin"}, wantErr: "absolute path"},
 		{name: "unclean binary directory", provider: &ImageCredentialProvider{ConfigPath: "/etc/config.yaml", BinDir: "/usr/local/../bin"}, wantErr: "clean absolute path"},
 		{name: "unsafe config path", provider: &ImageCredentialProvider{ConfigPath: `/etc/config"bad.yaml`, BinDir: "/usr/bin"}, wantErr: "unsafe in a systemd argument"},
+		{name: "single quote in config path", provider: &ImageCredentialProvider{ConfigPath: "/etc/config'prod'.yaml", BinDir: "/usr/bin"}, wantErr: "Kubelet.ImageCredentialProvider.ConfigPath"},
+		{name: "single quote in binary directory", provider: &ImageCredentialProvider{ConfigPath: "/etc/config.yaml", BinDir: "/usr/bin'prod'"}, wantErr: "Kubelet.ImageCredentialProvider.BinDir"},
 	}
 
 	for _, tt := range tests {
@@ -452,6 +600,37 @@ func TestImageCredentialProviderValidate(t *testing.T) {
 			t.Parallel()
 
 			err := tt.provider.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestKubeletConfigDirValidate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		configDir string
+		wantErr   string
+	}{
+		{name: "unset"},
+		{name: "absolute path", configDir: "/etc/kubernetes/kubelet.conf.d"},
+		{name: "relative path", configDir: "kubelet.conf.d", wantErr: "absolute path"},
+		{name: "unclean path", configDir: "/etc/kubernetes/../kubelet.conf.d", wantErr: "clean absolute path"},
+		{name: "unsafe path", configDir: `/etc/kubernetes/"config.d`, wantErr: "unsafe in a systemd argument"},
+		{name: "single quotes", configDir: "/etc/kubernetes/config'prod'.d", wantErr: "unsafe in a systemd argument"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := (&AgentKubeletConfig{ConfigDir: tt.configDir}).Validate()
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return

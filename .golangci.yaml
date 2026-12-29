@@ -21,7 +21,6 @@ run:
   build-tags:
     - e2e
     - integrationtest
-    - storageboundary
   # With default 1m timeout CI sometimes fails.
   timeout: 10m
 
@@ -39,6 +38,7 @@ linters:
     - unused
 
     # Project policy.
+    - depguard
     - goheader
     - misspell
     - wsl_v5
@@ -78,6 +78,42 @@ linters:
   # settings for linters that never ran are what this file was full of.
 
   settings:
+    depguard:
+      rules:
+        # The more specific allow entries override the repository-wide deny.
+        helpers:
+          list-mode: lax
+          files:
+            - "${config-path}/internal/helpers/**"
+          allow:
+            - github.com/Azure/unbounded/api/
+            - github.com/Azure/unbounded/internal/
+          deny:
+            - pkg: github.com/Azure/unbounded
+              desc: shared helpers may import repository packages only from api/ or internal/
+        # Conventions follow the import rule in internal/AGENTS.md. Tests are
+        # exempt: the systemns drift test renders manifests with hack/ code.
+        conventions:
+          list-mode: lax
+          files:
+            - "${config-path}/internal/bootstraptoken/**"
+            - "${config-path}/internal/logger/**"
+            - "${config-path}/internal/systemns/**"
+            - "${config-path}/internal/version/**"
+            - "!$test"
+          allow:
+            - github.com/Azure/unbounded/api/
+            - github.com/Azure/unbounded/internal/helpers/
+          deny:
+            - pkg: github.com/Azure/unbounded
+              desc: conventions may import repository packages only from api/ or internal/helpers/
+        no-cmd:
+          files:
+            - "${config-path}/internal/**"
+            - "${config-path}/pkg/**"
+          deny:
+            - pkg: github.com/Azure/unbounded/cmd/
+              desc: internal/ and pkg/ must not import cmd/; see "Where new code goes" in internal/AGENTS.md
     errcheck:
       # Treat type assertion as erroneous operation, though assertions should be avoided in general.
       check-type-assertions: true
@@ -98,8 +134,8 @@ linters:
       # We write American English. `locale: US` is what makes this linter
       # enforce that: at the default locale misspell only corrects unambiguous
       # typos and passes British spellings through, which is how ~370 of them
-      # accumulated in the tree. Go files only; the rule applies to Rust,
-      # shell, TLA+, and Markdown too, but nothing enforces it there.
+      # accumulated in the tree. Go files only; the rule applies to shell
+      # and Markdown too, but nothing enforces it there.
       locale: US
     wsl_v5:
       # By default, force error checking to happen right after the erroneous statement.
@@ -130,6 +166,27 @@ linters:
         linters:
           - misspell
         text: '`LICENCE` is a misspelling'
+      # `cancelled` is the literal GitHub returns as a workflow run conclusion,
+      # alongside `failure`, `timed_out` and `success`. It is their wire format,
+      # not our prose, and relctl fixtures it. Without this, `make fmt` rewrites
+      # it to `canceled` - a value the API never sends - and the damage is
+      # silent: a comparison stops matching, and a test fixture goes on passing
+      # while no longer describing a real response.
+      #
+      # Scoped to the literal on purpose. Prose about it - comments, test case
+      # names - is American like everything else, so this exclusion should stay
+      # narrow enough that broadening it is a visible decision.
+      - path: hack/cmd/relctl/
+        linters:
+          - misspell
+        text: '`cancelled` is a misspelling'
+      # `CANCELLED` is the prefetch ticket state literal on Racer's client
+      # socket wire contract (designs/racer-prefetch.md). Go identifiers and
+      # prose still say canceled.
+      - path: pkg/racersdk/
+        linters:
+          - misspell
+        text: '`CANCELLED` is a misspelling'
     paths:
       - examples$
       - hack/scratch

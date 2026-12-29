@@ -1,27 +1,59 @@
-// Copyright (c) Microsoft Corporation.
-// SPDX-License-Identifier: Apache-2.0
-
-//! Racer's dataplane.
+//! Racer's worker-owned dataplane and its composition boundaries.
 //!
-//! The allocator, cache, consensus and anti-entropy are private: a block request reaches
-//! a page only through `server`.
+//! Constructors assemble dependencies without operational side effects. Worker
+//! lifecycle methods activate reactor-owned I/O, authenticated control and peer
+//! transports, encrypted storage, and bounded read coordination.
 
-// Kernel-facing code (SQE construction, ublk arming, the fixed-file table) is
-// unreachable under the simulator but still compiles; allowing dead code here beats
-// scattering cfg attributes through the runtime.
-#![cfg_attr(feature = "sim", allow(dead_code, unused_imports))]
+#![deny(unsafe_op_in_unsafe_fn)]
 
-mod alloc;
-mod cache;
+// REST loopback fixtures are shared by unit and integration tests and name `racer::`.
+#[cfg(test)]
+extern crate self as racer;
+
+pub mod admission;
+pub mod affinity;
+pub mod app;
+pub mod client;
 pub mod config;
-pub mod fabric;
-mod heal;
-pub mod layout;
-pub mod metrics;
-mod paxos;
+pub mod control;
+pub mod drivers;
+pub mod enrollment;
+pub mod error;
+pub mod fd_limit;
+pub mod gpu;
+pub mod gpu_slot;
+pub mod gpu_telemetry;
+pub mod hardware;
+pub mod http;
+pub mod lifecycle;
+pub mod memory;
+pub mod model;
+pub mod origin;
+pub mod peer;
+pub mod prefetch;
+pub mod priority;
+pub mod rdma;
+pub mod read;
+pub mod remote;
+pub mod retention;
 pub mod runtime;
-pub mod server;
+pub mod security;
+pub mod sizing;
+pub mod store;
+pub mod telemetry;
+pub mod topology;
+pub mod uds_endpoint;
+pub mod worker;
 
-/// Deterministic simulation: a whole cluster in one thread.
-#[cfg(feature = "sim")]
-pub mod sim;
+#[cfg(feature = "subscription-interop")]
+mod subscription_interop;
+
+// The integration-test launcher needs one opt-in entry point, not a public fixture module.
+#[cfg(feature = "subscription-interop")]
+#[doc(hidden)]
+pub use subscription_interop::go_sdk_subscription_server as run_subscription_interop_fixture;
+
+pub(crate) mod pressure;
+
+#[cfg(test)]
+pub(crate) mod test_support;

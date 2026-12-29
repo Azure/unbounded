@@ -113,17 +113,20 @@ paths needed by the corresponding Kubernetes device plugin:
   including NVIDIA IMEX channel devices used by multi-node GPU and NVLink
   communication, grants cgroup device permissions, generates a CDI spec, and
   configures the NVIDIA container runtime. See
-  [NVIDIA GPU Support]({{< relref "reference/gpu/nvidia" >}}).
+  [NVIDIA GPU Support](https://unbounded-cloud.io/reference/gpu/nvidia/).
 - **AMD GPUs.** Bind-mounts `/dev/kfd` and DRM device nodes, grants cgroup
   device permissions, and exposes AMD sysfs paths read-only so the AMD
   Kubernetes device plugin can discover GPUs inside nspawn. See
-  [AMD GPU Support]({{< relref "reference/gpu/amd" >}}).
+  [AMD GPU Support](https://unbounded-cloud.io/reference/gpu/amd/).
 
 When virtualization device nodes are present on the host, the agent
 automatically bind-mounts them into the container and grants cgroup device
 permissions so that workloads inside the container can run virtual machines:
 
 - `/dev/kvm` for hardware virtualization (for example QEMU/KVM).
+- `/dev/mshv` for the Microsoft Hypervisor when the host boots Linux as its
+  root partition (for example the `host-azurelinux3-mshv` Metalman image).
+  Cloud Hypervisor uses it in place of `/dev/kvm`.
 - `/dev/net/tun` for TAP interfaces used by VM networking.
 - `/dev/vhost-net` for accelerated VirtIO networking.
 
@@ -135,10 +138,23 @@ The agent also auto-mounts host storage and InfiniBand hardware:
   partitions as well as device-mapper (`/dev/dm-*`) and software RAID
   (`/dev/md*`) nodes. Pseudo and virtual devices are excluded: `loop*`,
   `ram*`, `zram*`, `fd*`, and `sr*` (optical).
-- **InfiniBand HCA devices.** Every character device under
-  `/dev/infiniband` (e.g. `uverbs0`, `umad0`, `issm0`, `rdma_cm`) is
-  bind-mounted so that RDMA workloads inside the container can reach the
-  host's HCAs.
+- **InfiniBand HCA devices.** The `/dev/infiniband` directory itself is
+  bind-mounted (not its individual nodes), so RDMA device nodes created after
+  the machine starts (`uverbs*`, `umad*`, `issm*`, `rdma_cm`) are visible
+  inside the machine without regenerating configuration or restarting it. The
+  agent grants cgroup device access with `DeviceAllow=` for the
+  `char-infiniband_verbs`, `char-infiniband_mad`, and `char-infiniband_cm`
+  device groups plus `/dev/infiniband/rdma_cm`. The agent also loads the
+  RDMA-CM modules and creates `rdma_cm` when needed.
+  If `/dev/infiniband` is absent at configuration time (no RDMA hardware or
+  drivers), nothing is mounted, because nspawn fails to start when a bind
+  source is missing; devices that appear later require a configuration
+  regeneration and machine restart. If it exists but is empty it is mounted
+  and devices added later are usable. Limitations: devices with a device
+  major outside the groups above are not allowed, and replacing the host
+  directory (for example unmounting or recreating `/dev/infiniband`) is not
+  tracked by the bind mount and requires a machine restart. Deploying this
+  mount layout over an older per-device layout needs a one-time restart.
 - **Configured extra devices.** `AdditionalHostDevices` can list either
   non-standard host device nodes under `/dev`, such as `/dev/uinput`, or systemd
   device group specifiers, such as `char-input`, `char-pts`, and `block-*`.
@@ -150,7 +166,13 @@ The agent also auto-mounts host storage and InfiniBand hardware:
   or `:`). `Target` is also a clean absolute path and defaults to `Source`
   when omitted. Set `ReadOnly` to `true` unless the machine requires write
   access. Sources are not created or required to exist during config
-  validation.
+  validation. To pass through a whole device directory, mount it and list the
+  cgroup device permissions in `DeviceAllow`, which takes device paths under
+  `/dev` or systemd device group specifiers (the same format as
+  `AdditionalHostDevices`). Mounting alone does not make device nodes usable.
+  This is the same representation the agent uses for `/dev/infiniband`; for
+  example, `{"Source": "/dev/dri", "DeviceAllow": ["char-drm"]}` exposes
+  GPU render nodes created after startup.
 
 Two systemd hooks run common lifecycle reconciliation around every nspawn
 start. The pre-start hook refreshes host devices, mounts, and GPU paths changed
@@ -158,8 +180,47 @@ by a host reboot. On GPU hosts, the post-start hook stops kubelet and containerd
 rewires the driver root and CDI state, then restores both services. Hook failures
 fail the nspawn start and are retried through systemd. On the host,
 `unbounded-agent-nspawn-lifecycle nspawn-lifecycle reconcile <machine>` triggers both
-steps by restarting the managed nspawn unit. Managed `NodeReboot` operations
-invoke the same reconcile flow.
+steps by restarting the managed nspawn unit, as does
+`systemctl restart systemd-nspawn@<machine>.service`, which also works without
+the helper. Managed `NodeReboot` operations invoke the same reconcile flow.
+
+An application that embeds the agent can run the hooks' phases another way,
+such as in a container, by setting `NSpawnLifecycle` in the agent config. Its
+`PreStartCommand` and `PostStartCommand` replace the helper's commands in the
+units. Each is a single systemd command that starts with its absolute path, in
+which `%i` is the machine's name. It must run its `nspawn-lifecycle`
+phase for that machine with the host's view of the filesystem, since the phases
+read host devices, `/etc/os-release`, and NVIDIA binaries and libraries, and
+write host unit files. It must fail when the phase fails. The agent then doesn't
+install the lifecycle helper:
+
+```json
+{
+  "NSpawnLifecycle": {
+    "PreStartCommand": "/usr/bin/systemctl start app-nspawn-pre-start@%i.service",
+    "PostStartCommand": "/usr/bin/systemctl start app-nspawn-post-start@%i.service"
+  }
+}
+```
+
+A unit that commands like these start runs its phase on every machine start
+only if:
+
+- it is a `Type=oneshot` unit without `RemainAfterExit=yes`, which would leave
+  it active, so that later starts do nothing;
+- it isn't ordered after the machine's units, or a target that waits for them,
+  such as `machines.target` or `multi-user.target`, which deadlocks the
+  machine's start. The pre-start unit has no start timeout, so it would wait
+  forever;
+- post-start finishes within the machine unit's start timeout.
+
+The agent doesn't remove a helper installed before. If a later config doesn't
+set `NSpawnLifecycle`, writing the machine's units reinstalls the helper first
+when it's missing, as a copy of the running agent's binary, which must then run
+on the host and implement `nspawn-lifecycle`. Pre-start, which writes them at
+every machine start, runs through the configured command, so the units that
+command starts must stay for as long as a machine's units may name them. An
+application that removes them must rewrite the machine's units when it starts.
 
 Each lifecycle refresh discovers NVIDIA devices and driver libraries from the
 current host. On a node provisioned with the NVIDIA-capable rootfs, complete GPU
@@ -191,7 +252,48 @@ The configuration is written to these files on the host before the machine boots
 | nspawn config | `/etc/systemd/nspawn/<MachineName>.nspawn` |
 | Service override | `/etc/systemd/system/systemd-nspawn@<MachineName>.service.d/override.conf` |
 | Config regeneration unit | `/etc/systemd/system/unbounded-agent-regenerate-config@<MachineName>.service` |
-| Rollback-stable lifecycle helper | `/usr/local/bin/unbounded-agent-nspawn-lifecycle` |
+| Rollback-stable lifecycle helper, unless `NSpawnLifecycle` is set | `/opt/unbounded/agent/bin/unbounded-agent-nspawn-lifecycle` |
+
+### Containerd image verification
+
+The agent configures containerd's directory-based image-verifier to look for
+executables at `/opt/containerd/image-verifier/bin` inside the worker nspawn
+machine, not inside a pod. Unbounded does not create or populate this directory.
+If it is absent or empty, the verifier allows image pulls without running any
+verification. Custom rootfs images should leave this path absent or empty unless
+they intentionally supply verifiers.
+
+To opt in, create a dedicated directory on the host containing your verifier
+executables and mount it read-only through the agent configuration:
+
+```json
+{
+  "AdditionalHostMounts": [
+    {
+      "Source": "/opt/customer/image-verifiers",
+      "Target": "/opt/containerd/image-verifier/bin",
+      "ReadOnly": true
+    }
+  ]
+}
+```
+
+The host `Source` must exist before the machine starts. Config validation does
+not check its existence, but a missing source causes startup to fail.
+Systemd-nspawn creates the destination and any missing parent directories in
+the worker rootfs at startup before mounting the source; no image modification
+is necessary. An empty mountpoint can remain after a mount is removed.
+
+Supply architecture-compatible executables that implement
+[containerd's image-verifier protocol](https://github.com/containerd/containerd/blob/v2.3.7/docs/image-verification.md),
+and ensure their interpreters, libraries, and other dependencies are available
+inside the machine. Keep unrelated files, including README files, out of the
+verifier directory. Containerd processes entries in name order, with a maximum
+of **10 verifiers** and a **10-second timeout per verifier**. Entries beyond the
+maximum are skipped with a warning, not treated as a policy denial. A verifier
+denial or execution failure prevents the verified pull from succeeding.
+This does not retroactively verify cached images or guarantee verification of
+image imports or every containerd client path.
 
 ### Customization points
 
@@ -207,9 +309,10 @@ The configuration is written to these files on the host before the machine boots
 | `SYSTEMD_NSPAWN_API_VFS_WRITABLE=network` | Service override | Makes `/proc/sys/net` writable for CNI and kube-proxy. |
 | `DeviceAllow=char-ipvtap rwm` / `DeviceAllow=char-macvtap rwm` | Service override | Allows network tooling inside the node to create and use ipvtap and macvtap devices. |
 | `Bind=/dev/kvm` | nspawn config | KVM device bind-mount (auto-generated when `/dev/kvm` is present). |
+| `Bind=/dev/mshv` / `DeviceAllow=/dev/mshv rwm` | Both | Microsoft Hypervisor device bind-mount (auto-generated when `/dev/mshv` is present). |
 | `Bind=/dev/net/tun` / `DeviceAllow=/dev/net/tun rwm` | Both | Exposes the generic TUN/TAP device when it is present on the host. |
 | `Bind=<block device>` | nspawn config | Storage block device bind-mount (auto-generated for non-virtual `/sys/class/block` entries, including partitions, `dm-*`, and `md*`). |
-| `Bind=/dev/infiniband/*` | nspawn config | InfiniBand HCA device bind-mount (auto-generated when `/dev/infiniband` devices are present). |
+| `Bind=/dev/infiniband:/dev/infiniband` | nspawn config | InfiniBand directory bind-mount (auto-generated when `/dev/infiniband` exists). |
 | `Bind=<configured /dev path>` | nspawn config | Additional host device bind-mount (configured with agent config `AdditionalHostDevices`). |
 | `Bind=<source>:<target>` / `BindReadOnly=<source>:<target>` | nspawn config | Additional filesystem bind-mount configured through `AdditionalHostMounts`. |
 | `Bind=` / `BindReadOnly=` | nspawn config | GPU device and library bind-mounts (auto-generated when GPUs are present). |
@@ -250,6 +353,34 @@ kernel drivers and userspace libraries also stay on the host and are forwarded
 into the container via bind-mounts.
 
 ## Lifecycle
+
+### Agent daemon rollback and start limits
+
+The daemon recovery service selects the last-known-good agent binary and first
+attempts an immediate restart. It tries `systemctl reset-failed` to clear the
+failure counter, but recovery does not require that operation to be permitted.
+
+If the immediate restart fails, recovery reads the daemon's effective
+`StartLimitIntervalUSec`, including systemd overrides. For a finite, positive
+interval of at most five minutes, it waits one full interval, rounded up to
+seconds, plus a five-second margin, then makes one ordinary start attempt.
+With the shipped 60-second interval this is a 65-second cooldown. A further
+five-second settling check requires the service to be active and its main
+process to be the selected last-known-good executable. This checks local process
+liveness, not Kubernetes connectivity; the recovered daemon reports the upgrade
+operation result.
+
+This fallback leaves SELinux enforcement and systemd start limits intact. It is
+bounded to one delayed attempt per recovery-service invocation. Systemd may
+report rate limiting as `Result=exit-code`, so recovery does not rely on
+`Result=start-limit-hit`: other immediate startup failures can also receive this
+one retry. A second start failure, failed liveness check, changed binary selection
+during the cooldown, or an unsupported interval leaves the recovery service
+failed with diagnostics. Zero, infinite, malformed, and intervals above five
+minutes do not receive a delayed retry. The recovery unit has a seven-minute
+overall startup timeout to accommodate the bounded cooldown and service
+operations. Operators overriding start-limit settings should keep these recovery
+bounds in mind.
 
 ### Startup
 
@@ -318,16 +449,16 @@ The container operates in the host's network namespace (`VirtualEthernet=no`):
 | `/etc/systemd/nspawn/<MachineName>.nspawn` | nspawn configuration file. |
 | `/etc/systemd/system/systemd-nspawn@<MachineName>.service.d/override.conf` | Systemd service override. |
 | `/etc/systemd/system/unbounded-agent-regenerate-config@<MachineName>.service` | Host-side retrying oneshot unit that regenerates host-side configuration before machine start. |
-| `/usr/local/bin/unbounded-agent-nspawn-lifecycle` | Lifecycle command binary retained across daemon binary rollback. |
+| `/opt/unbounded/agent/bin/unbounded-agent-nspawn-lifecycle` | Lifecycle command binary retained across daemon binary rollback, unless `NSpawnLifecycle` is set. On a host installed by a release before `/opt/unbounded/agent`, that directory is a link to `/usr/local` until the agent moves the files; see [Where the agent installs](https://unbounded-cloud.io/guides/agent/#where-the-agent-installs). |
 | `/run/host-nvidia/<index>/` | (Inside container) Read-only bind-mount of host NVIDIA library directories. |
 
 ## See Also
 
-- **[Agent Configuration]({{< relref "reference/agent/configuration" >}})**:
+- **[Agent Configuration](https://unbounded-cloud.io/reference/agent/configuration/)**:
   JSON config file specification including `MachineName` and `OCIImage`.
-- **[NVIDIA GPU Support]({{< relref "reference/gpu/nvidia" >}})**:
+- **[NVIDIA GPU Support](https://unbounded-cloud.io/reference/gpu/nvidia/)**:
   How GPU devices and libraries are forwarded into the nspawn container.
-- **[Agent Guide]({{< relref "guides/agent" >}})**:
+- **[Agent Guide](https://unbounded-cloud.io/guides/agent/)**:
   End-to-end walkthrough of the three-phase bootstrap.
-- **[Agent Operations]({{< relref "guides/operations/agent-operations" >}})**:
+- **[Agent Operations](https://unbounded-cloud.io/guides/operations/agent-operations/)**:
   Upgrading the agent and resetting hosts.

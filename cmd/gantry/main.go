@@ -5,8 +5,10 @@
 //
 // Subcommands:
 //
-//	gantry version print build information and exit
-//	gantry agent run the full agent (mirror + transfer + libp2p + ...)
+//	gantry agent       run the full agent (mirror + transfer + libp2p + ...)
+//	gantry init        prepare the libp2p identity directory
+//	gantry snapshotter run the ACR OverlayBD compatibility snapshotter
+//	gantry version     print build information and exit
 package main
 
 import (
@@ -20,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -32,29 +35,34 @@ import (
 	"github.com/multiformats/go-multiaddr"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/Azure/unbounded/internal/gantry/advertise"
-	"github.com/Azure/unbounded/internal/gantry/cdsub"
-	"github.com/Azure/unbounded/internal/gantry/chairs"
-	"github.com/Azure/unbounded/internal/gantry/coldstart"
-	"github.com/Azure/unbounded/internal/gantry/config"
-	"github.com/Azure/unbounded/internal/gantry/containerdstore"
-	"github.com/Azure/unbounded/internal/gantry/coord"
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/discovery"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/inflight"
-	gantrylog "github.com/Azure/unbounded/internal/gantry/log"
-	"github.com/Azure/unbounded/internal/gantry/manifest"
-	"github.com/Azure/unbounded/internal/gantry/metrics"
-	"github.com/Azure/unbounded/internal/gantry/mirror"
-	"github.com/Azure/unbounded/internal/gantry/negcache"
-	"github.com/Azure/unbounded/internal/gantry/registryauth"
-	"github.com/Azure/unbounded/internal/gantry/transfer"
+	"github.com/Azure/unbounded/cmd/gantry/internal/advertise"
+	"github.com/Azure/unbounded/cmd/gantry/internal/cdsub"
+	"github.com/Azure/unbounded/cmd/gantry/internal/chairs"
+	"github.com/Azure/unbounded/cmd/gantry/internal/coldstart"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
+	"github.com/Azure/unbounded/cmd/gantry/internal/containerdstore"
+	"github.com/Azure/unbounded/cmd/gantry/internal/coord"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/discovery"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/inflight"
+	gantrylog "github.com/Azure/unbounded/cmd/gantry/internal/log"
+	"github.com/Azure/unbounded/cmd/gantry/internal/manifest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/metrics"
+	"github.com/Azure/unbounded/cmd/gantry/internal/mirror"
+	"github.com/Azure/unbounded/cmd/gantry/internal/negcache"
+	"github.com/Azure/unbounded/cmd/gantry/internal/progress"
+	"github.com/Azure/unbounded/cmd/gantry/internal/providerprobe"
+	"github.com/Azure/unbounded/cmd/gantry/internal/rangecache"
+	"github.com/Azure/unbounded/cmd/gantry/internal/registryauth"
+	streamingapi "github.com/Azure/unbounded/cmd/gantry/internal/streaming"
+	"github.com/Azure/unbounded/cmd/gantry/internal/tracing"
+	"github.com/Azure/unbounded/cmd/gantry/internal/transfer"
 	"github.com/Azure/unbounded/internal/version"
 )
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := newCmdRoot(runAgent, prepareAgentRuntime).Execute(); err != nil {
 		if !errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(os.Stderr, err)
 		}
@@ -63,58 +71,9 @@ func main() {
 	}
 }
 
-func run(args []string) error {
-	if len(args) == 0 {
-		printUsage(os.Stderr)
-		return errors.New("gantry: subcommand required")
-	}
-
-	switch args[0] {
-	case "version", "-version", "--version":
-		fmt.Printf("gantry %s %s/%s (go %s, commit %s, built %s)\n",
-			version.Version, runtime.GOOS, runtime.GOARCH, runtime.Version(),
-			version.GitCommit, version.BuildTime)
-
-		return nil
-	case "agent":
-		return runAgent(args[1:])
-	case "help", "-h", "-help", "--help":
-		return runHelp(args[1:])
-	default:
-		printUsage(os.Stderr)
-		return fmt.Errorf("gantry: unknown subcommand %q", args[0])
-	}
-}
-
-func printUsage(w *os.File) {
-	//nolint:errcheck // best-effort write
-	_, _ = fmt.Fprintln(w, `Usage: gantry <subcommand> [flags]
-
-Subcommands:
-  agent      run the Gantry P2P agent
-  version    print build information
-  help       print help for the agent subcommand`)
-}
-
-func runHelp(args []string) error {
-	if len(args) == 0 || args[0] == "agent" {
-		fs, _ := buildAgentFlagSet(config.NewDefault())
-		fs.SetOutput(os.Stdout)
-		_, _ = fmt.Fprintln(os.Stdout, "Usage: gantry agent [flags]") //nolint:errcheck // best-effort write
-		_, _ = fmt.Fprintln(os.Stdout)                                //nolint:errcheck // best-effort write
-		_, _ = fmt.Fprintln(os.Stdout, "Flags:")                      //nolint:errcheck // best-effort write
-
-		fs.PrintDefaults()
-
-		return nil
-	}
-
-	return fmt.Errorf("gantry help: unknown topic %q", args[0])
-}
-
 // buildAgentFlagSet constructs the `gantry agent` flag set bound to c. The
 // returned *string is the --config flag's value (read before re-parsing
-// with the file-derived defaults). Exposed for runHelp.
+// with the file-derived defaults). Also used for the agent's help text.
 func buildAgentFlagSet(c *config.Config) (*flag.FlagSet, *string) {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	configPath := fs.String("config", "", "path to YAML config file")
@@ -143,11 +102,51 @@ func runAgent(args []string) error {
 		slog.Any("config", c.Redacted()),
 	)
 
+	// Tracing is initialized on the common startup path, before the backend
+	// dispatch below, because BOTH backends build instrumented components.
+	// runRacerAgent constructs an origin client and a mirror server too, so
+	// initializing after the RacerEnabled return would leave the entire racer
+	// backend untraced and, worse, without the W3C propagator, so it could not
+	// even forward an existing trace context. Initializing here also puts
+	// tracing ahead of every component that resolves a provider and ahead of
+	// the mirror and transfer listeners, so the first request is instrumented.
+	// The context passed to Init scopes only exporter construction, not the
+	// agent's lifetime: the OTLP connection outlives it, and the final flush is
+	// handled by the deferred shutdown below. With OTEL_TRACES_EXPORTER unset
+	// this installs a no-op provider and an inert shutdown, so a default agent
+	// neither dials a collector nor pays span costs.
+	traceShutdown, err := tracing.Init(context.Background())
+	if err != nil {
+		// An unreachable collector is an observability outage, not a data-plane
+		// outage: log and keep serving pulls.
+		logger.Warn("tracing disabled", slog.Any("err", err))
+	} else {
+		defer func() {
+			// Detach from the signal context: during shutdown that context is
+			// already canceled, which would abort the final span flush.
+			// Bounding it by wall clock instead keeps a wedged collector from
+			// stalling agent exit past the DaemonSet terminationGracePeriod.
+			flushCtx, cancelFlush := context.WithTimeout(context.Background(), tracing.ShutdownTimeout)
+			defer cancelFlush()
+
+			if err := traceShutdown(flushCtx); err != nil {
+				logger.Warn("tracing shutdown", slog.Any("err", err))
+			}
+		}()
+
+		logger.Info("tracing enabled", slog.String("service", tracing.ServiceName()))
+	}
+
+	if c.RacerEnabled() {
+		return runRacerAgent(c, logger)
+	}
+
 	// Metrics registry + 2 instruments.
 	reg := metrics.New()
 	reg.RegisterDefaultCollectors()
 	inst := newPhase1Metrics(reg)
 	p2 := newPhase2Metrics(reg)
+	streamingMetrics := newArtifactStreamingMetrics(reg)
 	layerProgress := newLayerProgressTracker(p2.layerCompletedAt, c.NodeName, time.Now)
 	p9 := newPhase9Metrics(reg)
 	// Storage mode info: emit a single time-series at 1 for the
@@ -194,10 +193,37 @@ func runAgent(args []string) error {
 	// SecondaryBlobSource hop.
 	peerClient := transfer.NewClient(
 		transfer.WithRequestTimeout(c.PeerFetchTimeout),
+		transfer.WithClientTransferMetrics(
+			func(kind string, bytes int64) { inst.transfers.bytes.WithLabelValues("peer", kind).Add(float64(bytes)) },
+			func(kind string, delta int) { inst.transfers.active.WithLabelValues("peer", kind).Add(float64(delta)) },
+		),
 		transfer.WithClientByteMetrics(func(kind string, bytes int64) {
 			p2.peerFetchBytes.WithLabelValues(kind).Add(float64(bytes))
 		}),
 	)
+
+	// Ranges fetched for OverlayBD are kept so peers can be served from them.
+	// A cold image has no complete blob anywhere, so without this every node's
+	// index reads go to origin at once.
+	var rangeCache *rangecache.Cache
+
+	if c.ArtifactStreamingEnabled && c.RangeCacheDir != "" {
+		rangeCache, err = rangecache.New(c.RangeCacheDir, c.RangeCacheMaxBytes)
+		if err != nil {
+			logger.Warn("range cache disabled", slog.Any("err", err))
+
+			rangeCache = nil
+		} else {
+			defer func() { _ = rangeCache.Close() }() //nolint:errcheck // best-effort close
+
+			logger.Info("range cache ready",
+				slog.String("dir", c.RangeCacheDir),
+				slog.Int64("max_bytes", c.RangeCacheMaxBytes),
+				slog.Int64("max_range_bytes", c.MaxCachedRangeBytes),
+			)
+		}
+	}
+
 	transferOpts := []transfer.Option{
 		transfer.WithLogger(logger),
 		transfer.WithDescriber(cdstore),
@@ -210,6 +236,26 @@ func runAgent(args []string) error {
 		}),
 		transfer.WithMaxConcurrentServes(c.TransferMaxConcurrentServes),
 	}
+
+	var onProvided func(context.Context, digest.Digest)
+
+	if len(c.LayerHandoffDigests) != 0 {
+		handoffs := newLayerHandoffLogs(c.LayerHandoffDigests, logger.With("peer_id", disco.PeerID().String()))
+		if rangeCache != nil {
+			handoffs.hasFullBlob = cdstore.Openable
+		}
+
+		onProvided = handoffs.provided
+		transferOpts = append(transferOpts, transfer.WithFirstWriteObserver(handoffs.firstWrite))
+	}
+
+	if rangeCache != nil {
+		transferOpts = append(transferOpts,
+			transfer.WithMaxConcurrentRangeServes(c.TransferMaxConcurrentRangeServes),
+			transfer.WithRangeSource(rangeCache),
+		)
+	}
+
 	transferSrv := transfer.New(cstore, transferOpts...)
 
 	transferStop, err := transferSrv.ListenAndServe(c.TransferListen)
@@ -240,7 +286,7 @@ func runAgent(args []string) error {
 		}
 
 		chairStore = chairs.NewStore(chairClient.CoordinationV1().Leases(c.ChairNamespace))
-		chairCache = chairs.NewCache(chairStore, c.ChairSeedCount)
+		chairCache = chairs.NewCache(chairStore, c.ChairCount)
 	}
 
 	// Without a chair namespace every cold pull falls back to the origin
@@ -249,6 +295,9 @@ func runAgent(args []string) error {
 		slog.Bool("chairs_active", c.ChairNamespace != ""),
 		slog.String("chair_namespace", c.ChairNamespace),
 		slog.String("chair_listen", c.ChairListen),
+		slog.String("chair_capacity_daemonset", c.ChairCapacityDaemonSet),
+		slog.Int("chair_count", c.ChairCount),
+		slog.Int("chair_seed_count", c.ChairSeedCount),
 	)
 
 	const kademliaMaxRoutingTable = 256
@@ -290,8 +339,20 @@ func runAgent(args []string) error {
 	// it returns 1.0.
 	p5 := newPhase5Metrics(reg, disco.Health, func() float64 { return float64(disco.ConnCount()) })
 
-	adv := advertise.New(containerdInv, disco,
+	advInv := advertise.Inventory(containerdInv)
+
+	if rangeCache != nil {
+		wrapped := rangeAwareInventory{inv: containerdInv, cache: rangeCache}
+		if open, ok := containerdInv.(advertise.Openable); ok {
+			wrapped.open = open
+		}
+
+		advInv = wrapped
+	}
+
+	adv := advertise.New(advInv, disco,
 		advertise.WithLogger(logger),
+		advertise.WithProvideObserver(onProvided),
 		advertise.WithReconcileInterval(c.AdvertiseReconcileInterval),
 		advertise.WithMetrics(advertise.MetricsHooks{
 			OnReconcileStart: func() { p9.advReconcileTotal.Inc() },
@@ -316,7 +377,13 @@ func runAgent(args []string) error {
 	)
 
 	var chairManager *chairs.Manager
+
 	if chairStore != nil {
+		capacity := daemonSetChairCapacity{
+			daemonSets: chairClient.AppsV1().DaemonSets(c.ChairNamespace),
+			name:       c.ChairCapacityDaemonSet,
+			maximum:    c.ChairCount,
+		}
 		chairManager = chairs.NewManager(chairs.ManagerOptions{
 			Store:      chairStore,
 			Cache:      chairCache,
@@ -327,6 +394,7 @@ func runAgent(args []string) error {
 				return disco.ConnectPeers(connectCtx, addresses)
 			},
 			BootstrapHealthy:    func() bool { return disco.RoutingTableSize() > 0 },
+			HolderTarget:        capacity.HolderTarget,
 			Logger:              logger,
 			LeaseDuration:       c.ChairLeaseDuration,
 			RenewPeriod:         c.ChairRenewPeriod,
@@ -338,7 +406,7 @@ func runAgent(args []string) error {
 			ClaimInitialDivisor: uint64(c.ChairClaimInitialDivisor),
 			APITimeout:          c.ChairAPITimeout,
 			ClusterSizeEstimate: c.ChairClusterSizeEstimate,
-			SeedCount:           c.ChairSeedCount,
+			ChairCount:          c.ChairCount,
 		})
 	}
 	// pullerPump bridges inbound please_pull RPCs to the local origin
@@ -348,6 +416,8 @@ func runAgent(args []string) error {
 	// outstanding goroutines so graceful shutdown can let the final
 	// advertise path flush before disco.Close fires.
 	pullerPumpGate := newPullerPumpGate()
+
+	var pumpedManifestAdapter atomic.Pointer[layerPrefetchAdapter]
 
 	leaseHooks := leaseMetricHooks{
 		onCreated:  func() { p9.containerdLeaseCreated.Inc() },
@@ -372,12 +442,65 @@ func runAgent(args []string) error {
 
 		p9.containerdIngestFailure.Inc()
 	}
-	pullerPump := newPullerPump(inflightMap, pullOriginClient, cstore, negCache, logger, pullerPumpGate, c.CoordMaxConcurrentPulls, func(ctx context.Context, d digest.Digest) bool {
+	pullerPump := newPullerPump(inflightMap, pullOriginClient, cstore, negCache, logger, pullerPumpGate, c.CoordMaxConcurrentPulls, c.OriginPullProgressTimeout, func(ctx context.Context, d digest.Digest) bool {
 		return adv.Notify(ctx, d, true)
 	}, originSuccessWithIngest, downstreamFailureWithIngest, leaseHooks, pumpMetricHooks{
 		OnQueueWait:    func(kind string, seconds float64) { inst.originPullQueueWait.WithLabelValues(kind).Observe(seconds) },
 		OnPullDuration: func(kind string, seconds float64) { inst.originPullDuration.WithLabelValues(kind).Observe(seconds) },
+		OnContentReady: func(contentCtx context.Context, registry, repository string, d digest.Digest, kind ifaces.OriginRefKind) {
+			if kind != ifaces.KindManifest || !isACRRegistry(registry) {
+				return
+			}
+
+			if adapter := pumpedManifestAdapter.Load(); adapter != nil {
+				adapter.OnStreamingManifestCommitted(contentCtx, registry, repository, d)
+			}
+		},
 	})
+
+	layerSeedTotal := newLayerSeedMetric(reg)
+
+	var layerSeed *layerSeeder
+
+	if c.ArtifactStreamingEnabled {
+		// Origin is deliberately nil unless opted in: see LayerSeedOriginFallback.
+		var layerSeedOrigin ifaces.OriginPuller
+		if c.LayerSeedOriginFallback {
+			layerSeedOrigin = pullOriginClient
+		}
+
+		layerSeed = newLayerSeeder(layerSeederOptions{
+			Store:        cstore,
+			DHT:          disco,
+			Peer:         peerClient,
+			Origin:       layerSeedOrigin,
+			MarkPresent:  func(ctx context.Context, d digest.Digest) bool { return adv.Notify(ctx, d, true) },
+			Logger:       logger,
+			Concurrency:  c.LayerSeedConcurrency,
+			PeerPatience: c.LayerSeedPeerPatience,
+			Budget:       c.LayerSeedBudget,
+			OnOutcome:    func(outcome string) { layerSeedTotal.WithLabelValues(outcome).Inc() },
+		})
+	}
+
+	// Warms the head and trailing index of every layer so the first TCMU
+	// mount attempt succeeds instead of waiting out kubelet's backoff.
+	var indexPrefetch *indexPrefetcher
+
+	if c.ArtifactStreamingEnabled && rangeCache != nil {
+		indexPrefetch = newIndexPrefetcher(indexPrefetchOptions{
+			Cache:       rangeCache,
+			DHT:         disco,
+			Peer:        peerClient,
+			Origin:      pullOriginClient,
+			MarkCached:  func(d digest.Digest) { go adv.Notify(context.WithoutCancel(ctx), d, true) },
+			Logger:      logger,
+			HeadBytes:   c.IndexPrefetchHeadBytes,
+			TailBytes:   c.IndexPrefetchTailBytes,
+			Concurrency: c.IndexPrefetchConcurrency,
+			MaxJitter:   c.IndexPrefetchJitter,
+		})
+	}
 
 	coordOpts := []coord.Option{
 		coord.WithLogger(logger),
@@ -439,6 +562,7 @@ func runAgent(args []string) error {
 		realResolver := coldstart.NewChairResolver(coldstart.ChairOptions{
 			Chairs:       chairCache,
 			Discovery:    disco,
+			PeerMetadata: peerClient,
 			Coord:        chairCoord,
 			LocalPull:    coordServer,
 			Inflight:     inflightMap,
@@ -447,11 +571,15 @@ func runAgent(args []string) error {
 			InstallHolder: func(holder chairs.Holder) error {
 				return installChairHolder(disco.LibP2P().Peerstore(), holder)
 			},
-			Claimer:               chairManager,
-			Logger:                logger,
-			APITimeout:            c.ChairAPITimeout,
-			SeedCount:             c.ChairSeedCount,
-			TrustedFailureClasses: configuredFailureClasses(c.OriginFailureClassesTrustedClusterWide),
+			Claimer:                     chairManager,
+			Logger:                      logger,
+			APITimeout:                  c.ChairAPITimeout,
+			ChairCount:                  c.ChairCount,
+			SeedCount:                   c.ChairSeedCount,
+			PrefetchCoordinatorReplicas: c.PrefetchCoordinatorReplicas,
+			PrefetchMaxConcurrentGroups: c.PrefetchMaxConcurrentGroups,
+			PrefetchDispatchJitter:      c.PrefetchDispatchJitter,
+			TrustedFailureClasses:       configuredFailureClasses(c.OriginFailureClassesTrustedClusterWide),
 			OnSeedRecruit: func(kind string, selectable, contacted, accepted int) {
 				p3.coldStartSeedSelectable.WithLabelValues(kind).Observe(float64(selectable))
 				p3.coldStartSeedContacted.WithLabelValues(kind).Observe(float64(contacted))
@@ -463,19 +591,44 @@ func runAgent(args []string) error {
 			OnChairCall: func(kind, outcome string, seconds float64) {
 				p3.coldStartChairCallDur.WithLabelValues(kind, outcome).Observe(seconds)
 			},
+			OnPrefetchBatch: func(pullers, digests int) {
+				p3.prefetchBatchesTotal.Inc()
+				p3.prefetchDigestsTotal.Add(float64(digests))
+				p3.prefetchPullersPerBatch.Observe(float64(pullers))
+			},
+			OnPrefetchGroup: func(target, outcome string) {
+				p3.prefetchGroupsTotal.WithLabelValues(target, outcome).Inc()
+			},
 		})
 		coldStartResolver = coldStartAdapter{r: realResolver}
-		layerPrefetcher = newLayerPrefetcher(realResolver, cstore, logger, layerProgress.observeManifest)
+
+		var streamingReconciler *streamingLayerReconciler
+		if c.ArtifactStreamingEnabled {
+			streamingReconciler = newStreamingLayerReconciler(streamingLayerReconcilerOptions{
+				Resolver: realResolver,
+				Store:    cstore,
+				Seeder:   layerSeed,
+				Logger:   logger,
+			})
+		}
+
+		adapter := newLayerPrefetcher(realResolver, cstore, streamingReconciler, indexPrefetch, logger, layerProgress.observeManifest)
+
+		layerPrefetcher = adapter
+		if streamingReconciler != nil {
+			pumpedManifestAdapter.Store(adapter)
+		}
+
 		logger.Info("Lease-chair cold-start orchestrator wired",
-			slog.Int("chairs", chairs.Count),
-			slog.Int("seeds", c.ChairSeedCount),
+			slog.Int("chair_count", c.ChairCount),
+			slog.Int("seed_count", c.ChairSeedCount),
 		)
 	} else {
 		logger.Info("Lease-chair cold-start orchestrator disabled (no Kubernetes namespace configured)")
 	}
 
 	if layerPrefetcher == nil {
-		layerPrefetcher = newLayerPrefetcher(nil, cstore, logger, layerProgress.observeManifest)
+		layerPrefetcher = newLayerPrefetcher(nil, cstore, nil, indexPrefetch, logger, layerProgress.observeManifest)
 	}
 
 	// - direct-origin-fallback direct-origin fallback controller (the design doc). Wired
@@ -507,19 +660,8 @@ func runAgent(args []string) error {
 				// let kubelet back off than thunder the origin.
 				return disco.Health() >= 0.3
 			},
-			Inflight: inflightMap,
-			Recheck: func(ctx context.Context, d digest.Digest) bool {
-				// Final post-jitter probe: did anyone publish a
-				// provider record while we slept? If so, direct-origin-fallback declines
-				// and the client retries through the warm path on its
-				// next attempt.
-				rcCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-				defer cancel()
-
-				prov, err := disco.FindProviders(rcCtx, d)
-
-				return err == nil && len(prov) > 0
-			},
+			Inflight:   inflightMap,
+			Recheck:    newUsableProviderRecheck(disco, peerClient),
 			OnFallback: func() { p5.originFallbackTotal.Inc() },
 			OnDecline: func(reason string) {
 				p5.originFallbackDeclineTotal.WithLabelValues(reason).Inc()
@@ -648,12 +790,87 @@ func runAgent(args []string) error {
 		mirror.WithStartupReadinessGate(),
 	)
 
-	mirrorStop, err := mirrorSrv.ListenAndServe(c.MirrorListen)
+	var artifactStreamingSrv *streamingapi.Server
+
+	mirrorHandler := mirrorSrv.Handler()
+
+	if c.ArtifactStreamingEnabled {
+		urlPolicy := streamingapi.URLPolicy{AllowedHostSuffixes: c.ArtifactStreamingAllowedHostSuffixes}
+
+		streamingOpts := streamingapi.Options{
+			URLPolicy:              urlPolicy,
+			ResolveCanonicalOrigin: newCanonicalOriginResolver(c.UpstreamRegistries),
+			SelfPeerID:             ifaces.NodeID(disco.PeerID().String()),
+			StartupGated:           true,
+			Logger:                 logger,
+			Metrics: streamingapi.MetricsHooks{
+				OnRequest: func(source, outcome string, duration time.Duration, bytes int64) {
+					streamingMetrics.requests.WithLabelValues(source, outcome).Inc()
+					streamingMetrics.duration.WithLabelValues(source, outcome).Observe(duration.Seconds())
+
+					if bytes > 0 {
+						streamingMetrics.bytes.WithLabelValues(source).Add(float64(bytes))
+					}
+				},
+				OnFirstByte: func(source string, duration time.Duration) {
+					streamingMetrics.firstByte.WithLabelValues(source).Observe(duration.Seconds())
+				},
+				OnInflight: func(source string, delta int) {
+					streamingMetrics.inflight.WithLabelValues(source).Add(float64(delta))
+				},
+				OnReject: func(reason string) {
+					streamingMetrics.rejected.WithLabelValues(reason).Inc()
+				},
+			},
+		}
+
+		if rangeCache != nil {
+			streamingOpts.Cache = rangeCache
+			streamingOpts.MaxCachedRangeBytes = c.MaxCachedRangeBytes
+			streamingOpts.OnCached = func(d digest.Digest) {
+				// Announce once per digest; the reconcile pass keeps it alive.
+				if adv.IsAnnounced(d) {
+					return
+				}
+
+				go adv.Notify(context.WithoutCancel(ctx), d, true)
+			}
+		}
+
+		streamingCreds, err := newStreamingCredentials(c)
+		if err != nil {
+			return fmt.Errorf("artifact streaming credentials: %w", err)
+		}
+
+		streamingOriginOpts := []streamingapi.OriginOption{
+			streamingapi.WithOriginTransferMetrics(
+				func(bytes int64) { inst.transfers.bytes.WithLabelValues("origin", "layer").Add(float64(bytes)) },
+				func(delta int) { inst.transfers.active.WithLabelValues("origin", "layer").Add(float64(delta)) },
+			),
+		}
+		if streamingCreds != nil {
+			streamingOriginOpts = append(streamingOriginOpts, streamingapi.WithOriginCredentials(streamingCreds))
+		}
+
+		streamingOrigin := streamingapi.NewOriginClient(urlPolicy, streamingOriginOpts...)
+
+		artifactStreamingSrv, err = streamingapi.NewServer(cdstore, disco, peerClient, streamingOrigin, streamingOpts)
+		if err != nil {
+			return fmt.Errorf("artifact streaming server: %w", err)
+		}
+
+		mirrorHandler = routeNodeLocalHandlers(artifactStreamingSrv, mirrorHandler)
+	}
+
+	mirrorStop, err := mirrorSrv.ListenAndServeHandler(c.MirrorListen, mirrorHandler)
 	if err != nil {
 		return fmt.Errorf("mirror listen: %w", err)
 	}
 
-	logger.Info("mirror endpoint listening", slog.String("addr", c.MirrorListen))
+	logger.Info("mirror endpoint listening",
+		slog.String("addr", c.MirrorListen),
+		slog.Bool("artifact_streaming", artifactStreamingSrv != nil),
+	)
 
 	// /4 - cdsub event loop. cdsub no longer calls DHT.Provide
 	// directly in containerd mode; every event is routed through the
@@ -800,8 +1017,8 @@ func runAgent(args []string) error {
 			return "cache scan not complete", false
 		}
 
-		if chairManager != nil && !chairManager.Ready() {
-			return fmt.Sprintf("no Lease chair held and fewer than %d are selectable", c.ChairSeedCount), false
+		if !c.ArtifactStreamingEnabled && chairManager != nil && !chairManager.Ready() {
+			return "no selectable Lease chair", false
 		}
 
 		if checkDialable && noDialableP2PAddrs {
@@ -827,7 +1044,12 @@ func runAgent(args []string) error {
 			return "transfer listener family mismatches Pod IP; check transfer_listen vs Pod IP family", false
 		}
 
-		if chairManager != nil && c.ChairClusterSizeEstimate > 1 && disco.RoutingTableSize() < 1 {
+		holdingChair := false
+		if chairManager != nil {
+			_, holdingChair = chairManager.Held()
+		}
+
+		if chairManager != nil && !chairDHTReady(c.ChairClusterSizeEstimate, disco.RoutingTableSize(), holdingChair) {
 			return "dht routing table empty", false
 		}
 
@@ -861,6 +1083,11 @@ func runAgent(args []string) error {
 			case <-t.C:
 				if _, ok := readyCheck(); ok {
 					mirrorSrv.MarkReady()
+
+					if artifactStreamingSrv != nil {
+						artifactStreamingSrv.MarkReady()
+					}
+
 					logger.Info("mirror: startup gate released; /v2/ now serving")
 
 					return
@@ -871,7 +1098,8 @@ func runAgent(args []string) error {
 
 	// - operations HTTP listener (/metrics + probes). See
 	// agent_readiness.go for the full handler wiring.
-	metricsHTTP, metricsErr := startOpsEndpoint(c.MetricsListen, reg, readyCheck, logger)
+	metricsHTTP, metricsErr := startOpsEndpoint(c.MetricsListen, reg, readyCheck, logger,
+		progress.NewHandler(cdstore, rangeCache, reg.PrometheusRegistry(), filepath.Dir(c.Libp2pIdentityPath)))
 
 	var pprofHTTP *http.Server
 
@@ -906,6 +1134,7 @@ func runAgent(args []string) error {
 	gracefulShutdown(shutdownDeps{
 		logger:         logger,
 		mirrorSrv:      mirrorSrv,
+		streamingSrv:   artifactStreamingSrv,
 		transferStop:   transferStop,
 		mirrorStop:     mirrorStop,
 		cdsubSrc:       cdsubSrc,
@@ -919,6 +1148,25 @@ func runAgent(args []string) error {
 	logger.Info("gantry stopped")
 
 	return nil
+}
+
+func newUsableProviderRecheck(dht ifaces.DHT, peer ifaces.PeerMetadataDialer) func(context.Context, ifaces.OriginRef) bool {
+	return func(ctx context.Context, ref ifaces.OriginRef) bool {
+		// Keep this final escape-valve check bounded. A provider record alone
+		// cannot suppress origin fallback; a peer must answer HEAD for ref.
+		recheckCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+
+		_, usable, err := providerprobe.FirstFromDiscovery(recheckCtx, dht, peer, ref, providerprobe.Attempted{}, 2*time.Second)
+		if err != nil {
+			slog.Debug("provider recheck lookup failed",
+				slog.String("digest", ref.Digest.String()),
+				slog.Any("err", err),
+			)
+		}
+
+		return usable
+	}
 }
 
 // loadAgentConfig merges YAML, env, and flags into a *config.Config. Two-
@@ -1330,14 +1578,26 @@ func (a coldStartAdapter) Resolve(ctx context.Context, d digest.Digest, kind ifa
 // The implementation runs in a goroutine spawned by the mirror; it
 // MUST NOT panic. All errors are logged at DEBUG.
 type layerPrefetchAdapter struct {
-	resolver   manifestPrefetchResolver
-	cache      ifaces.LocalContentStore
-	logger     *slog.Logger
-	onManifest func(digest.Digest, []manifest.TypedChild)
+	resolver            manifestPrefetchResolver
+	cache               ifaces.LocalContentStore
+	streamingReconciler *streamingLayerReconciler
+	indexes             *indexPrefetcher
+	logger              *slog.Logger
+	onManifest          func(digest.Digest, []manifest.TypedChild)
 }
 
 type manifestPrefetchResolver interface {
 	PrefetchManifestChildren(ctx context.Context, manifestDigest digest.Digest, children []coldstart.ChildDigest, registry, repository string) error
+}
+
+type streamingManifestPrefetchResolver interface {
+	PrefetchStreamingManifestChildren(ctx context.Context, manifestDigest digest.Digest, children []coldstart.ChildDigest, registry, repository string) error
+}
+
+func isACRRegistry(registry string) bool {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(registry), "."))
+
+	return strings.HasSuffix(host, ".azurecr.io") && len(host) > len(".azurecr.io")
 }
 
 // maxManifestBytes caps the size of a manifest body the prefetcher
@@ -1399,14 +1659,18 @@ func advertiseOnCommit(ctx context.Context, adv *advertise.Advertiser, store ifa
 func newLayerPrefetcher(
 	r manifestPrefetchResolver,
 	cache ifaces.LocalContentStore,
+	streamingReconciler *streamingLayerReconciler,
+	indexes *indexPrefetcher,
 	logger *slog.Logger,
 	onManifest func(digest.Digest, []manifest.TypedChild),
-) mirror.LayerPrefetcher {
+) *layerPrefetchAdapter {
 	return &layerPrefetchAdapter{
-		resolver:   r,
-		cache:      cache,
-		logger:     logger.With(slog.String("subsystem", "prefetch")),
-		onManifest: onManifest,
+		resolver:            r,
+		cache:               cache,
+		streamingReconciler: streamingReconciler,
+		indexes:             indexes,
+		logger:              logger.With(slog.String("subsystem", "prefetch")),
+		onManifest:          onManifest,
 	}
 }
 
@@ -1447,14 +1711,27 @@ func (p *layerPrefetchAdapter) openManifest(ctx context.Context, d digest.Digest
 	return nil, lastErr
 }
 
-func (p *layerPrefetchAdapter) OnManifestServed(ctx context.Context, registry, repository string, manifestDigest digest.Digest) {
-	if p.resolver == nil && p.onManifest == nil {
+func (p *layerPrefetchAdapter) OnManifestServed(baseCtx context.Context, registry, repository string, manifestDigest digest.Digest) {
+	p.onManifestServed(baseCtx, registry, repository, manifestDigest, false)
+}
+
+func (p *layerPrefetchAdapter) OnStreamingManifestCommitted(baseCtx context.Context, registry, repository string, manifestDigest digest.Digest) {
+	p.onManifestServed(baseCtx, registry, repository, manifestDigest, true)
+}
+
+func (p *layerPrefetchAdapter) onManifestServed(baseCtx context.Context, registry, repository string, manifestDigest digest.Digest, streamingOnly bool) {
+	if streamingOnly {
+		if p.streamingReconciler == nil || !isACRRegistry(registry) {
+			return
+		}
+	} else if p.resolver == nil && p.onManifest == nil && p.streamingReconciler == nil {
 		return
 	}
 	// Use a fresh deadline so the prefetch survives the request
 	// context that just finished; cap at 30s so a stuck prefetch
-	// can't pin a goroutine forever.
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// can't pin a goroutine forever. Seeding moves whole layers, so it runs
+	// off baseCtx under its own budget.
+	ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
 	defer cancel()
 
 	rc, err := p.openManifest(ctx, manifestDigest)
@@ -1499,13 +1776,24 @@ func (p *layerPrefetchAdapter) OnManifestServed(ctx context.Context, registry, r
 		return
 	}
 
-	if p.onManifest != nil {
+	streamingManifest := isACRRegistry(registry) && manifest.IsOverlayBDStreamingManifest(body) && p.streamingReconciler != nil
+	if streamingOnly && !streamingManifest {
+		return
+	}
+
+	if !streamingOnly && p.onManifest != nil {
 		p.onManifest(manifestDigest, children)
 	}
 
-	if len(children) == 0 || p.resolver == nil {
+	if len(children) == 0 {
 		// Image index or no children - nothing to fan out.
 		return
+	}
+
+	// Warm the mount-critical regions first. Everything below moves whole
+	// layers, which the container does not wait on.
+	if streamingManifest && p.indexes != nil {
+		go p.indexes.Prefetch(baseCtx, registry, repository, manifestDigest, children)
 	}
 
 	// Filter out digests already present locally; they don't need
@@ -1533,12 +1821,27 @@ func (p *layerPrefetchAdapter) OnManifestServed(ctx context.Context, registry, r
 		return
 	}
 
-	if err := p.resolver.PrefetchManifestChildren(ctx, manifestDigest, pending, registry, repository); err != nil {
-		p.logger.Debug("prefetch: PrefetchChildren reported errors",
-			slog.String("manifest", manifestDigest.String()),
-			slog.Int("children", len(pending)),
-			slog.Any("err", err),
-		)
+	if streamingManifest {
+		streamingLayers := make([]coldstart.ChildDigest, 0, len(pending))
+		for _, child := range pending {
+			if child.Kind == ifaces.KindBlob {
+				streamingLayers = append(streamingLayers, child)
+			}
+		}
+
+		p.streamingReconciler.Start(baseCtx, registry, repository, manifestDigest, streamingLayers)
+
+		return
+	}
+
+	if p.resolver != nil {
+		if err := p.resolver.PrefetchManifestChildren(ctx, manifestDigest, pending, registry, repository); err != nil {
+			p.logger.Debug("prefetch: PrefetchChildren reported errors",
+				slog.String("manifest", manifestDigest.String()),
+				slog.Int("children", len(pending)),
+				slog.Any("err", err),
+			)
+		}
 	}
 }
 
@@ -1566,6 +1869,26 @@ type leaseMetricHooks struct {
 
 type preIngestLeaseStore interface {
 	CreateLease(ctx context.Context, d digest.Digest, registry, repository string) (*containerdstore.LeaseGuard, error)
+}
+
+type resumableOriginStore interface {
+	ResumeWriter(ctx context.Context, d digest.Digest) (ifaces.ContentWriter, int64, error)
+}
+
+type preservableOriginWriter interface {
+	Preserve() error
+}
+
+func openOriginWriter(ctx context.Context, store ifaces.LocalContentStore, d digest.Digest, kind ifaces.OriginRefKind) (ifaces.ContentWriter, int64, error) {
+	if kind == ifaces.KindBlob {
+		if resumable, ok := store.(resumableOriginStore); ok {
+			return resumable.ResumeWriter(ctx, d)
+		}
+	}
+
+	w, err := store.Writer(ctx, d)
+
+	return w, 0, err
 }
 
 type pullerPumpGate struct {
@@ -1625,6 +1948,7 @@ func (g *pullerPumpGate) Wait() {
 type pumpMetricHooks struct {
 	OnQueueWait    func(kind string, seconds float64)
 	OnPullDuration func(kind string, seconds float64)
+	OnContentReady func(context.Context, string, string, digest.Digest, ifaces.OriginRefKind)
 }
 
 // pullAdmissionMultiplier sets how many pulls a node accepts relative to the
@@ -1633,7 +1957,7 @@ type pumpMetricHooks struct {
 // a bounded backlog instead.
 const pullAdmissionMultiplier = 4
 
-func newPullerPump(infl *inflight.Map, originClient ifaces.OriginPuller, cstore ifaces.LocalContentStore, neg *negcache.Cache, logger *slog.Logger, gate *pullerPumpGate, maxConcurrentPulls int, markPresent func(ctx context.Context, d digest.Digest) bool, onOriginSuccess func(kind string, bytes int64), onDownstreamFailure func(kind, class string), leaseHooks leaseMetricHooks, pumpHooks pumpMetricHooks) coord.PullerPump {
+func newPullerPump(infl *inflight.Map, originClient ifaces.OriginPuller, cstore ifaces.LocalContentStore, neg *negcache.Cache, logger *slog.Logger, gate *pullerPumpGate, maxConcurrentPulls int, originPullProgressTimeout time.Duration, markPresent func(ctx context.Context, d digest.Digest) bool, onOriginSuccess func(kind string, bytes int64), onDownstreamFailure func(kind, class string), leaseHooks leaseMetricHooks, pumpHooks pumpMetricHooks) coord.PullerPump {
 	lg := logger.With(slog.String("subsystem", "puller-pump"))
 
 	if maxConcurrentPulls < 1 {
@@ -1801,6 +2125,7 @@ func newPullerPump(infl *inflight.Map, originClient ifaces.OriginPuller, cstore 
 			queuedAt := time.Now()
 
 			pullSem <- struct{}{}
+
 			defer func() { <-pullSem }()
 
 			if pumpHooks.OnQueueWait != nil {
@@ -1809,7 +2134,18 @@ func newPullerPump(infl *inflight.Map, originClient ifaces.OriginPuller, cstore 
 
 			pullStartedAt := time.Now()
 
-			runOriginPull(pullCtx, originClient, cstore, neg, lg, h, registry, repository, d, kind, markPresent, onOriginSuccess, onDownstreamFailure, leaseHooks)
+			successHook := onOriginSuccess
+			if pumpHooks.OnContentReady != nil {
+				successHook = func(kindLabel string, bytes int64) {
+					if onOriginSuccess != nil {
+						onOriginSuccess(kindLabel, bytes)
+					}
+
+					pumpHooks.OnContentReady(pullCtx, registry, repository, d, kind)
+				}
+			}
+
+			runOriginPull(pullCtx, originClient, cstore, neg, lg, h, registry, repository, d, kind, originPullProgressTimeout, markPresent, successHook, onDownstreamFailure, leaseHooks)
 
 			if pumpHooks.OnPullDuration != nil {
 				pumpHooks.OnPullDuration(kind.MetricLabel(), time.Since(pullStartedAt).Seconds())
@@ -1834,28 +2170,17 @@ func newPullerPump(infl *inflight.Map, originClient ifaces.OriginPuller, cstore 
 // puller on a flapping local disk while still self-healing.
 // - On commit success, we clear any prior entry so the ladder resets
 // for the next failure run.
-func runOriginPull(baseCtx context.Context, originClient ifaces.OriginPuller, cstore ifaces.LocalContentStore, neg *negcache.Cache, lg *slog.Logger, h *inflight.Handle, registry, repository string, d digest.Digest, kind ifaces.OriginRefKind, markPresent func(ctx context.Context, d digest.Digest) bool, onOriginSuccess func(kind string, bytes int64), onDownstreamFailure func(kind, class string), leaseHooks leaseMetricHooks) {
+func runOriginPull(baseCtx context.Context, originClient ifaces.OriginPuller, cstore ifaces.LocalContentStore, neg *negcache.Cache, lg *slog.Logger, h *inflight.Handle, registry, repository string, d digest.Digest, kind ifaces.OriginRefKind, progressTimeout time.Duration, markPresent func(ctx context.Context, d digest.Digest) bool, onOriginSuccess func(kind string, bytes int64), onDownstreamFailure func(kind, class string), leaseHooks leaseMetricHooks) {
 	defer h.Done()
 
-	// Background context: the requesting peer's stream is already
-	// closed by the time we get here. We bound the pull by a budget
-	// so a hung origin can't leak the in-flight slot forever, but
-	// the 5-minute fixed ceiling from earlier was too tight for
-	// real-world image sizes (e.g. a 5 GB GPU image at the-default
-	// 10 MB/s throughput floor needs ~8.5 min on its own). Start with
-	// a default budget that covers HEAD/auth and small blobs, then
-	// extend post-Pull once we know expectedSize.
-	const (
-		originPullDefaultBudget = 5 * time.Minute
-		originPullMinThroughput = 10 * 1024 * 1024 // 10 MB/s, matches the 7 stall-detection floor
-		originPullCeiling       = 30 * time.Minute // absolute ceiling so a stuck pull still releases the slot
-	)
+	pullStartedAt := time.Now()
 
-	ctx, cancel := context.WithCancel(baseCtx)
-	defer cancel()
-
-	budget := time.AfterFunc(originPullDefaultBudget, cancel)
-	defer budget.Stop()
+	// The requesting peer's stream has closed, so this context is detached from
+	// that request. Bound inactivity rather than total duration: progressing
+	// large layers may run for hours, while a stalled body must still release
+	// its in-flight and admission slots.
+	ctx, cancel := context.WithCancelCause(baseCtx)
+	defer cancel(nil)
 
 	ref := ifaces.OriginRef{
 		Registry:   registry,
@@ -1863,30 +2188,7 @@ func runOriginPull(baseCtx context.Context, originClient ifaces.OriginPuller, cs
 		Digest:     d,
 		Kind:       kind,
 	}
-
-	rc, expectedSize, err := originClient.Pull(ctx, ref)
-	if err != nil {
-		// A delegated credential is requester-specific. Its origin failure
-		// must not poison the digest-wide cache for another requester.
-		recordOriginFailure(neg, d, err, lg, "origin pull failed", registry, repository, registryauth.Authorization(ctx) == "")
-		return
-	}
-
-	defer func() { _ = rc.Close() }() //nolint:errcheck // best-effort close
-
-	// Extend the budget based on expectedSize / floor-throughput. The
-	// default-budget slack is kept on top so the io.Copy starts with
-	// at least originPullDefaultBudget of headroom regardless of size.
-	if expectedSize > 0 {
-		needed := time.Duration(expectedSize/originPullMinThroughput)*time.Second + originPullDefaultBudget
-		if needed > originPullCeiling {
-			needed = originPullCeiling
-		}
-
-		if needed > originPullDefaultBudget {
-			budget.Reset(needed)
-		}
-	}
+	expectedSize := int64(-1)
 
 	var leaseGuard *containerdstore.LeaseGuard
 
@@ -1931,10 +2233,19 @@ func runOriginPull(baseCtx context.Context, originClient ifaces.OriginPuller, cs
 		releaseCancel()
 	}
 
-	w, err := cstore.Writer(ctx, d)
+	w, resumeOffset, err := openOriginWriter(ctx, cstore, d, kind)
+	deadlineOwner := originPullDeadlineOwner(ctx, err)
+
 	if err != nil {
 		releaseLeaseOnFailure()
-		recordOriginFailure(neg, d, err, lg, "cache writer open failed", registry, repository, true)
+		recordOriginFailure(neg, d, err, lg, "cache writer open failed", registry, repository, true,
+			slog.String("pull_mode", "detached"),
+			slog.String("deadline_owner", deadlineOwner),
+			slog.Duration("elapsed", time.Since(pullStartedAt)),
+			slog.Int64("expected_size", expectedSize),
+			slog.Int64("resume_offset", resumeOffset),
+			slog.Int64("written", 0),
+		)
 		// Origin returned 2xx (we got past originClient.Pull above)
 		// but the cache writer couldn't open - terminal downstream
 		// failure. Bump p2p_origin_pull_failure_total{class=transient}
@@ -1949,12 +2260,83 @@ func runOriginPull(baseCtx context.Context, originClient ifaces.OriginPuller, cs
 		return
 	}
 
-	defer func() { _ = w.Abort(ctx) }() //nolint:errcheck // best-effort abort
+	defer func() {
+		if preservable, ok := w.(preservableOriginWriter); ok {
+			if err := preservable.Preserve(); err != nil {
+				lg.Warn("preserve partial origin ingest failed", slog.Any("err", err))
+			}
 
-	written, err := io.Copy(w, rc)
+			return
+		}
+
+		abortCtx, abortCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer abortCancel()
+
+		_ = w.Abort(abortCtx) //nolint:errcheck // best-effort abort
+	}()
+
+	ref.Offset = resumeOffset
+
+	rc, expectedSize, err := originClient.Pull(ctx, ref)
+	if err != nil && resumeOffset > 0 {
+		var rangeUnsupported *ifaces.ErrRangeUnsupported
+		if errors.As(err, &rangeUnsupported) {
+			abortCtx, abortCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			abortErr := w.Abort(abortCtx)
+
+			abortCancel()
+
+			if abortErr != nil {
+				err = fmt.Errorf("abort partial ingest before full retry: %w", abortErr)
+			} else {
+				replacement, replacementErr := cstore.Writer(ctx, d)
+
+				err = replacementErr
+				if err == nil {
+					w = replacement
+
+					lg.Info("origin does not support resume; restarting from byte zero",
+						slog.String("digest", d.String()),
+						slog.String("registry", registry),
+						slog.String("repository", repository),
+						slog.Int64("resume_offset", resumeOffset),
+					)
+
+					resumeOffset = 0
+					ref.Offset = 0
+					rc, expectedSize, err = originClient.Pull(ctx, ref)
+				}
+			}
+		}
+	}
+
+	if err != nil {
+		// A delegated credential is requester-specific. Its origin failure
+		// must not poison the digest-wide cache for another requester.
+		recordOriginFailure(neg, d, err, lg, "origin pull failed", registry, repository, registryauth.Authorization(ctx) == "",
+			slog.String("pull_mode", "detached"),
+			slog.String("deadline_owner", originPullDeadlineOwner(ctx, err)),
+			slog.Duration("elapsed", time.Since(pullStartedAt)),
+			slog.Int64("expected_size", expectedSize),
+			slog.Int64("resume_offset", resumeOffset),
+			slog.Int64("written", 0),
+		)
+
+		return
+	}
+
+	defer func() { _ = rc.Close() }() //nolint:errcheck // best-effort close
+
+	written, err := copyWithOriginProgressTimeout(ctx, cancel, w, rc, progressTimeout)
 	if err != nil {
 		releaseLeaseOnFailure()
-		recordOriginFailure(neg, d, err, lg, "origin pull copy failed", registry, repository, true)
+		recordOriginFailure(neg, d, err, lg, "origin pull copy failed", registry, repository, true,
+			slog.String("pull_mode", "detached"),
+			slog.String("deadline_owner", originPullDeadlineOwner(ctx, err)),
+			slog.Duration("elapsed", time.Since(pullStartedAt)),
+			slog.Int64("expected_size", expectedSize),
+			slog.Int64("written", written),
+		)
 		// io.Copy could have failed because origin truncated the
 		// stream OR because the local cache writer errored. We
 		// can't easily distinguish - but we already passed origin's
@@ -1970,9 +2352,18 @@ func runOriginPull(baseCtx context.Context, originClient ifaces.OriginPuller, cs
 		return
 	}
 
-	if err := w.Commit(ctx); err != nil {
+	commitErr := w.Commit(ctx)
+	deadlineOwner = originPullDeadlineOwner(ctx, commitErr)
+
+	if commitErr != nil {
 		releaseLeaseOnFailure()
-		recordOriginFailure(neg, d, err, lg, "cache commit failed (digest mismatch or io error)", registry, repository, true)
+		recordOriginFailure(neg, d, commitErr, lg, "cache commit failed (digest mismatch or io error)", registry, repository, true,
+			slog.String("pull_mode", "detached"),
+			slog.String("deadline_owner", deadlineOwner),
+			slog.Duration("elapsed", time.Since(pullStartedAt)),
+			slog.Int64("expected_size", expectedSize),
+			slog.Int64("written", written),
+		)
 		// Commit failure means EITHER the cache's internal
 		// digestpipe caught a content mismatch (origin lied) OR
 		// the local cache had an I/O error at finalize. Either
@@ -2059,6 +2450,87 @@ func runOriginPull(baseCtx context.Context, originClient ifaces.OriginPuller, cs
 	)
 }
 
+var errOriginPullNoProgress = errors.New("origin pull made no progress")
+
+type originProgressReader struct {
+	reader   io.Reader
+	progress chan<- struct{}
+}
+
+func (r *originProgressReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 {
+		select {
+		case r.progress <- struct{}{}:
+		default:
+		}
+	}
+
+	return n, err
+}
+
+func copyWithOriginProgressTimeout(ctx context.Context, cancel context.CancelCauseFunc, dst io.Writer, src io.Reader, timeout time.Duration) (int64, error) {
+	if timeout == 0 {
+		return io.Copy(dst, src)
+	}
+
+	progress := make(chan struct{}, 1)
+	done := make(chan struct{})
+
+	go func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-done:
+				return
+			case <-progress:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+
+				timer.Reset(timeout)
+			case <-timer.C:
+				cancel(errOriginPullNoProgress)
+
+				return
+			}
+		}
+	}()
+
+	written, err := io.Copy(dst, &originProgressReader{reader: src, progress: progress})
+
+	close(done)
+
+	if err != nil && errors.Is(context.Cause(ctx), errOriginPullNoProgress) {
+		return written, errOriginPullNoProgress
+	}
+
+	return written, err
+}
+
+func originPullDeadlineOwner(ctx context.Context, err error) string {
+	switch {
+	case errors.Is(context.Cause(ctx), errOriginPullNoProgress):
+		return "progress"
+	case errors.Is(context.Cause(ctx), context.Canceled), errors.Is(context.Cause(ctx), context.DeadlineExceeded):
+		return "caller"
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "transport"
+	}
+
+	return "none"
+}
+
 // recordOriginFailure classifies err and records the failure into the
 // per-puller the design doc negative cache. Non-the design doc callers (e.g. cache I/O
 // errors not covered by *ifaces.OriginError) are bucketed as
@@ -2066,7 +2538,7 @@ func runOriginPull(baseCtx context.Context, originClient ifaces.OriginPuller, cs
 // them. The log is emitted at WARN regardless of class. recordCooldown is
 // false for requester-specific origin failures that are unsafe to store in a
 // digest-only shared cache.
-func recordOriginFailure(neg *negcache.Cache, d digest.Digest, err error, lg *slog.Logger, msg, registry, repository string, recordCooldown bool) {
+func recordOriginFailure(neg *negcache.Cache, d digest.Digest, err error, lg *slog.Logger, msg, registry, repository string, recordCooldown bool, details ...any) {
 	class := ifaces.FailureTransient
 
 	var oe *ifaces.OriginError
@@ -2074,13 +2546,16 @@ func recordOriginFailure(neg *negcache.Cache, d digest.Digest, err error, lg *sl
 		class = oe.Class
 	}
 
-	lg.Warn(msg,
+	attrs := []any{
 		slog.String("digest", d.String()),
 		slog.String("registry", registry),
 		slog.String("repository", repository),
 		slog.String("failure_class", string(class)),
 		slog.Any("err", err),
-	)
+	}
+	attrs = append(attrs, details...)
+
+	lg.Warn(msg, attrs...)
 
 	if neg != nil && recordCooldown {
 		neg.RecordFailure(d, class)

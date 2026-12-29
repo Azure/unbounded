@@ -6,7 +6,7 @@ package main
 import (
 	"testing"
 
-	"github.com/Azure/unbounded/internal/gantry/metrics"
+	"github.com/Azure/unbounded/cmd/gantry/internal/metrics"
 )
 
 func TestByteMetricFamiliesMaterializeBoundedLabelsAtStartup(t *testing.T) {

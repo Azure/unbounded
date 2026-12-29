@@ -214,8 +214,10 @@ def setup_kubernetes_and_images() -> None:
     run(["kubectl", "apply", "--server-side", "--force-conflicts", "-f", str(ROOT / "deploy/machina/rendered/01-namespace.yaml")])
     run(["kubectl", "apply", "--server-side", "--force-conflicts", "-f", str(ROOT / "deploy/machina/crd")])
     run(["kubectl", "apply", "--server-side", "--force-conflicts", "-f", str(ROOT / "deploy/machina/rendered/06-metalman-rbac.yaml")])
+    # Earlier releases auto-approved any kubelet client CSR from metalman tokens.
+    run(["kubectl", "delete", "clusterrolebinding", "metalman:node-autoapprove-bootstrap", "--ignore-not-found"])
     for resource in (
-        f"machineoperation/http-smoke-host-replace",
+        "machineoperation/http-smoke-host-replace",
         f"machine/{NODE}",
         f"node/{NODE}",
         "secret/http-bmc-pass",
@@ -292,32 +294,28 @@ def start_metalman_and_replace() -> None:
         "apiVersion": "unbounded-cloud.io/v1alpha3", "kind": "Machine",
         "metadata": {"name": NODE, "labels": {"unbounded-cloud.io/site": SITE}},
         "spec": {
-            "pxe": {
-                "image": HOST_IMAGE, "netbootImage": NETBOOT_IMAGE, "bootProtocol": "HTTP",
-                "targetDisk": "/dev/vda",
-                "dhcpLeases": [{"mac": MAC, "ipv4": NODE_IP, "subnetMask": "255.255.255.0",
-                                "gateway": SERVER_IP, "dns": ["8.8.8.8"]}],
-                "redfish": {"url": f"https://127.0.0.1:{REDFISH_PORT}", "username": "smoke",
-                             "deviceID": VM, "passwordRef": {"name": "http-bmc-pass",
-                             "namespace": "default", "key": "password"}},
-                "cloudInit": {"userDataConfigMapRef": {"name": "http-smoke-user-data",
-                                                        "namespace": "default", "key": "user-data"}},
+            "host": {
+                "netboot": {
+                    "image": HOST_IMAGE, "netbootImage": NETBOOT_IMAGE, "bootProtocol": "HTTP",
+                    "targetDisk": "/dev/vda",
+                    "dhcpLeases": [{"mac": MAC, "ipv4": NODE_IP, "subnetMask": "255.255.255.0",
+                                     "gateway": SERVER_IP, "dns": ["8.8.8.8"]}],
+                    "redfish": {"url": f"https://127.0.0.1:{REDFISH_PORT}", "username": "smoke",
+                                 "deviceID": VM, "passwordRef": {"name": "http-bmc-pass",
+                                 "namespace": "default", "key": "password"}},
+                    "cloudInit": {"userDataConfigMapRef": {"name": "http-smoke-user-data",
+                                                             "namespace": "default", "key": "user-data"}},
+                },
             },
             "agent": {"image": AGENT_IMAGE_VM,
                       "url": f"http://{SERVER_IP}:{AGENT_PORT}/unbounded-agent-linux-amd64.tar.gz"},
         },
     }
     run(["kubectl", "apply", "-f", "-"], input=json.dumps(machine), text=True)
-    for _ in range(120):
-        fingerprint = subprocess.run(
-            ["kubectl", "get", "machine", NODE, "-o", "jsonpath={.status.redfish.certFingerprint}"],
-            capture_output=True, text=True,
-        ).stdout.strip()
-        if fingerprint:
-            break
-        time.sleep(1)
-    else:
-        raise RuntimeError("Redfish certificate fingerprint was not recorded")
+
+    log("Trusting the observed Redfish certificate")
+    smoke.trust_observed_redfish_certificate(machine=NODE)
+    smoke.wait_machine_condition("RedfishReachable", "True", timeout=300, machine=NODE)
 
     log("Waiting for host and netboot OCI images to be cached")
     cache_dir = TMP / "cache" / "oci"
@@ -410,6 +408,7 @@ def assert_no_dhcp() -> None:
 def main() -> None:
     global PASSED
 
+    smoke.pin_kind_kubeconfig(TMP)
     atexit.register(cleanup)
     setup_network()
     blank_efi, active_efi = create_vm()

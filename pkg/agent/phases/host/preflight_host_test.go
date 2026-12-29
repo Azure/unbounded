@@ -10,11 +10,15 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/Azure/unbounded/pkg/agent/goalstates"
+	"github.com/Azure/unbounded/pkg/agent/isolation"
 	"github.com/Azure/unbounded/pkg/agent/preflight"
 )
 
@@ -60,17 +64,145 @@ func TestCheckHostPackagesBlocksMissingPackagesWhenOfflineArtifactsConfigured(t 
 func TestCheckHostOSConfiguration(t *testing.T) {
 	deps := defaultHostCheckDeps()
 	deps.writeProbe = func(string) error { return nil }
+	// Not the test host's mounts.
+	deps.noexec = func(string) (bool, error) { return false, nil }
 
 	results := checkHostOSConfiguration(slog.New(slog.DiscardHandler), deps).Check(context.Background())
 	assert.Equal(t, preflight.SeverityOK, results[0].Severity)
 
 	deps.writeProbe = func(string) error { return errors.New("denied") }
 	results = checkHostOSConfiguration(slog.New(slog.DiscardHandler), deps).Check(context.Background())
-	assert.Len(t, results, 2)
+	assert.Len(t, results, 3)
 	assert.Equal(t, preflight.SeverityError, results[0].Severity)
 	assert.Contains(t, results[0].Message, "/etc/sysctl.d")
 	assert.Equal(t, preflight.SeverityError, results[1].Severity)
 	assert.Contains(t, results[1].Message, "systemd")
+	assert.Equal(t, preflight.SeverityError, results[2].Severity)
+	assert.Contains(t, results[2].Message, "agent install directory")
+}
+
+// TestAgentInstallDirsProbeIsCreatable covers the normal state of a host that
+// has never been bootstrapped: the agent's install directory does not exist
+// yet. The question is whether it can be created, so an absent directory whose
+// parent is writable must pass, and only a genuinely unwritable location fails.
+func TestAgentInstallDirsProbeIsCreatable(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	target := filepath.Join(root, "bin")
+
+	var probed []string
+
+	deps := defaultHostCheckDeps()
+	deps.writeProbe = func(dir string) error {
+		probed = append(probed, dir)
+		return nil
+	}
+	deps.noexec = func(string) (bool, error) { return false, nil }
+
+	results := installDirResults(slog.New(slog.DiscardHandler), []string{target}, deps)
+	assert.Empty(t, results, "an absent directory under a writable parent is fine")
+	assert.Equal(t, []string{root}, probed, "the nearest existing ancestor is probed, not the absent directory")
+
+	deps.writeProbe = func(string) error { return errors.New("read-only file system") }
+	results = installDirResults(slog.New(slog.DiscardHandler), []string{target}, deps)
+	assert.Len(t, results, 1)
+	assert.Equal(t, preflight.SeverityError, results[0].Severity)
+	assert.Contains(t, results[0].Message, target)
+	assert.Contains(t, results[0].Message, root)
+}
+
+// TestAgentInstallDirsMustRunPrograms covers an install directory on a
+// filesystem mounted noexec: systemd could not start the daemon from it, so
+// preflight fails there rather than bootstrap failing late. The filesystem
+// asked about is the one the directory will be created on.
+func TestAgentInstallDirsMustRunPrograms(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	target := filepath.Join(root, "agent", "bin")
+
+	tests := []struct {
+		name         string
+		writeErr     error
+		noexec       bool
+		noexecErr    error
+		wantSeverity preflight.Severity
+		wantMessage  string
+		wantChecked  bool
+	}{
+		{name: "a filesystem that runs programs", wantChecked: true},
+		{
+			name:         "a filesystem mounted noexec",
+			noexec:       true,
+			wantSeverity: preflight.SeverityError,
+			wantMessage:  "mounted noexec",
+			wantChecked:  true,
+		},
+		{
+			name:         "a filesystem that cannot be inspected",
+			noexecErr:    errors.New("statfs failed"),
+			wantSeverity: preflight.SeverityWarning,
+			wantMessage:  "statfs failed",
+			wantChecked:  true,
+		},
+		{
+			// One error, for the write: whether it could run there is moot.
+			name:         "a directory that cannot be written",
+			writeErr:     errors.New("read-only file system"),
+			noexec:       true,
+			wantSeverity: preflight.SeverityError,
+			wantMessage:  "cannot be created",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var checked []string
+
+			deps := defaultHostCheckDeps()
+			deps.writeProbe = func(string) error { return tt.writeErr }
+			deps.noexec = func(path string) (bool, error) {
+				checked = append(checked, path)
+
+				return tt.noexec, tt.noexecErr
+			}
+
+			results := installDirResults(slog.New(slog.DiscardHandler), []string{target}, deps)
+
+			if tt.wantMessage == "" {
+				assert.Empty(t, results)
+			} else {
+				require.Len(t, results, 1)
+				assert.Equal(t, tt.wantSeverity, results[0].Severity)
+				assert.Contains(t, results[0].Message, tt.wantMessage)
+				assert.Contains(t, results[0].Message, target)
+			}
+
+			if tt.wantChecked {
+				assert.Equal(t, []string{root}, checked, "the nearest existing ancestor's filesystem is checked")
+			} else {
+				assert.Empty(t, checked)
+			}
+		})
+	}
+}
+
+// TestAgentInstallDirsTracksTheBinaryPath keeps the checked directory tied to
+// where the agent actually installs, so the two cannot drift apart. Preflight
+// does not migrate the host root, so it checks where the binary will go once
+// bootstrap has: under the host root on a fresh host, and under the legacy root
+// on a host an older release installed.
+//
+// Not parallel: it clears the binary path override for this process.
+func TestAgentInstallDirsTracksTheBinaryPath(t *testing.T) {
+	t.Setenv(goalstates.EnvDaemonBinary, "")
+
+	paths, err := goalstates.PlannedAgentUpgradePaths()
+	require.NoError(t, err)
+	assert.Equal(t, []string{filepath.Dir(paths.BinaryPath)}, agentInstallDirs())
 }
 
 func TestCheckExistingDeploymentCleanHost(t *testing.T) {
@@ -78,9 +210,27 @@ func TestCheckExistingDeploymentCleanHost(t *testing.T) {
 	deps.stat = statNotExist()
 	deps.outputCmd = outputWith("", errors.New("not found"))
 
-	results := checkExistingDeployment(slog.New(slog.DiscardHandler), deps).Check(context.Background())
+	results := checkExistingDeployment(slog.New(slog.DiscardHandler), deps, isolation.DefaultMode).Check(context.Background())
 
 	assert.Equal(t, preflight.SeverityOK, results[0].Severity)
+}
+
+// TestCheckExistingDeploymentFindsTheRecoveryScript looks where the host root
+// will lead, because preflight does not migrate it: on a host installed by an
+// older release that is still the legacy root.
+func TestCheckExistingDeploymentFindsTheRecoveryScript(t *testing.T) {
+	t.Parallel()
+
+	script := goalstates.PlannedHostPaths().DaemonRecoveryScript
+	deps := defaultHostCheckDeps()
+	deps.stat = statOnlyExists(script)
+	deps.outputCmd = outputWith("", errors.New("not found"))
+
+	results := checkExistingDeployment(slog.New(slog.DiscardHandler), deps, isolation.DefaultMode).Check(context.Background())
+
+	require.Len(t, results, 1)
+	assert.Equal(t, preflight.SeverityError, results[0].Severity)
+	assert.Contains(t, results[0].Message, script)
 }
 
 func TestCheckExistingDeploymentDetectsMachineRegistration(t *testing.T) {
@@ -94,7 +244,7 @@ func TestCheckExistingDeploymentDetectsMachineRegistration(t *testing.T) {
 		return "", errors.New("not found")
 	}
 
-	results := checkExistingDeployment(slog.New(slog.DiscardHandler), deps).Check(context.Background())
+	results := checkExistingDeployment(slog.New(slog.DiscardHandler), deps, isolation.DefaultMode).Check(context.Background())
 
 	assert.Len(t, results, 1)
 	assert.Equal(t, preflight.SeverityError, results[0].Severity)
@@ -109,7 +259,7 @@ func TestCheckExistingDeploymentDetectsPartialArtifact(t *testing.T) {
 	deps.stat = statOnlyExists("/var/lib/machines/kube1")
 	deps.outputCmd = outputWith("", errors.New("not found"))
 
-	results := checkExistingDeployment(slog.New(slog.DiscardHandler), deps).Check(context.Background())
+	results := checkExistingDeployment(slog.New(slog.DiscardHandler), deps, isolation.DefaultMode).Check(context.Background())
 
 	assert.Len(t, results, 1)
 	assert.Equal(t, preflight.SeverityError, results[0].Severity)
@@ -124,7 +274,7 @@ func TestEnsureNoExistingDeploymentReturnsResetInstruction(t *testing.T) {
 	deps.stat = statOnlyExists("/etc/systemd/system/unbounded-agent-daemon.service")
 	deps.outputCmd = outputWith("", errors.New("not found"))
 
-	err := ensureNoExistingDeployment(context.Background(), slog.New(slog.DiscardHandler), deps)
+	err := ensureNoExistingDeployment(context.Background(), slog.New(slog.DiscardHandler), deps, isolation.DefaultMode)
 
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "node reset is needed")
@@ -178,7 +328,7 @@ func testCheckSystemdUnitActive(
 	deps := defaultHostCheckDeps()
 	deps.outputCmd = func(_ context.Context, _ *slog.Logger, name string, args ...string) (string, error) {
 		assert.Equal(t, "systemctl", name)
-		assert.Equal(t, []string{"is-active", wantUnit}, args)
+		assert.Equal(t, []string{"show", "--property=ActiveState", "--value", wantUnit}, args)
 
 		return "active\n", nil
 	}
@@ -186,12 +336,23 @@ func testCheckSystemdUnitActive(
 	results := check(slog.New(slog.DiscardHandler), deps).Check(context.Background())
 	assert.Equal(t, preflight.SeverityWarning, results[0].Severity)
 	assert.Equal(t, wantUnit, results[0].Target)
+	assert.Contains(t, results[0].Message, "bootstrap will disable it")
 
-	deps.outputCmd = outputWith("inactive\n", nil)
-	results = check(slog.New(slog.DiscardHandler), deps).Check(context.Background())
-	assert.Equal(t, preflight.SeverityOK, results[0].Severity)
+	// An inactive, failed, or missing unit, which systemctl show reports as
+	// inactive, exits 0 there, as systemctl is-active doesn't.
+	for _, state := range []string{"inactive", "failed"} {
+		deps.outputCmd = outputWith(state+"\n", nil)
+		results = check(slog.New(slog.DiscardHandler), deps).Check(context.Background())
+		assert.Equal(t, preflight.SeverityOK, results[0].Severity, state)
+		assert.Contains(t, results[0].Message, "is not active", state)
+	}
 
 	deps.outputCmd = outputWith("", errors.New("systemd unavailable"))
+	results = check(slog.New(slog.DiscardHandler), deps).Check(context.Background())
+	assert.Equal(t, preflight.SeverityWarning, results[0].Severity)
+	assert.Contains(t, results[0].Message, "could not be determined")
+
+	deps.outputCmd = outputWith("\n", nil)
 	results = check(slog.New(slog.DiscardHandler), deps).Check(context.Background())
 	assert.Equal(t, preflight.SeverityWarning, results[0].Severity)
 	assert.Contains(t, results[0].Message, "could not be determined")

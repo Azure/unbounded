@@ -4,8 +4,13 @@
 package goalstates
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -20,6 +25,110 @@ func TestNVIDIAStateAvailable(t *testing.T) {
 		LibMappings:    []NvidiaLibMapping{{HostPath: "/host/libcuda.so.1"}},
 		DriverVersion:  "580.1",
 	}))
+}
+
+func TestResolveNvidiaHostRejectsUnusableGPUs(t *testing.T) {
+	t.Parallel()
+
+	for _, hardwareOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hardwareOnly=%t", hardwareOnly), func(t *testing.T) {
+			t.Parallel()
+
+			root := t.TempDir()
+			pciDir := filepath.Join(root, "pci")
+			deviceDir := filepath.Join(root, "dev")
+			require.NoError(t, os.MkdirAll(deviceDir, 0o755))
+
+			if hardwareOnly {
+				addNVIDIAPCIDevice(t, pciDir)
+			} else {
+				require.NoError(t, os.WriteFile(filepath.Join(deviceDir, "nvidia0"), nil, 0o644))
+			}
+
+			deps := testNvidiaDeviceInitDeps(pciDir, deviceDir)
+			deps.hostDistro = func() string { return hostDistroUbuntu2404 }
+			deps.lookPath = func(name string) (string, error) {
+				require.Equal(t, "nvidia-smi", name)
+				return name, nil
+			}
+			deps.outputCmd = func(_ context.Context, name string, args ...string) ([]byte, error) {
+				require.Equal(t, "nvidia-smi", name)
+				require.Equal(t, []string{"-L"}, args)
+
+				return []byte("No devices found.\n"), nil
+			}
+
+			host, err := resolveNvidiaHost("amd64", deps, nvidiaHostOptions{requireReadiness: true})
+			require.ErrorIs(t, err, ErrNVIDIAStateUnavailable)
+			require.ErrorContains(t, err, "repair the host NVIDIA driver")
+			require.Empty(t, host)
+		})
+	}
+}
+
+func TestResolveNvidiaHostRefreshesDevicesAfterReadiness(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	pciDir := filepath.Join(root, "pci")
+	deviceDir := filepath.Join(root, "dev")
+
+	addNVIDIAPCIDevice(t, pciDir)
+	require.NoError(t, os.MkdirAll(deviceDir, 0o755))
+
+	deps := testNvidiaDeviceInitDeps(pciDir, deviceDir)
+	deps.hostDistro = func() string { return hostDistroUbuntu2404 }
+	deps.lookPath = func(string) (string, error) { return "nvidia-smi", nil }
+	deps.outputCmd = func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+		require.NoError(t, os.WriteFile(filepath.Join(deviceDir, "nvidia0"), nil, 0o644))
+
+		return []byte("GPU 0: Tesla T4 (UUID: GPU-12345678-1234-1234-1234-123456789abc)\n"), nil
+	}
+
+	host, err := resolveNvidiaHost("amd64", deps, nvidiaHostOptions{requireReadiness: true})
+	require.NoError(t, err)
+	require.Contains(t, host.GPUDevicePaths, filepath.Join(deviceDir, "nvidia0"))
+}
+
+func TestResolveNvidiaHostForPreflightDefersReadiness(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	pciDir := filepath.Join(root, "pci")
+	deviceDir := filepath.Join(root, "dev")
+
+	addNVIDIAPCIDevice(t, pciDir)
+	require.NoError(t, os.MkdirAll(deviceDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(deviceDir, "nvidia0"), nil, 0o644))
+
+	deps := testNvidiaDeviceInitDeps(pciDir, deviceDir)
+	deps.hostDistro = func() string { return hostDistroAzureLinux3 }
+	deps.lookPath = func(string) (string, error) {
+		t.Fatal("preflight discovery must defer NVIDIA initialization and readiness to named checks")
+		return "", nil
+	}
+	deps.outputCmd = func(context.Context, string, ...string) ([]byte, error) {
+		t.Fatal("preflight discovery must not query NVIDIA readiness")
+		return nil, nil
+	}
+
+	host, err := resolveNvidiaHost("amd64", deps, nvidiaHostOptions{})
+	require.NoError(t, err)
+	require.Contains(t, host.GPUDevicePaths, filepath.Join(deviceDir, "nvidia0"))
+}
+
+func TestDiscoverNVIDIADevicesIncludesNvidiaFS(t *testing.T) {
+	t.Parallel()
+
+	deviceDir := t.TempDir()
+
+	for _, device := range []string{"nvidia0", nvidiaControlDeviceName, "nvidia-fs0", "nvidia-fs15"} {
+		require.NoError(t, os.WriteFile(filepath.Join(deviceDir, device), nil, 0o644))
+	}
+
+	devices := discoverNVIDIADevicesIn(deviceDir)
+	require.Contains(t, devices, filepath.Join(deviceDir, "nvidia-fs0"))
+	require.Contains(t, devices, filepath.Join(deviceDir, "nvidia-fs15"))
 }
 
 func TestDiscoverNVIDIADevicesBindsCapabilityDirectories(t *testing.T) {
@@ -44,6 +153,166 @@ func TestDiscoverNVIDIADevicesBindsCapabilityDirectories(t *testing.T) {
 	require.NotContains(t, devices, capability)
 	require.NotContains(t, devices, channel)
 	require.NotContains(t, devices, nonChannel)
+}
+
+func TestResolveNvidiaHostAzureLinuxInitializesDevicesBeforeDiscovery(t *testing.T) {
+	root := t.TempDir()
+	pciDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+	deviceDir := filepath.Join(root, "dev")
+
+	addNVIDIAPCIDevice(t, pciDir)
+	require.NoError(t, os.MkdirAll(deviceDir, 0o755))
+
+	var commands []string
+
+	deps := testNvidiaDeviceInitDeps(pciDir, deviceDir)
+	deps.hostDistro = func() string { return hostDistroAzureLinux3 }
+	deps.lookPath = func(name string) (string, error) {
+		require.Equal(t, nvidiaModprobeBinary, name)
+		return "/usr/bin/nvidia-modprobe", nil
+	}
+	deps.runCommand = func(name string, args ...string) ([]byte, error) {
+		commands = append(commands, strings.Join(append([]string{name}, args...), " "))
+
+		switch strings.Join(args, " ") {
+		case "-u -c0":
+			for _, device := range []string{"nvidia0", nvidiaControlDeviceName, nvidiaUVMDeviceName} {
+				require.NoError(t, os.WriteFile(filepath.Join(deviceDir, device), nil, 0o644))
+			}
+		case "-m":
+			require.NoError(t, os.WriteFile(filepath.Join(deviceDir, nvidiaModesetDeviceName), nil, 0o644))
+		default:
+			return nil, fmt.Errorf("unexpected arguments: %v", args)
+		}
+
+		return nil, nil
+	}
+
+	require.NoError(t, initializeAzureLinuxNVIDIADevices(deps))
+	require.Equal(t, []string{
+		"/usr/bin/nvidia-modprobe -u -c0",
+		"/usr/bin/nvidia-modprobe -m",
+	}, commands)
+
+	devices := discoverNVIDIADevicesIn(deviceDir)
+	require.Contains(t, devices, filepath.Join(deviceDir, nvidiaModesetDeviceName))
+	require.Contains(t, devices, filepath.Join(deviceDir, "nvidia0"))
+}
+
+func TestResolveNvidiaHostUbuntuDoesNotInitializeDevices(t *testing.T) {
+	root := t.TempDir()
+	pciDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+	deviceDir := filepath.Join(root, "dev")
+
+	addNVIDIAPCIDevice(t, pciDir)
+	require.NoError(t, os.MkdirAll(deviceDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(deviceDir, "nvidia0"), nil, 0o644))
+
+	deps := testNvidiaDeviceInitDeps(pciDir, deviceDir)
+	deps.hostDistro = func() string { return hostDistroUbuntu2404 }
+	deps.runCommand = func(string, ...string) ([]byte, error) {
+		t.Fatal("Ubuntu discovery must not invoke nvidia-modprobe")
+		return nil, nil
+	}
+
+	require.NoError(t, initializeAzureLinuxNVIDIADevices(deps))
+	require.Equal(t, []string{filepath.Join(deviceDir, "nvidia0")}, discoverNVIDIADevicesIn(deviceDir))
+}
+
+func TestResolveNvidiaHostAzureLinuxWithoutNVIDIAHardwareIsUnchanged(t *testing.T) {
+	root := t.TempDir()
+	pciDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+	deviceDir := filepath.Join(root, "dev")
+
+	require.NoError(t, os.MkdirAll(pciDir, 0o755))
+	require.NoError(t, os.MkdirAll(deviceDir, 0o755))
+
+	deps := testNvidiaDeviceInitDeps(pciDir, deviceDir)
+	deps.hostDistro = func() string { return hostDistroAzureLinux3 }
+	deps.runCommand = func(string, ...string) ([]byte, error) {
+		t.Fatal("non-NVIDIA hosts must not invoke nvidia-modprobe")
+		return nil, nil
+	}
+
+	require.NoError(t, initializeAzureLinuxNVIDIADevices(deps))
+	require.Empty(t, discoverNVIDIADevicesIn(deviceDir))
+}
+
+func TestResolveNvidiaHostAzureLinuxFailsWhenNvidiaModprobeFails(t *testing.T) {
+	root := t.TempDir()
+	pciDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+	deviceDir := filepath.Join(root, "dev")
+
+	addNVIDIAPCIDevice(t, pciDir)
+	require.NoError(t, os.MkdirAll(deviceDir, 0o755))
+
+	deps := testNvidiaDeviceInitDeps(pciDir, deviceDir)
+	deps.hostDistro = func() string { return hostDistroAzureLinux3 }
+	deps.lookPath = func(string) (string, error) { return "/usr/bin/nvidia-modprobe", nil }
+	deps.runCommand = func(_ string, args ...string) ([]byte, error) {
+		if slices.Equal(args, []string{"-u", "-c0"}) {
+			return []byte("module initialization failed"), errors.New("exit status 1")
+		}
+
+		t.Fatalf("unexpected command after failure: %v", args)
+
+		return nil, nil
+	}
+
+	err := initializeAzureLinuxNVIDIADevices(deps)
+	require.ErrorContains(t, err, "run /usr/bin/nvidia-modprobe -u -c0")
+	require.ErrorContains(t, err, "module initialization failed")
+}
+
+func TestResolveNvidiaHostAzureLinuxValidatesModesetDevice(t *testing.T) {
+	root := t.TempDir()
+	pciDir := filepath.Join(root, "sys", "bus", "pci", "devices")
+	deviceDir := filepath.Join(root, "dev")
+
+	addNVIDIAPCIDevice(t, pciDir)
+	require.NoError(t, os.MkdirAll(deviceDir, 0o755))
+
+	for _, device := range []string{"nvidia0", nvidiaControlDeviceName, nvidiaUVMDeviceName} {
+		require.NoError(t, os.WriteFile(filepath.Join(deviceDir, device), nil, 0o644))
+	}
+
+	deps := testNvidiaDeviceInitDeps(pciDir, deviceDir)
+	deps.hostDistro = func() string { return hostDistroAzureLinux3 }
+	deps.lookPath = func(string) (string, error) { return "/usr/bin/nvidia-modprobe", nil }
+	deps.runCommand = func(string, ...string) ([]byte, error) { return nil, nil }
+
+	err := initializeAzureLinuxNVIDIADevices(deps)
+	require.ErrorContains(t, err, "nvidia-modeset")
+}
+
+func testNvidiaDeviceInitDeps(pciDir, deviceDir string) nvidiaDeviceInitDeps {
+	return nvidiaDeviceInitDeps{
+		hostDistro:    func() string { return "" },
+		pciDevicesDir: pciDir,
+		deviceDir:     deviceDir,
+		readDir:       os.ReadDir,
+		readFile:      os.ReadFile,
+		isCharDevice: func(path string) bool {
+			_, err := os.Stat(path)
+
+			return err == nil
+		},
+		lookPath: func(string) (string, error) {
+			return "", errors.New("unexpected LookPath")
+		},
+		runCommand: func(string, ...string) ([]byte, error) {
+			return nil, errors.New("unexpected command")
+		},
+	}
+}
+
+func addNVIDIAPCIDevice(t *testing.T, pciDir string) {
+	t.Helper()
+
+	device := filepath.Join(pciDir, "0001:00:00.0")
+	require.NoError(t, os.MkdirAll(device, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(device, "vendor"), []byte(nvidiaPCIVendorID+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(device, "class"), []byte("0x030200\n"), 0o644))
 }
 
 func TestParseNVIDIALibraries(t *testing.T) {
@@ -157,18 +426,43 @@ func TestDiscoverNVIDIADriverVersionFallsBackToKernelModule(t *testing.T) {
 	libDir := t.TempDir()
 	moduleVersionPath := filepath.Join(t.TempDir(), "version")
 	require.NoError(t, os.WriteFile(filepath.Join(libDir, "libcuda.so.1"), []byte("driver"), 0o644))
-	require.NoError(t, os.WriteFile(moduleVersionPath, []byte("580.167.08\n"), 0o644))
+	require.NoError(t, os.WriteFile(moduleVersionPath, []byte("580.142\n"), 0o644))
 
 	libs := []NvidiaLibMapping{{HostPath: filepath.Join(libDir, "libcuda.so.1")}}
-	require.Equal(t, "580.167.08", discoverNVIDIADriverVersion(libs, moduleVersionPath))
+	require.Equal(t, "580.142", discoverNVIDIADriverVersion(libs, moduleVersionPath))
+}
+
+func TestIsNVIDIADriverVersion(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		version string
+		valid   bool
+	}{
+		{version: "580.142", valid: true},
+		{version: "580.142.01", valid: true},
+		{version: "580", valid: false},
+		{version: "580.", valid: false},
+		{version: ".142", valid: false},
+		{version: "580..142", valid: false},
+		{version: "580.142.", valid: false},
+		{version: "580.142.01.2", valid: false},
+		{version: "580.142-beta", valid: false},
+	} {
+		t.Run(test.version, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, test.valid, isNVIDIADriverVersion(test.version))
+		})
+	}
 }
 
 func TestParseNVIDIALibraries_ARM64(t *testing.T) {
 	ldconfigOutput := []byte(`	linux-vdso.so.1 (LINUX_VDSO) => linux-vdso.so.1
-	libcuda.so.1 (libc6,aarch64) => /usr/lib/aarch64-linux-gnu/libcuda.so.1
+	libcuda.so.1 (libc6,AArch64) => /usr/lib/aarch64-linux-gnu/libcuda.so.1
 	libcuda.so.1 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libcuda.so.1
-	libnvidia-ml.so.1 (libc6,aarch64) => /usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1
-	libpthread.so.0 (libc6,aarch64) => /lib/aarch64-linux-gnu/libpthread.so.0
+	libnvidia-ml.so.1 (libc6,AArch64) => /usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1
+	libpthread.so.0 (libc6,AArch64) => /lib/aarch64-linux-gnu/libpthread.so.0
 `)
 
 	libs := parseNVIDIALibraries(ldconfigOutput, "aarch64")

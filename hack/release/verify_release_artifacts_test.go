@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -79,17 +80,23 @@ func newRelease(t *testing.T) *release {
 
 	r := &release{t: t, dir: dir}
 
-	// The three signed blobs, each with its bundle.
+	// The signed blobs, each with its bundle.
 	r.write("unbounded-manifests-"+verifyTag+".tar.gz", "tarball")
 	r.write("unbounded-manifests-"+verifyTag+".tar.gz.bundle.json", "{}")
 	r.write("unbounded-operator-"+verifyTag+".yaml", "kind: Deployment")
 	r.write("unbounded-operator-"+verifyTag+".yaml.bundle.json", "{}")
+	r.write("gantry-9.9.9.tgz", "chart")
+	r.write("gantry-9.9.9.tgz.bundle.json", "{}")
 	r.writeBOM(map[string]any{
-		"release":   map[string]any{"tag": verifyTag, "gitCommit": verifyCommit},
-		"artifacts": declaredArtifacts(),
+		"schemaVersion": 2,
+		"release":       map[string]any{"tag": verifyTag, "gitCommit": verifyCommit},
+		"artifacts":     declaredArtifacts(),
 		"images": []any{
 			map[string]any{"reference": "ghcr.io/azure/gantry:" + verifyTag, "digest": "sha256:aa"},
 			map[string]any{"reference": "ghcr.io/azure/machina:" + verifyTag, "digest": "sha256:bb"},
+		},
+		"charts": []any{
+			map[string]any{"reference": "ghcr.io/azure/charts/gantry:9.9.9", "digest": "sha256:cc"},
 		},
 	})
 	r.publishAssets(declaredAssetNames()...)
@@ -97,18 +104,15 @@ func newRelease(t *testing.T) *release {
 	return r
 }
 
-// declaredArtifacts mirrors hack/cmd/release-bom's list: what a release says it
-// shipped, only three of which a deploy ever consumes.
+// declaredArtifacts mirrors the subset of hack/cmd/release-bom's artifact list
+// needed by these verifier fixtures.
 func declaredArtifacts() []any {
 	return []any{
 		map[string]any{"name": "checksums.txt", "signatureBundle": "checksums.txt.bundle.json"},
+		map[string]any{"name": "gantry-9.9.9.tgz", "signatureBundle": "gantry-9.9.9.tgz.bundle.json"},
 		map[string]any{
 			"name":            "unbounded-manifests-" + verifyTag + ".tar.gz",
 			"signatureBundle": "unbounded-manifests-" + verifyTag + ".tar.gz.bundle.json",
-		},
-		map[string]any{
-			"name":            "unbounded-storage-linux-amd64.tar.gz",
-			"signatureBundle": "unbounded-storage-linux-amd64.tar.gz.bundle.json",
 		},
 		map[string]any{"name": "unbounded.yaml"},
 	}
@@ -117,10 +121,9 @@ func declaredArtifacts() []any {
 func declaredAssetNames() []string {
 	return []string{
 		"checksums.txt", "checksums.txt.bundle.json",
+		"gantry-9.9.9.tgz", "gantry-9.9.9.tgz.bundle.json",
 		"unbounded-manifests-" + verifyTag + ".tar.gz",
 		"unbounded-manifests-" + verifyTag + ".tar.gz.bundle.json",
-		"unbounded-storage-linux-amd64.tar.gz",
-		"unbounded-storage-linux-amd64.tar.gz.bundle.json",
 		"unbounded.yaml",
 	}
 }
@@ -299,6 +302,67 @@ func TestVerifierAcceptsACompleteRelease(t *testing.T) {
 	// The identity binding is what makes any of this mean anything.
 	requireContains(t, r.cosignCalls(), "release\\.yaml@refs/tags/v9\\.9\\.9$")
 	requireContains(t, r.cosignCalls(), "ghcr.io/azure/gantry@sha256:aa")
+	requireContains(t, r.cosignCalls(), "ghcr.io/azure/charts/gantry@sha256:cc")
+}
+
+func TestVerifierRejectsAnUnverifiableChart(t *testing.T) {
+	requireVerifier(t)
+	t.Parallel()
+
+	r := newRelease(t)
+	r.failCosignFor("ghcr.io/azure/charts/gantry")
+
+	output, code := r.run(nil)
+
+	if code == 0 {
+		t.Errorf("expected a failure when the chart signature does not verify\n%s", output)
+	}
+}
+
+func TestVerifierRejectsAnUnverifiableChartArchive(t *testing.T) {
+	requireVerifier(t)
+	t.Parallel()
+
+	r := newRelease(t)
+	r.failCosignFor("gantry-9.9.9.tgz.bundle.json")
+
+	output, code := r.run(nil)
+
+	if code == 0 {
+		t.Errorf("expected a failure when the chart archive signature does not verify\n%s", output)
+	}
+}
+
+func TestVerifierRejectsAMissingChartAsset(t *testing.T) {
+	requireVerifier(t)
+	t.Parallel()
+
+	r := newRelease(t).withoutAsset("gantry-9.9.9.tgz")
+
+	output, code := r.run(nil)
+
+	requireCode(t, code, 1, output)
+	requireContains(t, output, "gantry-9.9.9.tgz")
+}
+
+func TestVerifierRejectsSchemaTwoWithoutAChart(t *testing.T) {
+	requireVerifier(t)
+	t.Parallel()
+
+	r := newRelease(t)
+	r.writeBOM(map[string]any{
+		"schemaVersion": 2,
+		"release":       map[string]any{"tag": verifyTag, "gitCommit": verifyCommit},
+		"artifacts":     []any{},
+		"images": []any{
+			map[string]any{"reference": "ghcr.io/azure/gantry:" + verifyTag, "digest": "sha256:aa"},
+		},
+	})
+
+	output, code := r.run(nil)
+
+	requireCode(t, code, 1, output)
+	requireContains(t, output, "expected exactly one")
 }
 
 func TestVerifierRejectsAMissingArtifact(t *testing.T) {
@@ -515,15 +579,15 @@ func TestVerifierSkipsChecksumsWhenNoBinaryIsUsed(t *testing.T) {
 }
 
 // TestVerifierRejectsAReleaseMissingADeclaredArtifact is the regression guard
-// for a draft that lost assets. The deploy consumes three of the six artifacts
+// for a draft that lost assets. The deploy consumes only a subset of artifacts
 // a release declares; nothing looked at the rest, so a release could publish
-// without its storage tarballs, its checksums or unbounded.yaml.
+// without its manifests tarball, its checksums or unbounded.yaml.
 func TestVerifierRejectsAReleaseMissingADeclaredArtifact(t *testing.T) {
 	requireVerifier(t)
 	t.Parallel()
 
 	for _, missing := range []string{
-		"unbounded-storage-linux-amd64.tar.gz",
+		"unbounded-manifests-" + verifyTag + ".tar.gz",
 		"unbounded.yaml",
 		"checksums.txt",
 	} {
@@ -543,12 +607,12 @@ func TestVerifierRejectsAMissingSignatureBundleAsset(t *testing.T) {
 	requireVerifier(t)
 	t.Parallel()
 
-	r := newRelease(t).withoutAsset("unbounded-storage-linux-amd64.tar.gz.bundle.json")
+	r := newRelease(t).withoutAsset("unbounded-manifests-" + verifyTag + ".tar.gz.bundle.json")
 
 	output, code := r.run(nil)
 
 	requireCode(t, code, 1, output)
-	requireContains(t, output, "unbounded-storage-linux-amd64.tar.gz.bundle.json")
+	requireContains(t, output, "unbounded-manifests-"+verifyTag+".tar.gz.bundle.json")
 }
 
 // TestVerifierReportsEveryMissingArtifactAtOnce keeps a half-uploaded draft
@@ -564,7 +628,6 @@ func TestVerifierReportsEveryMissingArtifactAtOnce(t *testing.T) {
 
 	requireCode(t, code, 1, output)
 	requireContains(t, output, "unbounded-manifests-"+verifyTag+".tar.gz")
-	requireContains(t, output, "unbounded-storage-linux-amd64.tar.gz")
 	requireContains(t, output, "unbounded.yaml")
 }
 
@@ -617,4 +680,97 @@ func TestVerifierRequiresAnAssetListWhenArtifactsAreDeclared(t *testing.T) {
 
 	requireCode(t, code, 2, output)
 	requireContains(t, output, "completeness cannot be checked")
+}
+
+// identityRegexps returns the --certificate-identity-regexp passed to every
+// cosign call whose arguments contain marker. cosign evaluates the flag with
+// Go's regexp package, so compiling it here tests the policy as enforced.
+func identityRegexps(t *testing.T, calls, marker string) []*regexp.Regexp {
+	t.Helper()
+
+	var found []*regexp.Regexp
+
+	for _, line := range strings.Split(calls, "\n") {
+		if !strings.Contains(line, marker) {
+			continue
+		}
+
+		fields := strings.Fields(line)
+		for i, field := range fields {
+			if field == "--certificate-identity-regexp" && i+1 < len(fields) {
+				found = append(found, regexp.MustCompile(fields[i+1]))
+			}
+		}
+	}
+
+	if len(found) == 0 {
+		t.Fatalf("no cosign call containing %q\n%s", marker, calls)
+	}
+
+	return found
+}
+
+func TestVerifierImageIdentityPolicy(t *testing.T) {
+	requireVerifier(t)
+	t.Parallel()
+
+	r := newRelease(t)
+
+	output, code := r.run(nil)
+	requireCode(t, code, 0, output)
+
+	const base = "https://github.com/Azure/unbounded/.github/workflows/"
+
+	cases := []struct {
+		identity string
+		want     bool
+	}{
+		{base + "multiarch-image.yaml@refs/tags/" + verifyTag, true},
+		{base + "release.yaml@refs/tags/" + verifyTag, true},
+		{base + "multiarch-image.yaml@refs/tags/v9.9.8", false},
+		{base + "multiarch-image.yaml@refs/heads/main", false},
+		{base + "release.yaml@refs/heads/main", false},
+		{base + "images.yaml@refs/tags/" + verifyTag, false},
+		{base + "multiarch-imageXyaml@refs/tags/" + verifyTag, false},
+		{"https://github.com/fork/unbounded/.github/workflows/multiarch-image.yaml@refs/tags/" + verifyTag, false},
+	}
+
+	for _, re := range identityRegexps(t, r.cosignCalls(), "verify --certificate") {
+		for _, tc := range cases {
+			if got := re.MatchString(tc.identity); got != tc.want {
+				t.Errorf("image policy %q on %q: got %v, want %v", re, tc.identity, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestVerifierBlobIdentityRequiresReleaseWorkflow(t *testing.T) {
+	requireVerifier(t)
+	t.Parallel()
+
+	r := newRelease(t)
+
+	output, code := r.run(nil)
+	requireCode(t, code, 0, output)
+
+	const base = "https://github.com/Azure/unbounded/.github/workflows/"
+
+	cases := []struct {
+		identity string
+		want     bool
+	}{
+		{base + "release.yaml@refs/tags/" + verifyTag, true},
+		{base + "multiarch-image.yaml@refs/tags/" + verifyTag, false},
+		{base + "release.yaml@refs/tags/v9.9.8", false},
+		{base + "release.yaml@refs/heads/main", false},
+		{"https://github.com/fork/unbounded/.github/workflows/release.yaml@refs/tags/" + verifyTag, false},
+	}
+
+	for _, re := range identityRegexps(t, r.cosignCalls(), "verify-blob") {
+		for _, tc := range cases {
+			if got := re.MatchString(tc.identity); got != tc.want {
+				t.Errorf("blob policy %q on %q: got %v, want %v", re, tc.identity, got, tc.want)
+			}
+		}
+	}
 }

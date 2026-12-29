@@ -8,10 +8,10 @@ package main
 import (
 	"log/slog"
 
-	"github.com/Azure/unbounded/internal/gantry/cdsub"
-	"github.com/Azure/unbounded/internal/gantry/config"
-	"github.com/Azure/unbounded/internal/gantry/containerdstore"
-	"github.com/Azure/unbounded/internal/gantry/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/cdsub"
+	"github.com/Azure/unbounded/cmd/gantry/internal/config"
+	"github.com/Azure/unbounded/cmd/gantry/internal/containerdstore"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
 )
 
 // newContainerdImageSource returns the production containerd-backed ImageSource

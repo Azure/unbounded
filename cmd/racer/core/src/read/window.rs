@@ -1,0 +1,435 @@
+//! `ReadWindow`: one range read's window of pages as a sans-IO machine.
+//!
+//! Slot `i` is page `next + i`. Slots hold [`EffectId`]s, not futures: the interpreter keeps the
+//! probe and fill operations and their page buffers keyed by those ids, and answers each with an
+//! [`Input`]. [`ReadWindow::pump`] plans new work (client credits, then a direct fill of every
+//! missing page in the window) and [`ReadWindow::next`] delivers pages strictly in order; a
+//! failure waits in its slot until it reaches the head.
+
+use super::effect::{EffectId, EffectIds, Stale};
+use super::{DIRECT_AHEAD, Error, PageDeadline, SlotKind, direct_fills_into};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+/// Restarts of one page's direct fill after `Unavailable`. Each restart gets a fresh page budget
+/// ([`PageDeadline::next_page`]), so this bounds those attempts per page. Local pressure
+/// (`Overloaded`, `FlightFull`) resolves as other reads release memory and flight slots, so it is
+/// retried without this cap, after a [`retry_delay`] backoff, until the read's scope ends.
+pub const PAGE_RETRIES: u8 = 16;
+
+/// First retry backoff of a page fill; each later retry doubles it up to [`RETRY_DELAY_MAX`].
+pub const RETRY_DELAY_MIN: Duration = Duration::from_millis(2);
+
+/// Largest retry backoff of a page fill.
+pub const RETRY_DELAY_MAX: Duration = Duration::from_millis(250);
+
+/// Backoff before the `retry`th restart of a page fill; zero for the first attempt.
+pub fn retry_delay(retry: u8) -> Duration {
+    crate::backoff::Backoff::new(RETRY_DELAY_MIN, RETRY_DELAY_MAX).delay(u32::from(retry))
+}
+
+/// Fixed shape of one read.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowConfig {
+    /// First and one-past-last page of the range.
+    pub start: u64,
+    pub end: u64,
+    /// Pages admitted into memory at once.
+    pub window_pages: usize,
+    /// Fills ciphertext for a host-read sink.
+    pub sealed: bool,
+    pub deadline: PageDeadline,
+}
+
+/// One page of the window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Slot {
+    /// Looking the page up locally.
+    Probing(EffectId),
+    /// Not in memory and not requested.
+    Missing,
+    /// A direct fill.
+    Fetching(EffectId),
+    /// Fetched; the interpreter holds the page under this handle.
+    Ready { handle: EffectId, sealed: bool },
+    /// Failed; delivered as an error when it reaches the head.
+    Failed(Error),
+}
+
+impl Slot {
+    pub fn kind(&self) -> SlotKind {
+        match self {
+            Slot::Probing(_) => SlotKind::Probing,
+            Slot::Missing => SlotKind::Missing,
+            Slot::Fetching(_) => SlotKind::Fetching,
+            Slot::Ready { .. } => SlotKind::Ready,
+            Slot::Failed(_) => SlotKind::Failed,
+        }
+    }
+}
+
+/// One external effect.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Effect {
+    /// Probe `page` in memory (live plaintext only for a sealed read); answer
+    /// [`Input::Probed`].
+    Probe { id: EffectId, page: u64 },
+    /// Fill `page` through its owning worker; answer [`Input::Fetched`].
+    Fetch {
+        id: EffectId,
+        page: u64,
+        /// The page's deadline; the fill gets [`super::PAGE_ATTEMPTS`] attempts.
+        deadline: Instant,
+        sealed: bool,
+        /// Restarts of this page's fill so far; the interpreter waits
+        /// [`retry_delay`] of it before starting the fill.
+        retry: u8,
+    },
+    /// Drop the interpreter's buffer for `handle` (a page that will never be delivered).
+    Discard(EffectId),
+}
+
+/// How a direct fill ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fetched {
+    /// Plaintext (or a sealed read's plaintext from memory).
+    Page,
+    /// Ciphertext for the GPU, already validated by the interpreter.
+    Sealed,
+}
+
+/// One completion or external event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Input {
+    /// `found`: a valid page is now held under `id`.
+    Probed { id: EffectId, found: bool },
+    Fetched {
+        id: EffectId,
+        result: Result<Fetched, Error>,
+    },
+    /// The read's scope ended, or the client went away.
+    Cancel(Error),
+}
+
+/// What [`ReadWindow::next`] hands the client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Next {
+    /// The range is complete.
+    End,
+    /// Nothing deliverable yet.
+    Wait,
+    /// Page `page` held under `handle`.
+    Page {
+        page: u64,
+        handle: EffectId,
+        sealed: bool,
+    },
+    /// The read failed.
+    Fail(Error),
+}
+
+/// The window machine. See the module docs.
+pub struct ReadWindow {
+    config: WindowConfig,
+    next: u64,
+    slots: VecDeque<Slot>,
+    /// Per page: `Unavailable` restarts (capped by [`PAGE_RETRIES`]) and all restarts.
+    retries: BTreeMap<u64, (u8, u8)>,
+    error: Option<Error>,
+    terminated: bool,
+    /// Scratch slot kinds for planning, reused across pumps.
+    kinds: Vec<SlotKind>,
+    /// Scratch direct-fill plan, reused across pumps.
+    plan: Vec<usize>,
+    /// Page of each probe or fetch issued, so completions find their slot without a scan. An entry
+    /// is only trusted while its slot still holds the id; it is dropped on completion.
+    issued: BTreeMap<EffectId, u64>,
+}
+
+impl ReadWindow {
+    pub fn new(config: WindowConfig) -> Self {
+        Self {
+            config,
+            next: config.start,
+            slots: VecDeque::new(),
+            retries: BTreeMap::new(),
+            error: None,
+            terminated: false,
+            kinds: Vec::new(),
+            plan: Vec::new(),
+            issued: BTreeMap::new(),
+        }
+    }
+
+    pub fn config(&self) -> &WindowConfig {
+        &self.config
+    }
+
+    /// Replace the page deadline of pages admitted from now on; admitted pages keep theirs.
+    pub fn set_deadline(&mut self, deadline: PageDeadline) {
+        self.config.deadline = deadline;
+    }
+
+    /// Whether the read ended (delivered its range, failed or was canceled).
+    pub fn terminated(&self) -> bool {
+        self.terminated
+    }
+
+    /// Place `slot` at window index `index`, appending when `index` is the window length. For
+    /// interpreter tests that script a window; the caller owns any client credit of the page.
+    #[doc(hidden)]
+    pub fn place(&mut self, index: usize, slot: Slot) {
+        let number = self.page_at(index);
+        if let Slot::Probing(id) | Slot::Fetching(id) = slot {
+            self.issued.insert(id, number);
+        }
+        if index == self.slots.len() {
+            self.slots.push_back(slot);
+        } else {
+            self.slots[index] = slot;
+        }
+    }
+
+    /// The next page to deliver.
+    pub fn cursor(&self) -> u64 {
+        self.next
+    }
+
+    pub fn slots(&self) -> impl ExactSizeIterator<Item = &Slot> {
+        self.slots.iter()
+    }
+
+    fn page_at(&self, index: usize) -> u64 {
+        self.next + index as u64
+    }
+
+    /// Direct fills kept in flight beyond the head page: the whole window.
+    pub fn direct_ahead(&self) -> usize {
+        self.config.window_pages.saturating_sub(1).max(DIRECT_AHEAD)
+    }
+
+    /// Window index of the probe or fetch `id`, if its slot still holds it.
+    pub fn index_of(&self, id: EffectId) -> Option<usize> {
+        let number = *self.issued.get(&id)?;
+        let index = usize::try_from(number.checked_sub(self.next)?).ok()?;
+        match self.slots.get(index)? {
+            Slot::Probing(i) | Slot::Fetching(i) if *i == id => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Like [`Self::index_of`], forgetting `id`: for its completion.
+    fn complete(&mut self, id: EffectId) -> Option<usize> {
+        let index = self.index_of(id);
+        self.issued.remove(&id);
+        index
+    }
+
+    /// Plan new work. `reserve(page)` takes the client credit of a page entering the window and
+    /// returns false when it does not fit.
+    pub fn pump(
+        &mut self,
+        now: Instant,
+        mut reserve: impl FnMut(u64) -> bool,
+        ids: &mut EffectIds,
+        out: &mut Vec<Effect>,
+    ) {
+        if self.terminated || self.error.is_some() {
+            return;
+        }
+        self.refill(&mut reserve, ids, out);
+        if let Err(error) = self.admit(now, ids, out) {
+            self.error = Some(error);
+        }
+    }
+
+    fn refill(
+        &mut self,
+        reserve: &mut impl FnMut(u64) -> bool,
+        ids: &mut EffectIds,
+        out: &mut Vec<Effect>,
+    ) {
+        while self.slots.len() < self.config.window_pages
+            && self.page_at(self.slots.len()) < self.config.end
+        {
+            let number = self.page_at(self.slots.len());
+            if !reserve(number) {
+                break;
+            }
+            let id = ids.allocate();
+            self.issued.insert(id, number);
+            self.slots.push_back(Slot::Probing(id));
+            out.push(Effect::Probe { id, page: number });
+        }
+    }
+
+    fn refresh_kinds(&mut self) {
+        self.kinds.clear();
+        self.kinds.extend(self.slots.iter().map(Slot::kind));
+    }
+
+    fn admit(
+        &mut self,
+        now: Instant,
+        ids: &mut EffectIds,
+        out: &mut Vec<Effect>,
+    ) -> Result<(), Error> {
+        self.refresh_kinds();
+        let mut plan = std::mem::take(&mut self.plan);
+        direct_fills_into(&self.kinds, self.direct_ahead(), &mut plan);
+        let mut started = Ok(());
+        for &index in &plan {
+            let deadline = match self.config.deadline.next_page(now) {
+                Ok(deadline) => deadline,
+                Err(error) => {
+                    started = Err(error);
+                    break;
+                }
+            };
+            let id = ids.allocate();
+            let page = self.page_at(index);
+            self.slots[index] = Slot::Fetching(id);
+            self.issued.insert(id, page);
+            out.push(Effect::Fetch {
+                id,
+                page,
+                deadline,
+                sealed: self.config.sealed,
+                retry: self.retries.get(&page).map_or(0, |&(_, all)| all),
+            });
+        }
+        self.plan = plan;
+        started
+    }
+
+    /// Feed one completion. `scope_live` is false once the read's scope ended: transient failures
+    /// are then not retried.
+    ///
+    /// On `Err(Stale)` the window keeps nothing from `input`: the caller drops any buffer it
+    /// carries.
+    pub fn on(
+        &mut self,
+        input: Input,
+        scope_live: bool,
+        out: &mut Vec<Effect>,
+    ) -> Result<(), Stale> {
+        match input {
+            Input::Cancel(error) => {
+                self.error.get_or_insert(error);
+                self.terminate(out);
+                Ok(())
+            }
+            _ if self.terminated => {
+                if let Input::Probed { id, found: true } | Input::Fetched { id, result: Ok(_) } =
+                    input
+                {
+                    out.push(Effect::Discard(id));
+                }
+                Ok(())
+            }
+            Input::Probed { id, found } => {
+                let index = self.complete(id).ok_or(Stale(id))?;
+                self.slots[index] = if found {
+                    Slot::Ready {
+                        handle: id,
+                        sealed: false,
+                    }
+                } else {
+                    Slot::Missing
+                };
+                Ok(())
+            }
+            Input::Fetched { id, result } => {
+                let index = self.complete(id).ok_or(Stale(id))?;
+                let number = self.page_at(index);
+                self.slots[index] = match result {
+                    Ok(kind) => Slot::Ready {
+                        handle: id,
+                        sealed: kind == Fetched::Sealed,
+                    },
+                    // Sealed fills share the plaintext retry policy.
+                    Err(error @ (Error::Overloaded | Error::FlightFull | Error::Unavailable))
+                        if scope_live && self.retry_page(number, error == Error::Unavailable) =>
+                    {
+                        Slot::Missing
+                    }
+                    Err(error) => Slot::Failed(error),
+                };
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether another `Unavailable` failure of `number`'s fill would still be
+    /// restarted, so the shell backs off only before a real next attempt.
+    #[must_use]
+    pub fn restarts_unavailable(&self, number: u64) -> bool {
+        self.retries
+            .get(&number)
+            .is_none_or(|&(count, _)| count < PAGE_RETRIES)
+    }
+
+    /// Count one restart of `number`'s fill; false once its `capped` retries are spent.
+    /// Uncapped (local pressure) restarts only grow the backoff.
+    fn retry_page(&mut self, number: u64, capped: bool) -> bool {
+        let next = self.next;
+        self.retries.retain(|page, _| *page >= next);
+        let (count, all) = self.retries.entry(number).or_insert((0, 0));
+        if capped {
+            if *count >= PAGE_RETRIES {
+                return false;
+            }
+            *count += 1;
+        }
+        *all = all.saturating_add(1);
+        true
+    }
+
+    /// Deliver the head page if it is ready.
+    pub fn next(&mut self, out: &mut Vec<Effect>) -> Next {
+        if let Some(error) = self.error {
+            self.terminate(out);
+            return Next::Fail(error);
+        }
+        if self.next >= self.config.end {
+            self.terminated = true;
+            return Next::End;
+        }
+        match self.slots.front().copied() {
+            Some(Slot::Ready { handle, sealed }) => {
+                self.slots.pop_front();
+                let page = self.next;
+                self.next += 1;
+                Next::Page {
+                    page,
+                    handle,
+                    sealed,
+                }
+            }
+            Some(Slot::Failed(error)) => {
+                self.error = Some(error);
+                self.terminate(out);
+                Next::Fail(error)
+            }
+            _ => Next::Wait,
+        }
+    }
+
+    /// End the read and drop its buffers.
+    pub fn terminate(&mut self, out: &mut Vec<Effect>) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        for slot in self.slots.drain(..) {
+            if let Slot::Ready { handle, .. } = slot {
+                out.push(Effect::Discard(handle));
+            }
+        }
+        self.issued.clear();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Tests build instants to feed the API.
+mod tests;

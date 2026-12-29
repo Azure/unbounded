@@ -19,11 +19,11 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/Azure/unbounded/internal/gantry/digest"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
-	"github.com/Azure/unbounded/internal/gantry/inflight"
-	"github.com/Azure/unbounded/internal/gantry/manifest"
-	"github.com/Azure/unbounded/internal/gantry/metrics"
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/inflight"
+	"github.com/Azure/unbounded/cmd/gantry/internal/manifest"
+	"github.com/Azure/unbounded/cmd/gantry/internal/metrics"
 )
 
 // phase1Metrics groups the metric subset that emits.
@@ -37,10 +37,39 @@ type phase1Metrics struct {
 	originPullFailure   *prometheus.CounterVec
 	originBytes         *prometheus.CounterVec
 	originFailureTotal  *prometheus.CounterVec
+	transfers           *liveTransferMetrics
+}
+
+type liveTransferMetrics struct {
+	bytes  *prometheus.CounterVec
+	active *prometheus.GaugeVec
+}
+
+func newLiveTransferMetrics(reg *metrics.Registry) *liveTransferMetrics {
+	result := &liveTransferMetrics{
+		bytes: reg.NewCounterVec("transfer", prometheus.CounterOpts{
+			Name: "gantry_transfer_bytes_total",
+			Help: "Bytes actually received during origin or peer GETs, updated while reading; includes partial transfers and retries.",
+		}, []string{"source", "kind"}),
+		active: reg.NewGaugeVec("transfer", prometheus.GaugeOpts{
+			Name: "gantry_active_transfers",
+			Help: "Origin or peer GET operations in progress, from request setup through terminal body read or Close; excludes queued operations and HEADs.",
+		}, []string{"source", "kind"}),
+	}
+
+	for _, source := range []string{"origin", "peer"} {
+		for _, kind := range []string{"layer", "manifest", "config"} {
+			result.bytes.WithLabelValues(source, kind).Add(0)
+			result.active.WithLabelValues(source, kind).Set(0)
+		}
+	}
+
+	return result
 }
 
 func newPhase1Metrics(reg *metrics.Registry) *phase1Metrics {
 	p := &phase1Metrics{
+		transfers: newLiveTransferMetrics(reg),
 		cacheHit: reg.NewCounter("cache", prometheus.CounterOpts{
 			Name: "p2p_cache_hit_total",
 			Help: "Local content-store hits on the containerd-facing mirror endpoint.",
@@ -234,6 +263,63 @@ func newPhase2Metrics(reg *metrics.Registry) *phase2Metrics {
 	return p
 }
 
+type artifactStreamingMetrics struct {
+	requests  *prometheus.CounterVec
+	bytes     *prometheus.CounterVec
+	duration  *prometheus.HistogramVec
+	firstByte *prometheus.HistogramVec
+	rejected  *prometheus.CounterVec
+	inflight  *prometheus.GaugeVec
+}
+
+func newArtifactStreamingMetrics(reg *metrics.Registry) *artifactStreamingMetrics {
+	m := &artifactStreamingMetrics{
+		requests: reg.NewCounterVec("streaming", prometheus.CounterOpts{
+			Name: "gantry_streaming_requests_total",
+			Help: "OverlayBD range requests completed, labeled by bounded source and outcome.",
+		}, []string{"source", "outcome"}),
+		bytes: reg.NewCounterVec("streaming", prometheus.CounterOpts{
+			Name: "gantry_streaming_bytes_total",
+			Help: "OverlayBD range bytes served from complete local blobs, complete peers, or signed origin.",
+		}, []string{"source"}),
+		duration: reg.NewHistogramVec("streaming", prometheus.HistogramOpts{
+			Name:    "gantry_streaming_request_duration_seconds",
+			Help:    "End-to-end OverlayBD range request duration by source and outcome.",
+			Buckets: prometheus.ExponentialBuckets(0.001, 2, 16),
+		}, []string{"source", "outcome"}),
+		firstByte: reg.NewHistogramVec("streaming", prometheus.HistogramOpts{
+			Name:    "gantry_streaming_time_to_first_byte_seconds",
+			Help:    "Time until Gantry commits response headers for an OverlayBD range.",
+			Buckets: prometheus.ExponentialBuckets(0.001, 2, 16),
+		}, []string{"source"}),
+		rejected: reg.NewCounterVec("streaming", prometheus.CounterOpts{
+			Name: "gantry_streaming_rejected_total",
+			Help: "OverlayBD requests rejected before source selection, by bounded reason.",
+		}, []string{"reason"}),
+		inflight: reg.NewGaugeVec("streaming", prometheus.GaugeOpts{
+			Name: "gantry_streaming_inflight",
+			Help: "OverlayBD response bodies currently being served by source.",
+		}, []string{"source"}),
+	}
+
+	for _, source := range []string{"local", "peer", "origin"} {
+		m.bytes.WithLabelValues(source).Add(0)
+		m.firstByte.WithLabelValues(source)
+		m.inflight.WithLabelValues(source).Set(0)
+
+		for _, outcome := range []string{"success", "error"} {
+			m.requests.WithLabelValues(source, outcome).Add(0)
+			m.duration.WithLabelValues(source, outcome)
+		}
+	}
+
+	for _, reason := range []string{"range", "origin_url"} {
+		m.rejected.WithLabelValues(reason).Add(0)
+	}
+
+	return m
+}
+
 type layerProgressTracker struct {
 	mu              sync.Mutex
 	gauge           *prometheus.GaugeVec
@@ -244,6 +330,21 @@ type layerProgressTracker struct {
 	completedLayers map[digest.Digest]struct{}
 	earlyCompleted  map[digest.Digest]time.Time
 	oldLabels       [][]string
+}
+
+// newLayerSeedMetric counts post-manifest local layer seeding outcomes. A node
+// is fully seeded for an image when no layer is left outside present/peer/origin.
+func newLayerSeedMetric(reg *metrics.Registry) *prometheus.CounterVec {
+	m := reg.NewCounterVec("mirror", prometheus.CounterOpts{
+		Name: "gantry_layer_seed_total",
+		Help: "Local layer seeding outcomes after a manifest serve, labeled by outcome.",
+	}, []string{"outcome"})
+
+	for _, outcome := range []string{"present", "peer", "origin", "failed", "canceled"} {
+		m.WithLabelValues(outcome).Add(0)
+	}
+
+	return m
 }
 
 const maxEarlyLayerCompletions = 256
@@ -389,18 +490,18 @@ func newPhase3Metrics(reg *metrics.Registry, infl *inflight.Map) *phase3Metrics 
 		}, []string{"digest_kind", "outcome"}),
 		coldStartSeedContacted: reg.NewHistogramVec("coord", prometheus.HistogramOpts{
 			Name:    "p2p_cold_start_seed_chairs_contacted",
-			Help:    "Chairs contacted per Resolve before SeedCount accepted the digest. Equal to SeedCount when the top-8 accept; larger means declines pushed the requester deeper into the ranking, which is what makes more than SeedCount nodes fetch the same layer from origin.",
-			Buckets: prometheus.LinearBuckets(4, 4, 17),
+			Help:    "Chairs contacted per Resolve before the active cohort accepted the digest. Larger than the selectable cohort means declines pushed the requester deeper into the ranking and added origin fetchers.",
+			Buckets: prometheus.ExponentialBuckets(1, 2, 14),
 		}, []string{"digest_kind"}),
 		coldStartSeedSelectable: reg.NewHistogramVec("coord", prometheus.HistogramOpts{
 			Name:    "p2p_cold_start_selectable_chairs",
 			Help:    "Chairs this node considered selectable at Resolve time, after the epoch and occupancy filter in chairs.Rank. Values well below the configured chair count concentrate the same layers onto fewer pullers.",
-			Buckets: prometheus.LinearBuckets(4, 4, 17),
+			Buckets: prometheus.ExponentialBuckets(1, 2, 14),
 		}, []string{"digest_kind"}),
 		coldStartSeedAccepted: reg.NewHistogramVec("coord", prometheus.HistogramOpts{
 			Name:    "p2p_cold_start_seed_chairs_accepted",
-			Help:    "Chairs that accepted the digest per Resolve. Fewer than SeedCount is normal and harmless: the accepted chairs are already fetching, so the resolver no longer walks down the ranking to top the cohort back up.",
-			Buckets: prometheus.LinearBuckets(1, 1, 16),
+			Help:    "Chairs that accepted the digest per Resolve. Fewer than the active cohort is normal: accepted chairs are already fetching, so the resolver does not backfill silent chairs.",
+			Buckets: prometheus.ExponentialBuckets(1, 2, 14),
 		}, []string{"digest_kind"}),
 		coldStartChairDispatch: reg.NewCounterVec("coord", prometheus.CounterOpts{
 			Name: "p2p_cold_start_chair_dispatch_total",
@@ -555,7 +656,7 @@ func newPhase5Metrics(reg *metrics.Registry, healthScore, connCount func() float
 // - advertise_reconcile_*: the advertiser's reconcile
 // loop instrumentation. Pairs (duration histogram + digest
 // count gauge + reconcile counters) describe one full pass.
-// - withdraw_*: counter pair around DHT.Withdraw, the // equivalent of dht_provide_*. With kad-dht's 24h TTL, the
+// - withdraw_*: counter pair around DHT.Withdraw, the // equivalent of dht_provide_*. With configured provider validity, the
 // primary signal is the rate of attempted withdrawals (it
 // should track the rate of container deletions on the node).
 // - containerd_lease_*: lease lifecycle counters. Active

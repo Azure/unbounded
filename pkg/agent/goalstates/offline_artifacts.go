@@ -66,7 +66,7 @@ func resolveOfflineArtifacts(ctx context.Context, cfg *config.AgentConfig, offli
 		return nil, errors.New("Cluster.Version is required when OfflineArtifacts.Source is configured")
 	}
 
-	renderedSource, err := RenderOfflineSource(offline.Source, clusterVersion)
+	renderedSource, err := resolveOfflineArtifactSource(cfg, offline.Source, clusterVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -106,6 +106,18 @@ func resolveOfflineArtifacts(ctx context.Context, cfg *config.AgentConfig, offli
 	}
 
 	return &ResolvedOfflineArtifacts{SourceRoot: bundle.Root(), Manifest: manifest, bundle: bundle}, nil
+}
+
+// resolveOfflineArtifactSource renders an OfflineArtifacts.Source template and
+// redirects the result through the configured registry mirror. The template is
+// rendered before mirroring so its Kubernetes version placeholders still work.
+func resolveOfflineArtifactSource(cfg *config.AgentConfig, sourceTemplate, clusterVersion string) (string, error) {
+	rendered, err := RenderOfflineSource(sourceTemplate, clusterVersion)
+	if err != nil {
+		return "", err
+	}
+
+	return cfg.MirrorReference(rendered), nil
 }
 
 // RenderOfflineSource renders an OfflineArtifacts.Source template for the given
@@ -241,6 +253,17 @@ func downloadOverridesFromOfflineArtifacts(offlineArtifacts *ResolvedOfflineArti
 			URL:     offlineArtifacts.bundle.ArtifactURL("coredns/v%s/bin/linux/%s/coredns"),
 			Version: manifest.Versions.CoreDNS,
 		},
+	}
+
+	// The ACR credential provider is an optional bundle entry: it is wired into
+	// the download overrides only when the bundle records a version for it, so
+	// air-gapped nodes with a managed-auth-capable bundle download the provider
+	// from the mirror instead of falling back to the public upstream release.
+	if manifest.Versions.ACRProvider != "" {
+		overrides.ACRProvider = &DownloadSource{
+			URL:     offlineArtifacts.bundle.ArtifactURL(bootstrapartifacts.ACRProviderArtifactURLTemplate(manifest.Versions.ACRProvider)),
+			Version: manifest.Versions.ACRProvider,
+		}
 	}
 
 	return overrides

@@ -27,7 +27,10 @@ import (
 	"unicode"
 
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+
+	"github.com/Azure/unbounded/pkg/agent/isolation"
 )
 
 // AgentConfig is the core configuration needed to bootstrap a Kubernetes
@@ -56,6 +59,29 @@ type AgentConfig struct {
 	// When empty the agent uses the built-in default image.
 	OCIImage string `json:"OCIImage,omitempty"`
 
+	// RegistryMirror is the registry endpoint (host or host:port, optionally with
+	// an http:// prefix) that every OCI image and OCI artifact pull is redirected
+	// to. The mirror must expose the standard distribution API for the same
+	// repository path, so github.com/org/image:v1 is pulled from
+	// <mirror>/github.com/org/image:v1. Empty leaves pulls unchanged.
+	RegistryMirror string `json:"RegistryMirror,omitempty"`
+
+	// Isolation selects where the node stack runs: nspawn, none or container.
+	// Empty means nspawn, which is also what every config written before this
+	// field existed means. Only the modes this agent can operate are accepted,
+	// and container only with Experimental.ContainerIsolation.
+	Isolation string `json:"Isolation,omitempty"`
+
+	// Experimental opts the host in to experimental agent features. Nil
+	// enables none of them.
+	Experimental *ExperimentalConfig `json:"Experimental,omitempty"`
+
+	// NvidiaToolkit overrides where the NVIDIA Container Toolkit tools are on
+	// the host. It applies to Isolation none only, the one mode that runs them
+	// from the host; nspawn uses the copies in the rootfs image. Nil means the
+	// default paths.
+	NvidiaToolkit *NvidiaToolkitConfig `json:"NvidiaToolkit,omitempty"`
+
 	// AdditionalHostDevices lists extra host device nodes under /dev or systemd
 	// device group specifiers that should be exposed to the nspawn machine in
 	// addition to automatically discovered devices.
@@ -66,12 +92,96 @@ type AgentConfig struct {
 	// required.
 	AdditionalHostMounts []AdditionalHostMount `json:"AdditionalHostMounts,omitempty"`
 
+	// NSpawnLifecycle supplies the commands the machine's systemd hooks run
+	// before and after it starts, in place of the lifecycle helper, which the
+	// agent then does not install on the host. Nil runs the helper.
+	NSpawnLifecycle *NSpawnLifecycleConfig `json:"NSpawnLifecycle,omitempty"`
+
 	// OfflineArtifacts points to a complete offline binary artifact source.
 	// When set, it takes precedence over download overrides. Source is rendered
 	// as a strict Go template using the cluster Kubernetes version, then
 	// resolved as an absolute filesystem path, file:// URL, HTTPS archive, or
 	// oci:// artifact reference. HTTPS URLs may contain signed query parameters.
 	OfflineArtifacts *AgentOfflineArtifacts `json:"OfflineArtifacts,omitempty"`
+
+	// ProvisioningFormat explicitly records the installation's first-boot format.
+	// Empty remains unobserved for legacy installations; it is not inferred from
+	// the host distribution. The daemon reports explicit values in Machine status.
+	ProvisioningFormat string `json:"ProvisioningFormat,omitempty"`
+}
+
+const (
+	ProvisioningFormatCloudInit = "cloud-init"
+	ProvisioningFormatIgnition  = "ignition"
+)
+
+// ValidateProvisioningFormat accepts an explicit format or a legacy omission.
+func ValidateProvisioningFormat(format string) error {
+	switch strings.TrimSpace(format) {
+	case "", ProvisioningFormatCloudInit, ProvisioningFormatIgnition:
+		return nil
+	default:
+		return fmt.Errorf("ProvisioningFormat must be %q or %q", ProvisioningFormatCloudInit, ProvisioningFormatIgnition)
+	}
+}
+
+// NSpawnLifecycleConfig supplies the nspawn lifecycle hooks' commands, for an
+// application that runs the agent's nspawn-lifecycle phases another way than
+// through the lifecycle helper, such as in a container. Each is a single systemd
+// command, as in ExecStart=, starting with the command's absolute path, in a
+// unit instance named after the machine, so %i expands to the machine's name.
+// Each must run its phase for that machine with the host's view of the
+// filesystem, and fail if the phase fails, as nspawn-lifecycle does.
+type NSpawnLifecycleConfig struct {
+	// PreStartCommand runs the pre-start phase, which regenerates the
+	// machine's host-side config before it starts.
+	PreStartCommand string `json:"PreStartCommand"`
+	// PostStartCommand runs the post-start phase once the machine has started.
+	PostStartCommand string `json:"PostStartCommand"`
+}
+
+// DeepCopy returns a copy of the lifecycle hook commands.
+func (l *NSpawnLifecycleConfig) DeepCopy() *NSpawnLifecycleConfig {
+	if l == nil {
+		return nil
+	}
+
+	out := *l
+
+	return &out
+}
+
+// ValidateNSpawnLifecycle checks that configured lifecycle hook commands are
+// present and safe to render into systemd units. Nil is valid.
+func ValidateNSpawnLifecycle(lifecycle *NSpawnLifecycleConfig) error {
+	if lifecycle == nil {
+		return nil
+	}
+
+	var errs []error
+
+	for _, hook := range []struct{ name, command string }{
+		{"PreStartCommand", lifecycle.PreStartCommand},
+		{"PostStartCommand", lifecycle.PostStartCommand},
+	} {
+		switch {
+		case strings.TrimSpace(hook.command) == "":
+			errs = append(errs, fmt.Errorf("NSpawnLifecycle.%s is required", hook.name))
+		case strings.IndexFunc(hook.command, unicode.IsControl) >= 0:
+			errs = append(errs, fmt.Errorf("NSpawnLifecycle.%s must not contain control characters", hook.name))
+		case !strings.HasPrefix(hook.command, "/"):
+			// This also rules out systemd's prefixes, such as "-", which ignores the
+			// command's failure.
+			errs = append(errs, fmt.Errorf("NSpawnLifecycle.%s must start with the command's absolute path", hook.name))
+		case slices.Contains(strings.Fields(hook.command), ";"):
+			// systemd starts another command, which may have a prefix, after a lone ";".
+			errs = append(errs, fmt.Errorf("NSpawnLifecycle.%s must be a single command, without a lone \";\"", hook.name))
+		case strings.HasSuffix(strings.TrimRightFunc(hook.command, unicode.IsSpace), `\`):
+			errs = append(errs, fmt.Errorf("NSpawnLifecycle.%s must not end in a backslash, which joins the unit's next line to it", hook.name))
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 // AgentOfflineArtifacts configures a complete offline source for binaries the
@@ -90,10 +200,18 @@ type GantryConfig struct {
 
 // AdditionalHostMount configures a host path bind mount for the nspawn
 // machine. Target defaults to Source when omitted.
+//
+// Mounting a directory that holds device nodes does not by itself make the
+// nodes usable: the cgroup device controller must also allow them. DeviceAllow
+// lists the device paths or systemd device group specifiers (for example
+// char-infiniband_verbs) granted rwm to the machine, so that device nodes
+// created in the mounted directory after the machine starts are usable
+// without regenerating configuration.
 type AdditionalHostMount struct {
-	Source   string `json:"Source"`
-	Target   string `json:"Target,omitempty"`
-	ReadOnly bool   `json:"ReadOnly,omitempty"`
+	Source      string   `json:"Source"`
+	Target      string   `json:"Target,omitempty"`
+	ReadOnly    bool     `json:"ReadOnly,omitempty"`
+	DeviceAllow []string `json:"DeviceAllow,omitempty"`
 }
 
 // DeepCopy returns a copy of AgentOfflineArtifacts.
@@ -110,6 +228,54 @@ func (a *AgentOfflineArtifacts) DeepCopy() *AgentOfflineArtifacts {
 // OfflineArtifactsConfigured reports whether an offline artifact source is configured.
 func (a *AgentConfig) OfflineArtifactsConfigured() bool {
 	return a != nil && a.OfflineArtifacts != nil && strings.TrimSpace(a.OfflineArtifacts.Source) != ""
+}
+
+// MirrorReference rewrites an OCI image reference or an oci:// artifact source
+// to pull through RegistryMirror. It returns the reference unchanged when no
+// mirror is configured or when the reference is not an OCI reference.
+func (c *AgentConfig) MirrorReference(ref string) string {
+	if ref == "" || c == nil {
+		return ref
+	}
+
+	mirror := normalizeRegistryMirror(c.RegistryMirror)
+	if mirror == "" {
+		return ref
+	}
+
+	if strings.HasPrefix(ref, "oci://") {
+		return "oci://" + mirror + "/" + encodeMirrorHost(strings.TrimPrefix(ref, "oci://"))
+	}
+
+	// A reference that already names a scheme, such as an https archive or an
+	// oci-layout directory, is not a registry pull and is left alone.
+	if strings.Contains(ref, "://") {
+		return ref
+	}
+
+	return mirror + "/" + encodeMirrorHost(ref)
+}
+
+// encodeMirrorHost makes the registry host of ref safe to use as the leading
+// path segment under the mirror. A host with a port contains a colon, which an
+// OCI repository path cannot, so the colon becomes an underscore. Metalman
+// reverses this when it looks the reference up in its cache.
+func encodeMirrorHost(ref string) string {
+	host, rest, found := strings.Cut(ref, "/")
+	if !found || !strings.Contains(host, ":") {
+		return ref
+	}
+
+	return strings.ReplaceAll(host, ":", "_") + "/" + rest
+}
+
+// normalizeRegistryMirror strips an optional scheme prefix and trailing slashes
+// from a configured registry mirror.
+func normalizeRegistryMirror(mirror string) string {
+	mirror = strings.TrimPrefix(mirror, "http://")
+	mirror = strings.TrimPrefix(mirror, "https://")
+
+	return strings.TrimRight(mirror, "/")
 }
 
 // BackfillNodeName resolves and stores the Kubernetes Node name once. An
@@ -172,16 +338,33 @@ func (a *AgentConfig) DeepCopy() *AgentConfig {
 	out.Kubelet.RegisterWithTaints = slices.Clone(a.Kubelet.RegisterWithTaints)
 	out.Kubelet.Configuration = deepCopyKubeletConfiguration(a.Kubelet.Configuration)
 	out.Kubelet.ImageCredentialProvider = a.Kubelet.ImageCredentialProvider.DeepCopy()
+	out.Kubelet.KubeconfigData = slices.Clone(a.Kubelet.KubeconfigData)
 	out.AdditionalHostDevices = slices.Clone(a.AdditionalHostDevices)
 
 	out.AdditionalHostMounts = slices.Clone(a.AdditionalHostMounts)
+	for i := range out.AdditionalHostMounts {
+		out.AdditionalHostMounts[i].DeviceAllow = slices.Clone(out.AdditionalHostMounts[i].DeviceAllow)
+	}
+
 	if a.Gantry != nil {
 		out.Gantry = &GantryConfig{Disabled: a.Gantry.Disabled}
 	}
 
+	out.NSpawnLifecycle = a.NSpawnLifecycle.DeepCopy()
+
 	out.LocalDNS = a.LocalDNS.DeepCopy()
 
 	out.OfflineArtifacts = a.OfflineArtifacts.DeepCopy()
+
+	if a.NvidiaToolkit != nil {
+		toolkit := *a.NvidiaToolkit
+		out.NvidiaToolkit = &toolkit
+	}
+
+	if a.Experimental != nil {
+		experimental := *a.Experimental
+		out.Experimental = &experimental
+	}
 
 	return &out
 }
@@ -218,6 +401,22 @@ func (a *AgentConfig) Validate() error {
 		errs = append(errs, err)
 	}
 
+	if err := ValidateNSpawnLifecycle(a.NSpawnLifecycle); err != nil {
+		errs = append(errs, err)
+	}
+
+	if _, err := isolation.ParseMode(a.Isolation); err != nil {
+		errs = append(errs, fmt.Errorf("invalid Isolation: %w", err))
+	}
+
+	if err := a.validateExperimental(); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := a.validateNvidiaToolkit(); err != nil {
+		errs = append(errs, err)
+	}
+
 	if err := a.Kubelet.Validate(); err != nil {
 		errs = append(errs, err)
 	}
@@ -226,11 +425,17 @@ func (a *AgentConfig) Validate() error {
 		errs = append(errs, err)
 	}
 
-	apiServer := strings.TrimSpace(a.Kubelet.ApiServer)
-	if apiServer == "" {
-		errs = append(errs, fmt.Errorf("Kubelet.ApiServer is required"))
-	} else if u, err := url.Parse(apiServer); err != nil || u.Scheme == "" || u.Host == "" {
-		errs = append(errs, fmt.Errorf("Kubelet.ApiServer is invalid"))
+	if err := ValidateProvisioningFormat(a.ProvisioningFormat); err != nil {
+		errs = append(errs, err)
+	}
+
+	if len(a.Kubelet.KubeconfigData) == 0 {
+		apiServer := strings.TrimSpace(a.Kubelet.ApiServer)
+		if apiServer == "" {
+			errs = append(errs, fmt.Errorf("Kubelet.ApiServer is required"))
+		} else if u, err := url.Parse(apiServer); err != nil || u.Scheme == "" || u.Host == "" {
+			errs = append(errs, fmt.Errorf("Kubelet.ApiServer is invalid"))
+		}
 	}
 
 	// Kubelet auth is intentionally not validated here. Some consumers provide
@@ -290,6 +495,12 @@ func ValidateAdditionalHostMounts(mounts []AdditionalHostMount) error {
 				errs = append(errs, fmt.Errorf("AdditionalHostMounts[%d].Target: %w", i, err))
 			}
 		}
+
+		for j, entry := range mount.DeviceAllow {
+			if err := validateAdditionalHostDevice(entry); err != nil {
+				errs = append(errs, fmt.Errorf("AdditionalHostMounts[%d].DeviceAllow[%d]: %w", i, j, err))
+			}
+		}
 	}
 
 	return errors.Join(errs...)
@@ -346,6 +557,12 @@ type AgentClusterConfig struct {
 // AgentKubeletConfig holds kubelet-specific overrides.
 type AgentKubeletConfig struct {
 	ApiServer string `json:"ApiServer"`
+	// ConfigDir sets kubelet's --config-dir option to load additional
+	// KubeletConfiguration files from a directory.
+	ConfigDir string `json:"ConfigDir,omitempty"`
+	// KubeconfigData is a complete kubeconfig written verbatim for direct
+	// kubelet authentication. It is mutually exclusive with Auth.
+	KubeconfigData []byte `json:"KubeconfigData,omitempty"`
 	// NodeIP overrides kubelet --node-ip. Supports a single IP or a
 	// comma-separated dual-stack pair.
 	NodeIP             string            `json:"NodeIP,omitempty"`
@@ -392,8 +609,111 @@ func (i *ImageCredentialProvider) DeepCopy() *ImageCredentialProvider {
 func (a *AgentKubeletConfig) Validate() error {
 	return errors.Join(
 		validateKubeletConfiguration(a.Configuration),
+		a.validateConfigDir(),
 		a.ImageCredentialProvider.Validate(),
+		a.validateKubeconfigData(),
 	)
+}
+
+func (a *AgentKubeletConfig) validateConfigDir() error {
+	if a.ConfigDir == "" {
+		return nil
+	}
+
+	if err := validateMachinePath(a.ConfigDir); err != nil {
+		return fmt.Errorf("Kubelet.ConfigDir: %w", err)
+	}
+
+	return nil
+}
+
+func (a *AgentKubeletConfig) validateKubeconfigData() error {
+	if len(a.KubeconfigData) == 0 {
+		return nil
+	}
+
+	if a.Auth.BootstrapToken != "" || a.Auth.ExecCredential != nil {
+		return fmt.Errorf("KubeconfigData, BootstrapToken, and ExecCredential are mutually exclusive")
+	}
+
+	kubeconfig, err := clientcmd.Load(a.KubeconfigData)
+	if err != nil {
+		return fmt.Errorf("Kubelet.KubeconfigData is not a valid kubeconfig")
+	}
+
+	currentContext := kubeconfig.CurrentContext
+	if currentContext == "" {
+		return fmt.Errorf("Kubelet.KubeconfigData current context is required")
+	}
+
+	contextConfig, ok := kubeconfig.Contexts[currentContext]
+	if !ok || contextConfig == nil {
+		return fmt.Errorf("Kubelet.KubeconfigData current context is invalid")
+	}
+
+	cluster, ok := kubeconfig.Clusters[contextConfig.Cluster]
+	if contextConfig.Cluster == "" || !ok || cluster == nil {
+		return fmt.Errorf("Kubelet.KubeconfigData current context must reference a valid cluster")
+	}
+
+	for _, configuredCluster := range kubeconfig.Clusters {
+		if configuredCluster == nil {
+			continue
+		}
+
+		server, err := url.Parse(configuredCluster.Server)
+		if err != nil || server.Scheme != "https" || server.Host == "" {
+			return fmt.Errorf("Kubelet.KubeconfigData cluster server must be a valid HTTPS URL")
+		}
+
+		if configuredCluster.CertificateAuthority != "" {
+			return fmt.Errorf("Kubelet.KubeconfigData cluster certificate-authority paths are not supported")
+		}
+	}
+
+	authInfo, ok := kubeconfig.AuthInfos[contextConfig.AuthInfo]
+	if contextConfig.AuthInfo == "" || !ok || authInfo == nil {
+		return fmt.Errorf("Kubelet.KubeconfigData current context must reference valid auth info")
+	}
+
+	for _, authInfo := range kubeconfig.AuthInfos {
+		if authInfo == nil {
+			continue
+		}
+
+		switch {
+		case authInfo.ClientCertificate != "":
+			return fmt.Errorf("Kubelet.KubeconfigData client-certificate paths are not supported")
+		case authInfo.ClientKey != "":
+			return fmt.Errorf("Kubelet.KubeconfigData client-key paths are not supported")
+		case authInfo.TokenFile != "":
+			return fmt.Errorf("Kubelet.KubeconfigData token-file paths are not supported")
+		case authInfo.Exec != nil && !filepath.IsAbs(authInfo.Exec.Command):
+			return fmt.Errorf("Kubelet.KubeconfigData exec command must be an absolute path")
+		}
+	}
+
+	if authInfo.Token == "" &&
+		(len(authInfo.ClientCertificateData) == 0 || len(authInfo.ClientKeyData) == 0) &&
+		(authInfo.Username == "" || authInfo.Password == "") &&
+		authInfo.Exec == nil &&
+		authInfo.AuthProvider == nil {
+		return fmt.Errorf("Kubelet.KubeconfigData current context must provide authentication credentials")
+	}
+
+	restConfig, err := clientcmd.NewDefaultClientConfig(
+		*kubeconfig,
+		&clientcmd.ConfigOverrides{CurrentContext: currentContext},
+	).ClientConfig()
+	if err != nil {
+		return fmt.Errorf("Kubelet.KubeconfigData cannot construct a client configuration")
+	}
+
+	if _, err := restConfig.TransportConfig(); err != nil {
+		return fmt.Errorf("Kubelet.KubeconfigData cannot construct a client transport")
+	}
+
+	return nil
 }
 
 // validateKubeletConfiguration validates the JSON-shaped kubelet
@@ -468,7 +788,7 @@ func validateMachinePath(path string) error {
 
 	if strings.IndexFunc(path, func(r rune) bool {
 		return unicode.IsSpace(r) || unicode.IsControl(r)
-	}) >= 0 || strings.ContainsAny(path, "\"\\%$") {
+	}) >= 0 || strings.ContainsAny(path, "\"'\\%$") {
 		return fmt.Errorf("%q contains characters that are unsafe in a systemd argument", path)
 	}
 
@@ -550,7 +870,7 @@ type CRIConfig struct {
 
 // ContainerdConfig holds containerd-specific overrides.
 type ContainerdConfig struct {
-	// Version overrides the default containerd version (e.g. "2.1.8").
+	// Version overrides the default containerd version (e.g. "2.3.7").
 	Version string `json:"Version,omitempty"`
 
 	// SandboxImage overrides the CRI sandbox image used by containerd
@@ -569,4 +889,10 @@ type RuncConfig struct {
 type CNIConfig struct {
 	// PluginVersion overrides the default CNI plugin version (e.g. "1.5.1").
 	PluginVersion string `json:"PluginVersion,omitempty"`
+}
+
+// IsolationMode returns the configured isolation mode. An empty value is the
+// default mode; a value this agent cannot operate is an error.
+func (a *AgentConfig) IsolationMode() (isolation.Mode, error) {
+	return isolation.ParseMode(a.Isolation)
 }

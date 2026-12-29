@@ -1,2053 +1,3049 @@
-// Copyright (c) Microsoft Corporation.
-// SPDX-License-Identifier: Apache-2.0
-
-//! The node configuration: the only input the control plane gives the dataplane, one
-//! protobuf file per node, replaced whole and applied all or nothing.
+//! Environment and deployment configuration, validated once before startup.
 //!
-//! Three layers, in order: `pb` is the wire schema, tag for tag; [`Config`] is the
-//! validated model, and building one from `pb` is where every structural check happens;
-//! `Watch`/[`watch`] are delivery, since the control plane renames a new file over the
-//! old one and inotify reports it.
+//! Every accepted variable is one entry in [`table::TABLE`]. Parsing,
+//! defaults, single-variable bounds, the unknown-variable check, and the
+//! generated reference documentation come from that table; cross-variable
+//! rules live in [`Config::validate`] and name every variable they involve.
 //!
-//! `Live` makes reload cheap: a pointer the control thread swaps and every worker reads
-//! without a lock.
+//! Administrators set a handful of settings; the operator and kubelet set the
+//! Pod wiring. Every other variable is a hidden test override: a release build
+//! honors it only with `RACER_TEST_OVERRIDES=1`, and otherwise logs and ignores
+//! it, as it does names in [`table::RETIRED`].
+//!
+//! Only `main` reads the process environment ([`Config::from_env`]). Tests and
+//! simulations build a [`Config`] from an explicit map ([`Config::from_map`])
+//! or lookup ([`Config::from_lookup`]), so many nodes in one process never see
+//! each other's settings.
+//!
+//! Default to all eligible physical cores, subject to CPU and resource budgets.
+//! Shares and physical NIC bindings come from accepted controller membership.
 
-use std::ffi::CString;
-use std::io;
-use std::os::unix::ffi::OsStrExt;
+pub mod spec;
+pub mod table;
+
+use crate::error::Error;
+use crate::error::Result;
+use crate::model::PAGE_BYTES;
+use racer_wire::control::ClusterId;
+use racer_wire::control::NodeId;
+pub use spec::ConfigError;
+use spec::Values;
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::time::Duration;
+use table::MAX_BYTES;
+use table::MAX_ENTRIES;
+use table::RECORD_BYTES;
+use table::RETIRED;
+use table::TABLE;
 
-use prost::Message as _;
+pub const DEFAULT_MAX_THREADS: usize = usize::MAX;
+/// Not a Node UID. Only verified enrollment/local identity recovery may replace it.
+pub const UNRESOLVED_NODE_ID: &str = "";
+/// Not a cluster UID. Managed startup replaces it from the elected control bootstrap.
+pub const UNRESOLVED_CLUSTER_ID: &str = "";
+/// Projected control-audience token used by managed deployments.
+pub const MANAGED_SERVICE_ACCOUNT_TOKEN: &str = "/var/run/racer-token/token";
+/// Control-audience token default for a standalone controller.
+pub const STANDALONE_SERVICE_ACCOUNT_TOKEN: &str = "/var/run/secrets/racer-control/token";
+/// Workload identity token the operator projects into managed Pods.
+pub const AZURE_FEDERATED_TOKEN_FILE: &str = "/var/run/secrets/azure/tokens/azure-identity-token";
+/// Managed-mode listener ports, bound on `RACER_POD_IP`. The operator's Pod
+/// spec publishes the same ports.
+pub const MANAGED_PEER_PORT: u16 = 8082;
+pub const MANAGED_DIAGNOSTICS_PORT: u16 = 9090;
+pub const CONTROL_PORT: u16 = 8443;
+/// Smallest explicit thread cap in managed mode: I/O, crypto, the job
+/// thread, the Azure token refresher, diagnostics, and cluster control.
+pub const MANAGED_MIN_THREADS: usize = 6;
+const MIB: u64 = 1024 * 1024;
 
-/// Consensus group slots; `group_slots` has exactly this many entries.
-const SLOTS: usize = 16384;
-/// Volumes this node may export at once, and the ceiling on a volume's fabric slot.
-pub(crate) const MAX_VOLUMES: usize = 60;
-const SMALL_PAGE: u64 = 4096;
-const HUGE_PAGE: u64 = 4 << 20;
+/// Threads outside the worker group that every plan funds: the shared job
+/// thread (checkpoint encoding), the Azure token refresher, and diagnostics.
+pub const AUXILIARY_THREADS: usize = racer_io::xthread::job::THREADS
+    + crate::origin::azure::tokens::THREADS
+    + crate::telemetry::DIAGNOSTICS_THREADS;
 
-/// The largest `Policy::cache_target_rate` worth asking for: the cache's demand counter
-/// is four bits wide (cache.rs), so it never observes a rate above this.
-pub(crate) const CACHE_MAX_RATE: u32 = 15;
-
-/// Configs the watcher refused. A rejection is not actionable, so it is counted and
-/// dropped; it surfaces as `racer_config_rejected_total` (metrics.rs), an operator's
-/// signal that the control plane is writing a config this node will not take.
-static REJECTED: AtomicU64 = AtomicU64::new(0);
-
-/// Configs refused since boot.
-pub fn rejected() -> u64 {
-    REJECTED.load(Ordering::Relaxed)
+/// Threads of the cap outside the worker group: [`AUXILIARY_THREADS`], and
+/// the RDMA owner when RDMA is enabled.
+fn auxiliary_threads(enable_rdma: bool) -> usize {
+    AUXILIARY_THREADS + usize::from(enable_rdma)
 }
 
-fn bad(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+/// Disk retention policy only; never changes request admission or authorization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AdmissionMode {
+    Disabled,
+    SecondSight,
 }
 
-// ---------------------------------------------------------------------------
-// Live: the reload primitive
-// ---------------------------------------------------------------------------
+pub use racer_core::admission::Limits;
 
-/// A value the control thread replaces and every worker reads without a lock.
-///
-/// A read is a single acquire load, sound because the replaced value stays alive one
-/// more generation: [`Runtime::reload`] blocks until every core has cut over and the
-/// previous value has been retired, so no worker can still be reading what a second
-/// install retires. Callers must not hold the returned reference across a reload.
-///
-/// [`Runtime::reload`]: crate::runtime::Runtime::reload
-pub(crate) struct Live<T> {
-    cur: AtomicPtr<T>,
-    /// The generation before `cur`. Dropped when a third arrives.
-    prev: Mutex<Option<Box<T>>>,
+/// Node-wide ceiling on the default RDMA registered pool. The per-worker
+/// default scales the pool with node size, so small nodes pin little memory,
+/// while large nodes stop at a pool that still holds 56 buffers per rail on
+/// eight rails.
+pub const DEFAULT_REGISTERED_BYTES_CAP: u64 = 8 * 1024 * MIB;
+
+/// Origin transport and Azure credential settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginSettings {
+    /// CA bundle for HTTPS origins and the Entra authority.
+    pub trust_bundle: PathBuf,
+    /// Entra authority base URL ending in `/`.
+    pub azure_authority_host: String,
+    /// Workload identity federated token file. `None` makes workload identity
+    /// unavailable.
+    pub azure_federated_token_file: Option<PathBuf>,
 }
 
-impl<T> Live<T> {
-    pub(crate) fn new(v: T) -> Live<T> {
-        Live {
-            cur: AtomicPtr::new(Box::into_raw(Box::new(v))),
-            prev: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn get(&self) -> &T {
-        // SAFETY: never null; `new` publishes one and `install` only swaps in another.
-        unsafe { &*self.cur.load(Ordering::Acquire) }
-    }
-
-    /// Publish `v`. Control thread only.
-    pub(crate) fn install(&self, v: T) {
-        let old = self.cur.swap(Box::into_raw(Box::new(v)), Ordering::AcqRel);
-        let mut prev = self.prev.lock().unwrap();
-        // `old` may still be in the hands of a request in flight against the outgoing
-        // runtime version; whatever `prev` held was retired by the previous reload, so
-        // dropping it here is safe.
-        *prev = Some(unsafe { Box::from_raw(old) });
-    }
-}
-
-impl<T> Drop for Live<T> {
-    fn drop(&mut self) {
-        drop(unsafe { Box::from_raw(*self.cur.get_mut()) });
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Wire schema
-// ---------------------------------------------------------------------------
-
-/// The file as it is written and read, generated from `proto/config.proto`: the schema
-/// shared verbatim with the Go control plane, where the tags are the compatibility
-/// contract.
-///
-/// Every field is optional and unvalidated on the wire, so nothing outside this module
-/// reads `pb`: [`Config`] is the checked form.
-mod pb {
-    include!(concat!(env!("OUT_DIR"), "/racer.config.rs"));
-}
-
-/// What guard a write to an extent must present. Narrower than the wire enum, which
-/// also spells the page size: `IMMUTABLE_4M` is the 4 MiB spelling of [`Kind::Immutable`]
-/// and carries the same guard. Width is a property of the volume everywhere below this
-/// module, so the two are split apart on the way in and rejoined on the way out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Lww,
-    Occ,
-    Immutable,
-}
-
-/// The wire kind as (guard, 4 MiB).
-fn split_kind(k: pb::Kind) -> (Kind, bool) {
-    match k {
-        pb::Kind::Lww => (Kind::Lww, false),
-        pb::Kind::Occ => (Kind::Occ, false),
-        pb::Kind::Immutable => (Kind::Immutable, false),
-        pb::Kind::Immutable4m => (Kind::Immutable, true),
-    }
-}
-
-/// The inverse of [`split_kind`]. Only Immutable has a 4 MiB spelling, so the other two
-/// ignore the width their volume cannot have.
-fn join_kind(k: Kind, huge: bool) -> pb::Kind {
-    match k {
-        Kind::Lww => pb::Kind::Lww,
-        Kind::Occ => pb::Kind::Occ,
-        Kind::Immutable if huge => pb::Kind::Immutable4m,
-        Kind::Immutable => pb::Kind::Immutable,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The model
-// ---------------------------------------------------------------------------
-
-/// A contiguous run of pages within a volume. Length is in pages, not bytes, so a
-/// misaligned extent is unrepresentable. An extent has no offset: its position in the
-/// volume's list *is* its offset. Page size is a property of the volume, not of this.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Extent {
-    pages: u64,
-    pub(crate) kind: Kind,
-    /// Home zone, within the volume's site. Never zero.
-    pub(crate) zone: u32,
-    /// 0 = not migrating; else the zone bytes are being pulled to.
-    pub(crate) next_zone: u32,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Volume {
-    /// Globally unique, never reused; the top 8 bits are the site.
-    pub(crate) id: u32,
-    /// The volume's six-bit name on the fabric (fabric.rs): an id is 32 bits and a
-    /// frame has no room for it. Not derived from position or id order — every node
-    /// must decode a given LBA to the same page, and anything derived would shift when
-    /// volume lists differ.
-    pub(crate) slot: u8,
-    /// Served in 4 MiB units rather than 4 KiB. Derived from the extents, which must
-    /// agree, and held here rather than per extent so that the exported block device
-    /// can advertise one page as both its max and its chunk size, making every request
-    /// exactly one page.
-    pub(crate) huge: bool,
-    pub(crate) extents: Vec<Extent>,
-    /// Scoped to this volume: page versions in it are `3*epoch + state`. Advancing it
-    /// reclaims this volume's tombstones and leaves every other volume alone.
-    pub(crate) tombstone_epoch: u64,
-    /// Prefix sums of `extents[i].pages`, one longer than `extents`, so `extent_index`
-    /// is a binary search instead of a walk.
-    starts: Vec<u64>,
-}
-
-impl Volume {
-    fn new(id: u32, slot: u8, huge: bool, extents: Vec<Extent>, tombstone_epoch: u64) -> Volume {
-        let mut starts = Vec::with_capacity(extents.len() + 1);
-        let mut acc = 0u64;
-        starts.push(0);
-        for e in &extents {
-            acc += e.pages;
-            starts.push(acc);
-        }
-        Volume {
-            id,
-            slot,
-            huge,
-            extents,
-            tombstone_epoch,
-            starts,
-        }
-    }
-
-    /// The site this volume is homed in: the top 8 bits of its id.
-    fn site(&self) -> u32 {
-        self.id >> 24
-    }
-
-    /// Total length in pages.
-    pub(crate) fn pages(&self) -> u64 {
-        *self.starts.last().unwrap()
-    }
-
-    fn page_bytes(&self) -> u64 {
-        if self.huge { HUGE_PAGE } else { SMALL_PAGE }
-    }
-
-    /// Size of the exported block device.
-    pub(crate) fn bytes(&self) -> u64 {
-        self.pages() * self.page_bytes()
-    }
-
-    /// The extent covering page `offset`.
-    pub(crate) fn extent_at(&self, offset: u64) -> Option<&Extent> {
-        Some(&self.extents[self.extent_index(offset)?])
-    }
-
-    /// The half-open page range extent `i` covers.
-    pub(crate) fn extent_range(&self, i: usize) -> Option<(u64, u64)> {
-        Some((*self.starts.get(i)?, *self.starts.get(i + 1)?))
-    }
-
-    /// The extent's index in the volume, which is also its name: an extent has no
-    /// offset field because its index *is* its offset, and the consensus shard id
-    /// (paxos.rs).
-    pub(crate) fn extent_index(&self, offset: u64) -> Option<usize> {
-        if offset >= self.pages() {
-            return None;
-        }
-        // `starts` is sorted; partition_point gives the first start strictly above.
-        Some(self.starts.partition_point(|&s| s <= offset) - 1)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Node {
-    pub(crate) id: u32,
-    pub(crate) site: u32,
-    pub(crate) zone: u32,
-    /// 0..2, the catalog column that is our cache cohort (cache.rs).
-    pub(crate) cohort: u8,
-    /// Backing NVMe namespace this node owns outright.
-    pub device: String,
-    pub(crate) cache_bytes_4k: u64,
-    pub(crate) cache_bytes_4m: u64,
-    /// The rate we are willing to drive the device at, zero for unmetered. Read once
-    /// per IO, and only at startup can it change.
-    pub(crate) device_max_iops: u64,
-    pub(crate) device_max_bytes_per_sec: u64,
-    /// The largest share of this zone this node may be given, out of `SLOTS`. The
-    /// device is sized from this rather than from the live share, because slots are
-    /// appended only at startup: a node whose slabs tracked its share would run short
-    /// every time the control plane moved a group to it, until it was restarted.
-    pub(crate) max_share_slots: u32,
-    /// Nodes this one can reach directly, site crossings included.
-    pub(crate) peers: Vec<Peer>,
-}
-
-impl Default for Node {
-    fn default() -> Node {
-        // An unset ceiling is the whole zone: a control plane that omits the field gets
-        // a node sized for every page in it, which is wasteful but never short.
-        Node {
-            id: 0,
-            site: 0,
-            zone: 0,
-            cohort: 0,
-            device: String::new(),
-            cache_bytes_4k: 0,
-            cache_bytes_4m: 0,
-            device_max_iops: 0,
-            device_max_bytes_per_sec: 0,
-            max_share_slots: SLOTS as u32,
-            peers: Vec::new(),
+impl Default for OriginSettings {
+    fn default() -> Self {
+        Self {
+            trust_bundle: http1::tls::DEFAULT_TRUST_BUNDLE.into(),
+            azure_authority_host: crate::origin::azure_auth::DEFAULT_AUTHORITY_HOST.into(),
+            azure_federated_token_file: Some(AZURE_FEDERATED_TOKEN_FILE.into()),
         }
     }
 }
 
-/// One end of a fabric link. There is no address, port or NQN here on purpose: the
-/// control plane owns the nvmet target and initiator configuration, so by the time we
-/// see a peer it is already a local device path.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Peer {
-    pub(crate) id: u32,
-    /// Local path to the peer's fabric namespace, already attached.
-    pub(crate) device: String,
-    /// `Some(site)` iff this link is a site crossing. Any node may hold one; everything
-    /// but routing treats it as an ordinary link.
-    pub(crate) site: Option<u32>,
-    /// Sites this peer carries traffic to on our behalf, because it holds a crossing to
-    /// each. Empty on almost every peer, and the whole of what "gateway" now means.
-    pub(crate) gateway_for: Vec<u32>,
-}
-
-/// Another zone in this site, and the entry node of each cohort in it.
-#[derive(Clone, Debug, PartialEq)]
-struct Zone {
-    id: u32,
-    /// Three entry nodes, one per cohort.
-    entry: [u32; 3],
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Topology {
-    /// This zone's topology epoch: the term a shard is sealed with, and it rides the
-    /// trailer of every routed write (paxos.rs).
-    pub(crate) epoch: u32,
-    /// Index is the group id. Each entry is exactly three distinct node ids, ordered by
-    /// paxos member index, which is also the cohort column.
-    pub(crate) catalog: Vec<[u32; 3]>,
-    /// `SLOTS` entries, each an index into `catalog`.
-    group_slots: Vec<u32>,
-    /// The other zones in this site. Placement is intra-site, so this plus our own is
-    /// the set an extent's `zone` and `next_zone` may name.
-    zones: Vec<Zone>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Policy {
-    /// DRAM ceiling for the 4 KiB index. A config whose small-page working set would
-    /// exceed this is refused rather than allowed to OOM later.
-    max_index_bytes: u64,
-    /// DRAM ceiling for the OCC read pool across the whole node. Evicting a read
-    /// record can only turn a would-be success into a conflict, so this bounds
-    /// memory without bounding correctness.
-    pub(crate) occ_bytes: u64,
-    /// The cache's `τ`, in requests per decay interval. Zero disables the cache.
-    pub(crate) cache_target_rate: u32,
-    /// Registers one anti-entropy sweep pulls while replaying a group, and pushes per
-    /// extent while handing one over. The rate a rebalance runs at (heal.rs).
-    pub(crate) repairs_per_replay: u32,
-}
-
-impl Default for Policy {
-    fn default() -> Policy {
-        Policy {
-            max_index_bytes: 8 << 30,
-            occ_bytes: 256 << 20,
-            cache_target_rate: 0,
-            repairs_per_replay: 4096,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
 pub struct Config {
-    /// Strictly increasing; a non-advancing value is rejected. Echoed in this node's
-    /// PING (server.rs), so a node redirected on a stale topology epoch can tell
-    /// whether it holds the file it was told to fetch.
-    pub(crate) generation: u64,
-    pub node: Node,
-    pub(crate) topology: Topology,
-    /// Sorted by fabric slot, so `volume_at` is a binary search.
-    pub(crate) volumes: Vec<Volume>,
-    pub(crate) policy: Policy,
+    /// Order in which a non-owner requester visits a page's ranked owners.
+    pub replica_selection: crate::read::candidates::ReplicaSelection,
+    pub peer_admission: crate::peer::Config,
+    /// Node-wide page-index budget. Unset is sized from disk capacity at
+    /// startup, which stores the result here.
+    pub disk_page_entries: Option<NonZeroUsize>,
+    pub admission_mode: AdmissionMode,
+    /// Node-wide Bloom history, divided by final I/O worker count.
+    pub admission_history_bytes: NonZeroUsize,
+    pub admission_period: Duration,
+    /// Unset is sized from disk capacity at startup, which stores the result here.
+    pub checkpoint_bytes: Option<NonZeroUsize>,
+    /// Explicit standalone cluster, or unresolved until managed bootstrap adopts it.
+    pub cluster: ClusterId,
+    /// Resolved by verified bootstrap/local identity recovery before workers start,
+    /// not from a caller-provided UID or the Downward API's node name.
+    /// Environment parsing leaves this unresolved; validation is not authentication.
+    pub node: NodeId,
+    /// Total thread cap, minimum two; usize::MAX means no configured ceiling.
+    /// Control and diagnostics run on I/O threads within this budget.
+    pub max_threads: usize,
+    /// Paired exact counts; absent preserves automatic sizing and reduction.
+    pub io_workers: Option<usize>,
+    pub crypto_helpers: Option<usize>,
+    /// Opt into logical-CPU sizing instead of one eligible CPU per physical core.
+    pub allow_smt: bool,
+    pub enable_rdma: bool,
+    /// Longest one page's RDMA grant or write may take before the page goes
+    /// over HTTP.
+    pub rdma_page_timeout: Duration,
+    /// `gpu-read` support. Resolved against hardware at startup, on the GPU
+    /// helper thread, because GPU handles cannot move between threads.
+    pub enable_gpu: GpuMode,
+    /// Peer-only TCP_NODELAY. Peer exchanges are strictly request/response with
+    /// multi-segment signed heads, so Nagle stalls every round on a delayed ACK.
+    /// Defaults on; set false only to reproduce the pre-nodelay socket behavior.
+    pub peer_tcp_nodelay: bool,
+    /// cgroup v2 memory-pressure monitoring and reclaim. Defaults on.
+    pub memory_pressure: bool,
+    /// Static standalone controller URL. `None` selects managed mode, where
+    /// elected endpoints and their cluster CA come from cluster control.
+    pub control_endpoint: Option<String>,
+    /// Managed-mode endpoints and report sink, attached after control bootstrap.
+    pub managed_control: Option<crate::control::Managed>,
+    pub peer_listen: std::net::SocketAddr,
+    pub diagnostics_listen: std::net::SocketAddr,
+    pub trust_bundle: PathBuf,
+    pub service_account_token: PathBuf,
+    /// Node-private persistent keys, separate from projected Secrets and slabs.
+    pub identity_directory: PathBuf,
+    /// Enrollment identity location when it differs from `identity_directory`.
+    /// Managed mode binds it to a cluster-scoped subdirectory, leaving any
+    /// legacy standalone identity untouched. Rail journals stay in the root.
+    pub enrollment_directory: Option<PathBuf>,
+    /// Checkpoints, and slab files unless `slab_directories` is set.
+    pub slab_directory: PathBuf,
+    /// Slab file directories, typically one per local disk. Empty places
+    /// every slab file in `slab_directory`.
+    pub slab_directories: Vec<PathBuf>,
+    /// Root holding `disk/by-id`, reported by `/debug/hardware`.
+    pub device_directory: PathBuf,
+    /// Slab size per worker. Unset is sized from the slab directories'
+    /// filesystems at startup, which stores the result here.
+    pub slab_bytes: Option<u64>,
+    /// Unset follows the slab size; startup stores the result here.
+    pub segment_bytes: Option<u64>,
+    pub free_segment_reserve: usize,
+    /// Percentage of the slab filesystem the file-mode cache may use.
+    pub disk_percent: Option<u64>,
+    pub limits: Limits,
+    /// Per-cache, per-worker origin HTTP cap, separate from peer connections.
+    pub origin_connections_per_cache: NonZeroUsize,
+    pub request_timeout: Duration,
+    /// Nonrenewable local peer-exchange cap; never serialized as authority.
+    pub peer_attempt_timeout: Duration,
+    pub reader_stall_timeout: Duration,
+    pub shutdown_timeout: Duration,
+    /// Origin transport and Azure credential settings.
+    pub origin: OriginSettings,
+    /// Embedded cluster control settings, present when `RACER_NAMESPACE`
+    /// selects managed mode. `main` takes them to start control.
+    pub authority: Option<racer_authority::Config>,
+}
+
+/// Smallest ciphertext budget for a range window of `window` pages: one page
+/// of acquisition progress beyond the window plus one maximum record header.
+pub(crate) fn min_ciphertext_bytes(window: u64) -> u64 {
+    window * (PAGE_BYTES + 16) + RECORD_BYTES
 }
 
 impl Config {
-    /// Read and decode the file the control plane renamed into place. Validation is
-    /// separate; see `validate`.
-    pub fn load(path: &Path) -> io::Result<Config> {
-        Config::decode(&std::fs::read(path)?)
+    /// Read the process environment and parse it. Only `main` calls this.
+    /// Hidden variables take effect in debug builds, or with
+    /// `RACER_TEST_OVERRIDES=1`.
+    pub fn from_env() -> std::result::Result<Self, ConfigError> {
+        Self::from_environment(&environment()?, cfg!(debug_assertions))
     }
 
-    fn decode(bytes: &[u8]) -> io::Result<Config> {
-        let pb = pb::NodeConfig::decode(bytes).map_err(|e| bad(format!("protobuf: {e}")))?;
-        Config::from_pb(pb)
+    /// Parse an explicit environment, honoring hidden variables. Any `RACER_*`
+    /// name that is neither in the table nor retired is rejected.
+    pub fn from_map(map: &BTreeMap<String, String>) -> std::result::Result<Self, ConfigError> {
+        Self::from_environment(map, true)
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        self.to_pb().encode_to_vec()
-    }
-
-    pub(crate) fn volume(&self, id: u32) -> Option<&Volume> {
-        self.volumes.iter().find(|v| v.id == id)
-    }
-
-    /// The volume a frame's six-bit slot names.
-    pub(crate) fn volume_at(&self, slot: u8) -> Option<&Volume> {
-        let i = self.volumes.binary_search_by_key(&slot, |v| v.slot).ok()?;
-        self.volumes.get(i)
-    }
-
-    /// 4 KiB page slots this node must be able to address.
-    pub(crate) fn small_pages(&self) -> u64 {
-        self.count_pages(false)
-    }
-
-    /// 4 MiB page slots this node must be able to address.
-    pub(crate) fn huge_pages(&self) -> u64 {
-        self.count_pages(true)
-    }
-
-    /// This node's share of its zone, by class. A page is stored by the three members
-    /// of the group its slot points at, so what a node holds is the zone's pages scaled
-    /// by the fraction of slots that land on a group it belongs to.
-    ///
-    /// Scaled by the ceiling rather than the live share: see `Node::max_share_slots`.
-    /// The two agree on a node whose ceiling the control plane has filled.
-    fn count_pages(&self, huge: bool) -> u64 {
-        let share = self.node.max_share_slots.min(SLOTS as u32) as u64;
-        self.zone_pages(huge)
-            .saturating_mul(share)
-            .div_ceil(SLOTS as u64)
-    }
-
-    /// Pages this zone is responsible for, by class: extents homed here, plus those
-    /// being pulled in, so a migration cannot overflow its destination. Volumes homed
-    /// in another site are excluded — their pages are routed away, never stored.
-    ///
-    /// The count is a whole zone's, not this node's: a slot table is per zone, and no
-    /// node sees another zone's. Balance between zones is a separate question, settled
-    /// by where the control plane homes an extent.
-    fn zone_pages(&self, huge: bool) -> u64 {
-        self.volumes
-            .iter()
-            .filter(|v| v.huge == huge && v.site() == self.node.site)
-            .flat_map(|v| &v.extents)
-            .filter(|e| e.zone == self.node.zone || e.next_zone == self.node.zone)
-            .map(|e| e.pages)
-            .sum()
-    }
-
-    /// Slots of this zone that hash into a catalog group this node belongs to: its
-    /// share of the zone, out of `SLOTS`. Every slot is held by three nodes, so a
-    /// zone's shares sum to `3 * SLOTS`.
-    ///
-    /// This is the whole of the capacity model. A node is given less of the zone by
-    /// being put in fewer groups, which leaves `group_slots` alone and so leaves both
-    /// the allocator's core mapping and the digest key alone: a group never moves, only
-    /// its membership does.
-    pub(crate) fn share_slots(&self) -> u32 {
-        let t = &self.topology;
-        let mine: Vec<bool> = t
-            .catalog
-            .iter()
-            .map(|g| g.contains(&self.node.id))
-            .collect();
-        t.group_slots
-            .iter()
-            .filter(|&&g| *mine.get(g as usize).unwrap_or(&false))
-            .count() as u32
-    }
-
-    /// The consensus group owning `addr`: the slot the address hashes into names it.
-    /// The group also picks the core that serves the address (alloc.rs).
-    pub fn group(&self, addr: u64) -> u32 {
-        self.topology.group_slots[self.slot_of(addr) as usize]
-    }
-
-    fn slot_of(&self, addr: u64) -> u16 {
-        slot_of(addr)
-    }
-
-    /// Whether `zone` is one this node may place pages in: our own, or another zone of
-    /// this site. Placement is intra-site.
-    fn known_zone(&self, zone: u32) -> bool {
-        zone == self.node.zone || self.topology.zones.iter().any(|z| z.id == zone)
-    }
-
-    /// The zone `addr` is homed in: a lookup in its volume's extent list, not a hash.
-    /// `None` for an address no volume covers.
-    pub(crate) fn zone_of(&self, addr: u64) -> Option<u32> {
-        let v = self.volume((addr >> 32) as u32)?;
-        Some(v.extent_at(addr & 0xffff_ffff)?.zone)
-    }
-
-    /// The zone `addr`'s extent is being pulled to; `None` when it is not, so this is
-    /// also the test for "is this page moving".
-    pub(crate) fn next_zone_of(&self, addr: u64) -> Option<u32> {
-        let v = self.volume((addr >> 32) as u32)?;
-        let z = v.extent_at(addr & 0xffff_ffff)?.next_zone;
-        (z != 0).then_some(z)
-    }
-
-    /// The node to send `addr` to when it is homed in another zone of this site: one
-    /// of that zone's three entry nodes, picked by the address so cross-zone load
-    /// spreads over all three cohorts. The entry node holds that zone's slot table and
-    /// catalog and resolves the group itself, which keeps this node's configuration
-    /// `O(zones)` rather than `O(cluster)`.
-    pub(crate) fn entry_of(&self, zone: u32, addr: u64) -> Option<u32> {
-        let z = self.topology.zones.iter().find(|z| z.id == zone)?;
-        Some(z.entry[mix(addr) as usize % z.entry.len()])
-    }
-
-    /// The site `addr` is homed in. Not a lookup: the site is the top 8 bits of the
-    /// volume id, so every node resolves it without holding any remote state.
-    pub(crate) fn site_of(&self, addr: u64) -> Option<u32> {
-        Some(self.volume((addr >> 32) as u32)?.site())
-    }
-
-    /// The tombstone epoch governing `addr`, taken from its volume. 0 for an address no
-    /// volume covers, which is the same as a volume that has never collected: callers
-    /// on a write path reject an unmapped address before they ever get here.
-    pub(crate) fn tombstone_epoch_of(&self, addr: u64) -> u64 {
-        self.volume((addr >> 32) as u32)
-            .map_or(0, |v| v.tombstone_epoch)
-    }
-
-    /// Whether any volume has ever collected. The sweep is a no-op until one has.
-    pub(crate) fn collecting(&self) -> bool {
-        self.volumes.iter().any(|v| v.tombstone_epoch != 0)
-    }
-
-    /// Our own link into `site`, if we hold one — the crossing itself. Two crossings
-    /// into one site are legal; this takes the first in config order.
-    pub(crate) fn crossing_to(&self, site: u32) -> Option<u32> {
-        self.node
-            .peers
-            .iter()
-            .find(|p| p.site == Some(site))
-            .map(|p| p.id)
-    }
-
-    /// A peer that will carry a page homed in `site` for us. Hashed over the peers named
-    /// gateway for it, so cross-site load spreads. `None` if none were.
-    ///
-    /// Each node hashes over its own peer list, so two nodes need not pick the same
-    /// gateway for the same page. Nothing reads that agreement — a gateway holds no
-    /// per-page state — and the spread is what the hash is for.
-    pub(crate) fn gateway_to(&self, site: u32, addr: u64) -> Option<u32> {
-        let named = |p: &&Peer| p.gateway_for.contains(&site);
-        let n = self.node.peers.iter().filter(named).count();
-        if n == 0 {
-            return None;
-        }
-        self.node
-            .peers
-            .iter()
-            .filter(named)
-            .nth(mix(addr) as usize % n)
-            .map(|p| p.id)
-    }
-
-    // ---------------------------------------------------------------- validation
-
-    /// The rules a config can be checked against on its own, without reference to what
-    /// this node is already running.
-    pub fn validate(&self) -> io::Result<()> {
-        self.check_node()?;
-        self.check_topology()?;
-        self.check_volumes()?;
-        // The share is what the device was sized for, so a config that hands this node
-        // more of the zone than it declared room for is refused outright: taking it
-        // would mean joining groups whose pages there are no slots to hold.
-        let share = self.share_slots();
-        if share > self.node.max_share_slots {
-            return Err(bad(format!(
-                "share of {share} slots is over max_share_slots {}",
-                self.node.max_share_slots
-            )));
-        }
-        // Refuse a working set we cannot index, rather than OOM. This and the volume
-        // cap are the only checks that can fail on an internally consistent config, so
-        // both name the limit they exceeded.
-        let index_bytes = self.small_pages() * crate::alloc::INDEX_BYTES_PER_PAGE;
-        if index_bytes > self.policy.max_index_bytes {
-            return Err(bad(format!(
-                "4 KiB working set needs {index_bytes} B of index, over max_index_bytes {}",
-                self.policy.max_index_bytes
-            )));
-        }
-        // The cache's demand counter saturates at `CACHE_MAX_RATE` per interval, so a
-        // larger target is one the node could never meet. Refused rather than clamped:
-        // a control plane that asked for it should hear so.
-        if self.policy.cache_target_rate > CACHE_MAX_RATE {
-            return Err(bad(format!(
-                "cache_target_rate {} is above {CACHE_MAX_RATE}",
-                self.policy.cache_target_rate
-            )));
-        }
-        // A replay that pulls nothing per sweep never ends, and a group stuck replaying
-        // is a group that neither accepts nor counts toward quorum.
-        if self.policy.repairs_per_replay == 0 {
-            return Err(bad("repairs_per_replay is zero"));
-        }
-        Ok(())
-    }
-
-    fn check_node(&self) -> io::Result<()> {
-        if self.node.id == 0 {
-            return Err(bad("node.id is required"));
-        }
-        if self.node.device.is_empty() {
-            return Err(bad("node.device is required"));
-        }
-        // A volume's site is the top 8 bits of its id, so a wider site names no volume
-        // and would make every volume here look foreign.
-        if self.node.site > 255 {
-            return Err(bad(format!("node.site {} is not 0..255", self.node.site)));
-        }
-        // Zero is how `next_zone` says "not migrating", so no zone may be named 0.
-        if self.node.zone == 0 {
-            return Err(bad("node.zone is required (0 means 'no zone')"));
-        }
-        // A link to ourselves, or twice to the same node, is one the fabric cannot make
-        // sense of.
-        let mut peers: Vec<u32> = self.node.peers.iter().map(|p| p.id).collect();
-        peers.sort_unstable();
-        if peers.windows(2).any(|w| w[0] == w[1]) {
-            return Err(bad("duplicate peer id"));
-        }
-        for p in &self.node.peers {
-            if p.id == 0 || p.id == self.node.id {
-                return Err(bad(format!("bad peer id {}", p.id)));
-            }
-            if p.device.is_empty() {
-                return Err(bad(format!("peer {} has no device", p.id)));
-            }
-            // A crossing to our own site names a link we would never take, and a peer
-            // offered as our way into our own site is the same mistake said differently.
-            if p.site == Some(self.node.site) {
-                return Err(bad(format!("peer {} names this node's own site", p.id)));
-            }
-            if p.site.is_some_and(|s| s > 255) {
-                return Err(bad(format!("peer {} site is not 0..255", p.id)));
-            }
-            for &s in &p.gateway_for {
-                if s == self.node.site {
-                    return Err(bad(format!(
-                        "peer {} is gateway for this node's own site",
-                        p.id
-                    )));
-                }
-                if s > 255 {
-                    return Err(bad(format!("peer {} gateway_for {s} is not 0..255", p.id)));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn check_topology(&self) -> io::Result<()> {
-        let t = &self.topology;
-        if t.catalog.is_empty() {
-            return Err(bad("topology catalog is empty"));
-        }
-        for (i, g) in t.catalog.iter().enumerate() {
-            // Quorum is 2 of 3, so a group is exactly three distinct nodes.
-            if g[0] == g[1] || g[1] == g[2] || g[0] == g[2] {
-                return Err(bad(format!("group {i} members are not distinct")));
-            }
-            if g.contains(&0) {
-                return Err(bad(format!("group {i} names node 0")));
-            }
-        }
-        if t.group_slots.len() != SLOTS {
-            return Err(bad(format!(
-                "group_slots has {} entries, not {SLOTS}",
-                t.group_slots.len()
-            )));
-        }
-        if let Some(&s) = t
-            .group_slots
-            .iter()
-            .find(|&&s| s as usize >= t.catalog.len())
-        {
-            return Err(bad(format!("group slot {s} is not in the catalog")));
-        }
-        for z in &t.zones {
-            if z.id == 0 {
-                return Err(bad(
-                    "zone 0 is reserved (next_zone 0 means 'not migrating')",
+    /// Parse `map`, honoring hidden variables when `hidden` is true or the map
+    /// sets `RACER_TEST_OVERRIDES=1`. Retired names, and hidden ones that are
+    /// not honored, are logged and ignored.
+    fn from_environment(
+        map: &BTreeMap<String, String>,
+        hidden: bool,
+    ) -> std::result::Result<Self, ConfigError> {
+        let overrides = match map.get(spec::TEST_OVERRIDES).map(String::as_str) {
+            None | Some("0") => false,
+            Some("1") => true,
+            Some(value) => {
+                return Err(ConfigError::value(
+                    spec::TEST_OVERRIDES,
+                    value,
+                    "must be 0 or 1",
                 ));
             }
-            if z.id == self.node.zone {
-                return Err(bad(format!("zone {} is this node's own zone", z.id)));
-            }
-        }
-        let mut ids: Vec<u32> = t.zones.iter().map(|z| z.id).collect();
-        ids.sort_unstable();
-        if ids.windows(2).any(|w| w[0] == w[1]) {
-            return Err(bad("duplicate zone id"));
-        }
-        Ok(())
+        };
+        let mut map = map.clone();
+        map.remove(spec::TEST_OVERRIDES);
+        let map = spec::screen(TABLE, RETIRED, &map, hidden || overrides)?;
+        Self::parse(|name| Ok(map.get(name).cloned()))
     }
 
-    fn check_volumes(&self) -> io::Result<()> {
-        if self.volumes.is_empty() {
-            return Err(bad("no volumes"));
-        }
-        if self.volumes.len() > MAX_VOLUMES {
-            return Err(bad(format!(
-                "{} volumes, over the {MAX_VOLUMES} this node can export",
-                self.volumes.len()
-            )));
-        }
-        let mut ids: Vec<u32> = self.volumes.iter().map(|v| v.id).collect();
-        ids.sort_unstable();
-        if ids.windows(2).any(|w| w[0] == w[1]) {
-            return Err(bad("duplicate volume id"));
-        }
-        // Slots name volumes on the wire, so a collision would decode one LBA to two
-        // volumes. `volumes` is slot-sorted, so neighbors suffice.
-        if self.volumes.windows(2).any(|w| w[0].slot == w[1].slot) {
-            return Err(bad("duplicate volume slot"));
-        }
-        for v in &self.volumes {
-            self.check_volume(v)?;
-        }
-        Ok(())
+    /// Parse the table's names through `lookup`. Unlike [`Config::from_map`]
+    /// this cannot see names outside the table, so it never rejects unknown
+    /// variables; it suits tests that set a few values.
+    pub fn from_lookup(
+        mut lookup: impl FnMut(&str) -> Result<Option<String>>,
+    ) -> std::result::Result<Self, ConfigError> {
+        Self::parse(|name| {
+            lookup(name).map_err(|error| ConfigError::new(name, format!("unreadable: {error}")))
+        })
     }
 
-    fn check_volume(&self, v: &Volume) -> io::Result<()> {
-        if v.id == 0 {
-            return Err(bad("volume id 0 is reserved (a zero address means free)"));
-        }
-        // An address is volume:32 | offset:32 with the site in the top 8 bits of the
-        // volume id, so a volume's site is its id, not a field. A volume homed elsewhere
-        // is legal, but only if some peer reaches that site: our own crossing into it,
-        // or a peer named gateway for it.
-        let s = v.site();
-        let reachable = self.crossing_to(s).is_some()
-            || self.node.peers.iter().any(|p| p.gateway_for.contains(&s));
-        if s != self.node.site && !reachable {
-            return Err(bad(format!(
-                "volume {} is homed in site {s} and no peer reaches that site",
-                v.id
-            )));
-        }
-        if v.slot as usize >= MAX_VOLUMES {
-            return Err(bad(format!(
-                "volume {} slot {} is above {}",
-                v.id,
-                v.slot,
-                MAX_VOLUMES - 1
-            )));
-        }
-        if v.extents.is_empty() {
-            return Err(bad(format!("volume {} has no extents", v.id)));
-        }
-        for (i, e) in v.extents.iter().enumerate() {
-            if e.pages == 0 {
-                return Err(bad(format!("volume {} extent {i} has no pages", v.id)));
-            }
-            if e.zone == 0 {
-                return Err(bad(format!("volume {} extent {i} has no home zone", v.id)));
-            }
-            if e.next_zone == e.zone {
-                return Err(bad(format!(
-                    "volume {} extent {i} is migrating to the zone it is already in",
-                    v.id
-                )));
-            }
-            if !self.known_zone(e.zone) {
-                return Err(bad(format!(
-                    "volume {} extent {i} names zone {}, which is not in this site",
-                    v.id, e.zone
-                )));
-            }
-            if e.next_zone != 0 && !self.known_zone(e.next_zone) {
-                return Err(bad(format!(
-                    "volume {} extent {i} migrates to zone {}, which is not in this site",
-                    v.id, e.next_zone
-                )));
-            }
-        }
-        // The address offset is 32 bits wide; each extent already fits, but their sum
-        // need not. The fabric's tighter cap on a huge volume is enforced in server.rs.
-        if v.pages() > u32::MAX as u64 {
-            return Err(bad(format!("volume {} exceeds 2^32 pages", v.id)));
-        }
-        Ok(())
-    }
-
-    /// The rules that only make sense against the config this one replaces. A failure
-    /// rejects the whole file: the node keeps running what it has, and nothing is
-    /// partially applied.
-    fn validate_against(&self, prev: &Config) -> io::Result<()> {
-        if self.generation <= prev.generation {
-            return Err(bad(format!(
-                "generation {} does not advance on {}",
-                self.generation, prev.generation
-            )));
-        }
-        // The slot table is frozen for the life of the zone. A slot names the group that
-        // owns its addresses, and that group is also the key the allocator shards on and
-        // the key anti-entropy accumulates digests under: repointing one would strand
-        // the pages in a core's stripe that no longer claims them and corrupt both
-        // groups' digests, and there is no mover between groups to repair it with.
-        // Capacity moves by changing who is *in* a group, which leaves all three alone.
-        if self.topology.group_slots != prev.topology.group_slots {
-            return Err(bad(
-                "group slots changed; the slot table is fixed for the zone",
-            ));
-        }
-        // The catalog moves one node at a time, so at most one group may differ; a
-        // larger step would put two groups in flux at once.
-        //
-        // Only between adjacent generations. A node that was down for a rebalance
-        // campaign is being handed the state that settled while it was away, not a
-        // transient, and holding it to a one-group step would make it reject every
-        // config from then on.
-        let adjacent = self.generation == prev.generation + 1;
-        let changed = self
-            .topology
-            .catalog
-            .iter()
-            .zip(&prev.topology.catalog)
-            .filter(|(a, b)| a != b)
-            .count()
-            + self
-                .topology
-                .catalog
-                .len()
-                .abs_diff(prev.topology.catalog.len());
-        if adjacent && changed > 1 {
-            return Err(bad(format!(
-                "{changed} catalog groups differ; at most one may change"
-            )));
-        }
-        for old in &prev.volumes {
-            let Some(new) = self.volume(old.id) else {
-                continue;
-            };
-            self.check_replacement(old, new)?;
-        }
-        Ok(())
-    }
-
-    /// An existing volume's address space is frozen; only where its bytes live moves.
-    fn check_replacement(&self, old: &Volume, new: &Volume) -> io::Result<()> {
-        // Peers already have the slot on the wire; moving one would repoint every frame
-        // in flight for it, so a volume keeps its slot for life. A deleted volume frees
-        // its slot without renumbering any survivor.
-        if old.slot != new.slot {
-            return Err(bad(format!("volume {} changed slot", old.id)));
-        }
-        // Page size is baked into every entry the volume already has on the device.
-        // Implied by the frozen extent kinds below, but checked first so the diagnostic
-        // names what actually changed.
-        if old.huge != new.huge {
-            return Err(bad(format!("volume {} changed page size", old.id)));
-        }
-        // Page versions in this volume are `3*epoch + state`. A decrease would put the
-        // fill point below entries the volume already holds, so every later write to
-        // them would conflict forever. Any forward step is fine, including a jump:
-        // nothing in the dataplane observes the size of one, so a node that missed
-        // several generations adopts the current value instead of refusing the file.
-        if new.tombstone_epoch < old.tombstone_epoch {
-            return Err(bad(format!(
-                "volume {} tombstone_epoch {} is below {}",
-                old.id, new.tombstone_epoch, old.tombstone_epoch
-            )));
-        }
-        if old.extents.len() != new.extents.len() {
-            return Err(bad(format!(
-                "volume {} has {} extents, was {}",
-                old.id,
-                new.extents.len(),
-                old.extents.len()
-            )));
-        }
-        for (i, (a, b)) in old.extents.iter().zip(&new.extents).enumerate() {
-            if a.pages != b.pages || a.kind != b.kind {
-                return Err(bad(format!("volume {} extent {i} changed shape", old.id)));
-            }
-            // A home zone moves only to the target a migration was already running
-            // towards. This cannot verify the migration finished — the node may own
-            // none of the extent's shards — only that the bookkeeping is possible.
-            if a.zone != b.zone && b.zone != a.next_zone {
-                return Err(bad(format!(
-                    "volume {} extent {i} moved from zone {} to {} with no migration to it",
-                    old.id, a.zone, b.zone
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    // -------------------------------------------------------------- conversion
-
-    fn from_pb(p: pb::NodeConfig) -> io::Result<Config> {
-        let n = p.node.unwrap_or_default();
-        let t = p.topology.unwrap_or_default();
-        let catalog = t.catalog.iter().map(trio).collect();
-        let mut volumes = Vec::with_capacity(p.volumes.len());
-        for v in p.volumes {
-            let id = v.id;
-            let slot = u8::try_from(v.slot)
-                .map_err(|_| bad(format!("volume {id} slot {} is out of range", v.slot)))?;
-            let mut extents = Vec::with_capacity(v.extents.len());
-            // The volume's page size is its extents', which must agree: a mixture is
-            // not representable below this line, so it is refused here rather than in
-            // `validate`.
-            let mut huge: Option<bool> = None;
-            for e in v.extents {
-                let k = pb::Kind::try_from(e.kind)
-                    .map_err(|_| bad(format!("volume {id}: unknown extent kind {}", e.kind)))?;
-                let (kind, wide) = split_kind(k);
-                if *huge.get_or_insert(wide) != wide {
-                    return Err(bad(format!("volume {id} mixes 4 KiB and 4 MiB extents")));
-                }
-                extents.push(Extent {
-                    pages: e.pages as u64,
-                    kind,
-                    zone: e.zone,
-                    next_zone: e.next_zone,
-                });
-            }
-            let huge = huge.unwrap_or(false);
-            volumes.push(Volume::new(
-                id,
-                slot,
-                huge,
-                extents,
-                v.tombstone_epoch as u64,
-            ));
-        }
-        volumes.sort_by_key(|v| v.slot);
-
-        let peers: Vec<Peer> = n
-            .peers
-            .iter()
-            .map(|p| Peer {
-                id: p.id,
-                device: p.device.clone(),
-                site: p.site,
-                gateway_for: p.gateway_for.clone(),
+    fn parse(
+        lookup: impl FnMut(&str) -> std::result::Result<Option<String>, ConfigError>,
+    ) -> std::result::Result<Self, ConfigError> {
+        let v = Values::load(TABLE, lookup, &empty_is_unset)?;
+        let u = |name: &str| v.unsigned(name).expect("defaulted");
+        let size = |name: &str| to_usize(u(name)).map_err(|_| too_large(&v, name));
+        let nonzero = |name: &str| {
+            size(name).and_then(|n| {
+                NonZeroUsize::new(n)
+                    .ok_or_else(|| ConfigError::value(name, "0", "must be positive"))
             })
-            .collect();
-        // Absence is refused rather than defaulted, so a control plane that forgets the
-        // field cannot silently ship cohort 0.
-        let cohort = n.cohort.ok_or_else(|| bad("node names no cohort"))?;
-        let cohort = pb::Cohort::try_from(cohort)
-            .map_err(|_| bad(format!("unknown cohort {cohort}")))? as u8;
-        let dev = n.device.unwrap_or_default();
-        let policy = p.policy.map_or_else(Policy::default, |q| Policy {
-            max_index_bytes: q
-                .max_index_bytes
-                .unwrap_or(Policy::default().max_index_bytes),
-            occ_bytes: q.occ_bytes.unwrap_or(Policy::default().occ_bytes),
-            cache_target_rate: q.cache_target_rate,
-            repairs_per_replay: q
-                .repairs_per_replay
-                .unwrap_or(Policy::default().repairs_per_replay),
-        });
-        Ok(Config {
-            generation: p.generation,
-            node: Node {
-                id: n.id,
-                site: n.site,
-                zone: n.zone,
-                cohort,
-                device: dev.path,
-                cache_bytes_4k: dev.cache_bytes_4k,
-                cache_bytes_4m: dev.cache_bytes_4m,
-                device_max_iops: dev.max_iops,
-                device_max_bytes_per_sec: dev.max_bytes_per_sec,
-                // Unset is the whole zone: a forgotten field over-sizes the device,
-                // where a literal zero would size it for nothing.
-                max_share_slots: if dev.max_share_slots == 0 {
-                    SLOTS as u32
-                } else {
-                    dev.max_share_slots
-                },
-                peers,
-            },
-            topology: Topology {
-                epoch: t.epoch,
-                catalog,
-                group_slots: t.group_slots,
-                zones: t
-                    .zones
-                    .into_iter()
-                    .map(|z| Zone {
-                        id: z.id,
-                        entry: trio(&z.entry.unwrap_or_default()),
-                    })
-                    .collect(),
-            },
-            volumes,
-            policy,
-        })
-    }
-
-    fn to_pb(&self) -> pb::NodeConfig {
-        pb::NodeConfig {
-            generation: self.generation,
-            node: Some(pb::Node {
-                id: self.node.id,
-                site: self.node.site,
-                zone: self.node.zone,
-                cohort: Some(self.node.cohort as i32),
-                peers: self
-                    .node
-                    .peers
-                    .iter()
-                    .map(|p| pb::Peer {
-                        id: p.id,
-                        device: p.device.clone(),
-                        site: p.site,
-                        gateway_for: p.gateway_for.clone(),
-                    })
-                    .collect(),
-                device: Some(pb::Device {
-                    path: self.node.device.clone(),
-                    cache_bytes_4k: self.node.cache_bytes_4k,
-                    cache_bytes_4m: self.node.cache_bytes_4m,
-                    max_iops: self.node.device_max_iops,
-                    max_bytes_per_sec: self.node.device_max_bytes_per_sec,
-                    max_share_slots: self.node.max_share_slots,
-                }),
-            }),
-            topology: Some(pb::Topology {
-                epoch: self.topology.epoch,
-                catalog: self.topology.catalog.iter().map(pb_trio).collect(),
-                group_slots: self.topology.group_slots.clone(),
-                zones: self
-                    .topology
-                    .zones
-                    .iter()
-                    .map(|z| pb::Zone {
-                        id: z.id,
-                        entry: Some(pb_trio(&z.entry)),
-                    })
-                    .collect(),
-            }),
-            volumes: self
-                .volumes
-                .iter()
-                .map(|v| pb::Volume {
-                    id: v.id,
-                    slot: v.slot as u32,
-                    tombstone_epoch: v.tombstone_epoch as u32,
-                    extents: v
-                        .extents
-                        .iter()
-                        .map(|e| pb::Extent {
-                            pages: e.pages as u32,
-                            kind: join_kind(e.kind, v.huge) as i32,
-                            zone: e.zone,
-                            next_zone: e.next_zone,
-                        })
-                        .collect(),
-                })
-                .collect(),
-            policy: Some(pb::Policy {
-                max_index_bytes: Some(self.policy.max_index_bytes),
-                occ_bytes: Some(self.policy.occ_bytes),
-                cache_target_rate: self.policy.cache_target_rate,
-                repairs_per_replay: Some(self.policy.repairs_per_replay),
-            }),
-        }
-    }
-
-    /// A human-writable rendering of the same schema, for tests. The control plane
-    /// ships protobuf, not this.
-    ///
-    /// `#` starts a comment; blank lines are ignored; leading whitespace is not
-    /// significant; a `key a=1 b=2` line sets the fields it names and defaults the rest.
-    /// A key the line does not recognize is an error, not a default.
-    ///
-    /// ```text
-    /// generation 7
-    /// node id=1 site=0 zone=1 cohort=1 device=/dev/nvme1n1 cache_4k=0 cache_4m=0
-    /// peer id=2 device=/dev/nvme2n1
-    /// peer id=9 device=/dev/nvme9n1 gateway_for=2
-    /// peer id=40 device=/dev/nvme4n1 site=3
-    /// topology epoch=3
-    /// group 1 2 3
-    /// slots round_robin
-    /// zone id=2 entry=4,5,6
-    /// policy max_index_bytes=8589934592
-    /// volume 1 slot=0 tombstone_epoch=0
-    ///   extent pages=262144 kind=lww zone=1
-    /// ```
-    ///
-    /// A peer with `site` is our own crossing into that site; a peer with `gateway_for`
-    /// is one we hand foreign addresses to. Either is an ordinary peer otherwise.
-    pub fn parse(text: &str) -> io::Result<Config> {
-        let mut p = pb::NodeConfig::default();
-        let mut node = pb::Node::default();
-        let mut topo = pb::Topology::default();
-        let mut policy = pb::Policy::default();
-        let mut slots: Option<Vec<u32>> = None;
-        for (n, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap().trim();
-            if line.is_empty() {
-                continue;
-            }
-            let mut it = line.split_whitespace();
-            let key = it.next().unwrap();
-            let rest: Vec<&str> = it.collect();
-            let f = fields(&rest);
-            let at = |e: io::Error| bad(format!("line {}: {}", n + 1, e));
-            match key {
-                "generation" => p.generation = num(&rest, 0).map_err(at)?,
-                "node" => {
-                    let f = only(
-                        &f,
-                        &[
-                            "id",
-                            "site",
-                            "zone",
-                            "cohort",
-                            "device",
-                            "cache_4k",
-                            "cache_4m",
-                            "max_iops",
-                            "max_bps",
-                            "max_share",
-                        ],
-                    )
-                    .map_err(at)?;
-                    node.id = get(f, "id").map_err(at)? as u32;
-                    node.site = get_or(f, "site", 0).map_err(at)? as u32;
-                    node.zone = get_or(f, "zone", 0).map_err(at)? as u32;
-                    node.cohort = Some(get_or(f, "cohort", 0).map_err(at)? as i32);
-                    node.device = Some(pb::Device {
-                        path: text_field(f, "device").map_err(at)?,
-                        cache_bytes_4k: get_or(f, "cache_4k", 0).map_err(at)?,
-                        cache_bytes_4m: get_or(f, "cache_4m", 0).map_err(at)?,
-                        max_iops: get_or(f, "max_iops", 0).map_err(at)?,
-                        max_bytes_per_sec: get_or(f, "max_bps", 0).map_err(at)?,
-                        max_share_slots: get_or(f, "max_share", 0).map_err(at)? as u32,
-                    });
-                }
-                "peer" => {
-                    let f = only(&f, &["id", "device", "site", "gateway_for"]).map_err(at)?;
-                    node.peers.push(pb::Peer {
-                        id: get(f, "id").map_err(at)? as u32,
-                        device: text_field(f, "device").map_err(at)?,
-                        site: opt(f, "site").map_err(at)?.map(|s| s as u32),
-                        gateway_for: opt_list(f, "gateway_for").map_err(at)?,
-                    });
-                }
-                "topology" => {
-                    let f = only(&f, &["epoch"]).map_err(at)?;
-                    topo.epoch = get_or(f, "epoch", 0).map_err(at)? as u32;
-                }
-                "group" => topo.catalog.push(ids(&rest).and_then(as_trio).map_err(at)?),
-                "zone" => {
-                    let f = only(&f, &["id", "entry"]).map_err(at)?;
-                    topo.zones.push(pb::Zone {
-                        id: get(f, "id").map_err(at)? as u32,
-                        entry: Some(list(f, "entry").and_then(as_trio).map_err(at)?),
-                    });
-                }
-                "slots" => {
-                    slots = Some(if rest.first() == Some(&"round_robin") {
-                        Vec::new() // filled below, once the catalog is complete
-                    } else {
-                        ids(&rest).map_err(at)?
-                    });
-                }
-                "policy" => {
-                    let f = only(
-                        &f,
-                        &[
-                            "max_index_bytes",
-                            "occ_bytes",
-                            "cache_target_rate",
-                            "repairs_per_replay",
-                        ],
-                    )
-                    .map_err(at)?;
-                    // Absent means the default, which is not the same as zero.
-                    policy.max_index_bytes = opt(f, "max_index_bytes").map_err(at)?;
-                    policy.occ_bytes = opt(f, "occ_bytes").map_err(at)?;
-                    policy.cache_target_rate =
-                        get_or(f, "cache_target_rate", 0).map_err(at)? as u32;
-                    policy.repairs_per_replay =
-                        opt(f, "repairs_per_replay").map_err(at)?.map(|v| v as u32);
-                }
-                "volume" => {
-                    let f = only(&f, &["slot", "tombstone_epoch"]).map_err(at)?;
-                    p.volumes.push(pb::Volume {
-                        id: num(&rest, 0).map_err(at)? as u32,
-                        // Required, never defaulted: a slot derived from position would
-                        // differ between two nodes whose volume lists differ, and the
-                        // same LBA would then name two different pages.
-                        slot: get(f, "slot").map_err(at)? as u32,
-                        tombstone_epoch: get_or(f, "tombstone_epoch", 0).map_err(at)? as u32,
-                        extents: Vec::new(),
-                    });
-                }
-                "extent" => {
-                    let f = only(&f, &["pages", "kind", "zone", "next_zone"]).map_err(at)?;
-                    let e = pb::Extent {
-                        pages: get(f, "pages").map_err(at)? as u32,
-                        kind: named(f, "kind", "", pb::Kind::from_str_name).map_err(at)? as i32,
-                        zone: get_or(f, "zone", 0).map_err(at)? as u32,
-                        next_zone: get_or(f, "next_zone", 0).map_err(at)? as u32,
-                    };
-                    p.volumes
-                        .last_mut()
-                        .ok_or_else(|| bad(format!("line {}: extent before volume", n + 1)))?
-                        .extents
-                        .push(e);
-                }
-                other => return Err(bad(format!("line {}: unknown key {other}", n + 1))),
-            }
-        }
-        let n_groups = topo.catalog.len().max(1);
-        topo.group_slots = match slots {
-            Some(s) if !s.is_empty() => s,
-            _ => (0..SLOTS).map(|i| (i % n_groups) as u32).collect(),
         };
-        p.node = Some(node);
-        p.topology = Some(topo);
-        p.policy = Some(policy);
-        Config::from_pb(p)
-    }
-}
+        let optional_nonzero = |name: &str| v.unsigned(name).map(|_| nonzero(name)).transpose();
+        let word = |name: &str| v.text(name).expect("defaulted");
+        let path = |name: &str| -> std::result::Result<PathBuf, ConfigError> {
+            let text = word(name);
+            validate_path(Path::new(text)).map_err(|_| {
+                ConfigError::value(name, text, "must be an absolute, canonical path")
+            })?;
+            Ok(text.into())
+        };
+        let millis = |name: &str| Duration::from_millis(u(name));
 
-fn num(rest: &[&str], i: usize) -> io::Result<u64> {
-    rest.get(i)
-        .ok_or_else(|| bad("missing value"))?
-        .parse()
-        .map_err(|_| bad("expected a number"))
-}
-
-fn fields<'a>(rest: &[&'a str]) -> Vec<(&'a str, &'a str)> {
-    rest.iter().filter_map(|s| s.split_once('=')).collect()
-}
-
-/// Reject a field this line has no use for, rather than ignoring it. A typo that
-/// silently defaults is the worst failure this format can have: the node runs, and runs
-/// on something other than what was written.
-fn only<'a, 'b>(
-    f: &'b [(&'a str, &'a str)],
-    allowed: &[&str],
-) -> io::Result<&'b [(&'a str, &'a str)]> {
-    match f.iter().find(|(k, _)| !allowed.contains(k)) {
-        Some((k, _)) => Err(bad(format!("unknown field {k}"))),
-        None => Ok(f),
-    }
-}
-
-fn ids(rest: &[&str]) -> io::Result<Vec<u32>> {
-    rest.iter()
-        .map(|s| s.parse::<u32>().map_err(|_| bad("expected a node id")))
-        .collect()
-}
-
-fn as_trio(v: Vec<u32>) -> io::Result<pb::Trio> {
-    let a: [u32; 3] = v
-        .as_slice()
-        .try_into()
-        .map_err(|_| bad(format!("expected 3 node ids, got {}", v.len())))?;
-    Ok(pb_trio(&a))
-}
-
-fn text_field(f: &[(&str, &str)], k: &str) -> io::Result<String> {
-    f.iter()
-        .find(|(a, _)| *a == k)
-        .map(|(_, v)| v.to_string())
-        .ok_or_else(|| bad(format!("missing field {k}")))
-}
-
-fn get(f: &[(&str, &str)], k: &str) -> io::Result<u64> {
-    text_field(f, k)?
-        .parse()
-        .map_err(|_| bad(format!("field {k} is not a number")))
-}
-
-fn get_or(f: &[(&str, &str)], k: &str, d: u64) -> io::Result<u64> {
-    Ok(opt(f, k)?.unwrap_or(d))
-}
-
-fn opt(f: &[(&str, &str)], k: &str) -> io::Result<Option<u64>> {
-    match text_field(f, k) {
-        Ok(_) => get(f, k).map(Some),
-        Err(_) => Ok(None),
-    }
-}
-
-/// A comma-separated id list, empty when the field is absent. A present-but-malformed
-/// list is still an error, which is what separates this from a plain default.
-fn opt_list(f: &[(&str, &str)], k: &str) -> io::Result<Vec<u32>> {
-    match text_field(f, k) {
-        Ok(_) => list(f, k),
-        Err(_) => Ok(Vec::new()),
-    }
-}
-
-/// An enum by name, case-insensitively; `from` is the lookup `prost` generated from
-/// `config.proto`, so the two can never drift.
-fn named<T>(
-    f: &[(&str, &str)],
-    k: &str,
-    default: &str,
-    from: fn(&str) -> Option<T>,
-) -> io::Result<T> {
-    let v = text_field(f, k).unwrap_or_else(|_| default.to_string());
-    from(&v.to_uppercase()).ok_or_else(|| bad(format!("field {k}: unknown value {v:?}")))
-}
-
-fn list(f: &[(&str, &str)], k: &str) -> io::Result<Vec<u32>> {
-    text_field(f, k)?
-        .split(',')
-        .map(|s| {
-            s.parse::<u32>()
-                .map_err(|_| bad(format!("field {k} is not a node id list")))
-        })
-        .collect()
-}
-
-/// The group slot an address hashes into. A pure function of the address, so a slot is
-/// a name two zones agree on without either holding the other's slot table.
-fn slot_of(addr: u64) -> u16 {
-    (mix(addr) % SLOTS as u64) as u16
-}
-
-/// Three node ids in cohort order. Named fields on the wire, so "not three" is not a
-/// state the model has to consider.
-fn trio(t: &pb::Trio) -> [u32; 3] {
-    [t.cohort_0, t.cohort_1, t.cohort_2]
-}
-
-fn pb_trio(t: &[u32; 3]) -> pb::Trio {
-    pb::Trio {
-        cohort_0: t[0],
-        cohort_1: t[1],
-        cohort_2: t[2],
-    }
-}
-
-/// A cheap avalanche so that adjacent addresses land in unrelated slots. Any fixed
-/// permutation works, but every node must agree and cache.rs and heal.rs derive from
-/// it too, so it may never change.
-pub(crate) fn mix(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    x ^ (x >> 33)
-}
-
-// ---------------------------------------------------------------------------
-// Delivery
-// ---------------------------------------------------------------------------
-
-/// An inotify watch on the *directory* holding the config file.
-///
-/// The directory, not the file, because delivery is a `rename(2)` over the path: a
-/// watch on the file would hold the old inode and go deaf after the first push.
-/// `IN_MOVED_TO` is the rename landing, `IN_CLOSE_WRITE` an operator editing in place.
-struct Watch {
-    fd: libc::c_int,
-    name: Vec<u8>,
-}
-
-impl Watch {
-    fn new(path: &Path) -> io::Result<Watch> {
-        let dir = path
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let name = path
-            .file_name()
-            .ok_or_else(|| bad("config path has no file name"))?
-            .as_bytes()
-            .to_vec();
-        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        // Auto reserves native resources only with usable startup hardware.
+        // Explicit true reserves them even when absent, enabling hotplug recovery.
+        let enable_rdma = match word("RACER_ENABLE_RDMA") {
+            "auto" => {
+                cfg!(feature = "rdma")
+                    && rdma_verbs::inventory().is_ok_and(|ports| !ports.is_empty())
+            }
+            value => value == "true",
+        };
+        let enable_gpu = match word("RACER_ENABLE_GPU") {
+            "auto" => GpuMode::Auto,
+            "true" => GpuMode::Required,
+            _ => GpuMode::Disabled,
+        };
+        let cluster_id = v.text("RACER_CLUSTER_ID").map(str::to_owned);
+        let control_endpoint = v.text("RACER_CONTROL_ENDPOINT").map(str::to_owned);
+        // Standalone mode needs both static values; managed mode must set neither.
+        if cluster_id.is_some() != control_endpoint.is_some() {
+            return Err(ConfigError::new(
+                "RACER_CLUSTER_ID, RACER_CONTROL_ENDPOINT",
+                "set both for standalone control, or neither for managed control",
+            ));
         }
-        let w = Watch { fd, name };
-        let c = CString::new(dir.as_os_str().as_bytes())?;
-        let mask = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE;
-        if unsafe { libc::inotify_add_watch(fd, c.as_ptr(), mask) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(w)
-    }
+        let service_account_token = match v.text("RACER_CONTROL_TOKEN") {
+            Some(_) => path("RACER_CONTROL_TOKEN")?,
+            None if control_endpoint.is_some() => STANDALONE_SERVICE_ACCOUNT_TOKEN.into(),
+            None => MANAGED_SERVICE_ACCOUNT_TOKEN.into(),
+        };
+        // Managed listeners bind the Pod IP at fixed ports. An invalid Pod IP
+        // is reported by the authority settings below.
+        let pod_ip = v
+            .text("RACER_NAMESPACE")
+            .and(v.text("RACER_POD_IP"))
+            .and_then(|ip| ip.parse::<IpAddr>().ok());
+        let listener = |name: &str, managed: u16, standalone: &str| match v.text(name) {
+            Some(text) => parse_listener_address(text).map_err(|_| {
+                ConfigError::value(name, text, "must be a numeric ip:port socket address")
+            }),
+            None => Ok(pod_ip.map_or_else(
+                || standalone.parse().expect("valid default"),
+                |ip| SocketAddr::new(ip, managed),
+            )),
+        };
 
-    /// Consume whatever is already queued, without blocking.
-    fn drain(&self) -> io::Result<()> {
-        let mut buf = [0u64; 512];
-        loop {
-            let mut p = libc::pollfd {
-                fd: self.fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut p, 1, 0) };
-            let n = match ready {
-                0 => return Ok(()),
-                r if r > 0 => unsafe {
-                    libc::read(
-                        self.fd,
-                        buf.as_mut_ptr().cast(),
-                        std::mem::size_of_val(&buf),
-                    )
+        // Budgets are per-worker values. Startup scales them by the planned
+        // worker count, fits the node-wide totals, and partitions them back.
+        let defaults = Limits::default();
+        let budget = |name: &str, default: NonZeroUsize| match v.unsigned(name) {
+            Some(_) => nonzero(name),
+            None => Ok(default),
+        };
+        let limits = Limits {
+            plaintext_bytes: budget("RACER_PLAINTEXT_BYTES", defaults.plaintext_bytes)?,
+            ciphertext_bytes: budget("RACER_CIPHERTEXT_BYTES", defaults.ciphertext_bytes)?,
+            dirty_bytes: budget("RACER_DIRTY_BYTES", defaults.dirty_bytes)?,
+            registered_bytes: budget("RACER_REGISTERED_BYTES", defaults.registered_bytes)?,
+            request_context_bytes: budget(
+                "RACER_REQUEST_CONTEXT_BYTES",
+                defaults.request_context_bytes,
+            )?,
+            flights: budget("RACER_FLIGHTS", defaults.flights)?,
+            waiters_per_flight: defaults.waiters_per_flight,
+            queue_entries: budget("RACER_QUEUE_ENTRIES", defaults.queue_entries)?,
+            connections_per_neighbor: nonzero("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER")?,
+            client_connections: budget("RACER_CLIENT_CONNECTIONS", defaults.client_connections)?,
+            peer_connections: budget("RACER_PEER_CONNECTIONS", defaults.peer_connections)?,
+            outbound_connections: defaults.outbound_connections,
+            range_window_pages: nonzero("RACER_RANGE_WINDOW_PAGES")?,
+            header_bytes: defaults.header_bytes,
+            retained_snapshots: defaults.retained_snapshots,
+            metadata_entries: budget("RACER_METADATA_ENTRIES", defaults.metadata_entries)?,
+        };
+        let mut origin_connections_per_cache =
+            nonzero("RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER")?;
+        if !v.is_set("RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER") {
+            // The default must not reject a smaller explicit client budget.
+            origin_connections_per_cache =
+                origin_connections_per_cache.min(limits.client_connections);
+        }
+        let peer_listen = listener("RACER_PEER_LISTEN", MANAGED_PEER_PORT, "0.0.0.0:7443")?;
+        let mut config = Self {
+            replica_selection: crate::read::candidates::ReplicaSelection::Spread,
+            peer_admission: crate::peer::Config {
+                total: 4096,
+                per_peer: 512,
+                recovery: Duration::from_millis(1000),
+            },
+            disk_page_entries: optional_nonzero("RACER_DISK_PAGE_ENTRIES")?,
+            admission_mode: AdmissionMode::SecondSight,
+            admission_history_bytes: NonZeroUsize::new(4 * MIB as usize)
+                .expect("nonzero admission history"),
+            admission_period: Duration::from_secs(60),
+            checkpoint_bytes: optional_nonzero("RACER_CHECKPOINT_BYTES")?,
+            cluster: ClusterId(
+                cluster_id
+                    .clone()
+                    .unwrap_or_else(|| UNRESOLVED_CLUSTER_ID.into()),
+            ),
+            node: NodeId(UNRESOLVED_NODE_ID.into()),
+            max_threads: match v.unsigned("RACER_MAX_THREADS") {
+                Some(_) => size("RACER_MAX_THREADS")?,
+                None => DEFAULT_MAX_THREADS,
+            },
+            io_workers: None,
+            crypto_helpers: None,
+            allow_smt: false,
+            enable_rdma,
+            rdma_page_timeout: Duration::from_millis(5000),
+            enable_gpu,
+            peer_tcp_nodelay: true,
+            memory_pressure: true,
+            control_endpoint,
+            managed_control: None,
+            enrollment_directory: None,
+            peer_listen,
+            diagnostics_listen: listener(
+                "RACER_DIAGNOSTICS_LISTEN",
+                MANAGED_DIAGNOSTICS_PORT,
+                "127.0.0.1:9090",
+            )?,
+            trust_bundle: path("RACER_CONTROL_TRUST_BUNDLE")?,
+            service_account_token,
+            identity_directory: path("RACER_IDENTITY_DIRECTORY")?,
+            slab_directory: path("RACER_SLAB_DIRECTORY")?,
+            slab_directories: match v.text("RACER_SLAB_DIRECTORIES") {
+                None => Vec::new(),
+                Some(text) => text
+                    .split(',')
+                    .map(|part| {
+                        let part = part.trim();
+                        validate_path(Path::new(part)).map_err(|_| {
+                            ConfigError::value(
+                                "RACER_SLAB_DIRECTORIES",
+                                text,
+                                "must be comma-separated absolute, canonical paths",
+                            )
+                        })?;
+                        Ok(PathBuf::from(part))
+                    })
+                    .collect::<std::result::Result<_, ConfigError>>()?,
+            },
+            device_directory: path("RACER_DEVICE_DIRECTORY")?,
+            slab_bytes: v.unsigned("RACER_SLAB_BYTES_PER_WORKER"),
+            segment_bytes: v.unsigned("RACER_SEGMENT_BYTES"),
+            free_segment_reserve: size("RACER_FREE_SEGMENT_RESERVE_PER_WORKER")?,
+            disk_percent: v.unsigned("RACER_DISK_PERCENT"),
+            limits,
+            origin_connections_per_cache,
+            request_timeout: millis("RACER_REQUEST_TIMEOUT_MS"),
+            peer_attempt_timeout: Duration::from_secs(30),
+            reader_stall_timeout: millis("RACER_READER_STALL_TIMEOUT_MS"),
+            shutdown_timeout: millis("RACER_SHUTDOWN_TIMEOUT_MS"),
+            origin: OriginSettings {
+                trust_bundle: path("RACER_ORIGIN_TRUST_BUNDLE")?,
+                azure_authority_host: {
+                    let host = word("RACER_AZURE_AUTHORITY_HOST");
+                    if !host.starts_with("https://") && !host.starts_with("http://") {
+                        return Err(ConfigError::value(
+                            "RACER_AZURE_AUTHORITY_HOST",
+                            host,
+                            "must be an https:// URL",
+                        ));
+                    }
+                    host.to_owned()
                 },
-                _ => -1,
-            };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
+                azure_federated_token_file: v
+                    .text("RACER_AZURE_FEDERATED_TOKEN_FILE")
+                    .map(|_| path("RACER_AZURE_FEDERATED_TOKEN_FILE"))
+                    .transpose()?,
+            },
+            authority: None,
+        };
+        config.authority = authority(&v, &config)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Cross-variable rules. Single-variable bounds are already enforced by
+    /// the table. Filesystem alignment is additionally discovered and checked
+    /// when opening the slabs, not guessed from this config.
+    ///
+    /// Parsing runs this once; nothing else needs to.
+    pub(crate) fn validate(&self) -> std::result::Result<(), ConfigError> {
+        let rule = |names: &str, reason: &str| Err(ConfigError::new(names, reason));
+        match (self.io_workers, self.crypto_helpers) {
+            (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => {
+                return rule(
+                    "io_workers, crypto_helpers",
+                    "set both exact counts, or neither for automatic sizing",
+                );
+            }
+            (Some(io), Some(helpers)) => {
+                if !(1..=65_536).contains(&io) || !(1..=65_536).contains(&helpers) {
+                    return rule(
+                        "io_workers, crypto_helpers",
+                        "counts must be from 1 to 65536",
+                    );
                 }
-                return Err(e);
+                if helpers > io {
+                    return rule(
+                        "io_workers, crypto_helpers",
+                        "crypto helpers must not outnumber I/O workers",
+                    );
+                }
+                // The job, Azure token, and diagnostics threads, and with RDMA
+                // on the RDMA owner, take threads of the cap.
+                if io
+                    .checked_add(helpers)
+                    .and_then(|n| n.checked_add(auxiliary_threads(self.enable_rdma)))
+                    .is_none_or(|n| n > self.max_threads)
+                {
+                    return rule(
+                        "io_workers, crypto_helpers, RACER_ENABLE_RDMA, RACER_MAX_THREADS",
+                        "I/O workers plus crypto helpers, the job, Azure token, and diagnostics threads, and the RDMA owner thread when RDMA is enabled, must fit the thread cap",
+                    );
+                }
             }
         }
-    }
-
-    /// Block until the watched file may have changed. Events for other names in the
-    /// directory are consumed and ignored.
-    fn wait(&self) -> io::Result<()> {
-        // u64-aligned so the event headers can be read in place.
-        let mut buf = [0u64; 512];
-        loop {
-            let n = unsafe {
-                libc::read(
-                    self.fd,
-                    buf.as_mut_ptr().cast(),
-                    std::mem::size_of_val(&buf),
+        // Managed mode withholds one thread for control; the rest must still
+        // hold an I/O worker, a crypto helper, the job, Azure token, and
+        // diagnostics threads, and the RDMA owner when enabled. A cap below
+        // that floor is raised in reserve_control_thread, so an old
+        // racer-settings value cannot stop startup.
+        if self.peer_admission.per_peer > self.peer_admission.total {
+            return rule(
+                "peer_admission.per_peer, peer_admission.total",
+                "the per-neighbor cap must not exceed the in-flight cap",
+            );
+        }
+        // Backstops: the table bounds make these unreachable, but the owning
+        // modules keep their own invariants.
+        let backstop = |result: Result<()>, names: &str| {
+            result.map_err(|_| ConfigError::new(names, "rejected by its subsystem"))
+        };
+        backstop(self.peer_admission.validate(), "peer admission")?;
+        if self.node.0 != UNRESOLVED_NODE_ID && !valid_uuid(&self.node.0) {
+            return Err(ConfigError::value(
+                "node identity",
+                &self.node.0,
+                "must be a canonical, non-nil UUID",
+            ));
+        }
+        if (self.control_endpoint.is_some() || !self.cluster.0.is_empty())
+            && !valid_uuid(&self.cluster.0)
+        {
+            return Err(ConfigError::value(
+                "RACER_CLUSTER_ID",
+                &self.cluster.0,
+                "must be a canonical, non-nil UUID",
+            ));
+        }
+        if let Some(endpoint) = &self.control_endpoint {
+            validate_endpoint(endpoint).map_err(|_| {
+                ConfigError::value(
+                    "RACER_CONTROL_ENDPOINT",
+                    endpoint,
+                    "must be https://host[:port] with no path, query, or user info",
                 )
-            };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
+            })?;
+        }
+        for (name, address) in [
+            ("RACER_PEER_LISTEN", self.peer_listen),
+            ("RACER_DIAGNOSTICS_LISTEN", self.diagnostics_listen),
+        ] {
+            validate_socket(address).map_err(|_| {
+                ConfigError::value(
+                    name,
+                    &address.to_string(),
+                    "needs a nonzero port and a unicast address without scope, flow label, or IPv4 mapping",
+                )
+            })?;
+        }
+        if self.peer_listen.port() == self.diagnostics_listen.port()
+            && (self.peer_listen.ip() == self.diagnostics_listen.ip()
+                || self.peer_listen.ip().is_unspecified()
+                || self.diagnostics_listen.ip().is_unspecified())
+        {
+            return rule(
+                "RACER_PEER_LISTEN, RACER_DIAGNOSTICS_LISTEN",
+                "the listeners overlap",
+            );
+        }
+        let paths = [
+            ("RACER_CONTROL_TRUST_BUNDLE", &self.trust_bundle),
+            ("RACER_CONTROL_TOKEN", &self.service_account_token),
+            ("RACER_IDENTITY_DIRECTORY", &self.identity_directory),
+            ("RACER_SLAB_DIRECTORY", &self.slab_directory),
+            ("RACER_DEVICE_DIRECTORY", &self.device_directory),
+        ];
+        // Slab directories may repeat the checkpoint directory, but must not
+        // nest inside each other or overlap any other configured path.
+        for (index, directory) in self.slab_directories.iter().enumerate() {
+            let others = paths
+                .iter()
+                .filter(|(name, _)| *name != "RACER_SLAB_DIRECTORY")
+                .map(|(_, path)| *path)
+                .chain(&self.slab_directories[index + 1..]);
+            for other in others {
+                if directory.starts_with(other) || other.starts_with(directory) {
+                    return rule(
+                        "RACER_SLAB_DIRECTORIES",
+                        "paths must not contain each other or other configured paths",
+                    );
                 }
-                return Err(e);
             }
-            let base = buf.as_ptr().cast::<u8>();
-            let mut off = 0usize;
-            let hdr = std::mem::size_of::<libc::inotify_event>();
-            let mut hit = false;
-            while off + hdr <= n as usize {
-                let ev = unsafe { std::ptr::read(base.add(off).cast::<libc::inotify_event>()) };
-                let name =
-                    unsafe { std::slice::from_raw_parts(base.add(off + hdr), ev.len as usize) };
-                // The name is NUL-padded to an alignment boundary.
-                let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
-                hit |= name == self.name;
-                off += hdr + ev.len as usize;
-            }
-            // The whole read is consumed before returning: an event left in the buffer
-            // would never be reported again, and may be the only notice of a write that
-            // lands after the caller has already reloaded the file.
-            if hit {
-                return Ok(());
+            if directory != &self.slab_directory
+                && (directory.starts_with(&self.slab_directory)
+                    || self.slab_directory.starts_with(directory))
+            {
+                return rule(
+                    "RACER_SLAB_DIRECTORIES, RACER_SLAB_DIRECTORY",
+                    "paths must not contain each other",
+                );
             }
         }
-    }
-}
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.fd) };
-    }
-}
-
-/// Watch `path` and hand every accepted configuration to `apply`. Never returns while
-/// the watch is healthy.
-///
-/// A config that fails validation is rejected wholesale and counted; the node keeps
-/// running the one it has. `apply` failing is the same case — the runtime has already
-/// rolled its own build back — so `current` only advances once the new config is live.
-pub fn watch(
-    path: &Path,
-    mut current: Config,
-    mut apply: impl FnMut(Config) -> io::Result<()>,
-) -> io::Result<()> {
-    let w = Watch::new(path)?;
-    // inotify reports nothing that happened before the watch existed, and the caller
-    // loaded `current` before this thread ran: a config published in that window would
-    // be lost until someone published another one. So read the file here instead of
-    // waiting for it. Draining before every read is what keeps the two in step — an
-    // event dropped here can only announce a file this read is about to see, and a
-    // publication this read misses is still queued for the loop below. Finding the
-    // config already running is the ordinary case and is not a refusal.
-    loop {
-        w.drain()?;
-        let Ok(next) = Config::load(path) else { break };
-        if next.generation <= current.generation {
-            break;
+        // Writable state must not contain or live inside projected credentials.
+        // Lexical checks cannot prove mounts/symlinks are distinct; open-time checks
+        // remain mandatory and must allow Kubernetes projection symlinks.
+        for (index, (left_name, left)) in paths.iter().enumerate() {
+            for (right_name, right) in &paths[index + 1..] {
+                if left.starts_with(right) || right.starts_with(left) {
+                    return rule(
+                        &format!("{left_name}, {right_name}"),
+                        "paths must not contain each other",
+                    );
+                }
+            }
         }
-        if let Err(e) = next
-            .validate()
-            .and_then(|()| next.validate_against(&current))
+        // An unset slab is sized at startup to fit the reserve; check a set one now.
+        if let Some(slab) = self.slab_bytes {
+            let segment = self
+                .segment_bytes
+                .unwrap_or_else(|| crate::store::layout::segment_for(slab));
+            if !slab.is_multiple_of(segment) {
+                return rule(
+                    "RACER_SLAB_BYTES_PER_WORKER, RACER_SEGMENT_BYTES",
+                    "the slab must be a whole number of segments",
+                );
+            }
+            let segments = slab / segment;
+            if segments > MAX_ENTRIES || self.free_segment_reserve as u64 >= segments {
+                return rule(
+                    "RACER_SLAB_BYTES_PER_WORKER, RACER_SEGMENT_BYTES, RACER_FREE_SEGMENT_RESERVE_PER_WORKER",
+                    "a slab needs more segments than the free reserve, and at most 1,048,576",
+                );
+            }
+        }
+        let limits = &self.limits;
+        if self.origin_connections_per_cache > limits.client_connections {
+            return rule(
+                "RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER, RACER_CLIENT_CONNECTIONS",
+                "origin connections per cache must not exceed client connections",
+            );
+        }
+        let mut bytes = 0u64;
+        for limit in [
+            limits.plaintext_bytes,
+            limits.ciphertext_bytes,
+            limits.dirty_bytes,
+            limits.registered_bytes,
+            limits.request_context_bytes,
+        ] {
+            bytes = bytes.saturating_add(limit.get() as u64);
+        }
+        // Node-wide budgets are partitioned after affinity discovery. Integration
+        // must recheck progress floors per I/O shard and reduce workers if necessary.
+        if bytes > 256 * 1024 * MIB || bytes > isize::MAX as u64 || bytes / 5 > MAX_BYTES {
+            return rule(
+                "RACER_PLAINTEXT_BYTES, RACER_CIPHERTEXT_BYTES, RACER_DIRTY_BYTES, RACER_REGISTERED_BYTES, RACER_REQUEST_CONTEXT_BYTES",
+                "byte budgets must total at most 256 GiB",
+            );
+        }
+        // Sized for the largest page: the cluster page size is published after
+        // startup, so local limits must fit any page size it may choose.
+        // Keep one page of acquisition progress beyond a full range window. The
+        // ciphertext margin also fits one maximum unpadded storage record.
+        // Plaintext covers only in-flight decrypts and pages held by range
+        // streams; the memory cache retains ciphertext alone.
+        let window = limits.range_window_pages.get() as u64;
+        let plaintext = (window + 1) * PAGE_BYTES;
+        let ciphertext = min_ciphertext_bytes(window);
+        if (limits.plaintext_bytes.get() as u64) < plaintext {
+            return rule(
+                "RACER_PLAINTEXT_BYTES, RACER_RANGE_WINDOW_PAGES",
+                "plaintext must fit one page more than the range window",
+            );
+        }
+        if (limits.ciphertext_bytes.get() as u64) < ciphertext {
+            return rule(
+                "RACER_CIPHERTEXT_BYTES, RACER_RANGE_WINDOW_PAGES",
+                "ciphertext must fit the range window plus one stored record",
+            );
+        }
+        if self.enable_rdma && (limits.registered_bytes.get() as u64) < PAGE_BYTES + 16 {
+            return rule(
+                "RACER_REGISTERED_BYTES, RACER_ENABLE_RDMA",
+                "RDMA needs registered memory for at least one page plus 16 bytes",
+            );
+        }
+        if limits.connections_per_neighbor > limits.outbound_connections {
+            return rule(
+                "RACER_NEIGHBOR_CONNECTIONS_PER_WORKER, outbound_connections",
+                "neighbor connections must not exceed outbound connections",
+            );
+        }
+        if limits
+            .flights
+            .get()
+            .checked_mul(limits.waiters_per_flight.get())
+            .is_none_or(|n| n as u64 > MAX_ENTRIES)
         {
-            reject(path, e);
-            break;
+            return rule(
+                "RACER_FLIGHTS, waiters_per_flight",
+                "flights times waiters must be at most 1,048,576",
+            );
         }
-        match apply(next.clone()) {
-            Ok(()) => current = next,
-            Err(e) => {
-                reject(path, e);
-                break;
-            }
+        if self.reader_stall_timeout > self.request_timeout {
+            return rule(
+                "RACER_READER_STALL_TIMEOUT_MS, RACER_REQUEST_TIMEOUT_MS",
+                "the reader stall timeout must not exceed the request timeout",
+            );
+        }
+        Ok(())
+    }
+
+    /// Every directory that holds slab files.
+    pub fn slab_directories(&self) -> &[PathBuf] {
+        if self.slab_directories.is_empty() {
+            std::slice::from_ref(&self.slab_directory)
+        } else {
+            &self.slab_directories
         }
     }
-    loop {
-        w.wait()?;
-        let next = match Config::load(path) {
-            Ok(c) => c,
-            Err(e) => {
-                reject(path, e);
-                continue;
-            }
+
+    /// The directory holding `worker`'s slab file: workers are spread over
+    /// the slab directories in turn.
+    pub fn slab_directory_for(&self, worker: crate::model::WorkerId) -> &Path {
+        let directories = self.slab_directories();
+        &directories[usize::from(worker.0) % directories.len()]
+    }
+
+    /// Whether elected cluster control, not a static endpoint, provides the controller.
+    pub fn managed(&self) -> bool {
+        self.control_endpoint.is_none()
+    }
+
+    /// Withhold one thread from an explicit cap for the authority thread.
+    ///
+    /// The control thread is unpinned and mostly blocked on network I/O. With
+    /// no explicit cap, worker sizing is already bounded by eligible CPUs, so
+    /// nothing is withheld. An explicit cap must leave at least one I/O, one
+    /// crypto, the job, Azure token, and diagnostics threads, plus the RDMA
+    /// owner when RDMA is enabled, so managed mode requires a cap of at least
+    /// six, or seven with RDMA. A cap below that floor is raised to it with a
+    /// warning, so a setting left by an earlier release cannot stop the
+    /// dataplane from starting.
+    pub fn reserve_control_thread(&mut self) -> Result<()> {
+        if !self.managed() {
+            return Err(Error::InvalidConfiguration);
+        }
+        if self.max_threads == DEFAULT_MAX_THREADS {
+            return Ok(());
+        }
+        let minimum = MANAGED_MIN_THREADS + usize::from(self.enable_rdma);
+        if self.max_threads < minimum {
+            eprintln!(
+                "racer: stage=config warning=thread_cap_below_floor RACER_MAX_THREADS={} floor={minimum} rdma={} raising_to={minimum}",
+                self.max_threads, self.enable_rdma
+            );
+            self.max_threads = minimum;
+        }
+        let reserved = self.max_threads - 1;
+        // An exact worker pair must still fit beside the control and
+        // diagnostics threads.
+        if let (Some(io), Some(helpers)) = (self.io_workers, self.crypto_helpers)
+            && io
+                .checked_add(helpers)
+                .and_then(|n| n.checked_add(auxiliary_threads(self.enable_rdma)))
+                .is_none_or(|n| n > reserved)
+        {
+            return Err(Error::InvalidConfiguration);
+        }
+        self.max_threads = reserved;
+        Ok(())
+    }
+
+    /// Bind a managed configuration to the cluster returned by control bootstrap.
+    ///
+    /// The cluster is adopted exactly once; a different later value is refused.
+    pub fn adopt_cluster(&mut self, cluster: ClusterId) -> Result<()> {
+        if !self.managed() || !valid_uuid(&cluster.0) {
+            return Err(Error::InvalidConfiguration);
+        }
+        if self.cluster.0 != UNRESOLVED_CLUSTER_ID && self.cluster != cluster {
+            return Err(Error::Unauthorized);
+        }
+        self.cluster = cluster;
+        Ok(())
+    }
+
+    /// Never round a small share up past the node budget. Retention rounds the
+    /// allocation down to whole 32-byte Bloom units after this partition.
+    pub(crate) fn admission_history_per_worker(&self, workers: usize) -> Result<usize> {
+        self.admission_history_bytes
+            .get()
+            .checked_div(workers)
+            .filter(|bytes| *bytes >= 32)
+            .ok_or(Error::InvalidConfiguration)
+    }
+}
+
+/// How `RACER_ENABLE_GPU` asks for `gpu-read`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuMode {
+    /// Serve `gpu-read` when built with `cuda` and a usable GPU is found.
+    Auto,
+    /// Fail startup unless a usable GPU is found.
+    Required,
+    /// Never serve `gpu-read`; answer 501.
+    Disabled,
+}
+
+/// Read every `RACER_*` variable and every other table name from the process
+/// environment. Non-Unicode names are skipped, since no table name can match
+/// one; a non-Unicode value of a candidate name is an error naming it.
+pub fn environment() -> std::result::Result<BTreeMap<String, String>, ConfigError> {
+    let mut map = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        let Some(name) = name.to_str() else {
+            continue;
         };
-        if let Err(e) = next
-            .validate()
-            .and_then(|()| next.validate_against(&current))
-        {
-            reject(path, e);
+        if !name.starts_with(spec::PREFIX) && !TABLE.iter().any(|var| var.name == name) {
             continue;
         }
-        match apply(next.clone()) {
-            Ok(()) => current = next,
-            Err(e) => reject(path, e),
-        }
+        let value = value
+            .into_string()
+            .map_err(|_| ConfigError::new(name, "value is not valid UTF-8"))?;
+        map.insert(name.to_owned(), value);
     }
+    Ok(map)
 }
 
-fn reject(path: &Path, e: io::Error) {
-    REJECTED.fetch_add(1, Ordering::Relaxed);
-    eprintln!("racer: rejected {}: {e}", path.display());
+/// Whether an empty value means unset. Kubernetes expands absent field
+/// references and optional values to "", so Pod-derived and optional origin
+/// settings treat "" as unset; every other variable rejects it.
+pub fn empty_is_unset(name: &str) -> bool {
+    TABLE.iter().any(|var| {
+        var.name == name
+            && (var.owner == spec::Owner::Authority
+                || matches!(
+                    name,
+                    "RACER_ORIGIN_TRUST_BUNDLE"
+                        | "RACER_AZURE_AUTHORITY_HOST"
+                        | "RACER_AZURE_FEDERATED_TOKEN_FILE"
+                ))
+    })
+}
+
+fn too_large(v: &Values, name: &str) -> ConfigError {
+    ConfigError::value(
+        name,
+        &v.shown(name).unwrap_or_default(),
+        "does not fit this platform",
+    )
+}
+
+/// Build embedded cluster control's configuration when `RACER_NAMESPACE`
+/// selects managed mode.
+fn authority(
+    v: &Values,
+    config: &Config,
+) -> std::result::Result<Option<racer_authority::Config>, ConfigError> {
+    use racer_authority::SeatPolicy;
+    let Some(namespace) = v.text("RACER_NAMESPACE") else {
+        return Ok(None);
+    };
+    let need = |name: &str| {
+        v.text(name).map(str::to_owned).ok_or_else(|| {
+            ConfigError::new(
+                name,
+                "required when RACER_NAMESPACE selects managed control",
+            )
+        })
+    };
+    let label = |name: &str, value: &str| {
+        let ok = !value.is_empty()
+            && value.len() <= 253
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+        if ok {
+            Ok(value.to_owned())
+        } else {
+            Err(ConfigError::value(
+                name,
+                value,
+                "must be a lowercase DNS name of at most 253 characters",
+            ))
+        }
+    };
+    let ip = |name: &str, value: &str| {
+        value
+            .parse::<IpAddr>()
+            .map_err(|_| ConfigError::value(name, value, "must be an IP address"))
+    };
+    let namespace = label("RACER_NAMESPACE", namespace)?;
+    let pod_name = label("RACER_POD_NAME", &need("RACER_POD_NAME")?)?;
+    let pod_uid = need("RACER_POD_UID")?;
+    if !racer_wire::control::valid_uuid(&pod_uid) {
+        return Err(ConfigError::value(
+            "RACER_POD_UID",
+            &pod_uid,
+            "must be a canonical UUID",
+        ));
+    }
+    let node_name = need("RACER_NODE_NAME")?;
+    let pod_ip = ip("RACER_POD_IP", &need("RACER_POD_IP")?)?;
+    let seats = match v.text("RACER_CONTROL_SEATS").unwrap_or("auto") {
+        "auto" => SeatPolicy::Auto,
+        value => match spec::unsigned(value) {
+            Some(n)
+                if (1..=racer_authority::annotations::MAX_SEATS as u64).contains(&n)
+                    && value == n.to_string() =>
+            {
+                SeatPolicy::Fixed(n as usize)
+            }
+            _ => {
+                return Err(ConfigError::value(
+                    "RACER_CONTROL_SEATS",
+                    value,
+                    "must be auto or a decimal from 1 to 16 without leading zeros",
+                ));
+            }
+        },
+    };
+    let address = |name: &str, port: u16| -> std::result::Result<SocketAddr, ConfigError> {
+        let Some(raw) = v.text(name) else {
+            return Ok(SocketAddr::new(pod_ip, port));
+        };
+        control_address(raw)
+            .ok_or_else(|| ConfigError::value(name, raw, "must be ip:port, [ip]:port, or :port"))
+    };
+    let control_listen = address("RACER_CONTROL_LISTEN", CONTROL_PORT)?;
+    let host = need("KUBERNETES_SERVICE_HOST")?;
+    let port = v.unsigned("KUBERNETES_SERVICE_PORT").expect("defaulted");
+    let api_server = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let control = racer_authority::Config {
+        namespace,
+        pod_name,
+        pod_uid,
+        node_name,
+        pod_ip,
+        seats,
+        control_listen,
+        api_server,
+        api_ca: v.text("RACER_KUBE_API_CA").expect("defaulted").into(),
+        api_token: v.text("RACER_KUBE_API_TOKEN").expect("defaulted").into(),
+        control_token: config.service_account_token.clone(),
+        daemonset: "racer".into(),
+        service_account: "racer".into(),
+        // Members reach this node's peer listener; publish its port.
+        peer_port: config.peer_listen.port(),
+        rotation: racer_authority::Rotation {
+            retained_page_keys: v.unsigned("RACER_RETAINED_PAGE_KEYS").expect("defaulted") as usize,
+            ..Default::default()
+        },
+    };
+    control.validate().map_err(|error| {
+        ConfigError::new(
+            "RACER_NAMESPACE",
+            format!("cluster control rejected the Pod identity: {error}"),
+        )
+    })?;
+    Ok(Some(control))
+}
+
+/// Control and webhook listeners also accept `:port` for every IPv4 address.
+fn control_address(value: &str) -> Option<SocketAddr> {
+    let value = if value.starts_with(':') {
+        format!("0.0.0.0{value}")
+    } else {
+        value.to_owned()
+    };
+    if let Ok(address) = value.parse() {
+        return Some(address);
+    }
+    let (host, port) = value.strip_prefix('[')?.split_once("]:")?;
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(SocketAddr::new(host.parse().ok()?, port.parse().ok()?))
+}
+
+/// Convert a size without truncating it on smaller platforms.
+fn to_usize(value: u64) -> Result<usize> {
+    usize::try_from(value).map_err(|_| Error::InvalidConfiguration)
+}
+
+fn valid_uuid(value: &str) -> bool {
+    racer_wire::control::valid_uuid(value) && value != "00000000-0000-0000-0000-000000000000"
+}
+
+// Kubernetes expands a single bracketed Pod IP template for both IP families.
+// SocketAddr already accepts bracketed IPv6; normalize only bracketed IPv4 here.
+fn parse_listener_address(value: &str) -> Result<SocketAddr> {
+    if let Some((host, port)) = value.strip_prefix('[').and_then(|v| v.split_once("]:"))
+        && let Ok(ip) = host.parse::<std::net::Ipv4Addr>()
+    {
+        return socket_address(&format!("{ip}:{port}"));
+    }
+    socket_address(value)
+}
+
+/// Parse a numeric socket address without DNS lookup.
+fn socket_address(value: &str) -> Result<SocketAddr> {
+    value.parse().map_err(|_| Error::InvalidConfiguration)
+}
+
+/// Require a usable port and reject multicast, broadcast, scoped, or mapped addresses.
+fn validate_socket(address: SocketAddr) -> Result<()> {
+    if address.port() == 0
+        || address.ip().is_multicast()
+        || matches!(address.ip(), IpAddr::V4(ip) if ip.is_broadcast())
+        || matches!(address, SocketAddr::V6(ip) if ip.flowinfo() != 0 || ip.scope_id() != 0 || ip.ip().to_ipv4_mapped().is_some())
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    Ok(())
+}
+
+fn validate_endpoint(url: &str) -> Result<()> {
+    let authority = url
+        .strip_prefix("https://")
+        .ok_or(Error::InvalidConfiguration)?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if authority.is_empty()
+        || authority.len() > 320
+        || authority
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || b"/?#@\\%".contains(&b))
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']').ok_or(Error::InvalidConfiguration)?;
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| Error::InvalidConfiguration)?;
+        (
+            host,
+            if rest.is_empty() {
+                None
+            } else {
+                Some(rest.strip_prefix(':').ok_or(Error::InvalidConfiguration)?)
+            },
+        )
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(h, p)| (h, Some(p)));
+        if host.len() > 253
+            || host.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err(Error::InvalidConfiguration);
+        }
+        (host, port)
+    };
+    if let Some(port) = port
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().ok().is_none_or(|p| p == 0))
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    rustls::pki_types::ServerName::try_from(host).map_err(|_| Error::InvalidConfiguration)?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        validate_socket(SocketAddr::new(ip, 443))?;
+        if ip.is_unspecified() {
+            return Err(Error::InvalidConfiguration);
+        }
+    }
+    Ok(())
+}
+
+fn validate_path(path: &Path) -> Result<()> {
+    absolute_path(path, 4095, 255)
+}
+
+/// Check lexical path bounds without accessing mounts or resolving symlinks.
+fn absolute_path(path: &Path, maximum: usize, component_maximum: usize) -> Result<()> {
+    let text = path.to_str().ok_or(Error::InvalidConfiguration)?;
+    if !path.is_absolute()
+        || text.len() > maximum
+        || text.chars().any(char::is_control)
+        || text[1..].split('/').any(|part| {
+            part.is_empty() || matches!(part, "." | "..") || part.len() > component_maximum
+        })
+    {
+        return Err(Error::InvalidConfiguration);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::MAX_HEADER_BYTES;
+    use std::io::Read;
 
-    const SAMPLE: &str = "
-        generation 7
-        node id=1 zone=1 device=/dev/nvme1n1 cache_4k=1048576
-        peer id=2 device=/dev/nvme2n1
-        group 1 2 3
-        group 4 5 6
-        slots round_robin
-        zone id=2 entry=4,5,6
-        volume 1 slot=0
-          extent pages=100 kind=lww zone=1
-          extent pages=50 kind=occ zone=1
-        volume 2 slot=1
-          extent pages=8 kind=immutable_4m zone=1
-    ";
-
-    fn sample() -> Config {
-        let c = Config::parse(SAMPLE).unwrap();
-        c.validate().unwrap();
-        c
-    }
+    /// `RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER` default.
+    const DEFAULT_ORIGIN_CONNECTIONS_PER_CACHE: usize = 32;
 
     #[test]
-    fn parses_and_validates() {
-        let c = sample();
-        assert_eq!(c.generation, 7);
-        assert_eq!(c.node.device, "/dev/nvme1n1");
-        assert_eq!(c.node.cohort, 0);
-        assert_eq!(c.topology.group_slots.len(), SLOTS);
-        assert_eq!(c.topology.zones[0].entry, [4, 5, 6]);
-        assert_eq!(c.small_pages(), 150);
-        assert_eq!(c.huge_pages(), 8);
-
-        let v = c.volume(1).unwrap();
-        assert_eq!(v.pages(), 150);
-        assert!(!v.huge);
-        assert_eq!(v.extent_at(0).unwrap().kind, Kind::Lww);
-        assert_eq!(v.extent_at(99).unwrap().kind, Kind::Lww);
-        assert_eq!(v.extent_at(100).unwrap().kind, Kind::Occ);
-        assert_eq!(v.extent_at(149).unwrap().kind, Kind::Occ);
-        assert!(v.extent_at(150).is_none());
-        assert_eq!(c.volume(2).unwrap().bytes(), 8 * HUGE_PAGE);
-
-        // Slots are what the fabric puts on the wire, so volumes must resolve by slot
-        // and two volumes claiming one must be rejected.
-        assert_eq!(c.volume_at(0).unwrap().id, 1);
-        assert_eq!(c.volume_at(1).unwrap().id, 2);
-        assert!(c.volume_at(2).is_none());
-        let mut dup = c.clone();
-        dup.volumes[1].slot = 0;
-        assert!(dup.validate().is_err());
-    }
-
-    /// The page size rides on the extent kind, so a volume that names both spellings of
-    /// Immutable has no page size at all. The model cannot hold the mixture, so it is
-    /// refused on the way in rather than in `validate`.
-    #[test]
-    fn a_volume_is_all_one_page_size() {
-        let mixed = "node id=1 zone=1 device=/dev/x
-             group 1 2 3
-             volume 1 slot=0
-               extent pages=8 kind=immutable_4m zone=1
-               extent pages=8 kind=immutable zone=1";
-        assert!(Config::parse(mixed).is_err());
-    }
-
-    /// An address resolves to a zone by a lookup in its volume's extent list, not by a
-    /// hash, and a zone to one of three entry nodes by the address, so cross-zone load
-    /// spreads over all three cohorts.
-    #[test]
-    fn addresses_resolve_to_a_zone_and_an_entry_node() {
-        let mut c = sample();
-        c.volumes[0].extents[1].zone = 2;
-        c.validate().unwrap();
-
-        let at = |page: u64| (1u64 << 32) | page;
-        assert_eq!(c.zone_of(at(0)), Some(1));
-        assert_eq!(c.zone_of(at(99)), Some(1));
-        assert_eq!(c.zone_of(at(100)), Some(2));
-        assert_eq!(c.zone_of(at(149)), Some(2));
-        // Past the end of the volume, and a volume that does not exist.
-        assert_eq!(c.zone_of(at(150)), None);
-        assert_eq!(c.zone_of(9u64 << 32), None);
-
-        // Every entry node is reachable, and the choice is a pure function of the
-        // address, so both ends of a link agree on it without saying so.
-        let picked: Vec<u32> = (100..150).map(|p| c.entry_of(2, at(p)).unwrap()).collect();
-        assert!(picked.iter().all(|n| [4, 5, 6].contains(n)));
-        assert!([4, 5, 6].iter().all(|n| picked.contains(n)));
-        assert_eq!(c.entry_of(2, at(100)), c.entry_of(2, at(100)));
-        // Our own zone has no entry list: we resolve it ourselves.
-        assert_eq!(c.entry_of(1, at(0)), None);
-    }
-
-    /// A site is the top bits of the volume id, so every node resolves one without
-    /// holding anything of the far site. Reaching it takes a peer: our own crossing into
-    /// it, or one named gateway for it. Nothing about the node itself is involved.
-    #[test]
-    fn addresses_resolve_to_a_site_through_a_peer() {
-        let c = Config::parse(&format!(
-            "
-            generation 1
-            node id=1 site=1 zone=1 device=/dev/nvme1n1
-            peer id=2 device=/dev/nvme2n1
-            peer id=9 device=/dev/nvme9n1 gateway_for=2
-            peer id=10 device=/dev/nvme10n1 gateway_for=2
-            group 2 3 4
-            slots round_robin
-            volume {} slot=0
-              extent pages=64 kind=lww zone=1
-            ",
-            (1u32 << 24) | 5
-        ))
-        .unwrap();
-        c.validate().unwrap();
-
-        let home = ((1u64 << 24 | 5) << 32) | 7;
-        let far = ((2u64 << 24 | 5) << 32) | 7;
-        assert_eq!(c.site_of(home), Some(1), "the site is the id, not a lookup");
-        assert_eq!(
-            c.site_of(far),
-            None,
-            "a volume we do not carry has no site here"
-        );
-
-        // Cross-site load shards over the peers named for that site, deterministically.
-        let picked: Vec<u32> = (0..64)
-            .map(|p| c.gateway_to(2, home | p).unwrap())
-            .collect();
-        assert!([9, 10].iter().all(|g| picked.contains(g)));
-        assert_eq!(c.gateway_to(2, home), c.gateway_to(2, home));
-        assert_eq!(c.gateway_to(3, home), None, "no peer carries site 3");
-
-        // A volume homed elsewhere is legal, but only with a peer that reaches it.
-        let mut away = c.clone();
-        away.volumes[0].id = (2 << 24) | 5;
-        away.validate()
-            .expect("a foreign volume routes through a peer named for its site");
-        for p in &mut away.node.peers {
-            p.gateway_for.clear();
+    fn every_table_default_parses_and_names_are_unique() {
+        let mut names = std::collections::BTreeSet::new();
+        for var in TABLE {
+            assert!(names.insert(var.name), "{} listed twice", var.name);
+            assert!(
+                var.name.starts_with(spec::PREFIX) || var.name.starts_with("KUBERNETES_"),
+                "{}",
+                var.name
+            );
+            if let spec::Default::Value(text) = var.default {
+                spec::parse(var, text).unwrap_or_else(|e| panic!("default of {}: {e}", var.name));
+            }
+            if let spec::Kind::Unsigned { min, max, step, .. } = var.kind {
+                assert!(min <= max && step > 0, "{}", var.name);
+            }
+            assert!(
+                !var.doc.is_empty() && !var.doc.contains('\u{2014}'),
+                "{}",
+                var.name
+            );
         }
-        assert!(away.validate().is_err(), "and is unreachable without one");
+        // The bare defaults parse to a working standalone configuration.
+        parse(&[]).unwrap();
+    }
 
-        // Any node may hold a crossing; it must name another site, and so must a
-        // gateway_for. Either naming our own is a link we would never take.
-        let wan = Config::parse(&format!(
-            "
-            generation 1
-            node id=9 site=1 zone=1 device=/dev/nvme1n1
-            peer id=40 device=/dev/nvme9n1 site=2
-            group 2 3 4
-            slots round_robin
-            volume {} slot=0
-              extent pages=64 kind=lww zone=1
-            ",
-            (1u32 << 24) | 5
-        ))
+    #[test]
+    fn defaults_match_the_owning_modules() {
+        let config = parse(&[]).unwrap();
+        let limits = Limits::default();
+        assert_eq!(config.limits, limits);
+        assert_eq!(config.origin, OriginSettings::default());
+    }
+
+    #[test]
+    fn unknown_racer_variables_are_rejected_by_name() {
+        let error = parse(&[("RACER_MAX_THREAD", "4")]).err().unwrap();
+        assert_eq!(error.name, "RACER_MAX_THREAD");
+        assert!(error.reason.contains("unknown"), "{error}");
+        // Names renamed before the retired list was kept are unknown too.
+        for name in [
+            "RACER_WARM_MAX_TTL_SECS",
+            "RACER_SLAB_BYTES",
+            "RACER_TRUST_BUNDLE",
+            "RACER_SERVICE_ACCOUNT_TOKEN",
+            "RACER_PEER_PORT",
+            "RACER_DST_SEEDS",
+        ] {
+            assert_eq!(parse(&[(name, "1")]).err().unwrap().name, name);
+        }
+        // Names without the prefix belong to someone else.
+        parse(&[
+            ("PATH", "/bin"),
+            ("racer_max_threads", "x"),
+            ("DST_SEEDS", "1"),
+        ])
         .unwrap();
-        wan.validate().unwrap();
-        assert_eq!(wan.crossing_to(2), Some(40));
-        assert_eq!(
-            wan.crossing_to(1),
-            None,
-            "our own site is not across anything"
-        );
-        let mut own = wan.clone();
-        own.node.peers[0].site = Some(1);
-        assert!(
-            own.validate().is_err(),
-            "a crossing that lands where it started"
-        );
-        let mut own = wan.clone();
-        own.node.peers[0].gateway_for = vec![1];
-        assert!(
-            own.validate().is_err(),
-            "nor is a peer our way into our own site"
-        );
+        // The operator's key reaches the Pod through envFrom and is accepted.
+        parse(&[("RACER_NVIDIA", "cdi")]).unwrap();
     }
 
-    /// The point of dissolving the role: a node in the catalog may also hold a crossing.
-    /// It serves its groups and has a cohort like any other, and routes across itself
-    /// rather than handing off — which is the one case that must fund the far site's
-    /// hops at origination, since it will never relay and so never refresh.
     #[test]
-    fn a_catalog_member_may_hold_a_crossing() {
-        let c = Config::parse(&format!(
-            "
-            generation 1
-            node id=1 site=1 zone=1 cohort=2 device=/dev/nvme1n1
-            peer id=2 device=/dev/nvme2n1 site=2
-            peer id=3 device=/dev/nvme3n1 gateway_for=2
-            group 1 4 5
-            slots round_robin
-            volume {} slot=0
-              extent pages=64 kind=lww zone=1
-            ",
-            (1u32 << 24) | 5
-        ))
+    fn bound_violations_name_the_variable_value_and_reason() {
+        for var in TABLE {
+            let spec::Kind::Unsigned { min, max, step, .. } = var.kind else {
+                continue;
+            };
+            if max < u64::MAX {
+                let value = (max + 1).to_string();
+                let error = spec::parse(var, &value).err().unwrap();
+                assert_eq!(error.name, var.name);
+                assert_eq!(error.value.as_deref(), Some(value.as_str()));
+                assert!(error.reason.contains("from"), "{error}");
+            }
+            if min > 0 {
+                let value = (min - 1).to_string();
+                assert_eq!(spec::parse(var, &value).err().unwrap().name, var.name);
+            }
+            if step > 1 {
+                assert!(spec::parse(var, &(min + 1).to_string()).is_err());
+            }
+            assert!(spec::parse(var, "+1").is_err());
+        }
+        let error = parse(&[("RACER_RANGE_WINDOW_PAGES", "65")]).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "RACER_RANGE_WINDOW_PAGES=\"65\": must be from 1 to 64"
+        );
+        let error = parse(&[("RACER_ENABLE_GPU", "yes")]).err().unwrap();
+        assert_eq!(error.name, "RACER_ENABLE_GPU");
+        assert!(error.reason.contains("auto, true, false"), "{error}");
+        // Cross-variable rules name every field involved.
+        let mut config = parse(&[]).unwrap();
+        config.io_workers = Some(2);
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.name, "io_workers, crypto_helpers");
+        // Long values are truncated in messages.
+        let long = "a".repeat(4000);
+        let error = parse(&[("RACER_SLAB_DIRECTORY", &long)]).err().unwrap();
+        assert!(error.to_string().len() < 400, "{error}");
+    }
+
+    #[test]
+    fn budgets_are_per_worker_values() {
+        let defaults = parse(&[]).unwrap();
+        assert_eq!(defaults.limits, Limits::default());
+        let config = parse(&[
+            ("RACER_PLAINTEXT_BYTES", "134217728"),
+            ("RACER_CIPHERTEXT_BYTES", "134217728"),
+            ("RACER_DIRTY_BYTES", "33554432"),
+            ("RACER_REGISTERED_BYTES", "8192"),
+            ("RACER_REQUEST_CONTEXT_BYTES", "131072"),
+            ("RACER_FLIGHTS", "10"),
+            ("RACER_QUEUE_ENTRIES", "11"),
+            ("RACER_CLIENT_CONNECTIONS", "12"),
+            ("RACER_PEER_CONNECTIONS", "13"),
+            ("RACER_METADATA_ENTRIES", "14"),
+        ])
         .unwrap();
-        c.validate()
-            .expect("a catalog member holding a crossing is an ordinary node");
-        assert_eq!(c.node.cohort, 2, "and has a cohort, so a cache roster too");
-        assert!(c.topology.catalog[0].contains(&c.node.id));
-        // Our own crossing wins: we are already the hop that leaves the site.
-        let addr = ((2u64 << 24 | 5) << 32) | 7;
-        assert_eq!(c.crossing_to(2), Some(2));
+        assert_eq!(config.limits.plaintext_bytes.get(), 134217728);
+        assert_eq!(config.limits.ciphertext_bytes.get(), 134217728);
+        assert_eq!(config.limits.dirty_bytes.get(), 33554432);
+        assert_eq!(config.limits.registered_bytes.get(), 8192);
+        assert_eq!(config.limits.request_context_bytes.get(), 131072);
+        assert_eq!(config.limits.flights.get(), 10);
+        assert_eq!(config.limits.queue_entries.get(), 11);
+        assert_eq!(config.limits.client_connections.get(), 12);
+        assert_eq!(config.limits.peer_connections.get(), 13);
+        assert_eq!(config.limits.metadata_entries.get(), 14);
+        // Startup scales per-worker budgets, and caps the registered pool.
+        let scaled = crate::sizing::scale(&defaults.limits, 3).unwrap();
+        assert_eq!(scaled.flights.get(), 3 * Limits::default().flights.get());
         assert_eq!(
-            c.gateway_to(2, addr),
-            Some(3),
-            "the hand-off is still there to take"
+            scaled.waiters_per_flight,
+            defaults.limits.waiters_per_flight
+        );
+        let large = crate::sizing::scale(&defaults.limits, 86).unwrap();
+        assert_eq!(
+            large.registered_bytes.get() as u64,
+            DEFAULT_REGISTERED_BYTES_CAP
+        );
+        // Per-worker variables with the suffix keep it; the legacy shared
+        // budget names are per-worker under their original names.
+        for var in TABLE {
+            if var.name.ends_with("_PER_WORKER") {
+                assert_eq!(var.scope, spec::Scope::PerWorker, "{}", var.name);
+            }
+        }
+    }
+
+    #[test]
+    fn only_settings_and_wiring_are_public() {
+        let names = |tier| {
+            TABLE
+                .iter()
+                .filter(|var| var.tier == tier)
+                .map(|var| var.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(spec::Tier::Setting),
+            [
+                "RACER_MAX_THREADS",
+                "RACER_DISK_PERCENT",
+                "RACER_ENABLE_RDMA",
+                "RACER_ENABLE_GPU",
+                "RACER_CONTROL_SEATS",
+                "RACER_NVIDIA",
+                "RACER_LOG",
+            ]
+        );
+        assert_eq!(
+            names(spec::Tier::Wiring),
+            [
+                "RACER_NAMESPACE",
+                "RACER_POD_NAME",
+                "RACER_POD_UID",
+                "RACER_NODE_NAME",
+                "RACER_POD_IP",
+                "KUBERNETES_SERVICE_HOST",
+                "KUBERNETES_SERVICE_PORT",
+            ]
+        );
+        // Retired names are unique, never in the table, and carry the prefix.
+        let mut seen = std::collections::BTreeSet::new();
+        for name in RETIRED {
+            assert!(seen.insert(*name), "{name} listed twice");
+            assert!(name.starts_with(spec::PREFIX), "{name}");
+            assert!(!TABLE.iter().any(|var| var.name == *name), "{name}");
+        }
+        assert!(!TABLE.iter().any(|var| var.name == spec::TEST_OVERRIDES));
+    }
+
+    #[test]
+    fn release_builds_ignore_hidden_and_retired_variables() {
+        let standalone = [
+            ("RACER_CLUSTER_ID", "00000000-0000-4000-8000-000000000001"),
+            ("RACER_CONTROL_ENDPOINT", "https://control.example"),
+        ];
+        let release = |pairs: &[(&str, &str)]| Config::from_environment(&map(pairs), false);
+        // A release build drops hidden variables, so standalone mode and its
+        // checks are unreachable without the override.
+        let config = release(&[
+            standalone[0],
+            standalone[1],
+            ("RACER_FLIGHTS", "10"),
+            ("RACER_RANGE_WINDOW_PAGES", "65"),
+        ])
+        .unwrap();
+        assert!(config.managed());
+        assert_eq!(config.limits.flights, Limits::default().flights);
+        // Settings still apply and are still checked.
+        assert_eq!(
+            release(&[("RACER_MAX_THREADS", "7")]).unwrap().max_threads,
+            7
+        );
+        assert_eq!(
+            release(&[("RACER_ENABLE_GPU", "yes")]).err().unwrap().name,
+            "RACER_ENABLE_GPU"
+        );
+        // RACER_TEST_OVERRIDES=1 honors hidden variables, checks included.
+        let mut overridden = standalone.to_vec();
+        overridden.push((spec::TEST_OVERRIDES, "1"));
+        overridden.push(("RACER_FLIGHTS", "10"));
+        let config = release(&overridden).unwrap();
+        assert!(!config.managed());
+        assert_eq!(config.limits.flights.get(), 10);
+        overridden.push(("RACER_RANGE_WINDOW_PAGES", "65"));
+        assert_eq!(
+            release(&overridden).err().unwrap().name,
+            "RACER_RANGE_WINDOW_PAGES"
+        );
+        // Only 0 and 1 are accepted for the override itself.
+        assert!(release(&[(spec::TEST_OVERRIDES, "0")]).is_ok());
+        for value in ["", "true", "2"] {
+            assert_eq!(
+                release(&[(spec::TEST_OVERRIDES, value)])
+                    .err()
+                    .unwrap()
+                    .name,
+                spec::TEST_OVERRIDES
+            );
+        }
+        // Retired names are ignored in every build; unknown ones still fail.
+        for name in RETIRED {
+            release(&[(name, "1")]).unwrap();
+            parse(&[(name, "x")]).unwrap();
+        }
+        assert_eq!(
+            release(&[("RACER_FLIGHT", "1")]).err().unwrap().name,
+            "RACER_FLIGHT"
         );
     }
 
-    /// A migration is named by an extent, and the dataplane must be able to say both
-    /// "where is this page going" and "which pages am I handing over" from the config
-    /// alone — the first per address, the second as the range a cursor walks.
     #[test]
-    fn a_migrating_extent_names_its_destination_and_its_pages() {
-        let mut c = sample();
-        c.volumes[0].extents[1].next_zone = 2;
-        c.validate().unwrap();
+    fn generated_reference_is_current() {
+        // Regenerate with `BLESS=1 cargo test -p racer config::tests::generated_reference_is_current`.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bless = std::env::var_os("BLESS").is_some();
+        let doc = root.join("docs/content/reference/racer.md");
+        let begin = "<!-- BEGIN GENERATED: racer configuration table -->\n";
+        let end = "<!-- END GENERATED: racer configuration table -->";
+        let text = std::fs::read_to_string(&doc).unwrap();
+        let start = text.find(begin).expect("begin marker") + begin.len();
+        let stop = text.find(end).expect("end marker");
+        let expected = format!("\n{}", spec::markdown(TABLE));
+        if bless {
+            std::fs::write(
+                &doc,
+                format!("{}{expected}{}", &text[..start], &text[stop..]),
+            )
+            .unwrap();
+        } else {
+            assert!(
+                text[start..stop] == expected,
+                "docs/content/reference/racer.md is stale; rerun with BLESS=1"
+            );
+        }
+        let json = root.join("deploy/racer/dataplane-settings.json");
+        let expected = spec::json(TABLE, RETIRED, &empty_is_unset);
+        if bless {
+            std::fs::write(&json, &expected).unwrap();
+        } else {
+            assert!(
+                std::fs::read_to_string(&json).unwrap() == expected,
+                "{} is stale; rerun with BLESS=1",
+                json.display()
+            );
+        }
+    }
 
-        let at = |page: u64| (1u64 << 32) | page;
-        assert_eq!(
-            c.next_zone_of(at(99)),
-            None,
-            "an extent staying put is not moving"
+    #[test]
+    fn exact_worker_counts_require_a_valid_pair_within_the_cap() {
+        let defaults = parse(&[]).unwrap();
+        assert_eq!((defaults.io_workers, defaults.crypto_helpers), (None, None));
+        let check = |io: &str, helpers: &str, cap: &str, rdma: &str| {
+            let (Ok(io), Ok(helpers)) = (io.parse::<usize>(), helpers.parse::<usize>()) else {
+                return false;
+            };
+            let mut config =
+                parse(&[("RACER_MAX_THREADS", cap), ("RACER_ENABLE_RDMA", rdma)]).unwrap();
+            config.io_workers = Some(io);
+            config.crypto_helpers = Some(helpers);
+            config.validate().is_ok()
+        };
+        for (io, helpers, cap, valid) in [
+            ("20", "10", "33", true),
+            ("20", "10", "32", false),
+            ("20", "20", "43", true),
+            ("20", "20", "42", false),
+            ("0", "1", "40", false),
+            ("20", "0", "40", false),
+            ("10", "20", "40", false),
+            ("65537", "1", "99999", false),
+            ("-1", "1", "40", false),
+            ("18446744073709551615", "1", "40", false),
+        ] {
+            assert_eq!(check(io, helpers, cap, "false"), valid, "{io} {helpers}");
+        }
+        // The job, Azure token, and diagnostics threads take three threads of
+        // the cap, and with RDMA on the owner thread takes another.
+        for (cap, valid) in [("33", false), ("34", true)] {
+            assert_eq!(check("20", "10", cap, "true"), valid, "{cap}");
+        }
+        let mut config = parse(&[]).unwrap();
+        config.io_workers = Some(20);
+        assert!(config.validate().is_err());
+        let mut config = parse(&[]).unwrap();
+        config.crypto_helpers = Some(20);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn text_defaults_and_strict_values() {
+        // An empty environment selects managed mode with an unresolved cluster.
+        assert!(Config::from_lookup(|_| Ok(None)).unwrap().managed());
+        assert_eq!(parse(&[]).unwrap().max_threads, DEFAULT_MAX_THREADS);
+        let var = TABLE
+            .iter()
+            .find(|v| v.name == "RACER_SLAB_DIRECTORY")
+            .unwrap();
+        assert!(spec::parse(var, "/é").is_ok());
+        assert!(spec::parse(var, &format!("/{}", "a".repeat(4095))).is_ok());
+        for value in [
+            "",
+            "/a\n",
+            "/\0",
+            "/\u{85}",
+            &format!("/{}", "a".repeat(4096)),
+        ] {
+            assert!(spec::parse(var, value).is_err());
+        }
+        // The retired SMT override is ignored; sizing uses physical cores.
+        assert!(!parse(&[]).unwrap().allow_smt);
+        for value in ["true", "false", "", "TRUE", "1", " false", "false\n"] {
+            assert!(!parse(&[("RACER_ALLOW_SMT", value)]).unwrap().allow_smt);
+        }
+        assert_eq!(spec::unsigned("000"), Some(0));
+        assert_eq!(spec::unsigned("18446744073709551615"), Some(u64::MAX));
+        for value in [
+            "",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1\n",
+            "１",
+            "18446744073709551616",
+        ] {
+            assert!(spec::unsigned(value).is_none());
+        }
+    }
+
+    #[test]
+    fn lexical_path_limits() {
+        assert!(absolute_path(Path::new("/ab/c"), 5, 2).is_ok());
+        assert!(absolute_path(Path::new("/ab/c"), 4, 2).is_err());
+        assert!(absolute_path(Path::new("/ab/c"), 5, 1).is_err());
+        for path in [
+            "", "/", "relative", "/a/", "/a//b", "/a/./b", "/a/../b", "/a\0", "/a\n",
+        ] {
+            assert!(absolute_path(Path::new(path), 4095, 255).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                absolute_path(Path::new(std::ffi::OsStr::from_bytes(b"/\xff")), 4095, 255).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_socket_profile() {
+        for value in ["0.0.0.0:1", "[::]:1", "127.0.0.1:65535", "[::1]:1"] {
+            validate_socket(socket_address(value).unwrap()).unwrap();
+        }
+        for value in [
+            "localhost:1",
+            "[127.0.0.1]:1",
+            "127.0.0.1:+1",
+            "127.0.0.1:65536",
+        ] {
+            assert!(socket_address(value).is_err());
+        }
+        for value in [
+            "127.0.0.1:0",
+            "224.0.0.1:1",
+            "255.255.255.255:1",
+            "[ff02::1]:1",
+            "[::ffff:127.0.0.1]:1",
+            "[fe80::1%2]:1",
+        ] {
+            assert!(validate_socket(socket_address(value).unwrap()).is_err());
+        }
+        assert!(
+            validate_socket(SocketAddr::V6(std::net::SocketAddrV6::new(
+                std::net::Ipv6Addr::LOCALHOST,
+                1,
+                1,
+                0
+            )))
+            .is_err()
         );
-        assert_eq!(c.next_zone_of(at(100)), Some(2));
-        assert_eq!(c.next_zone_of(at(149)), Some(2));
-        assert_eq!(c.next_zone_of(at(150)), None, "past the end of the volume");
-        // The page range of the extent, half open, as the cursor's filter wants it.
-        assert_eq!(c.volumes[0].extent_range(0), Some((0, 100)));
-        assert_eq!(c.volumes[0].extent_range(1), Some((100, 150)));
-        assert_eq!(c.volumes[0].extent_range(2), None);
     }
 
-    /// The file the control plane actually ships. Everything the model holds has to
-    /// survive a trip through it, or the text form and the wire form disagree.
     #[test]
-    fn protobuf_round_trip() {
-        let a = sample();
-        let b = Config::decode(&a.encode()).unwrap();
-        b.validate().unwrap();
-        assert_eq!(format!("{:?}", a.node), format!("{:?}", b.node));
-        assert_eq!(a.topology.group_slots, b.topology.group_slots);
-        assert_eq!(a.topology.catalog, b.topology.catalog);
-        assert_eq!(a.volumes[0].extents, b.volumes[0].extents);
-        assert_eq!(a.policy.max_index_bytes, b.policy.max_index_bytes);
-        assert_eq!(a.policy.occ_bytes, b.policy.occ_bytes);
-        assert_eq!(a.generation, b.generation);
-        // A truncated file is rejected, not guessed at.
-        assert!(Config::decode(&a.encode()[..3]).is_err());
+    fn decimal_range_and_text_bytes_are_preserved() {
+        assert_eq!(
+            parse(&[("RACER_MAX_THREADS", &u64::MAX.to_string())])
+                .unwrap()
+                .max_threads as u64,
+            u64::MAX
+        );
+        assert_eq!(
+            parse(&[("RACER_MAX_THREADS", "0005")]).unwrap().max_threads,
+            5
+        );
+        assert_eq!(
+            parse(&[("RACER_MAX_THREADS", &format!("{}5", "0".repeat(4095)))])
+                .unwrap()
+                .max_threads,
+            5
+        );
+        assert!(parse(&[("RACER_MAX_THREADS", &format!("{}5", "0".repeat(4096)))]).is_err());
+        assert_eq!(
+            parse(&[("RACER_DEVICE_DIRECTORY", "/host/é space")])
+                .unwrap()
+                .device_directory,
+            Path::new("/host/é space")
+        );
     }
 
-    /// The file is sized to a node's neighborhood, not the cluster.
+    #[cfg(unix)]
     #[test]
-    fn stays_small() {
-        let mut c = sample();
-        c.topology.catalog = (0..300)
-            .map(|i| [3 * i + 1, 3 * i + 2, 3 * i + 3])
+    fn process_environment_uses_only_exact_supported_unicode_names() {
+        use std::os::unix::ffi::OsStringExt;
+        const CHILD: &str = "CONFIG_TEST_CHILD";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let result = Config::from_env();
+            if expected == "valid" {
+                let config = result.unwrap();
+                assert_eq!(config.max_threads, 7);
+                assert!(!config.allow_smt);
+            } else {
+                assert_eq!(result.err().unwrap().name, expected);
+            }
+            return;
+        }
+        // Child-only environment changes avoid races with other tests.
+        for (name, value, expected) in [
+            (
+                "UNRELATED",
+                std::ffi::OsString::from_vec(vec![0xff]),
+                "valid",
+            ),
+            (
+                "racer_allow_smt",
+                std::ffi::OsString::from_vec(vec![0xff]),
+                "valid",
+            ),
+            (
+                "RACER_ALLOW_SMT",
+                std::ffi::OsString::from_vec(vec![0xff]),
+                "RACER_ALLOW_SMT",
+            ),
+            (
+                "RACER_DISK_PAGE_ENTRIES",
+                std::ffi::OsString::from_vec(vec![0xff]),
+                "RACER_DISK_PAGE_ENTRIES",
+            ),
+            (
+                "RACER_DISK_PAGE_ENTRIES",
+                "".into(),
+                "RACER_DISK_PAGE_ENTRIES",
+            ),
+            ("RACER_ALLOW_SMT", "".into(), "valid"),
+            ("RACER_UNKNOWN", "1".into(), "RACER_UNKNOWN"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("config::tests::process_environment_uses_only_exact_supported_unicode_names")
+                .env_clear()
+                .env(CHILD, expected)
+                .env("RACER_CLUSTER_ID", "00000000-0000-4000-8000-000000000001")
+                .env("RACER_CONTROL_ENDPOINT", "https://control.example")
+                .env("RACER_ENABLE_RDMA", "false")
+                .env("RACER_MAX_THREADS", "7")
+                .env("racer_max_threads", "9")
+                .env("Racer_ALLOW_SMT", "true")
+                .env("racer_disk_page_entries", "ignored")
+                .env(std::ffi::OsString::from_vec(vec![0xff]), "ignored")
+                .env(name, value)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{name}: {output:?}");
+        }
+    }
+
+    #[test]
+    fn configured_ports_do_not_override_membership_or_discovered_hardware() {
+        use crate::rdma::match_publication;
+        use racer_wire::control::RailId;
+        use racer_wire::control::RailMapping;
+        let nic = RailMapping {
+            device: "a".into(),
+            port: 1,
+            rail: RailId(7),
+            gid: Some([1; 16]),
+            numa_node: Some(9),
+        };
+        let live = rdma_verbs::PortInfo {
+            device: "a".into(),
+            port: 1,
+            gid: [1; 16],
+            numa_node: Some(0),
+        };
+        assert_eq!(
+            match_publication(std::slice::from_ref(&nic), std::slice::from_ref(&live)).unwrap()[0]
+                .0
+                .numa_node,
+            Some(9)
+        );
+        for bad in [
+            rdma_verbs::PortInfo {
+                device: "b".into(),
+                ..live.clone()
+            },
+            rdma_verbs::PortInfo {
+                port: 2,
+                ..live.clone()
+            },
+            rdma_verbs::PortInfo {
+                gid: [2; 16],
+                ..live.clone()
+            },
+        ] {
+            assert!(match_publication(std::slice::from_ref(&nic), &[bad]).is_err());
+        }
+        assert!(
+            match_publication(std::slice::from_ref(&nic), &[live.clone(), live.clone()]).is_err()
+        );
+        assert!(match_publication(&[nic.clone(), nic.clone()], &[live]).is_err());
+        assert!(match_publication(&[nic], &[]).is_err());
+    }
+
+    // RDMA NIC configuration arrives only through authenticated enrollment wire NICs.
+    fn nic_request(nics: &str) -> Vec<u8> {
+        String::from_utf8(include_bytes!("../wire/testdata/bootstrap-request.json").to_vec())
+            .unwrap()
+            .replace("\"rdma_nics\":[]", &format!("\"rdma_nics\":{nics}"))
+            .into_bytes()
+    }
+    #[test]
+    fn enrollment_nics_reject_malformed_ambiguous_or_unsafe_entries() {
+        assert!(
+            racer_wire::control::decode_enrollment_request(&nic_request(
+                r#"[{"device":"a","port":1,"rail":0}]"#
+            ))
+            .is_ok()
+        );
+        for nics in [
+            "null",
+            "{}",
+            "[null]",
+            r#"[{"device":"a","port":0,"rail":0}]"#,
+            r#"[{"device":"a","port":1,"rail":0,"gid":""}]"#,
+            r#"[{"device":"a","port":1,"rail":0,"gid":null}]"#,
+            r#"[{"device":"a","port":1,"port":2,"rail":0}]"#,
+            r#"[{"device":"a","port":1,"rail":0,"unknown":true}]"#,
+            r#"[{"device":"a","port":1,"rail":0},{"device":"a","port":1,"rail":1}]"#,
+        ] {
+            assert!(
+                racer_wire::control::decode_enrollment_request(&nic_request(nics)).is_err(),
+                "{nics}"
+            );
+        }
+    }
+    #[test]
+    fn enrollment_nics_and_request_size_are_bounded() {
+        let entries: Vec<_> = (0..65)
+            .map(|i| format!(r#"{{"device":"d{i}","port":1,"rail":0}}"#))
             .collect();
-        c.topology.group_slots = (0..SLOTS).map(|i| (i % 300) as u32).collect();
-        assert!(c.encode().len() < 100 << 10, "{} B", c.encode().len());
-    }
-
-    #[test]
-    fn placement_is_intra_site() {
-        // Zone 5 is not this node's zone and not a listed zone.
-        let c = Config::parse(
-            "node id=1 zone=1 device=/dev/x
-             group 1 2 3
-             volume 1 slot=0
-               extent pages=1 kind=lww zone=5",
-        )
-        .unwrap();
-        assert!(c.validate().is_err());
-        // A volume whose id does not name this node's site.
-        let c = Config::parse(
-            "node id=1 zone=1 site=2 device=/dev/x
-             group 1 2 3
-             volume 1 slot=0
-               extent pages=1 kind=lww zone=1",
-        )
-        .unwrap();
-        assert!(c.validate().is_err());
-    }
-
-    #[test]
-    fn shape_is_frozen_across_generations() {
-        let a = sample();
-        let mut b = a.clone();
-        b.generation = 8;
-        b.validate_against(&a).unwrap();
-        // Extent length may not change.
-        let mut c = b.clone();
-        c.volumes[0].extents[0].pages = 101;
-        assert!(c.validate_against(&a).is_err());
-        // Nor may a slot: peers already have it on the wire.
-        let mut c = b.clone();
-        c.volumes[0].slot = 7;
-        assert!(c.validate_against(&a).is_err());
-        // Nor the page size, which is baked into every entry on the device.
-        let mut c = b.clone();
-        c.volumes[0].huge = true;
-        assert!(c.validate_against(&a).is_err());
-        // Nor may the generation stand still.
-        assert!(a.validate_against(&a).is_err());
-    }
-
-    #[test]
-    fn placement_moves_only_along_a_migration() {
-        let mut a = sample();
-        let mut b = a.clone();
-        b.generation = 8;
-        // Starting a migration only names the destination.
-        b.volumes[0].extents[0].next_zone = 2;
-        b.validate_against(&a).unwrap();
-        b.validate().unwrap();
-
-        // Finishing it moves `zone` to where `next_zone` pointed.
-        a = b.clone();
-        let mut c = a.clone();
-        c.generation = 9;
-        c.volumes[0].extents[0].zone = 2;
-        c.volumes[0].extents[0].next_zone = 0;
-        c.validate_against(&a).unwrap();
-        // A zone that no migration was running towards is not a legal transition.
-        let mut d = a.clone();
-        d.generation = 9;
-        d.volumes[0].extents[0].zone = 3;
-        assert!(d.validate_against(&a).is_err());
-    }
-
-    #[test]
-    fn catalog_moves_one_group_at_a_time() {
-        let a = sample();
-        let mut b = a.clone();
-        b.generation = 8;
-        b.topology.catalog[0] = [1, 2, 7];
-        b.validate_against(&a).unwrap();
-        b.topology.catalog[1] = [4, 5, 8];
-        assert!(b.validate_against(&a).is_err());
-
-        // Between adjacent generations only. A node that was down for a campaign is
-        // being handed a settled state, not a transient, and refusing every file after
-        // the gap would strand it for good.
-        b.generation = 12;
-        b.validate_against(&a).unwrap();
-
-        // The slot table is not one of the things that ever moves. A repointed slot
-        // sends its addresses to a different allocator shard and a different digest,
-        // with nothing to carry the registers across.
-        let mut c = a.clone();
-        c.generation = 8;
-        c.topology.group_slots[0] = 1 - c.topology.group_slots[0];
-        assert!(c.validate_against(&a).is_err());
-        c.generation = 99;
         assert!(
-            c.validate_against(&a).is_err(),
-            "a gap is not a license to rehash"
+            racer_wire::control::decode_enrollment_request(&nic_request(&format!(
+                "[{}]",
+                entries[..64].join(",")
+            )))
+            .is_ok()
+        );
+        assert!(
+            racer_wire::control::decode_enrollment_request(&nic_request(&format!(
+                "[{}]",
+                entries.join(",")
+            )))
+            .is_err()
+        );
+        assert!(
+            racer_wire::control::decode_enrollment_request(&vec![
+                b' ';
+                racer_wire::control::MAX_ENROLLMENT_BYTES
+                    + 1
+            ])
+            .is_err()
         );
     }
-
-    /// A node's capacity is the share of its zone's slots that point at a group it is a
-    /// member of, and its device is sized from the ceiling that share may ever reach.
     #[test]
-    fn capacity_is_a_share_of_the_zones_slots() {
-        let mut c = sample();
-        // Two groups, flat round robin, and this node is in one of them.
-        assert_eq!(c.share_slots(), (SLOTS / 2) as u32);
-        // An unset ceiling is the whole zone, so this node provisions for all of it.
-        assert_eq!(c.node.max_share_slots, SLOTS as u32);
-        assert_eq!(c.small_pages(), 150);
-
-        // Halve the ceiling and it provisions for half.
-        c.node.max_share_slots = (SLOTS / 2) as u32;
-        c.validate().unwrap();
-        assert_eq!(c.small_pages(), 75);
-        assert_eq!(c.huge_pages(), 4);
-
-        // A share above the ceiling is refused rather than served until the device
-        // fills: the slots were never formatted for.
-        c.topology.catalog[1] = [1, 5, 6];
-        assert_eq!(c.share_slots(), SLOTS as u32);
-        assert!(c.validate().is_err());
-
-        // A group this node is not in contributes nothing to its share.
-        let mut d = sample();
-        d.topology.catalog[0] = [7, 2, 3];
-        assert_eq!(d.share_slots(), 0);
-    }
-
-    #[test]
-    fn tombstone_epoch_moves_forward_per_volume() {
-        let a = sample();
-        let mut b = a.clone();
-        b.generation = 8;
-        // Any forward step, not just one: a node that missed several generations must
-        // adopt the current value rather than refuse the file.
-        b.volumes[0].tombstone_epoch = 5;
-        b.validate_against(&a).unwrap();
-        // And one volume's epoch says nothing about another's.
-        assert_eq!(b.volumes[1].tombstone_epoch, 0);
-        assert_eq!(b.tombstone_epoch_of(1 << 32), 5);
-        assert_eq!(b.tombstone_epoch_of(2 << 32), 0);
-
-        let mut c = b.clone();
-        c.generation = 9;
-        c.volumes[0].tombstone_epoch = 4;
+    fn auto_without_ports_preserves_http_budget_explicit_true_reserves_hotplug() {
+        let sim = rdma_verbs::simulation::Simulation::new()
+            .with_devices(vec![])
+            .unwrap();
+        let _devices = sim.enter();
         assert!(
-            c.validate_against(&b).is_err(),
-            "a decrease strands every live page"
+            !parse(&[("RACER_REGISTERED_BYTES", "1")])
+                .unwrap()
+                .enable_rdma
         );
+        assert!(
+            parse(&[
+                ("RACER_ENABLE_RDMA", "true"),
+                ("RACER_REGISTERED_BYTES", "1")
+            ])
+            .is_err()
+        );
+        assert!(parse(&[("RACER_ENABLE_RDMA", "true")]).unwrap().enable_rdma);
     }
 
     #[test]
-    fn live_swaps_without_disturbing_the_reader() {
-        let live = Live::new(sample());
-        assert_eq!(live.get().generation, 7);
-        let mut next = sample();
-        next.generation = 8;
-        live.install(next);
-        assert_eq!(live.get().generation, 8);
-        let mut third = sample();
-        third.generation = 9;
-        live.install(third);
-        assert_eq!(live.get().generation, 9);
+    fn gpu_mode_parses_and_validates() {
+        let config = parse(&[]).unwrap();
+        assert_eq!(config.enable_gpu, GpuMode::Auto);
+        for (value, mode) in [
+            ("auto", GpuMode::Auto),
+            ("true", GpuMode::Required),
+            ("false", GpuMode::Disabled),
+        ] {
+            assert_eq!(
+                parse(&[("RACER_ENABLE_GPU", value)]).unwrap().enable_gpu,
+                mode
+            );
+        }
+        for value in ["TRUE", "1", "yes", "", " auto"] {
+            assert!(parse(&[("RACER_ENABLE_GPU", value)]).is_err(), "{value:?}");
+        }
     }
 
-    /// Delivery is a rename over the path, so the watch has to survive the inode
-    /// changing underneath it.
     #[test]
-    fn watch_sees_a_rename() {
-        let dir = std::env::temp_dir().join(format!("racer-cfg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.pb");
-        std::fs::write(&path, sample().encode()).unwrap();
-        let w = Watch::new(&path).unwrap();
-
-        let tmp = dir.join("config.pb.new");
-        let mut next = sample();
-        next.generation = 8;
-        std::fs::write(&tmp, next.encode()).unwrap();
-        std::fs::rename(&tmp, &path).unwrap();
-
-        w.wait().unwrap();
-        let seen = Config::load(&path).unwrap();
-        assert_eq!(seen.generation, 8);
-        seen.validate_against(&sample()).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn gpu_direct_settings_are_retired() {
+        for name in [
+            "RACER_GPU_STAGING_BYTES",
+            "RACER_GPU_LANDING_BYTES",
+            "RACER_GPU_PCI_P2PDMA",
+            "RACER_GPU_PEER",
+        ] {
+            assert!(RETIRED.contains(&name), "{name}");
+            assert!(!TABLE.iter().any(|var| var.name == name), "{name}");
+            // Ignored like any retired name, in debug and release builds.
+            parse(&[(name, "4194304")]).unwrap();
+        }
     }
 
-    /// The whole of delivery on one path: a good generation is applied, a bad one is
-    /// refused without disturbing what is running, and the next good one still lands.
     #[test]
-    fn watch_applies_and_refuses() {
-        let dir = std::env::temp_dir().join(format!("racer-apply-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.pb");
-        std::fs::write(&path, sample().encode()).unwrap();
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        let p = path.clone();
-        let t = std::thread::spawn(move || {
-            watch(&p, sample(), move |c| {
-                tx.send(c.generation).unwrap();
-                Ok(())
+    fn native_auto_requires_build_and_available_library() {
+        for requested in [None, Some("auto"), Some("false")] {
+            let config = Config::from_lookup(|name| {
+                Ok(match name {
+                    "RACER_CLUSTER_ID" => Some("00000000-0000-4000-8000-000000000001".into()),
+                    "RACER_CONTROL_ENDPOINT" => Some("https://control.example".into()),
+                    "RACER_ENABLE_RDMA" => requested.map(str::to_owned),
+                    _ => None,
+                })
             })
-        });
+            .unwrap();
+            assert_eq!(
+                config.enable_rdma,
+                requested != Some("false")
+                    && cfg!(feature = "rdma")
+                    && rdma_verbs::inventory().is_ok_and(|ports| !ports.is_empty())
+            );
+        }
+    }
 
-        let put = |g: u64, f: &dyn Fn(&mut Config)| {
-            let mut c = sample();
-            c.generation = g;
-            f(&mut c);
-            let tmp = dir.join("next");
-            std::fs::write(&tmp, c.encode()).unwrap();
-            std::fs::rename(&tmp, &path).unwrap();
-        };
-        // The watch is created on the other thread, so a rename can land before it
-        // exists: announce until it answers. And inotify reports that the file changed,
-        // not how often, so each step must be seen before the next is made.
-        let took = std::time::Duration::from_secs(10);
-        let beat = std::time::Duration::from_millis(20);
-        let mut applied = None;
-        for _ in 0..500 {
-            put(8, &|_| {});
-            if let Ok(g) = rx.recv_timeout(beat) {
-                applied = Some(g);
-                break;
+    type Parsed = std::result::Result<Config, ConfigError>;
+
+    fn map(overrides: &[(&str, &str)]) -> BTreeMap<String, String> {
+        overrides
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    fn parse_managed(overrides: &[(&str, &str)]) -> Parsed {
+        Config::from_map(&map(overrides))
+    }
+
+    #[test]
+    fn managed_mode_omits_static_control_and_leaves_cluster_unresolved() {
+        let config = parse_managed(&[]).unwrap();
+        assert!(config.managed());
+        assert_eq!(config.cluster.0, UNRESOLVED_CLUSTER_ID);
+        assert!(config.managed_control.is_none());
+        assert_eq!(
+            config.service_account_token,
+            PathBuf::from(MANAGED_SERVICE_ACCOUNT_TOKEN)
+        );
+        let explicit = parse(&[]).unwrap();
+        assert!(!explicit.managed());
+        assert_eq!(
+            explicit.service_account_token,
+            PathBuf::from("/var/run/secrets/racer-control/token")
+        );
+        // Half of the standalone pair is ambiguous and rejected.
+        for partial in [
+            ("RACER_CLUSTER_ID", "00000000-0000-4000-8000-000000000001"),
+            ("RACER_CONTROL_ENDPOINT", "https://control.example"),
+        ] {
+            assert!(parse_managed(&[partial]).is_err(), "{partial:?}");
+        }
+        // Standalone mode still requires a resolved cluster.
+        let mut unresolved = parse(&[]).unwrap();
+        unresolved.cluster = ClusterId(UNRESOLVED_CLUSTER_ID.into());
+        assert!(unresolved.validate().is_err());
+    }
+
+    #[test]
+    fn managed_cluster_is_adopted_once() {
+        let mut config = parse_managed(&[]).unwrap();
+        assert!(
+            config
+                .adopt_cluster(ClusterId("not-a-uuid".into()))
+                .is_err()
+        );
+        let first = ClusterId("11111111-1111-4111-8111-111111111111".into());
+        config.adopt_cluster(first.clone()).unwrap();
+        config.validate().unwrap();
+        config.adopt_cluster(first.clone()).unwrap();
+        assert_eq!(
+            config.adopt_cluster(ClusterId("22222222-2222-4222-8222-222222222222".into())),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(config.cluster, first);
+        assert_eq!(
+            parse(&[]).unwrap().adopt_cluster(first),
+            Err(Error::InvalidConfiguration)
+        );
+    }
+
+    #[test]
+    fn managed_mode_reserves_one_thread_for_authority() {
+        let mut unlimited = parse_managed(&[]).unwrap();
+        unlimited.reserve_control_thread().unwrap();
+        assert_eq!(unlimited.max_threads, DEFAULT_MAX_THREADS);
+        let mut capped = parse_managed(&[("RACER_MAX_THREADS", "6")]).unwrap();
+        capped.reserve_control_thread().unwrap();
+        assert_eq!(capped.max_threads, 5);
+        // A cap below the managed floor is raised to it, not rejected. The
+        // exact pair only fits after the raise, which proves the clamp.
+        let mut raised = parse_managed(&[("RACER_MAX_THREADS", "5")]).unwrap();
+        raised.io_workers = Some(1);
+        raised.crypto_helpers = Some(1);
+        raised.reserve_control_thread().unwrap();
+        assert_eq!(raised.max_threads, 5);
+        // An exact pair that no longer fits after reservation is rejected unchanged.
+        let mut exact = parse_managed(&[("RACER_MAX_THREADS", "7")]).unwrap();
+        exact.io_workers = Some(2);
+        exact.crypto_helpers = Some(2);
+        assert!(exact.reserve_control_thread().is_err());
+        assert_eq!(exact.max_threads, 7);
+        // The RDMA owner also needs its thread beside the control thread.
+        let mut rdma =
+            parse_managed(&[("RACER_MAX_THREADS", "8"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+        rdma.io_workers = Some(2);
+        rdma.crypto_helpers = Some(2);
+        assert!(rdma.reserve_control_thread().is_err());
+        let mut rdma =
+            parse_managed(&[("RACER_MAX_THREADS", "9"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+        rdma.io_workers = Some(2);
+        rdma.crypto_helpers = Some(2);
+        rdma.reserve_control_thread().unwrap();
+        assert_eq!(rdma.max_threads, 8);
+        assert!(parse(&[]).unwrap().reserve_control_thread().is_err());
+    }
+
+    /// v0.27.0 accepted a cap of 3 without RDMA and 4 with it. Managed mode
+    /// must still parse those values and raise them to the current floor, so
+    /// an old racer-settings cannot stop the upgrade.
+    #[test]
+    fn managed_mode_accepts_v027_thread_caps() {
+        for rdma in [false, true] {
+            let floor = MANAGED_MIN_THREADS + usize::from(rdma);
+            for cap in 3..=floor {
+                let mut config = parse_managed(&[
+                    ("RACER_MAX_THREADS", &cap.to_string()),
+                    ("RACER_ENABLE_RDMA", if rdma { "true" } else { "false" }),
+                ])
+                .unwrap();
+                config.reserve_control_thread().unwrap();
+                // One thread of the raised cap is withheld for control.
+                assert_eq!(config.max_threads, floor - 1, "rdma={rdma} cap={cap}");
             }
         }
-        assert_eq!(applied, Some(8));
+    }
 
-        // A duplicate announcement is refused, so wait for the count to stop moving
-        // before taking the baseline this test measures against.
-        let mut before = rejected();
-        loop {
-            std::thread::sleep(beat);
-            let now = rejected();
-            if now == before {
-                break;
-            }
-            before = now;
-        }
-        let refused = |n: u64| {
-            let end = std::time::Instant::now() + took;
-            while rejected() - before < n && std::time::Instant::now() < end {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            assert_eq!(rejected() - before, n);
+    /// Standalone mode has no control thread to reserve. A cap below the job,
+    /// Azure token, I/O, and crypto threads it needs fails worker planning
+    /// with a configuration error rather than a panic.
+    #[test]
+    fn unmanaged_cap_below_worker_needs_is_a_clean_error() {
+        let config = parse(&[("RACER_MAX_THREADS", "3"), ("RACER_ENABLE_RDMA", "false")]).unwrap();
+        assert!(!config.managed());
+        let topology = crate::affinity::EffectiveTopology {
+            cpus: (0..2)
+                .map(|cpu| crate::affinity::CpuLocation {
+                    cpu,
+                    package: 0,
+                    core: cpu,
+                    numa_node: Some(0),
+                })
+                .collect(),
+            quota: None,
+            nics: vec![],
         };
-        // Generation 8 again: not an advance, so it never reaches `apply`.
-        put(8, &|_| {});
-        refused(1);
-        // A shape change against the config now running.
-        put(9, &|c| c.volumes[0].extents[0].pages = 999);
-        refused(2);
-        put(10, &|_| {});
-        assert_eq!(rx.recv_timeout(took).unwrap(), 10);
-        refused(2);
+        assert!(matches!(
+            crate::worker::AffinityPlan::from_topology(&config, topology, &[]),
+            Err(Error::InvalidConfiguration)
+        ));
+    }
 
-        drop(t);
-        std::fs::remove_dir_all(&dir).unwrap();
+    /// The RDMA owner needs a thread beside I/O, crypto, the job thread, the
+    /// Azure token refresher, diagnostics, and managed control, so a lower
+    /// cap is raised to seven.
+    #[test]
+    fn managed_rdma_needs_seven_threads() {
+        let mut rdma =
+            parse_managed(&[("RACER_MAX_THREADS", "6"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+        rdma.io_workers = Some(1);
+        rdma.crypto_helpers = Some(1);
+        rdma.reserve_control_thread().unwrap();
+        assert_eq!(rdma.max_threads, 6);
+        let mut rdma =
+            parse_managed(&[("RACER_MAX_THREADS", "7"), ("RACER_ENABLE_RDMA", "true")]).unwrap();
+        rdma.reserve_control_thread().unwrap();
+        assert_eq!(rdma.max_threads, 6);
+        let mut plain =
+            parse_managed(&[("RACER_MAX_THREADS", "6"), ("RACER_ENABLE_RDMA", "false")]).unwrap();
+        plain.reserve_control_thread().unwrap();
+        assert_eq!(plain.max_threads, 5);
+    }
+
+    #[test]
+    fn thread_cap_funds_the_auxiliary_threads() {
+        let mut config = parse(&[]).unwrap();
+        config.io_workers = Some(1);
+        config.crypto_helpers = Some(1);
+        config.max_threads = AUXILIARY_THREADS + 2;
+        config.validate().unwrap();
+        config.max_threads = AUXILIARY_THREADS + 1;
+        assert!(config.validate().is_err());
+    }
+
+    fn parse(overrides: &[(&str, &str)]) -> Parsed {
+        let mut values = map(&[
+            ("RACER_CLUSTER_ID", "00000000-0000-4000-8000-000000000001"),
+            ("RACER_CONTROL_ENDPOINT", "https://control.example:7443"),
+        ]);
+        values.extend(map(overrides));
+        Config::from_map(&values)
+    }
+    #[test]
+    fn prefetch_settings_are_retired_and_constants() {
+        for name in [
+            "RACER_PREFETCH_MAX_BODY_BYTES",
+            "RACER_PREFETCH_MAX_REFS",
+            "RACER_PREFETCH_MAX_TICKETS",
+            "RACER_PREFETCH_MAX_TTL_SECS",
+            "RACER_PREFETCH_TICKET_RETENTION_SECS",
+            "RACER_PREFETCH_MAX_WAIT_SECS",
+            "RACER_PREFETCH_DEFAULT_PENDING_BYTES",
+            "RACER_PREFETCH_MAX_PENDING_BYTES",
+            "RACER_PREFETCH_NODE_PENDING_BYTES",
+            "RACER_PREFETCH_CONCURRENT_FILLS",
+            "RACER_PREFETCH_ORIGIN_BYTES_PER_SEC",
+            "RACER_PREFETCH_MAX_ATTEMPTS",
+        ] {
+            assert!(RETIRED.contains(&name), "{name}");
+            assert!(parse(&[(name, "1")]).is_ok(), "{name}");
+        }
+        let prefetch = crate::prefetch::Config::default();
+        assert_eq!(prefetch.max_body_bytes, 4194304);
+        assert_eq!(prefetch.max_refs, 16384);
+        assert_eq!(prefetch.max_tickets, 1024);
+        assert_eq!(prefetch.max_ttl_secs, 3600);
+        assert_eq!(prefetch.ticket_retention_secs, 300);
+        assert_eq!(prefetch.default_pending_bytes, 1 << 30);
+        assert_eq!(prefetch.max_pending_bytes, 16 << 30);
+        assert_eq!(prefetch.node_pending_bytes, 64 << 30);
+        assert_eq!(prefetch.concurrent_fills, 16);
+        assert_eq!(prefetch.max_attempts, 5);
+    }
+
+    #[test]
+    fn send_tag_pair_is_retired() {
+        assert!(RETIRED.contains(&"RACER_SEND_TAG_PAIR"));
+        for value in [
+            "8816d91d-e896-49bf-ba8a-da97ede93818,11111111-1111-4111-8111-111111111111",
+            "",
+            "a,b",
+        ] {
+            assert!(parse(&[("RACER_SEND_TAG_PAIR", value)]).is_ok());
+        }
+    }
+
+    #[test]
+    fn disk_admission_defaults_are_fixed() {
+        let defaults = parse(&[]).unwrap();
+        assert_eq!(defaults.admission_mode, AdmissionMode::SecondSight);
+        assert_eq!(defaults.admission_history_bytes.get(), 4 * MIB as usize);
+        assert_eq!(defaults.admission_period, Duration::from_secs(60));
+        for name in [
+            "RACER_ADMISSION_MODE",
+            "RACER_ADMISSION_HISTORY_BYTES",
+            "RACER_ADMISSION_PERIOD_SECS",
+        ] {
+            let config = parse(&[(name, "32")]).unwrap();
+            assert_eq!(config.admission_mode, AdmissionMode::SecondSight);
+            assert_eq!(config.admission_history_bytes.get(), 4 * MIB as usize);
+            assert_eq!(config.admission_period, Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn disk_admission_history_partition_does_not_multiply_node_budget() {
+        let config = parse(&[]).unwrap();
+        assert_eq!(config.admission_history_per_worker(8), Ok(512 * 1024));
+        for workers in [1, 2, 3, 8, 64] {
+            let share = config.admission_history_per_worker(workers).unwrap();
+            let policy = crate::retention::Retention::configured(
+                share,
+                config.admission_period,
+                true,
+                racer_io::Clock::host(),
+            )
+            .unwrap();
+            let allocated = policy.snapshot().filter_bits / 8;
+            assert_eq!(allocated, share / 32 * 32);
+            assert!(allocated * workers <= config.admission_history_bytes.get());
+        }
+        let maximum_history_workers = config.admission_history_bytes.get() / 32;
+        assert_eq!(
+            config.admission_history_per_worker(maximum_history_workers),
+            Ok(32)
+        );
+        assert!(
+            config
+                .admission_history_per_worker(maximum_history_workers + 1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn defaults_are_bounded_and_identity_is_unresolved() {
+        let config = parse(&[]).unwrap();
+        assert_eq!(config.max_threads, usize::MAX);
+        assert!(!config.allow_smt);
+        assert_eq!(config.node.0, UNRESOLVED_NODE_ID);
+        assert_eq!(
+            config.enable_rdma,
+            cfg!(feature = "rdma") && rdma_verbs::inventory().is_ok_and(|ports| !ports.is_empty())
+        );
+        assert_eq!(config.slab_bytes, None);
+        assert_eq!(config.segment_bytes, None);
+        assert_eq!(config.disk_page_entries, None);
+        assert_eq!(config.checkpoint_bytes, None);
+        assert_eq!(config.disk_percent, None);
+        assert_eq!(config.free_segment_reserve, 2);
+        assert!(config.diagnostics_listen.ip().is_loopback());
+        assert!(config.peer_tcp_nodelay);
+        assert!(config.memory_pressure);
+        assert_eq!(config.request_timeout, Duration::from_secs(30));
+        assert_eq!(config.peer_attempt_timeout, Duration::from_secs(30));
+        assert_eq!(
+            config.origin_connections_per_cache.get(),
+            DEFAULT_ORIGIN_CONNECTIONS_PER_CACHE
+        );
+        assert_eq!(config.limits.connections_per_neighbor.get(), 8);
+        config.validate().unwrap();
+        crate::app::Application::assemble(config).unwrap();
+        assert!(parse(&[("RACER_ENABLE_RDMA", "true"), ("RACER_MAX_THREADS", "8")]).is_ok());
+    }
+
+    #[test]
+    fn scaling_rejects_zero_workers_and_overflow() {
+        let limits = Limits::default();
+        assert_eq!(
+            crate::sizing::scale(&limits, 0),
+            Err(Error::InvalidConfiguration)
+        );
+        for (name, field) in [
+            (
+                "plaintext_bytes",
+                (|l: &Limits| l.plaintext_bytes) as fn(&Limits) -> NonZeroUsize,
+            ),
+            ("ciphertext_bytes", |l| l.ciphertext_bytes),
+            ("dirty_bytes", |l| l.dirty_bytes),
+            ("registered_bytes", |l| l.registered_bytes),
+            ("request_context_bytes", |l| l.request_context_bytes),
+            ("flights", |l| l.flights),
+            ("queue_entries", |l| l.queue_entries),
+            ("client_connections", |l| l.client_connections),
+            ("peer_connections", |l| l.peer_connections),
+            ("outbound_connections", |l| l.outbound_connections),
+            ("metadata_entries", |l| l.metadata_entries),
+        ] {
+            let workers = usize::MAX / field(&limits).get() + 1;
+            assert_eq!(
+                crate::sizing::scale(&limits, workers),
+                Err(Error::InvalidConfiguration),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_admission_defaults_are_fixed() {
+        let config = parse(&[]).unwrap();
+        assert_eq!(config.peer_admission.total, 4096);
+        assert_eq!(config.peer_admission.per_peer, 512);
+        assert_eq!(config.peer_admission.recovery, Duration::from_secs(1));
+        for name in [
+            "RACER_PEER_INFLIGHT_MAX",
+            "RACER_PEER_PER_NEIGHBOR_MAX",
+            "RACER_PEER_ADMISSION_RECOVERY_MS",
+        ] {
+            let config = parse(&[(name, "8")]).unwrap();
+            assert_eq!(config.peer_admission.total, 4096);
+            assert_eq!(config.peer_admission.per_peer, 512);
+            assert_eq!(config.peer_admission.recovery, Duration::from_secs(1));
+        }
+    }
+    #[test]
+    fn replica_selection_defaults_to_spread() {
+        use crate::read::candidates::ReplicaSelection;
+        assert_eq!(
+            parse(&[]).unwrap().replica_selection,
+            ReplicaSelection::Spread
+        );
+        for value in ["primary", "", "random"] {
+            assert_eq!(
+                parse(&[("RACER_REPLICA_SELECTION", value)])
+                    .unwrap()
+                    .replica_selection,
+                ReplicaSelection::Spread
+            );
+        }
+    }
+
+    #[test]
+    fn pprof_is_retired() {
+        assert!(RETIRED.contains(&"RACER_PPROF_ENABLED"));
+        assert!(parse(&[("RACER_PPROF_ENABLED", "true")]).is_ok());
+    }
+
+    #[test]
+    fn smt_defaults_to_physical_cores() {
+        assert!(!parse(&[]).unwrap().allow_smt);
+        assert!(!parse(&[("RACER_ALLOW_SMT", "true")]).unwrap().allow_smt);
+    }
+
+    #[test]
+    fn origin_connection_cap_is_independent_and_validated() {
+        let config = parse(&[
+            ("RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", "16"),
+            ("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "1"),
+        ])
+        .unwrap();
+        assert_eq!(config.origin_connections_per_cache.get(), 16);
+        assert_eq!(config.limits.connections_per_neighbor.get(), 1);
+        for value in ["", "0", "1025", "129", "-1", "1 ", "many"] {
+            assert!(
+                parse(&[("RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", value)]).is_err(),
+                "{value}"
+            );
+        }
+        assert!(
+            parse(&[
+                ("RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", "1024"),
+                ("RACER_CLIENT_CONNECTIONS", "1024")
+            ])
+            .is_ok()
+        );
+        let small = parse(&[("RACER_CLIENT_CONNECTIONS", "12")]).unwrap();
+        assert_eq!(small.origin_connections_per_cache.get(), 12);
+        assert!(
+            parse(&[
+                ("RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", "13"),
+                ("RACER_CLIENT_CONNECTIONS", "12")
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn origin_pool_keeps_metadata_headroom_under_outbound_saturation() {
+        use crate::admission::AdmissionPolicy;
+        use crate::admission::ResourceClass;
+        use flow_control::Policy;
+        let effective = |config: &Config| {
+            let outbound = AdmissionPolicy::new(config.limits.clone())
+                .limit(ResourceClass::OutboundConnection);
+            let cap = crate::app::origin_pool_capacity(
+                config.origin_connections_per_cache.get(),
+                outbound,
+            );
+            (cap, outbound)
+        };
+        // Stock budget: page GETs stop at cap - 1 active, before outbound
+        // admission is exhausted, so a HEAD can still open a connection.
+        let (cap, outbound) = effective(&parse(&[]).unwrap());
+        assert!(cap <= outbound, "{cap} > {outbound}");
+        assert!(cap - 1 < outbound);
+        // An explicit cap above outbound admission is bounded the same way.
+        let explicit = parse(&[("RACER_CACHE_ORIGIN_CONNECTIONS_PER_WORKER", "64")]).unwrap();
+        assert_eq!(effective(&explicit), (outbound, outbound));
+        // Large budgets keep the full default.
+        let large = parse(&[("RACER_CLIENT_CONNECTIONS", "16384")]).unwrap();
+        assert_eq!(effective(&large).0, DEFAULT_ORIGIN_CONNECTIONS_PER_CACHE);
+        assert_eq!(crate::app::origin_pool_capacity(8, 0), 1);
+    }
+
+    #[test]
+    fn diagnostics_accepts_expanded_pod_ip_of_either_family() {
+        for (address, expected) in [
+            ("192.0.2.1:9090", "192.0.2.1:9090"),
+            ("[192.0.2.1]:9090", "192.0.2.1:9090"),
+            ("[2001:db8::1]:9090", "[2001:db8::1]:9090"),
+        ] {
+            let config = parse(&[("RACER_DIAGNOSTICS_LISTEN", address)]).unwrap();
+            assert_eq!(config.diagnostics_listen, expected.parse().unwrap());
+            assert_eq!(config.node.0, UNRESOLVED_NODE_ID);
+        }
+        for address in [
+            "[$(RACER_POD_IP)]:9090",
+            "[]:9090",
+            "[localhost]:9090",
+            "[192.0.2.1]:0",
+            "[192.0.2.1]:65536",
+            "[192.0.2.1]:+9090",
+            "[224.0.0.1]:9090",
+            "[255.255.255.255]:9090",
+            "[::ffff:192.0.2.1]:9090",
+            "[fe80::1%eth0]:9090",
+            "[ff02::1]:9090",
+            "[192.0.2.1]:7443",
+        ] {
+            assert!(
+                parse(&[("RACER_DIAGNOSTICS_LISTEN", address)]).is_err(),
+                "{address}"
+            );
+        }
+        assert!(
+            parse(&[
+                ("RACER_PEER_LISTEN", "0.0.0.0:9090"),
+                ("RACER_DIAGNOSTICS_LISTEN", "[192.0.2.1]:9091"),
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn peer_accepts_expanded_pod_ip_of_either_family() {
+        for (address, expected) in [
+            ("192.0.2.1:7443", "192.0.2.1:7443"),
+            ("[192.0.2.1]:7443", "192.0.2.1:7443"),
+            ("[2001:db8::1]:7443", "[2001:db8::1]:7443"),
+            ("[192.0.2.1]:65535", "192.0.2.1:65535"),
+        ] {
+            let config = parse(&[("RACER_PEER_LISTEN", address)]).unwrap();
+            assert_eq!(config.peer_listen, expected.parse().unwrap());
+            assert_eq!(config.node.0, UNRESOLVED_NODE_ID);
+        }
+        assert_eq!(
+            parse(&[]).unwrap().peer_listen,
+            "0.0.0.0:7443".parse().unwrap()
+        );
+        for address in [
+            "[$(RACER_POD_IP)]:7443",
+            "[]:7443",
+            "[localhost]:7443",
+            "[192.0.2.1]:0",
+            "[192.0.2.1]:65536",
+            "[192.0.2.1]:+7443",
+            "[192.0.2.1]:7443extra",
+            "[[192.0.2.1]]:7443",
+            "[224.0.0.1]:7443",
+            "[255.255.255.255]:7443",
+            "[::ffff:192.0.2.1]:7443",
+            "[fe80::1%eth0]:7443",
+            "[ff02::1]:7443",
+            "2001:db8::1:7443",
+        ] {
+            assert!(
+                parse(&[("RACER_PEER_LISTEN", address)]).is_err(),
+                "{address}"
+            );
+        }
+        for ip in ["192.0.2.1", "2001:db8::1"] {
+            let peer = format!("[{ip}]:9090");
+            let diagnostics = format!("[{ip}]:9091");
+            assert!(
+                parse(&[
+                    ("RACER_PEER_LISTEN", &peer),
+                    ("RACER_DIAGNOSTICS_LISTEN", &diagnostics),
+                ])
+                .is_ok()
+            );
+            assert!(
+                parse(&[
+                    ("RACER_PEER_LISTEN", &peer),
+                    ("RACER_DIAGNOSTICS_LISTEN", &peer),
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    fn peer_listener_round_trip(ip: &str) {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::net::TcpStream;
+
+        let address = format!("[{ip}]:7443");
+        let mut config = parse(&[("RACER_PEER_LISTEN", &address)]).unwrap();
+        assert_eq!(config.peer_listen.ip(), ip.parse::<IpAddr>().unwrap());
+        // Production rejects port zero. Allocate an ephemeral test port after
+        // configuration validation, using the same exact bind as PeerServer.
+        config.peer_listen.set_port(0);
+        let listener = TcpListener::bind(config.peer_listen).unwrap();
+        let bound = listener.local_addr().unwrap();
+        assert_eq!(bound.ip(), config.peer_listen.ip());
+        let mut client = TcpStream::connect_timeout(&bound, Duration::from_secs(2)).unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(b"peer").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        assert_eq!(accepted.local_addr().unwrap(), bound);
+        accepted
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut body = [0; 4];
+        accepted.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"peer");
+    }
+
+    #[test]
+    fn peer_listener_binds_exact_ipv4() {
+        peer_listener_round_trip("127.0.0.1");
+    }
+
+    #[test]
+    fn peer_listener_binds_exact_ipv6() {
+        peer_listener_round_trip("::1");
+    }
+
+    #[test]
+    fn required_identity_and_lookup_errors_fail_closed() {
+        // Without static control, the cluster stays unresolved until bootstrap.
+        assert_eq!(
+            Config::from_lookup(|_| Ok(None)).unwrap().cluster.0,
+            UNRESOLVED_CLUSTER_ID
+        );
+        assert_eq!(
+            Config::from_lookup(|_| Err(Error::InvalidConfiguration))
+                .err()
+                .unwrap()
+                .name,
+            TABLE[0].name
+        );
+        for value in [
+            "",
+            "node-name",
+            "00000000-0000-0000-0000-000000000000",
+            "00000000-0000-4000-8000-00000000000A",
+        ] {
+            assert!(parse(&[("RACER_CLUSTER_ID", value)]).is_err(), "{value}");
+        }
+        assert!(parse(&[("RACER_DISK_PAGE_ENTRIES", "")]).is_err());
+        let mut config = parse(&[]).unwrap();
+        config.node = NodeId("node-name".into());
+        assert!(config.validate().is_err());
+        config.node = NodeId("00000000-0000-4000-8000-000000000002".into());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn numeric_and_boolean_parsing_is_strict() {
+        assert_eq!(parse(&[]).unwrap().disk_page_entries, None);
+        for value in ["0", "-1", "+4", "4.0"] {
+            assert!(parse(&[("RACER_DISK_PAGE_ENTRIES", value)]).is_err());
+        }
+        let config = parse(&[
+            ("RACER_METADATA_ENTRIES", "32"),
+            ("RACER_DISK_PAGE_ENTRIES", "8192"),
+        ])
+        .unwrap();
+        assert_eq!(config.disk_page_entries.unwrap().get(), 8192);
+        assert_eq!(config.limits.metadata_entries.get(), 32);
+        for value in [
+            "",
+            " 8",
+            "8 ",
+            "+8",
+            "-8",
+            "8MiB",
+            "1.5",
+            "18446744073709551616",
+            "8\n",
+        ] {
+            assert!(parse(&[("RACER_MAX_THREADS", value)]).is_err(), "{value:?}");
+        }
+        for value in ["TRUE", "1", "yes", " false"] {
+            assert!(parse(&[("RACER_ENABLE_RDMA", value)]).is_err());
+        }
+        // The table keeps the lowest cap an earlier release accepted, so
+        // only 0 through 2 are below it.
+        for value in ["0", "1", "2"] {
+            assert!(parse(&[("RACER_MAX_THREADS", value)]).is_err());
+        }
+        for value in [3, 4, 7, 257, usize::MAX] {
+            assert_eq!(
+                parse(&[("RACER_MAX_THREADS", &value.to_string())])
+                    .unwrap()
+                    .max_threads,
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_and_listener_validation_precedes_network_io() {
+        for url in [
+            "https://control.example",
+            "https://localhost:443/",
+            "https://127.0.0.1:7443",
+            "https://[::1]:7443/",
+        ] {
+            assert!(parse(&[("RACER_CONTROL_ENDPOINT", url)]).is_ok(), "{url}");
+        }
+        for url in [
+            "http://control.example",
+            "https://",
+            "https://user@host",
+            "https://host/path",
+            "https://host//",
+            "https://host?x",
+            "https://host#x",
+            "https://host:0",
+            "https://host:65536",
+            "https://host:+443",
+            "https://bad host",
+            "https://host\r\nX: y",
+            "https://host\\evil",
+            "https://%68ost",
+            "https://[::]",
+            "https://[::1",
+            "https://::1",
+            "https://0.0.0.0",
+            "https://-host",
+            "https://host..example",
+        ] {
+            assert!(
+                parse(&[("RACER_CONTROL_ENDPOINT", url)]).is_err(),
+                "{url:?}"
+            );
+        }
+        for address in [
+            "localhost:7443",
+            "127.0.0.1:0",
+            "224.0.0.1:7443",
+            "255.255.255.255:7443",
+            "[ff02::1]:7443",
+            "[::ffff:127.0.0.1]:7443",
+        ] {
+            assert!(
+                parse(&[("RACER_PEER_LISTEN", address)]).is_err(),
+                "{address}"
+            );
+        }
+        assert!(parse(&[("RACER_DIAGNOSTICS_LISTEN", "127.0.0.1:7443")]).is_err());
+        assert!(parse(&[("RACER_PEER_LISTEN", "[::]:7443")]).is_ok());
+    }
+
+    #[test]
+    fn paths_are_absolute_canonical_and_separate_without_filesystem_access() {
+        for name in [
+            "RACER_CONTROL_TRUST_BUNDLE",
+            "RACER_CONTROL_TOKEN",
+            "RACER_IDENTITY_DIRECTORY",
+            "RACER_SLAB_DIRECTORY",
+        ] {
+            for path in [
+                "",
+                "relative/path",
+                "/",
+                "/safe/../keys",
+                "/safe/./keys",
+                "/safe//keys",
+                "/safe/keys/",
+                "/safe/\0keys",
+            ] {
+                assert!(parse(&[(name, path)]).is_err(), "{name}: {path:?}");
+            }
+        }
+        for path in [
+            "/etc/racer/trust/ca.crt",
+            "/etc/racer/trust",
+            "/etc/racer",
+            "/var/lib/racer/slabs",
+            "/var/lib/racer",
+            "/etc/racer/trust/ca.crt/private",
+        ] {
+            assert!(
+                parse(&[("RACER_IDENTITY_DIRECTORY", path)]).is_err(),
+                "{path}"
+            );
+        }
+        assert!(
+            parse(&[
+                ("RACER_IDENTITY_DIRECTORY", "/absent-config-test/identity"),
+                ("RACER_SLAB_DIRECTORY", "/absent-config-test/slabs")
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[(
+                "RACER_CONTROL_TRUST_BUNDLE",
+                &format!("/{}", "a".repeat(256))
+            )])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn slab_directories_are_separate_paths_spread_over_workers() {
+        let config = parse(&[]).unwrap();
+        assert!(config.slab_directories.is_empty());
+        assert_eq!(config.slab_directories().len(), 1);
+        assert_eq!(config.slab_directories()[0], config.slab_directory);
+        assert_eq!(
+            config.slab_directory_for(crate::model::WorkerId(7)),
+            config.slab_directory.as_path()
+        );
+        let config = parse(&[(
+            "RACER_SLAB_DIRECTORIES",
+            "/mnt/disk-a/racer, /mnt/disk-b/racer,/var/lib/racer/slabs",
+        )])
+        .unwrap();
+        assert_eq!(config.slab_directories().len(), 3);
+        assert_eq!(
+            config.slab_directory_for(crate::model::WorkerId(1)),
+            Path::new("/mnt/disk-b/racer")
+        );
+        assert_eq!(
+            config.slab_directory_for(crate::model::WorkerId(5)),
+            Path::new("/var/lib/racer/slabs")
+        );
+        for directories in [
+            "relative/slabs",
+            "/mnt/a,",
+            "/mnt/a,/mnt/a",
+            "/mnt/a,/mnt/a/b",
+            "/var/lib/racer/slabs/a",
+            "/var/lib/racer",
+            "/var/lib/racer/identity/private/slabs",
+        ] {
+            assert!(
+                parse(&[("RACER_SLAB_DIRECTORIES", directories)]).is_err(),
+                "{directories}"
+            );
+        }
+    }
+
+    #[test]
+    fn geometry_includes_aead_and_envelope_and_preserves_a_writable_segment() {
+        let minimum = PAGE_BYTES + 16 + MAX_HEADER_BYTES as u64;
+        let geometry = |segment: u64| {
+            parse(&[
+                ("RACER_SEGMENT_BYTES", &segment.to_string()),
+                ("RACER_SLAB_BYTES_PER_WORKER", &(segment * 3).to_string()),
+            ])
+        };
+        geometry(minimum).unwrap();
+        assert_eq!(
+            geometry(minimum - 1).err().unwrap().name,
+            "RACER_SEGMENT_BYTES"
+        );
+        for (name, value) in [
+            ("RACER_SEGMENT_BYTES", "0"),
+            ("RACER_SLAB_BYTES_PER_WORKER", "0"),
+            ("RACER_SEGMENT_BYTES", "16777216"),
+            ("RACER_SLAB_BYTES_PER_WORKER", "1073741825"),
+            ("RACER_FREE_SEGMENT_RESERVE_PER_WORKER", "0"),
+            ("RACER_SLAB_BYTES_PER_WORKER", "18446744073709551615"),
+            (
+                "RACER_FREE_SEGMENT_RESERVE_PER_WORKER",
+                "18446744073709551615",
+            ),
+            // An unset segment follows the slab: 64 MiB below 2 GiB, which
+            // 300 MiB is not a multiple of, and 128 MiB is too few of.
+            ("RACER_SLAB_BYTES_PER_WORKER", "314572800"),
+            ("RACER_SLAB_BYTES_PER_WORKER", "134217728"),
+            ("RACER_DISK_PERCENT", "0"),
+            ("RACER_DISK_PERCENT", "96"),
+        ] {
+            assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
+        }
+        let reserve = |reserve: &str| {
+            parse(&[
+                ("RACER_SLAB_BYTES_PER_WORKER", "17179869184"),
+                ("RACER_SEGMENT_BYTES", "1073741824"),
+                ("RACER_FREE_SEGMENT_RESERVE_PER_WORKER", reserve),
+            ])
+        };
+        assert!(reserve("15").is_ok());
+        assert!(reserve("16").is_err());
+        // Without a slab size, startup sizes the slab to fit the reserve.
+        assert!(parse(&[("RACER_FREE_SEGMENT_RESERVE_PER_WORKER", "16")]).is_ok());
+        let config = parse(&[("RACER_SLAB_BYTES_PER_WORKER", "4294967296")]).unwrap();
+        assert_eq!(config.segment_bytes, None);
+        assert_eq!(
+            crate::store::layout::segment_for(config.slab_bytes.unwrap()),
+            256 * MIB
+        );
+        assert_eq!(
+            parse(&[("RACER_DISK_PERCENT", "95")]).unwrap().disk_percent,
+            Some(95)
+        );
+    }
+
+    #[test]
+    fn budgets_require_page_window_and_control_progress() {
+        for (name, value) in [
+            ("RACER_PLAINTEXT_BYTES", "16777216"),
+            ("RACER_CIPHERTEXT_BYTES", "16777216"),
+            ("RACER_DIRTY_BYTES", "16777216"),
+            ("RACER_REQUEST_CONTEXT_BYTES", "32768"),
+            ("RACER_QUEUE_ENTRIES", "1"),
+            ("RACER_FLIGHTS", "0"),
+            ("RACER_RANGE_WINDOW_PAGES", "16"),
+            ("RACER_PLAINTEXT_BYTES", "18446744073709551615"),
+            ("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "129"),
+            ("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "65"),
+            ("RACER_PEER_CONNECTIONS", "0"),
+            ("RACER_PEER_CONNECTIONS", "65537"),
+        ] {
+            assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
+        }
+        // Neighbor connections are bounded by outbound connections, not client connections.
+        let mut wide = parse(&[
+            ("RACER_NEIGHBOR_CONNECTIONS_PER_WORKER", "64"),
+            ("RACER_CLIENT_CONNECTIONS", "8"),
+        ])
+        .unwrap();
+        wide.limits.connections_per_neighbor = NonZeroUsize::new(65).unwrap();
+        wide.limits.outbound_connections = NonZeroUsize::new(128).unwrap();
+        wide.validate().unwrap();
+        assert_eq!(wide.limits.outbound_connections.get(), 128);
+        assert_eq!(wide.limits.peer_connections.get(), 2048);
+        let mut narrow = parse(&[]).unwrap();
+        narrow.limits.connections_per_neighbor = NonZeroUsize::new(9).unwrap();
+        narrow.limits.outbound_connections = NonZeroUsize::new(8).unwrap();
+        assert!(narrow.validate().is_err());
+        let mut flights = parse(&[]).unwrap();
+        flights.limits.flights = NonZeroUsize::new(65536).unwrap();
+        flights.limits.waiters_per_flight = NonZeroUsize::new(4096).unwrap();
+        assert!(flights.validate().is_err());
+        assert!(
+            parse(&[
+                ("RACER_ENABLE_RDMA", "true"),
+                ("RACER_REGISTERED_BYTES", "16777216")
+            ])
+            .is_err()
+        );
+        assert!(parse(&[("RACER_REGISTERED_BYTES", "1")]).is_ok());
+        assert!(
+            parse(&[
+                ("RACER_PLAINTEXT_BYTES", "68719476736"),
+                ("RACER_CIPHERTEXT_BYTES", "68719476736"),
+                ("RACER_DIRTY_BYTES", "68719476736"),
+                ("RACER_REGISTERED_BYTES", "68719476736"),
+            ])
+            .is_err()
+        );
+        let mut config = parse(&[]).unwrap();
+        let window = config.limits.range_window_pages.get();
+        config.limits.plaintext_bytes =
+            NonZeroUsize::new((window + 1) * PAGE_BYTES as usize).unwrap();
+        config.limits.ciphertext_bytes =
+            NonZeroUsize::new((window + 1) * (PAGE_BYTES as usize + 16) + MAX_HEADER_BYTES)
+                .unwrap();
+        config.validate().unwrap();
+        config.limits.ciphertext_bytes =
+            NonZeroUsize::new(config.limits.ciphertext_bytes.get() - 1).unwrap();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn timeouts_are_positive_bounded_and_stall_fits_request() {
+        for (name, value) in [
+            ("RACER_REQUEST_TIMEOUT_MS", "0"),
+            ("RACER_REQUEST_TIMEOUT_MS", "86400001"),
+            ("RACER_READER_STALL_TIMEOUT_MS", "0"),
+            ("RACER_READER_STALL_TIMEOUT_MS", "30001"),
+            ("RACER_SHUTDOWN_TIMEOUT_MS", "0"),
+            ("RACER_SHUTDOWN_TIMEOUT_MS", "3600001"),
+            ("RACER_REQUEST_TIMEOUT_MS", "18446744073709551615"),
+        ] {
+            assert!(parse(&[(name, value)]).is_err(), "{name}={value}");
+        }
+        assert!(
+            parse(&[
+                ("RACER_REQUEST_TIMEOUT_MS", "1"),
+                ("RACER_READER_STALL_TIMEOUT_MS", "1"),
+                ("RACER_SHUTDOWN_TIMEOUT_MS", "1")
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rdma_page_timeout_defaults_to_five_seconds() {
+        let config = parse(&[]).unwrap();
+        assert_eq!(config.rdma_page_timeout, Duration::from_secs(5));
+        for value in ["750", "0", "60001"] {
+            assert_eq!(
+                parse(&[("RACER_RDMA_PAGE_TIMEOUT_MS", value)])
+                    .unwrap()
+                    .rdma_page_timeout,
+                Duration::from_secs(5)
+            );
+        }
+        // The RDMA connection manager port is fixed; an old setting is ignored.
+        assert!(parse(&[("RACER_RDMA_CM_PORT", "0")]).is_ok());
+    }
+
+    #[test]
+    fn peer_attempt_timeout_is_independent_and_validates_programmatic_config() {
+        let mut config = parse(&[
+            ("RACER_REQUEST_TIMEOUT_MS", "10"),
+            ("RACER_READER_STALL_TIMEOUT_MS", "1"),
+        ])
+        .unwrap();
+        assert_eq!(config.peer_attempt_timeout, Duration::from_secs(30));
+        config.validate().unwrap();
+        config.peer_attempt_timeout = Duration::from_secs(6);
+        assert_eq!(config.peer_attempt_timeout, Duration::from_secs(6));
+        config.validate().unwrap();
+        for value in ["0", "86400001"] {
+            assert!(
+                parse(&[("RACER_PEER_ATTEMPT_TIMEOUT_MS", value)])
+                    .unwrap()
+                    .peer_attempt_timeout
+                    == Duration::from_secs(30)
+            );
+        }
+        config.reader_stall_timeout = Duration::from_millis(11);
+        assert!(config.validate().is_err());
+    }
+
+    // Embedded cluster control settings (ported from the authority crate's own
+    // environment parser, which this table replaced).
+
+    fn managed_env(extra: &[(&str, &str)]) -> Parsed {
+        let mut values = map(&[
+            ("RACER_NAMESPACE", "racer-system"),
+            ("RACER_POD_NAME", "racer-abc"),
+            ("RACER_POD_UID", "11111111-1111-4111-8111-111111111111"),
+            ("RACER_NODE_NAME", "node-a"),
+            ("RACER_POD_IP", "10.0.0.5"),
+            ("KUBERNETES_SERVICE_HOST", "10.96.0.1"),
+        ]);
+        for (key, value) in extra {
+            values.insert((*key).into(), (*value).into());
+        }
+        Config::from_map(&values)
+    }
+
+    fn control(extra: &[(&str, &str)]) -> racer_authority::Config {
+        managed_env(extra).unwrap().authority.unwrap()
+    }
+
+    #[test]
+    fn authority_is_absent_without_a_namespace() {
+        assert!(parse_managed(&[]).unwrap().authority.is_none());
+        assert!(parse(&[]).unwrap().authority.is_none());
+    }
+
+    #[test]
+    fn authority_defaults() {
+        let config = managed_env(&[]).unwrap();
+        let c = config.authority.as_ref().unwrap();
+        assert_eq!(c.seats, racer_authority::SeatPolicy::Auto);
+        // Every listener binds the Pod IP at its fixed port.
+        let pod_ip: IpAddr = "10.0.0.5".parse().unwrap();
+        assert_eq!(c.control_listen, SocketAddr::new(pod_ip, 8443));
+        assert_eq!(config.peer_listen, SocketAddr::new(pod_ip, 8082));
+        assert_eq!(config.diagnostics_listen, SocketAddr::new(pod_ip, 9090));
+        assert_eq!(
+            config.identity_directory,
+            PathBuf::from("/var/lib/racer/identity/private")
+        );
+        assert_eq!(
+            config.origin.azure_federated_token_file,
+            Some(PathBuf::from(AZURE_FEDERATED_TOKEN_FILE))
+        );
+        assert_eq!(c.api_server, "10.96.0.1:443");
+        assert_eq!(c.daemonset, "racer");
+        // One control token serves the dataplane and control seats.
+        assert_eq!(c.control_token, config.service_account_token);
+        assert_eq!(
+            c.control_token,
+            PathBuf::from(MANAGED_SERVICE_ACCOUNT_TOKEN)
+        );
+        // The published peer port is the peer listener's port.
+        assert_eq!(c.peer_port, 8082);
+        let c = control(&[("RACER_PEER_LISTEN", "[10.0.0.5]:7443")]);
+        assert_eq!(c.peer_port, 7443);
+        // IPv6 Pod IPs bind the same ports.
+        let v6 = managed_env(&[("RACER_POD_IP", "fd00::5")]).unwrap();
+        assert_eq!(v6.peer_listen, "[fd00::5]:8082".parse().unwrap());
+        let c = v6.authority.unwrap();
+        assert_eq!(c.control_listen, "[fd00::5]:8443".parse().unwrap());
+    }
+
+    #[test]
+    fn authority_retained_page_keys() {
+        let c = control(&[]);
+        assert_eq!(
+            c.rotation.retained_page_keys,
+            racer_authority::rules::keyring::DEFAULT_RETAINED_PAGE_KEYS
+        );
+        assert_eq!(c.rotation, racer_authority::Rotation::default());
+        for (value, want) in [("1", 1), ("16", 16)] {
+            let c = control(&[("RACER_RETAINED_PAGE_KEYS", value)]);
+            assert_eq!(c.rotation.retained_page_keys, want);
+        }
+        for bad in ["0", "17", "x"] {
+            assert_eq!(
+                managed_env(&[("RACER_RETAINED_PAGE_KEYS", bad)])
+                    .err()
+                    .unwrap()
+                    .name,
+                "RACER_RETAINED_PAGE_KEYS"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_page_bytes_is_ignored() {
+        // Pages are fixed at 16 MiB; the old setting is retired and ignored.
+        for value in ["16777216", "4096", "x"] {
+            assert_eq!(
+                control(&[("RACER_PAGE_BYTES", value)]).peer_port,
+                control(&[]).peer_port
+            );
+        }
+    }
+
+    #[test]
+    fn authority_seats_and_ipv6_api() {
+        let c = control(&[
+            ("RACER_CONTROL_SEATS", "5"),
+            ("KUBERNETES_SERVICE_HOST", "fd00::1"),
+        ]);
+        assert_eq!(c.seats, racer_authority::SeatPolicy::Fixed(5));
+        assert_eq!(c.api_server, "[fd00::1]:443");
+        for bad in ["0", "17", "05", "x"] {
+            assert_eq!(
+                managed_env(&[("RACER_CONTROL_SEATS", bad)])
+                    .err()
+                    .unwrap()
+                    .name,
+                "RACER_CONTROL_SEATS"
+            );
+        }
+    }
+
+    #[test]
+    fn authority_listeners_accept_both_pod_ip_families() {
+        for ip in ["10.244.2.3", "fd00:10:244::3"] {
+            let control_listen = format!("[{ip}]:8443");
+            let c = control(&[
+                ("RACER_POD_IP", ip),
+                ("RACER_CONTROL_LISTEN", &control_listen),
+            ]);
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(c.control_listen, SocketAddr::new(ip, 8443));
+        }
+    }
+
+    #[test]
+    fn authority_listener_address_validation() {
+        for address in ["127.0.0.1:0", "[127.0.0.1]:0", "[::1]:0", ":0"] {
+            let c = control(&[("RACER_CONTROL_LISTEN", address)]);
+            assert_eq!(c.control_listen.port(), 0);
+        }
+        for bad in [
+            "[10.244.2.3:8443",
+            "10.244.2.3]:8443",
+            "[10.244.2.3]:+8443",
+            "[10.244.2.3]:8443extra",
+            "[10.244.2.3]:65536",
+            "[10.244.2.3]:",
+            "[not-an-ip]:8443",
+            "[]:8443",
+            "fd00:10:244::3:8443",
+        ] {
+            let name = "RACER_CONTROL_LISTEN";
+            assert_eq!(
+                managed_env(&[(name, bad)]).err().unwrap().name,
+                name,
+                "{name}={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn authority_missing_identity_fails_by_name() {
+        let mut values = map(&[
+            ("RACER_NAMESPACE", "racer-system"),
+            ("RACER_POD_NAME", "racer-abc"),
+            ("RACER_NODE_NAME", "node-a"),
+            ("RACER_POD_IP", "10.0.0.5"),
+            ("KUBERNETES_SERVICE_HOST", "10.96.0.1"),
+        ]);
+        assert_eq!(
+            Config::from_map(&values).err().unwrap().name,
+            "RACER_POD_UID"
+        );
+        values.insert("RACER_POD_UID".into(), "not-a-uid".into());
+        assert_eq!(
+            Config::from_map(&values).err().unwrap().name,
+            "RACER_POD_UID"
+        );
+        assert_eq!(
+            managed_env(&[("RACER_POD_IP", "nope")]).err().unwrap().name,
+            "RACER_POD_IP"
+        );
+        assert_eq!(
+            managed_env(&[("RACER_NAMESPACE", "Upper")])
+                .err()
+                .unwrap()
+                .name,
+            "RACER_NAMESPACE"
+        );
+        assert_eq!(
+            managed_env(&[("KUBERNETES_SERVICE_PORT", "x")])
+                .err()
+                .unwrap()
+                .name,
+            "KUBERNETES_SERVICE_PORT"
+        );
+    }
+
+    #[test]
+    fn origin_settings_come_from_the_table() {
+        let config = parse(&[
+            ("RACER_ORIGIN_TRUST_BUNDLE", "/etc/origin.pem"),
+            ("RACER_AZURE_AUTHORITY_HOST", "https://login.example/"),
+            ("RACER_AZURE_FEDERATED_TOKEN_FILE", "/var/run/azure/token"),
+        ])
+        .unwrap();
+        assert_eq!(
+            config.origin,
+            OriginSettings {
+                trust_bundle: "/etc/origin.pem".into(),
+                azure_authority_host: "https://login.example/".into(),
+                azure_federated_token_file: Some("/var/run/azure/token".into()),
+            }
+        );
+        // Empty selects the default, as Kubernetes may expand absent values.
+        let config = parse(&[
+            ("RACER_ORIGIN_TRUST_BUNDLE", ""),
+            ("RACER_AZURE_AUTHORITY_HOST", ""),
+            ("RACER_AZURE_FEDERATED_TOKEN_FILE", ""),
+        ])
+        .unwrap();
+        assert_eq!(config.origin, OriginSettings::default());
+        for (name, value) in [
+            ("RACER_ORIGIN_TRUST_BUNDLE", "relative.pem"),
+            ("RACER_AZURE_AUTHORITY_HOST", "login.example/"),
+            ("RACER_AZURE_FEDERATED_TOKEN_FILE", "token"),
+        ] {
+            assert_eq!(parse(&[(name, value)]).err().unwrap().name, name);
+        }
+    }
+
+    #[test]
+    fn markdown_and_json_cover_every_variable() {
+        let markdown = spec::markdown(TABLE);
+        let json = spec::json(TABLE, RETIRED, &empty_is_unset);
+        for var in TABLE {
+            assert_eq!(
+                markdown.contains(&format!("| `{}` |", var.name)),
+                var.tier != spec::Tier::Hidden,
+                "{}",
+                var.name
+            );
+            let retired = format!("{{\"name\": \"{}\", \"retired\": true}}", var.name);
+            assert_eq!(
+                json.contains(&retired),
+                var.tier == spec::Tier::Hidden,
+                "{}",
+                var.name
+            );
+            assert!(
+                json.contains(&format!("\"name\": \"{}\"", var.name)),
+                "{}",
+                var.name
+            );
+        }
+        for name in RETIRED {
+            assert!(json.contains(&format!("{{\"name\": \"{name}\", \"retired\": true}}")));
+        }
+        assert!(!json.contains(spec::TEST_OVERRIDES));
+        assert!(!markdown.contains('\u{2014}'));
     }
 }

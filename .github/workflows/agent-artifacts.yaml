@@ -12,8 +12,8 @@ name: unbounded agent offline artifacts
 #
 #   ghcr.io/azure/unbounded/bootstrap-artifacts:v0.4.0-k8s-v1.34.2
 #
-# The main release workflow calls this workflow after GoReleaser creates the
-# draft release. Manual dispatch can publish OCI and Actions artifacts without
+# The main release workflow calls this workflow once its `version` job has
+# opened the draft release. Manual dispatch can publish OCI and Actions artifacts without
 # a release, or target an existing release explicitly.
 on:
   workflow_call:
@@ -49,11 +49,11 @@ on:
         required: false
         type: string
       kubernetes_versions:
-        description: "Kubernetes versions to publish. Accepts comma, space, or newline separated values. Defaults to hack/cmd/agent-artifacts-builder/kubernetes-versions.txt."
+        description: "Kubernetes versions to publish. Accepts comma, space, or newline separated values. Defaults to the builder's kubernetes-versions.txt."
         required: false
         type: string
       rootfs_images:
-        description: "Tagged rootfs OCI images to export. Accepts comma, space, or newline separated values. Defaults to hack/cmd/agent-artifacts-builder/rootfs-images.txt."
+        description: "Tagged rootfs OCI images to export. Accepts comma, space, or newline separated values. Defaults to the builder's rootfs-images.txt."
         required: false
         type: string
 
@@ -78,13 +78,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
       - name: Build agent artifacts builder
-        run: go build -o bin/agent-artifacts-builder ./hack/cmd/agent-artifacts-builder/main.go
+        run: go build -o bin/agent-artifacts-builder ./cmd/agent-artifacts-builder/main.go
 
       - name: Resolve publish inputs
         id: resolve
@@ -104,7 +104,7 @@ jobs:
         run: echo "REGISTRY=${REGISTRY,,}" >> "$GITHUB_ENV"
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -146,14 +146,14 @@ jobs:
             --clobber
 
       - name: Upload rootfs OCI layout archives
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rootfs-oci-layouts
           path: dist/rootfs/
           retention-days: 7
 
       - name: Upload bootstrap archives
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bootstrap-artifacts
           path: dist/bootstrap-artifacts/

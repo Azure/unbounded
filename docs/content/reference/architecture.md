@@ -12,7 +12,7 @@ central control plane. It adds:
 
 - **CRD-driven lifecycle management** for remote machines (`Machine`).
 - **Two provisioning paths**: SSH-based (machina) and PXE-based (metalman).
-- **Cross-site networking** via WireGuard tunnels ([unbounded-net]({{< relref "concepts/networking" >}})).
+- **Cross-site networking** via WireGuard tunnels ([unbounded-net](https://unbounded-cloud.io/concepts/networking/)).
 
 ![Architecture overview: Control-Plane Cluster with machina and metalman controllers, provisioning Remote Nodes via SSH and Bare-Metal Nodes via PXE, connected through WireGuard Gateway Nodes](../../img/architecture-overview.svg)
 
@@ -28,9 +28,13 @@ namespace. Built on controller-runtime.
 - Watches `Machine` and `Node` resources.
 - Provisions remote hosts over SSH: TCP probe, SSH connect (direct or via
   bastion), copy and execute an install script.
-- Detects the corresponding Node by the label
-  `unbounded-cloud.io/machine=<name>` and transitions the Machine phase to
-  Ready.
+- Sets kubelet's Node name during SSH provisioning to the nonempty
+  `spec.kubernetes.nodeRef.name`, if supplied, or to the Machine name.
+  The host's OS hostname is unchanged.
+- Detects the corresponding Node by the explicit Node reference, or by the
+  Machine name when the reference is absent, and transitions the Machine phase
+  to Ready. Existing differently named Nodes require an explicit Node reference;
+  they are not automatically renamed or rebound.
 
 **Startup resolution:** resolves API server address from
 `KUBERNETES_SERVICE_HOST`, cluster CA from the `kube-root-ca.crt` ConfigMap,
@@ -40,9 +44,11 @@ service host to a public FQDN.
 
 **Configuration:** ConfigMap mounted at `/etc/machina/config.yaml`
 (`metricsAddr`, `probeAddr`, `enableLeaderElection`, `maxConcurrentReconciles`,
-`provisioningTimeout`). The Go code defaults `maxConcurrentReconciles` to 10,
+`provisioningTimeout`, `experimentalContainerIsolation`). The Go code defaults `maxConcurrentReconciles` to 10,
 but the shipped ConfigMap (rendered from `deploy/machina/03-config.yaml.tmpl`) sets it to 50.
-`provisioningTimeout` defaults to 5 minutes.
+`provisioningTimeout` defaults to 5 minutes. `experimentalContainerIsolation`
+(default false) enables the experimental `container` isolation mode; see
+[Isolation modes](https://unbounded-cloud.io/reference/agent/isolation/).
 
 ### metalman -- Bare Metal PXE Controller
 
@@ -53,7 +59,7 @@ Runs three reconcilers and four network servers:
 | Reconciler / Server     | Role                                                        |
 |-------------------------|-------------------------------------------------------------|
 | OCIReconciler           | Pulls and caches OCI netboot images from container registries. |
-| Redfish Reconciler      | TOFU TLS cert pinning for BMC Redfish endpoints. |
+| Redfish Reconciler      | Observes untrusted BMC certificates, verifies the trusted fingerprint from `spec.host.netboot.redfish.certFingerprint`, and maintains the `RedfishReachable` condition. |
 | MachineOperation Reconciler | BMC power control, boot override, reboot, and repave operations via Redfish REST. |
 | DHCP server (UDP/67)    | Static IP assignment by MAC address.                        |
 | TFTP server (UDP/69)    | Bootloader delivery.                                        |
@@ -75,7 +81,7 @@ Binary `cmd/kubectl-unbounded`. Provides subcommands:
 
 ### inventory -- Hardware Collector
 
-Four binaries under `cmd/inventory` (packages under `internal/inventory`):
+Four binaries under `cmd/inventory` (private packages under `cmd/inventory/internal`):
 
 | Binary                 | Role |
 |------------------------|------|
@@ -96,7 +102,7 @@ Inventory is not yet reconciled by `unbounded-operator`, so its manifests under
 ## Custom Resources
 
 API group `unbounded-cloud.io`, version `v1alpha3`. CRD manifests live in
-`deploy/machina/crd/`. See the [CRD Reference]({{< ref "reference/machina-crd" >}}) for
+`deploy/machina/crd/`. See the [CRD Reference](https://unbounded-cloud.io/reference/machina-crd/) for
 full field documentation.
 
 ### Machine (cluster-scoped, short name: `mach`)
@@ -106,22 +112,24 @@ Represents a host and drives its lifecycle.
 | Spec field            | Description |
 |-----------------------|-------------|
 | `spec.ssh`            | SSH connectivity (host, port, user, privateKeyRef) and optional bastion config. |
-| `spec.pxe`            | PXE config: machine image reference, optional netboot image override, dhcpLeases, redfish settings. |
+| `spec.host.netboot`   | PXE config: machine image reference, optional netboot image override, dhcpLeases, Redfish settings, and trust anchors. Legacy `spec.pxe` remains a fallback. |
 | `spec.kubernetes`     | Kubernetes version, bootstrapTokenRef, nodeRef, nodeLabels. |
 
-Status includes phase, message, conditions, SSH fingerprint, Redfish cert
-fingerprint, and TPM info. The API defines condition type constants including
-`Provisioned`, `SSHReachable`, `Provisioning`, `CloudInitDone`, and
-`RepavePending`. Day-2 reboot and repave progress is tracked on
-`MachineOperation` objects rather than on the Machine itself.
+Status includes phase, message, conditions, SSH fingerprint, observed Redfish
+certificate, and the bootstrap credential. The API defines condition type
+constants including `Provisioned`, `SSHReachable`, `RedfishReachable`,
+`Provisioning`, `CloudInitDone`, and `RepavePending`. Day-2 reboot and repave
+progress is tracked on `MachineOperation` objects rather than on the Machine
+itself.
 
 ### Netboot OCI Images
 
-Metalman uses two OCI images for PXE repaves. `Machine.spec.pxe.image` references
-the machine image containing `/disk/disk.img.gz`. `Machine.spec.pxe.netbootImage`
-optionally references the reusable PXE boot environment; when omitted, Metalman
-uses its configured default `netboot` image. `Machine.spec.pxe.architecture`
-selects the OCI platform manifest for both images and defaults to `amd64`.
+Metalman uses two OCI images for PXE repaves. `Machine.spec.host.netboot.image`
+references the machine image containing `/disk/disk.img.gz`.
+`Machine.spec.host.netboot.netbootImage` optionally references the reusable PXE
+boot environment; when omitted, Metalman uses its configured default `netboot`
+image. `Machine.spec.host.netboot.architecture` selects the OCI platform
+manifest for both images and defaults to `amd64`.
 
 Netboot images contain all files needed for PXE booting under `/disk/`. Files
 with a `.tmpl` suffix are Go templates rendered per-machine at serve time. A
@@ -129,7 +137,7 @@ with a `.tmpl` suffix are Go templates rendered per-machine at serve time. A
 
 ### Resource relationships
 
-![Resource relationships: Secrets and OCI Images referenced by Machine spec fields, with bidirectional Node-Machine link via label](../../img/architecture-resource-relationships.svg)
+![Resource relationships: Secrets and OCI Images referenced by Machine spec fields, with Node-Machine matching by Node reference or Machine name](../../img/architecture-resource-relationships.svg)
 
 ## Network Architecture
 
@@ -163,24 +171,28 @@ Two install scripts exist in `internal/provision/assets/`:
   containerd install, kubelet/kubeadm install, and `kubeadm join`.
 - `unbounded-agent-install.sh`: installs and runs the unbounded agent.
 
-For a walkthrough, see the [SSH Provisioning Guide]({{< ref "guides/ssh" >}}).
+For a walkthrough, see the [SSH Provisioning Guide](https://unbounded-cloud.io/guides/ssh/).
 
 ### PXE Path (metalman)
 
-1. `Machine` CR created with `spec.pxe`.
-2. A `HostReplace` `MachineOperation` requests a repave; metalman sets the PXE or HTTP boot override and force-restarts the host through Redfish.
-3. Host PXE-boots: DHCP (IP + boot filename) -> TFTP (bootloader) -> HTTP
+1. `Machine` CR created with `spec.host.netboot` (or legacy `spec.pxe`).
+2. Metalman observes the BMC certificate. An administrator verifies the
+   observed fingerprint and runs `kubectl unbounded machine trust` to pin it
+   in `spec.host.netboot.redfish.certFingerprint`; metalman then reports
+   `RedfishReachable=True`.
+3. A `HostReplace` `MachineOperation` requests a repave; metalman sets the PXE or HTTP boot override and force-restarts the host through Redfish.
+4. Host PXE-boots: DHCP (IP + boot filename) -> TFTP (bootloader) -> HTTP
    (kernel, initrd, configs).
-4. Init script: writes disk image, injects configs, calls `/pxe/disable`,
+5. Init script: writes disk image, injects configs, calls `/pxe/disable`,
    reboots.
-5. Cloud-init: installs containerd, kubelet, tpm2-tools.
-6. TPM attestation: TOFU Endorsement Key pinning,
+6. Cloud-init: installs containerd, kubelet, tpm2-tools.
+7. TPM attestation: TOFU Endorsement Key pinning,
    `MakeCredential`/`ActivateCredential` exchange, AES-256-GCM encrypted
    bootstrap token delivered via `/attest`.
-7. kubelet TLS-bootstraps into the cluster.
-8. Subsequent reboots: GRUB chainloads the local OS (no PXE).
+8. kubelet TLS-bootstraps into the cluster.
+9. Subsequent reboots: GRUB chainloads the local OS (no PXE).
 
-For a walkthrough, see the [PXE Provisioning Guide]({{< ref "guides/pxe" >}}).
+For a walkthrough, see the [PXE Provisioning Guide](https://unbounded-cloud.io/guides/pxe/).
 
 ## Security Model
 
@@ -189,9 +201,9 @@ For a walkthrough, see the [PXE Provisioning Guide]({{< ref "guides/pxe" >}}).
 | SSH keys | Ed25519, RSA, and ECDSA supported (user-provided). Stored as Secrets in `unbounded-system`. |
 | SSH host verification | Currently disabled (`InsecureIgnoreHostKey`). The `status.ssh.fingerprint` field exists in the CRD but host key verification is not yet enforced. |
 | Bootstrap tokens | Standard kubeadm tokens (`token-id` + `token-secret`). SSH path passes as env var; PXE path encrypts via TPM. |
-| TPM attestation | TOFU EK pinning. AES-256-GCM encrypted service-account tokens with 1-hour expiry. |
-| Redfish TLS | TOFU cert fingerprint pinning stored in `status.redfish.certFingerprint`. |
-| RBAC | Separate ServiceAccounts, Roles, and ClusterRoles per controller. |
+| TPM attestation | TOFU EK pinning. AES-256-GCM encrypted service-account tokens with 1-hour expiry. The token credential ID is recorded in `Machine.status.bootstrap`; metalman approves kubelet CSRs only for the matching Machine's node name. Clients are identified by TCP peer address only (no proxy headers). Requires Kubernetes 1.30+. |
+| Redfish TLS | Trusted cert fingerprint from `spec.host.netboot.redfish.certFingerprint`. Untrusted observations are recorded in `status.redfish.observedCertFingerprint` and reported through `RedfishReachable`. Legacy status pins are migrated to spec. |
+| RBAC | Separate ServiceAccounts, Roles, and ClusterRoles per controller. Admission policies prevent node bootstrap tokens and agent daemon credentials from modifying the Redfish trust anchor, legacy status pins, or MachineOperation boot media. |
 | Secret access | Via Kubernetes API only; never mounted as volumes. |
 
 ## Deployment
@@ -205,7 +217,7 @@ or Kustomize) that the operator renders and applies; they are not meant to be
 applied by hand.
 
 To customize the generated Deployments and DaemonSets, use
-[workload overrides]({{< relref "reference/workload-overrides" >}}) rather than
+[workload overrides](https://unbounded-cloud.io/reference/workload-overrides/) rather than
 editing them directly: the operator applies with server-side apply and reclaims
 every field it declares on the next reconcile.
 
@@ -224,15 +236,18 @@ Container images are multi-stage builds on Azure Linux 3.0, built with
 
 ## See Also
 
-- **[Project Overview]({{< relref "concepts/overview" >}})** -- Conceptual
+- **[Project Overview](https://unbounded-cloud.io/concepts/overview/)** -- Conceptual
   introduction to the system components.
-- **[Networking Concepts]({{< relref "concepts/networking" >}})** -- How
+- **[Networking Concepts](https://unbounded-cloud.io/concepts/networking/)** -- How
   unbounded-net provides cross-site pod connectivity.
-- **[Networking Reference]({{< relref "reference/networking" >}})** -- Full
+- **[Racer Distributed Cache](https://unbounded-cloud.io/concepts/racer/)** -- Shared
+  object caching on existing nodes, when to use it, origins, and access
+  boundaries.
+- **[Networking Reference](https://unbounded-cloud.io/reference/networking/)** -- Full
   unbounded-net CRDs, configuration, routing flows, and operations.
-- **[Bare Metal Concepts]({{< relref "concepts/bare-metal" >}})** -- PXE boot,
+- **[Bare Metal Concepts](https://unbounded-cloud.io/concepts/bare-metal/)** -- PXE boot,
   TPM attestation, and metalman internals.
-- **[CLI Reference]({{< relref "reference/cli" >}})** -- `kubectl unbounded`
+- **[CLI Reference](https://unbounded-cloud.io/reference/cli/)** -- `kubectl unbounded`
   command and flag reference.
-- **[CRD Reference]({{< relref "reference/machina-crd" >}})** -- Machine
+- **[CRD Reference](https://unbounded-cloud.io/reference/machina-crd/)** -- Machine
   API specification.

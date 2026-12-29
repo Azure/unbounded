@@ -7,8 +7,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
@@ -35,7 +37,122 @@ func TestConfigureContainerdWritesGantryHostsConfig(t *testing.T) {
 	require.Equal(t, os.FileMode(0o644), info.Mode().Perm())
 }
 
-func TestConfigureContainerdSetsImagePullProgressTimeout(t *testing.T) {
+func TestConfigureContainerdWritesRegistryHostsConfig(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		gantry         goalstates.Gantry
+		registryMirror string
+		wantFile       bool
+		wantGantry     bool
+		wantMirrorHost string
+	}{
+		{
+			name:           "mirror only",
+			gantry:         goalstates.Gantry{Disabled: true},
+			registryMirror: "10.0.0.1:5000",
+			wantFile:       true,
+			wantMirrorHost: `[host."http://10.0.0.1:5000"]`,
+		},
+		{
+			name:           "mirror only with http prefix",
+			gantry:         goalstates.Gantry{Disabled: true},
+			registryMirror: "http://10.0.0.1:5000",
+			wantFile:       true,
+			wantMirrorHost: `[host."http://10.0.0.1:5000"]`,
+		},
+		{
+			name:       "gantry only",
+			wantFile:   true,
+			wantGantry: true,
+		},
+		{
+			name:           "gantry and mirror",
+			registryMirror: "10.0.0.1:5000",
+			wantFile:       true,
+			wantGantry:     true,
+			wantMirrorHost: `[host."http://10.0.0.1:5000"]`,
+		},
+		{
+			name:     "neither",
+			gantry:   goalstates.Gantry{Disabled: true},
+			wantFile: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			machineDir := t.TempDir()
+			goalState := &goalstates.NodeStart{
+				MachineDir:     machineDir,
+				Containerd:     goalstates.ResolveContainerd(goalstates.ContainerdOptions{}),
+				Gantry:         tt.gantry,
+				RegistryMirror: tt.registryMirror,
+			}
+
+			require.NoError(t, ConfigureContainerd(goalState).Do(t.Context()))
+
+			path := filepath.Join(machineDir, goalstates.ContainerdDefaultHostsPath)
+
+			if !tt.wantFile {
+				_, err := os.Stat(path)
+				require.ErrorIs(t, err, os.ErrNotExist)
+
+				return
+			}
+
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+
+			lines := strings.Split(string(data), "\n")
+			require.NotEmpty(t, lines)
+			require.Equal(t, gantryHostsManagedMarker, lines[0])
+
+			if tt.wantGantry {
+				require.Contains(t, string(data), `[host."http://127.0.0.1:5000"]`)
+			} else {
+				require.NotContains(t, string(data), "127.0.0.1:5000")
+			}
+
+			if tt.wantMirrorHost != "" {
+				require.Contains(t, string(data), tt.wantMirrorHost)
+				require.Contains(t, string(data), `capabilities = ["pull", "resolve"]`)
+			} else {
+				require.NotContains(t, string(data), "10.0.0.1:5000")
+			}
+		})
+	}
+}
+
+func TestConfigureContainerdRefusesUnmanagedHostsConfigWithMirror(t *testing.T) {
+	t.Parallel()
+
+	machineDir := t.TempDir()
+	path := filepath.Join(machineDir, goalstates.ContainerdDefaultHostsPath)
+	original := []byte("# managed by someone else\n")
+
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, original, 0o644))
+
+	goalState := &goalstates.NodeStart{
+		MachineDir:     machineDir,
+		Containerd:     goalstates.ResolveContainerd(goalstates.ContainerdOptions{}),
+		Gantry:         goalstates.Gantry{Disabled: true},
+		RegistryMirror: "10.0.0.1:5000",
+	}
+
+	err := ConfigureContainerd(goalState).Do(t.Context())
+	require.ErrorContains(t, err, "refusing to overwrite unmanaged containerd hosts file")
+
+	data, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	require.Equal(t, original, data)
+}
+
+func TestConfigureContainerdSetsImagePullTuning(t *testing.T) {
 	t.Parallel()
 
 	machineDir := t.TempDir()
@@ -51,7 +168,123 @@ func TestConfigureContainerdSetsImagePullProgressTimeout(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(data), "[plugins.\"io.containerd.grpc.v1.cri\"]\n"+
 		"sandbox_image = \""+goalState.Containerd.SandboxImage+"\"\n"+
-		"image_pull_progress_timeout = \"15m\"")
+		"image_pull_progress_timeout = \"30m\"")
+	require.Contains(t, string(data), "[plugins.\"io.containerd.transfer.v1.local\"]\n"+
+		"max_concurrent_downloads = 6")
+}
+
+func TestConfigureContainerdSetsImageVerifier(t *testing.T) {
+	t.Parallel()
+
+	machineDir := t.TempDir()
+	goalState := &goalstates.NodeStart{
+		MachineDir: machineDir,
+		Containerd: goalstates.ResolveContainerd(goalstates.ContainerdOptions{}),
+	}
+
+	require.NoError(t, ConfigureContainerd(goalState).Do(t.Context()))
+
+	data, err := os.ReadFile(filepath.Join(machineDir, goalstates.ContainerdConfigPath))
+	require.NoError(t, err)
+
+	var cfg struct {
+		Imports []string `toml:"imports"`
+		Plugins map[string]struct {
+			BinDir             string `toml:"bin_dir"`
+			MaxVerifiers       int    `toml:"max_verifiers"`
+			PerVerifierTimeout string `toml:"per_verifier_timeout"`
+		} `toml:"plugins"`
+		Metrics struct {
+			Address string `toml:"address"`
+		} `toml:"metrics"`
+	}
+
+	require.NoError(t, toml.Unmarshal(data, &cfg))
+	require.Contains(t, cfg.Plugins, "io.containerd.image-verifier.v1.bindir")
+	verifier := cfg.Plugins["io.containerd.image-verifier.v1.bindir"]
+	require.Equal(t, "/opt/containerd/image-verifier/bin", verifier.BinDir)
+	require.Equal(t, 10, verifier.MaxVerifiers)
+	require.Equal(t, "10s", verifier.PerVerifierTimeout)
+	require.Equal(t, []string{"/etc/containerd/conf.d/*.toml"}, cfg.Imports)
+	require.Contains(t, cfg.Plugins, "io.containerd.grpc.v1.cri")
+	require.Contains(t, cfg.Plugins, "io.containerd.transfer.v1.local")
+	require.Equal(t, goalState.Containerd.MetricsAddress, cfg.Metrics.Address)
+}
+
+func TestConfigureContainerdLeavesImageVerifierDirectory(t *testing.T) {
+	t.Parallel()
+
+	for _, state := range []string{"absent", "empty", "populated"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+
+			machineDir := t.TempDir()
+
+			binDir := filepath.Join(machineDir, "opt/containerd/image-verifier/bin")
+			if state != "absent" {
+				require.NoError(t, os.MkdirAll(binDir, 0o755))
+			}
+
+			verifierPath := filepath.Join(binDir, "customer-verifier")
+
+			verifier := []byte("#!/bin/sh\nexit 0\n")
+			if state == "populated" {
+				require.NoError(t, os.WriteFile(verifierPath, verifier, 0o755))
+			}
+
+			goalState := &goalstates.NodeStart{
+				MachineDir: machineDir,
+				Containerd: goalstates.ResolveContainerd(goalstates.ContainerdOptions{}),
+			}
+
+			first := &configureContainerd{goalState: goalState}
+			require.NoError(t, first.Do(t.Context()))
+			require.True(t, first.changed)
+
+			second := &configureContainerd{goalState: goalState}
+			require.NoError(t, second.Do(t.Context()))
+			require.False(t, second.changed, "an identical reapply must not restart containerd")
+
+			if state == "absent" {
+				_, err := os.Stat(filepath.Join(machineDir, "opt/containerd"))
+				require.ErrorIs(t, err, os.ErrNotExist)
+
+				return
+			}
+
+			entries, err := os.ReadDir(binDir)
+			require.NoError(t, err)
+
+			if state == "empty" {
+				require.Empty(t, entries)
+
+				return
+			}
+
+			require.Len(t, entries, 1)
+
+			data, err := os.ReadFile(verifierPath)
+			require.NoError(t, err)
+			require.Equal(t, verifier, data)
+
+			info, err := os.Stat(verifierPath)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+		})
+	}
+}
+
+func TestConfigureContainerdReportsConfigWriteFailure(t *testing.T) {
+	t.Parallel()
+
+	machineDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(machineDir, "etc"), nil, 0o644))
+	goalState := &goalstates.NodeStart{
+		MachineDir: machineDir,
+		Containerd: goalstates.ResolveContainerd(goalstates.ContainerdOptions{}),
+	}
+
+	require.ErrorContains(t, ConfigureContainerd(goalState).Do(t.Context()), "ensure containerd config:")
 }
 
 func TestConfigureContainerdDoesNotInstallLifecycleReadinessGate(t *testing.T) {
@@ -157,4 +390,32 @@ func TestConfigureContainerdLeavesPerRegistryHostsConfig(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, original, data)
+}
+
+func TestConfigureContainerdNvidiaRuntimeBinaryName(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		toolkit goalstates.NvidiaToolkit
+		want    string
+	}{
+		"default":    {want: goalstates.NvidiaContainerRuntimePath},
+		"configured": {toolkit: goalstates.NvidiaToolkit{ContainerRuntimePath: "/opt/tk/nvidia-container-runtime"}, want: "/opt/tk/nvidia-container-runtime"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			machineDir := t.TempDir()
+			goalState := &goalstates.NodeStart{
+				MachineDir: machineDir,
+				Containerd: goalstates.ResolveContainerd(goalstates.ContainerdOptions{NvidiaRequired: true, NvidiaToolkit: tc.toolkit}),
+			}
+
+			require.NoError(t, ConfigureContainerd(goalState).Do(context.Background()))
+
+			data, err := os.ReadFile(filepath.Join(machineDir, goalstates.NvidiaRuntimeDropInPath))
+			require.NoError(t, err)
+			require.Contains(t, string(data), `BinaryName = "`+tc.want+`"`)
+		})
+	}
 }

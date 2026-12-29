@@ -142,7 +142,7 @@ jobs:
       - name: Normalize container registry to lowercase
         run: echo "REGISTRY=${REGISTRY,,}" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v6.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6.0.0
         with:
           node-version: "24"
           cache: npm
@@ -153,12 +153,12 @@ jobs:
           set -euo pipefail
           npm ci --prefer-offline --no-audit
           npm run build
-          # internal/net/html/pages.go embeds internal/net/html/dist via
+          # cmd/net/internal/html/pages.go embeds cmd/net/internal/html/dist via
           # go:embed; the Containerfile copies the whole context, so the Go
           # build picks up exactly this snapshot's UI.
-          rm -rf ../internal/net/html/dist
-          mkdir -p ../internal/net/html/dist
-          cp -R dist/. ../internal/net/html/dist/
+          rm -rf ../cmd/net/internal/html/dist
+          mkdir -p ../cmd/net/internal/html/dist
+          cp -R dist/. ../cmd/net/internal/html/dist/
         working-directory: frontend
 
       - name: Cache CNI plugins
@@ -178,10 +178,10 @@ jobs:
               -o "$file"
           fi
 
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -193,7 +193,7 @@ jobs:
 
       - name: Build and push controller image
         id: push_controller
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: images/net/Containerfile
@@ -212,7 +212,7 @@ jobs:
 
       - name: Build and push node image
         id: push_node
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: images/net/Containerfile
@@ -264,15 +264,19 @@ jobs:
   #   - metalman                      : synthesized per-Site Deployment; bakes
   #                                     the netboot image from CONTAINER_REGISTRY
   #   - netboot                       : PXE artifact referenced by metalman
-  #   - unbounded-storage-supervisor  : per-Site storage supervisor DaemonSet
   #   - gantry                        : cluster-wide gantry DaemonSet
+  #   - gantry-node-config            : optional AKS OverlayBD configurator
   #   - orca                          : deployed separately by deploy-orca
+  #   - racer-object                  : sidecars injected by the racer component
+  #   - racer-vllm                    : vLLM with the Racer loader; not deployed
+  #   - centerpivot                   : ACL update service; off unless a Site
+  #                                     enables it
   #
-  # machine-ops-controller is omitted on purpose: the operator synthesizes
+  # azure-machine-ops-controller is omitted on purpose: the operator synthesizes
   # metalman per Site instead, so machine-ops is never rolled out here.
   #
-  # Anything added to internal/operator/reconciler.go's component list needs an
-  # entry here and in the deploy job's rollout wait.
+  # Anything added to the operator's component registry needs an entry here
+  # and in the deploy job's rollout wait.
   # ---------------------------------------------------------------------------
   component-images:
     needs: resolve
@@ -284,16 +288,25 @@ jobs:
             file: images/machina/Containerfile
           - name: token-refresher
             file: images/token-refresher/Containerfile
+          - name: centerpivot
+            file: images/centerpivot/Containerfile
           - name: netboot
             file: images/netboot/Containerfile
           - name: metalman
             file: images/metalman/Containerfile
-          - name: unbounded-storage-supervisor
-            file: images/unbounded-storage-supervisor/Containerfile
           - name: unbounded-operator
             file: images/unbounded-operator/Containerfile
           - name: gantry
             file: images/gantry/Containerfile
+          - name: gantry-node-config
+            file: images/gantry-node-config/Containerfile
+          - name: racer
+            file: images/racer/Containerfile
+          - name: racer-object
+            file: images/racer-object/Containerfile
+          - name: racer-vllm
+            file: images/racer-vllm/Containerfile
+            large: true
           - name: orca
             file: images/orca/Containerfile
           - name: inventory-aggregator
@@ -313,10 +326,18 @@ jobs:
       - name: Normalize container registry to lowercase
         run: echo "REGISTRY=${REGISTRY,,}" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - name: Free disk space for large images
+        # The vLLM base image alone is larger than a hosted runner's free disk.
+        if: matrix.component.large
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -343,7 +364,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build and push ${{ matrix.component.name }} image
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ matrix.component.file }}
@@ -424,12 +445,12 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
       - name: Install kubectl
-        uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d # v5.1.0
+        uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
 
       - name: Write kubeconfig
         env:
@@ -654,12 +675,12 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
       - name: Install kubectl
-        uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d # v5.1.0
+        uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
 
       - name: Write kubeconfig
         env:
@@ -783,7 +804,7 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Install kubectl
-        uses: azure/setup-kubectl@829323503d1be3d00ca8346e5391ca0b07a9ab0d # v5.1.0
+        uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
 
       - name: Write kubeconfig
         env:

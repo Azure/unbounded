@@ -1,0 +1,25 @@
+---
+apiVersion: unbounded-cloud.io/v1alpha3
+kind: Site
+metadata:
+  name: {{ .SiteName }}
+  labels:
+    unbounded-cloud.io/site: "{{ .SiteName }}"
+spec:
+  components:
+    metalman:
+      enabled: {{ .EnableMetalman }}
+    tokenRefresher:
+      enabled: {{ .EnableTokenRefresher }}
+  {{- if not .ManageCniPlugin }}
+  manageCniPlugin: false
+  {{- end }}
+  nodeCidrs:
+  {{- range .NodeCIDRs }}
+    - {{ . }}
+  {{- end }}
+  podCidrAssignments:
+    - cidrBlocks:
+      {{- range .PodCIDRs }}
+        - {{ . }}
+      {{- end }}

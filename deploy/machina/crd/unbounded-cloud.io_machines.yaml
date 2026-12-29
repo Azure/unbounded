@@ -266,6 +266,23 @@ spec:
                       tracks the latest published release.
                     type: string
                 type: object
+              allocationRef:
+                description: |-
+                  AllocationRef identifies the MachineAllocation this Machine was
+                  created for. It can be set only when the Machine is created.
+                properties:
+                  name:
+                    description: Name is the object name.
+                    minLength: 1
+                    type: string
+                  uid:
+                    description: UID is the object UID.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
               configurationRef:
                 description: |-
                   ConfigurationRef references a MachineConfiguration (and
@@ -289,6 +306,11 @@ spec:
                 required:
                 - name
                 type: object
+              fenced:
+                description: |-
+                  Fenced forbids the agent from starting this Machine's node again. It
+                  can only change from false to true, and requires AllocationRef.
+                type: boolean
               host:
                 description: |-
                   Host contains desired host settings and exactly one optional host owner.
@@ -385,9 +407,12 @@ spec:
                           BootProtocol selects how metalman should trigger network boot for
                           repaves. PXE uses DHCP/TFTP bootfile options. HTTP uses Redfish UEFI
                           HTTP boot with a URL derived from the netboot image metadata.
+                          VirtualMedia mounts an operation-owned bootstrap ISO through Redfish.
+                          It requires redfish, a digest Image, and a digest NetbootImage.
                         enum:
                         - PXE
                         - HTTP
+                        - VirtualMedia
                         type: string
                       cloudInit:
                         description: |-
@@ -416,6 +441,17 @@ spec:
                             - namespace
                             type: object
                         type: object
+                      cloudInitTimeout:
+                        description: |-
+                          CloudInitTimeout bounds how long a HostReplace target may wait from the
+                          installer reboot handoff until first-boot cloud-init completes and the
+                          Node registers. It covers firmware POST. When omitted, metalman allows
+                          20 minutes. Large GPU servers can spend most of the default budget in
+                          POST alone.
+                        type: string
+                        x-kubernetes-validations:
+                        - message: cloudInitTimeout must be positive
+                          rule: duration(self) > duration('0s')
                       dhcpLeases:
                         description: |-
                           DHCPLeases defines static IPv4 provisioning network settings. PXE boot
@@ -433,6 +469,16 @@ spec:
                             gateway:
                               description: Gateway is the default gateway.
                               type: string
+                            holdLease:
+                              description: |-
+                                HoldLease, when true, makes the installed host also run a DHCPv4
+                                client on this lease's NIC so the site DHCP server keeps the lease
+                                for IPv4 and does not reassign it to another host. The static
+                                address, gateway, and DNS remain authoritative; routes, DNS, NTP,
+                                hostname, and domains from DHCP are ignored. The site DHCP server
+                                should reserve IPv4 for MAC. Leave unset where there is no DHCP
+                                server.
+                              type: boolean
                             ipv4:
                               description: IPv4 is the IP address to assign.
                               type: string
@@ -453,6 +499,7 @@ spec:
                         description: |-
                           Image is an OCI image reference containing the machine disk image.
                           The image must contain /disk/disk.img.gz.
+                          VirtualMedia requires a digest reference (image@sha256:...).
                           Example: "ghcr.io/azure/host-ubuntu2404:v1"
                         type: string
                       netbootImage:
@@ -460,6 +507,8 @@ spec:
                           NetbootImage is an OCI image reference containing the PXE boot
                           artifacts used to install Image. When omitted, metalman uses the
                           default netboot image that corresponds to its release.
+                          VirtualMedia requires this field to be set to a digest reference
+                          (image@sha256:...).
                         type: string
                       netbootPullSecretRef:
                         description: |-
@@ -480,6 +529,304 @@ spec:
                         required:
                         - name
                         - namespace
+                        type: object
+                      network:
+                        description: |-
+                          Network declares the host's static network topology: physical
+                          ethernets identified by MAC address, bonds, and VLANs. The installer
+                          brings it up before fetching install instructions and persists it as
+                          netplan or systemd-networkd configuration on the installed host.
+                          It requires the VirtualMedia boot protocol: metalman then boots the
+                          installer from the bootstrap ISO without network access, so links that
+                          only pass traffic once LACP negotiates (no switch fallback) still work.
+                          The first DHCPLeases entry remains the provisioning identity: its IPv4
+                          address and gateway must be configured on exactly one declared
+                          interface, and its MAC must be one of the declared ethernets.
+                          When omitted, metalman keeps the single-NIC behavior driven by
+                          DHCPLeases.
+                        properties:
+                          bonds:
+                            description: Bonds declares link aggregation interfaces
+                              built from ethernets.
+                            items:
+                              description: BondSpec declares a link aggregation interface.
+                              properties:
+                                addresses:
+                                  description: |-
+                                    Addresses lists static IPv4 addresses in CIDR notation, for example
+                                    192.0.2.10/24.
+                                  items:
+                                    maxLength: 18
+                                    type: string
+                                  maxItems: 8
+                                  type: array
+                                gateway:
+                                  description: |-
+                                    Gateway is the IPv4 default gateway reachable through this interface.
+                                    At most one interface in the host network may set it.
+                                  maxLength: 15
+                                  type: string
+                                interfaces:
+                                  description: Interfaces lists the names of the ethernets
+                                    aggregated by this bond.
+                                  items:
+                                    maxLength: 15
+                                    type: string
+                                  maxItems: 8
+                                  minItems: 1
+                                  type: array
+                                  x-kubernetes-list-type: set
+                                lacpRate:
+                                  description: |-
+                                    LACPRate is the LACPDU transmit rate requested from the link partner in
+                                    802.3ad mode.
+                                  enum:
+                                  - slow
+                                  - fast
+                                  type: string
+                                miiMonitorInterval:
+                                  default: 100
+                                  description: MIIMonitorInterval is the link monitoring
+                                    interval in milliseconds.
+                                  format: int32
+                                  maximum: 10000
+                                  minimum: 0
+                                  type: integer
+                                mode:
+                                  default: 802.3ad
+                                  description: Mode is the bonding mode.
+                                  enum:
+                                  - 802.3ad
+                                  - active-backup
+                                  - balance-xor
+                                  type: string
+                                mtu:
+                                  description: |-
+                                    MTU is the interface MTU in bytes. When omitted, the kernel default is
+                                    used.
+                                  format: int32
+                                  maximum: 9216
+                                  minimum: 576
+                                  type: integer
+                                name:
+                                  description: Name is the bond interface name, for
+                                    example bond0.
+                                  maxLength: 15
+                                  pattern: ^[a-zA-Z][a-zA-Z0-9_-]{0,14}$
+                                  type: string
+                                routes:
+                                  description: Routes lists static IPv4 routes through
+                                    this interface.
+                                  items:
+                                    description: RouteSpec declares a static IPv4
+                                      route.
+                                    properties:
+                                      to:
+                                        description: |-
+                                          To is the destination prefix in CIDR notation, for example
+                                          198.51.100.0/24.
+                                        maxLength: 18
+                                        type: string
+                                      via:
+                                        description: Via is the IPv4 next-hop address.
+                                        maxLength: 15
+                                        type: string
+                                    required:
+                                    - to
+                                    - via
+                                    type: object
+                                  maxItems: 32
+                                  type: array
+                                transmitHashPolicy:
+                                  description: |-
+                                    TransmitHashPolicy selects the member used to transmit each flow in
+                                    802.3ad and balance-xor modes.
+                                  enum:
+                                  - layer2
+                                  - layer2+3
+                                  - layer3+4
+                                  - encap2+3
+                                  - encap3+4
+                                  type: string
+                              required:
+                              - interfaces
+                              - name
+                              type: object
+                              x-kubernetes-validations:
+                              - message: lacpRate requires mode 802.3ad
+                                rule: '!has(self.lacpRate) || self.mode == ''802.3ad'''
+                            maxItems: 8
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
+                          dns:
+                            description: DNS is the list of IPv4 nameserver addresses
+                              for the host.
+                            items:
+                              maxLength: 15
+                              type: string
+                            maxItems: 3
+                            type: array
+                          ethernets:
+                            description: |-
+                              Ethernets declares the physical network interfaces, matched by their
+                              permanent MAC addresses.
+                            items:
+                              description: EthernetSpec declares a physical network
+                                interface.
+                              properties:
+                                addresses:
+                                  description: |-
+                                    Addresses lists static IPv4 addresses in CIDR notation, for example
+                                    192.0.2.10/24.
+                                  items:
+                                    maxLength: 18
+                                    type: string
+                                  maxItems: 8
+                                  type: array
+                                gateway:
+                                  description: |-
+                                    Gateway is the IPv4 default gateway reachable through this interface.
+                                    At most one interface in the host network may set it.
+                                  maxLength: 15
+                                  type: string
+                                macAddress:
+                                  description: |-
+                                    MACAddress is the permanent MAC address of the physical interface, as
+                                    lowercase colon-separated hex (aa:bb:cc:dd:ee:ff).
+                                  pattern: ^([0-9a-f]{2}:){5}[0-9a-f]{2}$
+                                  type: string
+                                mtu:
+                                  description: |-
+                                    MTU is the interface MTU in bytes. When omitted, the kernel default is
+                                    used.
+                                  format: int32
+                                  maximum: 9216
+                                  minimum: 576
+                                  type: integer
+                                name:
+                                  description: |-
+                                    Name is the interface name persisted on the installed host, for example
+                                    enp1s0f0. Metalman matches the device by MACAddress and does not rely
+                                    on the kernel's naming during installation.
+                                  maxLength: 15
+                                  pattern: ^[a-zA-Z][a-zA-Z0-9_-]{0,14}$
+                                  type: string
+                                routes:
+                                  description: Routes lists static IPv4 routes through
+                                    this interface.
+                                  items:
+                                    description: RouteSpec declares a static IPv4
+                                      route.
+                                    properties:
+                                      to:
+                                        description: |-
+                                          To is the destination prefix in CIDR notation, for example
+                                          198.51.100.0/24.
+                                        maxLength: 18
+                                        type: string
+                                      via:
+                                        description: Via is the IPv4 next-hop address.
+                                        maxLength: 15
+                                        type: string
+                                    required:
+                                    - to
+                                    - via
+                                    type: object
+                                  maxItems: 32
+                                  type: array
+                              required:
+                              - macAddress
+                              - name
+                              type: object
+                            maxItems: 16
+                            minItems: 1
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
+                          vlans:
+                            description: VLANs declares 802.1Q VLAN interfaces on
+                              top of ethernets or bonds.
+                            items:
+                              description: VLANSpec declares an 802.1Q VLAN interface.
+                              properties:
+                                addresses:
+                                  description: |-
+                                    Addresses lists static IPv4 addresses in CIDR notation, for example
+                                    192.0.2.10/24.
+                                  items:
+                                    maxLength: 18
+                                    type: string
+                                  maxItems: 8
+                                  type: array
+                                gateway:
+                                  description: |-
+                                    Gateway is the IPv4 default gateway reachable through this interface.
+                                    At most one interface in the host network may set it.
+                                  maxLength: 15
+                                  type: string
+                                id:
+                                  description: ID is the 802.1Q VLAN identifier.
+                                  format: int32
+                                  maximum: 4094
+                                  minimum: 1
+                                  type: integer
+                                link:
+                                  description: Link is the name of the ethernet or
+                                    bond carrying the VLAN.
+                                  maxLength: 15
+                                  type: string
+                                mtu:
+                                  description: |-
+                                    MTU is the interface MTU in bytes. When omitted, the kernel default is
+                                    used.
+                                  format: int32
+                                  maximum: 9216
+                                  minimum: 576
+                                  type: integer
+                                name:
+                                  description: Name is the VLAN interface name, for
+                                    example bond0.64.
+                                  maxLength: 15
+                                  pattern: ^[a-zA-Z][a-zA-Z0-9_.-]{0,14}$
+                                  type: string
+                                routes:
+                                  description: Routes lists static IPv4 routes through
+                                    this interface.
+                                  items:
+                                    description: RouteSpec declares a static IPv4
+                                      route.
+                                    properties:
+                                      to:
+                                        description: |-
+                                          To is the destination prefix in CIDR notation, for example
+                                          198.51.100.0/24.
+                                        maxLength: 18
+                                        type: string
+                                      via:
+                                        description: Via is the IPv4 next-hop address.
+                                        maxLength: 15
+                                        type: string
+                                    required:
+                                    - to
+                                    - via
+                                    type: object
+                                  maxItems: 32
+                                  type: array
+                              required:
+                              - id
+                              - link
+                              - name
+                              type: object
+                            maxItems: 32
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
+                        required:
+                        - ethernets
                         type: object
                       pullSecretRef:
                         description: |-
@@ -502,18 +849,27 @@ spec:
                       redfish:
                         description: Redfish configures optional Redfish BMC access.
                         properties:
+                          certFingerprint:
+                            description: |-
+                              CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+                              endpoint's TLS certificate, formatted as lowercase hex bytes separated
+                              by colons. Metalman refuses to connect until an administrator sets it.
+                            pattern: ^([0-9a-f]{2}:){31}[0-9a-f]{2}$
+                            type: string
                           deviceID:
                             default: "1"
-                            description: DeviceID is the Redfish system device ID.
-                              Defaults to "1".
+                            description: |-
+                              DeviceID is the Redfish system device ID. Defaults to "1".
+                              It is ignored when the endpoint exposes a single system selected by its URL.
                             type: string
                           passwordRef:
-                            description: PasswordRef references a secret containing
-                              the Redfish password.
+                            description: |-
+                              PasswordRef references a secret containing the Redfish password. Its key
+                              defaults to "password".
                             properties:
                               key:
-                                default: ssh-privatekey
-                                description: Key within the secret.
+                                default: password
+                                description: Key within the secret. Defaults to "password".
                                 type: string
                               name:
                                 description: Name of the secret.
@@ -526,7 +882,9 @@ spec:
                             - namespace
                             type: object
                           url:
-                            description: URL is the Redfish endpoint URL.
+                            description: |-
+                              URL is the Redfish endpoint URL. It may include a per-system path prefix,
+                              for example https://manager:8080/7. Do not include /redfish/v1.
                             type: string
                           username:
                             description: Username is the Redfish username.
@@ -545,6 +903,31 @@ spec:
                     required:
                     - image
                     type: object
+                    x-kubernetes-validations:
+                    - message: VirtualMedia requires redfish
+                      rule: '!has(self.bootProtocol) || self.bootProtocol != ''VirtualMedia''
+                        || has(self.redfish)'
+                    - message: network requires bootProtocol VirtualMedia
+                      rule: '!has(self.network) || (has(self.bootProtocol) && self.bootProtocol
+                        == ''VirtualMedia'')'
+                    - message: network requires a dhcpLeases entry for the provisioning
+                        address
+                      rule: '!has(self.network) || (has(self.dhcpLeases) && size(self.dhcpLeases)
+                        > 0)'
+                    - fieldPath: .dhcpLeases
+                      message: network does not support dhcpLeases[0].holdLease
+                      rule: '!has(self.network) || !has(self.dhcpLeases) || size(self.dhcpLeases)
+                        == 0 || !has(self.dhcpLeases[0].holdLease) || !self.dhcpLeases[0].holdLease'
+                  provisioningFormat:
+                    description: |-
+                      ProvisioningFormat declares the first-boot format for the desired host
+                      image. When preserving an image, omission falls back to the installed
+                      observation, then CloudInit for legacy hosts. Image identifiers are opaque;
+                      an explicit replacement image on a known Ignition host requires a format.
+                    enum:
+                    - CloudInit
+                    - Ignition
+                    type: string
                 type: object
                 x-kubernetes-validations:
                 - message: at most one of netboot, azure, or external may be set
@@ -556,6 +939,33 @@ spec:
                   rule: '!has(oldSelf.azure) || has(self.azure)'
                 - message: external host ownership is immutable once set
                   rule: '!has(oldSelf.external) || has(self.external)'
+                - fieldPath: .netboot.network.bonds
+                  message: bond interfaces must reference declared ethernets
+                  rule: '!has(self.netboot) || !has(self.netboot.network) || !has(self.netboot.network.bonds)
+                    || self.netboot.network.bonds.all(b, b.interfaces.all(i, self.netboot.network.ethernets.exists(e,
+                    e.name == i)))'
+                - fieldPath: .netboot.network.vlans
+                  message: vlan link must reference a declared ethernet or bond
+                  rule: '!has(self.netboot) || !has(self.netboot.network) || !has(self.netboot.network.vlans)
+                    || self.netboot.network.vlans.all(v, self.netboot.network.ethernets.exists(e,
+                    e.name == v.link) || (has(self.netboot.network.bonds) && self.netboot.network.bonds.exists(b,
+                    b.name == v.link)))'
+              isolation:
+                description: |-
+                  Isolation declares where the node stack (containerd, kubelet, CNI and
+                  CoreDNS) runs on the host. Empty means no declaration: a new host is
+                  provisioned in nspawn, and a repave leaves a running node in the mode it
+                  already uses. Setting it does not move a running node: the node changes
+                  to this mode at its next repave, which the agent performs when the Node
+                  is deleted. The enum lists only the modes this release can run.
+                  container is experimental: machina provisions it, and the agent runs
+                  it, only when explicitly enabled (see the isolation reference docs).
+                enum:
+                - ""
+                - nspawn
+                - none
+                - container
+                type: string
               kubernetes:
                 description: Kubernetes contains Kubernetes-specific configuration.
                 properties:
@@ -614,7 +1024,7 @@ spec:
                 description: |-
                   ProviderID identifies the underlying infrastructure resource for this
                   machine, using a Kubernetes-style provider ID such as
-                  azure:///subscriptions/.../virtualMachines/name or oci://ocid1.instance...
+                  azure:///subscriptions/.../virtualMachines/name
 
                   This is a legacy field. New callers should use Host.External.ProviderID,
                   Host.External.MachineRef, or Host.Azure.ResourceID.
@@ -639,9 +1049,12 @@ spec:
                       BootProtocol selects how metalman should trigger network boot for
                       repaves. PXE uses DHCP/TFTP bootfile options. HTTP uses Redfish UEFI
                       HTTP boot with a URL derived from the netboot image metadata.
+                      VirtualMedia mounts an operation-owned bootstrap ISO through Redfish.
+                      It requires redfish, a digest Image, and a digest NetbootImage.
                     enum:
                     - PXE
                     - HTTP
+                    - VirtualMedia
                     type: string
                   cloudInit:
                     description: |-
@@ -670,6 +1083,17 @@ spec:
                         - namespace
                         type: object
                     type: object
+                  cloudInitTimeout:
+                    description: |-
+                      CloudInitTimeout bounds how long a HostReplace target may wait from the
+                      installer reboot handoff until first-boot cloud-init completes and the
+                      Node registers. It covers firmware POST. When omitted, metalman allows
+                      20 minutes. Large GPU servers can spend most of the default budget in
+                      POST alone.
+                    type: string
+                    x-kubernetes-validations:
+                    - message: cloudInitTimeout must be positive
+                      rule: duration(self) > duration('0s')
                   dhcpLeases:
                     description: |-
                       DHCPLeases defines static IPv4 provisioning network settings. PXE boot
@@ -687,6 +1111,16 @@ spec:
                         gateway:
                           description: Gateway is the default gateway.
                           type: string
+                        holdLease:
+                          description: |-
+                            HoldLease, when true, makes the installed host also run a DHCPv4
+                            client on this lease's NIC so the site DHCP server keeps the lease
+                            for IPv4 and does not reassign it to another host. The static
+                            address, gateway, and DNS remain authoritative; routes, DNS, NTP,
+                            hostname, and domains from DHCP are ignored. The site DHCP server
+                            should reserve IPv4 for MAC. Leave unset where there is no DHCP
+                            server.
+                          type: boolean
                         ipv4:
                           description: IPv4 is the IP address to assign.
                           type: string
@@ -707,6 +1141,7 @@ spec:
                     description: |-
                       Image is an OCI image reference containing the machine disk image.
                       The image must contain /disk/disk.img.gz.
+                      VirtualMedia requires a digest reference (image@sha256:...).
                       Example: "ghcr.io/azure/host-ubuntu2404:v1"
                     type: string
                   netbootImage:
@@ -714,6 +1149,8 @@ spec:
                       NetbootImage is an OCI image reference containing the PXE boot
                       artifacts used to install Image. When omitted, metalman uses the
                       default netboot image that corresponds to its release.
+                      VirtualMedia requires this field to be set to a digest reference
+                      (image@sha256:...).
                     type: string
                   netbootPullSecretRef:
                     description: |-
@@ -734,6 +1171,300 @@ spec:
                     required:
                     - name
                     - namespace
+                    type: object
+                  network:
+                    description: |-
+                      Network declares the host's static network topology: physical
+                      ethernets identified by MAC address, bonds, and VLANs. The installer
+                      brings it up before fetching install instructions and persists it as
+                      netplan or systemd-networkd configuration on the installed host.
+                      It requires the VirtualMedia boot protocol: metalman then boots the
+                      installer from the bootstrap ISO without network access, so links that
+                      only pass traffic once LACP negotiates (no switch fallback) still work.
+                      The first DHCPLeases entry remains the provisioning identity: its IPv4
+                      address and gateway must be configured on exactly one declared
+                      interface, and its MAC must be one of the declared ethernets.
+                      When omitted, metalman keeps the single-NIC behavior driven by
+                      DHCPLeases.
+                    properties:
+                      bonds:
+                        description: Bonds declares link aggregation interfaces built
+                          from ethernets.
+                        items:
+                          description: BondSpec declares a link aggregation interface.
+                          properties:
+                            addresses:
+                              description: |-
+                                Addresses lists static IPv4 addresses in CIDR notation, for example
+                                192.0.2.10/24.
+                              items:
+                                maxLength: 18
+                                type: string
+                              maxItems: 8
+                              type: array
+                            gateway:
+                              description: |-
+                                Gateway is the IPv4 default gateway reachable through this interface.
+                                At most one interface in the host network may set it.
+                              maxLength: 15
+                              type: string
+                            interfaces:
+                              description: Interfaces lists the names of the ethernets
+                                aggregated by this bond.
+                              items:
+                                maxLength: 15
+                                type: string
+                              maxItems: 8
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-type: set
+                            lacpRate:
+                              description: |-
+                                LACPRate is the LACPDU transmit rate requested from the link partner in
+                                802.3ad mode.
+                              enum:
+                              - slow
+                              - fast
+                              type: string
+                            miiMonitorInterval:
+                              default: 100
+                              description: MIIMonitorInterval is the link monitoring
+                                interval in milliseconds.
+                              format: int32
+                              maximum: 10000
+                              minimum: 0
+                              type: integer
+                            mode:
+                              default: 802.3ad
+                              description: Mode is the bonding mode.
+                              enum:
+                              - 802.3ad
+                              - active-backup
+                              - balance-xor
+                              type: string
+                            mtu:
+                              description: |-
+                                MTU is the interface MTU in bytes. When omitted, the kernel default is
+                                used.
+                              format: int32
+                              maximum: 9216
+                              minimum: 576
+                              type: integer
+                            name:
+                              description: Name is the bond interface name, for example
+                                bond0.
+                              maxLength: 15
+                              pattern: ^[a-zA-Z][a-zA-Z0-9_-]{0,14}$
+                              type: string
+                            routes:
+                              description: Routes lists static IPv4 routes through
+                                this interface.
+                              items:
+                                description: RouteSpec declares a static IPv4 route.
+                                properties:
+                                  to:
+                                    description: |-
+                                      To is the destination prefix in CIDR notation, for example
+                                      198.51.100.0/24.
+                                    maxLength: 18
+                                    type: string
+                                  via:
+                                    description: Via is the IPv4 next-hop address.
+                                    maxLength: 15
+                                    type: string
+                                required:
+                                - to
+                                - via
+                                type: object
+                              maxItems: 32
+                              type: array
+                            transmitHashPolicy:
+                              description: |-
+                                TransmitHashPolicy selects the member used to transmit each flow in
+                                802.3ad and balance-xor modes.
+                              enum:
+                              - layer2
+                              - layer2+3
+                              - layer3+4
+                              - encap2+3
+                              - encap3+4
+                              type: string
+                          required:
+                          - interfaces
+                          - name
+                          type: object
+                          x-kubernetes-validations:
+                          - message: lacpRate requires mode 802.3ad
+                            rule: '!has(self.lacpRate) || self.mode == ''802.3ad'''
+                        maxItems: 8
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      dns:
+                        description: DNS is the list of IPv4 nameserver addresses
+                          for the host.
+                        items:
+                          maxLength: 15
+                          type: string
+                        maxItems: 3
+                        type: array
+                      ethernets:
+                        description: |-
+                          Ethernets declares the physical network interfaces, matched by their
+                          permanent MAC addresses.
+                        items:
+                          description: EthernetSpec declares a physical network interface.
+                          properties:
+                            addresses:
+                              description: |-
+                                Addresses lists static IPv4 addresses in CIDR notation, for example
+                                192.0.2.10/24.
+                              items:
+                                maxLength: 18
+                                type: string
+                              maxItems: 8
+                              type: array
+                            gateway:
+                              description: |-
+                                Gateway is the IPv4 default gateway reachable through this interface.
+                                At most one interface in the host network may set it.
+                              maxLength: 15
+                              type: string
+                            macAddress:
+                              description: |-
+                                MACAddress is the permanent MAC address of the physical interface, as
+                                lowercase colon-separated hex (aa:bb:cc:dd:ee:ff).
+                              pattern: ^([0-9a-f]{2}:){5}[0-9a-f]{2}$
+                              type: string
+                            mtu:
+                              description: |-
+                                MTU is the interface MTU in bytes. When omitted, the kernel default is
+                                used.
+                              format: int32
+                              maximum: 9216
+                              minimum: 576
+                              type: integer
+                            name:
+                              description: |-
+                                Name is the interface name persisted on the installed host, for example
+                                enp1s0f0. Metalman matches the device by MACAddress and does not rely
+                                on the kernel's naming during installation.
+                              maxLength: 15
+                              pattern: ^[a-zA-Z][a-zA-Z0-9_-]{0,14}$
+                              type: string
+                            routes:
+                              description: Routes lists static IPv4 routes through
+                                this interface.
+                              items:
+                                description: RouteSpec declares a static IPv4 route.
+                                properties:
+                                  to:
+                                    description: |-
+                                      To is the destination prefix in CIDR notation, for example
+                                      198.51.100.0/24.
+                                    maxLength: 18
+                                    type: string
+                                  via:
+                                    description: Via is the IPv4 next-hop address.
+                                    maxLength: 15
+                                    type: string
+                                required:
+                                - to
+                                - via
+                                type: object
+                              maxItems: 32
+                              type: array
+                          required:
+                          - macAddress
+                          - name
+                          type: object
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      vlans:
+                        description: VLANs declares 802.1Q VLAN interfaces on top
+                          of ethernets or bonds.
+                        items:
+                          description: VLANSpec declares an 802.1Q VLAN interface.
+                          properties:
+                            addresses:
+                              description: |-
+                                Addresses lists static IPv4 addresses in CIDR notation, for example
+                                192.0.2.10/24.
+                              items:
+                                maxLength: 18
+                                type: string
+                              maxItems: 8
+                              type: array
+                            gateway:
+                              description: |-
+                                Gateway is the IPv4 default gateway reachable through this interface.
+                                At most one interface in the host network may set it.
+                              maxLength: 15
+                              type: string
+                            id:
+                              description: ID is the 802.1Q VLAN identifier.
+                              format: int32
+                              maximum: 4094
+                              minimum: 1
+                              type: integer
+                            link:
+                              description: Link is the name of the ethernet or bond
+                                carrying the VLAN.
+                              maxLength: 15
+                              type: string
+                            mtu:
+                              description: |-
+                                MTU is the interface MTU in bytes. When omitted, the kernel default is
+                                used.
+                              format: int32
+                              maximum: 9216
+                              minimum: 576
+                              type: integer
+                            name:
+                              description: Name is the VLAN interface name, for example
+                                bond0.64.
+                              maxLength: 15
+                              pattern: ^[a-zA-Z][a-zA-Z0-9_.-]{0,14}$
+                              type: string
+                            routes:
+                              description: Routes lists static IPv4 routes through
+                                this interface.
+                              items:
+                                description: RouteSpec declares a static IPv4 route.
+                                properties:
+                                  to:
+                                    description: |-
+                                      To is the destination prefix in CIDR notation, for example
+                                      198.51.100.0/24.
+                                    maxLength: 18
+                                    type: string
+                                  via:
+                                    description: Via is the IPv4 next-hop address.
+                                    maxLength: 15
+                                    type: string
+                                required:
+                                - to
+                                - via
+                                type: object
+                              maxItems: 32
+                              type: array
+                          required:
+                          - id
+                          - link
+                          - name
+                          type: object
+                        maxItems: 32
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                    required:
+                    - ethernets
                     type: object
                   pullSecretRef:
                     description: |-
@@ -756,18 +1487,27 @@ spec:
                   redfish:
                     description: Redfish configures optional Redfish BMC access.
                     properties:
+                      certFingerprint:
+                        description: |-
+                          CertFingerprint is the trusted SHA-256 fingerprint of the Redfish
+                          endpoint's TLS certificate, formatted as lowercase hex bytes separated
+                          by colons. Metalman refuses to connect until an administrator sets it.
+                        pattern: ^([0-9a-f]{2}:){31}[0-9a-f]{2}$
+                        type: string
                       deviceID:
                         default: "1"
-                        description: DeviceID is the Redfish system device ID. Defaults
-                          to "1".
+                        description: |-
+                          DeviceID is the Redfish system device ID. Defaults to "1".
+                          It is ignored when the endpoint exposes a single system selected by its URL.
                         type: string
                       passwordRef:
-                        description: PasswordRef references a secret containing the
-                          Redfish password.
+                        description: |-
+                          PasswordRef references a secret containing the Redfish password. Its key
+                          defaults to "password".
                         properties:
                           key:
-                            default: ssh-privatekey
-                            description: Key within the secret.
+                            default: password
+                            description: Key within the secret. Defaults to "password".
                             type: string
                           name:
                             description: Name of the secret.
@@ -780,7 +1520,9 @@ spec:
                         - namespace
                         type: object
                       url:
-                        description: URL is the Redfish endpoint URL.
+                        description: |-
+                          URL is the Redfish endpoint URL. It may include a per-system path prefix,
+                          for example https://manager:8080/7. Do not include /redfish/v1.
                         type: string
                       username:
                         description: Username is the Redfish username.
@@ -799,6 +1541,21 @@ spec:
                 required:
                 - image
                 type: object
+                x-kubernetes-validations:
+                - message: VirtualMedia requires redfish
+                  rule: '!has(self.bootProtocol) || self.bootProtocol != ''VirtualMedia''
+                    || has(self.redfish)'
+                - message: network requires bootProtocol VirtualMedia
+                  rule: '!has(self.network) || (has(self.bootProtocol) && self.bootProtocol
+                    == ''VirtualMedia'')'
+                - message: network requires a dhcpLeases entry for the provisioning
+                    address
+                  rule: '!has(self.network) || (has(self.dhcpLeases) && size(self.dhcpLeases)
+                    > 0)'
+                - fieldPath: .dhcpLeases
+                  message: network does not support dhcpLeases[0].holdLease
+                  rule: '!has(self.network) || !has(self.dhcpLeases) || size(self.dhcpLeases)
+                    == 0 || !has(self.dhcpLeases[0].holdLease) || !self.dhcpLeases[0].holdLease'
               ssh:
                 description: |-
                   SSH contains the SSH connection and credential details for the
@@ -885,6 +1642,19 @@ spec:
               rule: '!has(self.host) || (!has(self.host.netboot) && !has(self.host.azure)
                 && !has(self.host.external)) || (!has(self.pxe) && !has(self.provider)
                 && !has(self.providerID))'
+            - message: fenced requires allocationRef
+              rule: '!has(self.fenced) || !self.fenced || has(self.allocationRef)'
+            - fieldPath: .pxe.network.bonds
+              message: bond interfaces must reference declared ethernets
+              rule: '!has(self.pxe) || !has(self.pxe.network) || !has(self.pxe.network.bonds)
+                || self.pxe.network.bonds.all(b, b.interfaces.all(i, self.pxe.network.ethernets.exists(e,
+                e.name == i)))'
+            - fieldPath: .pxe.network.vlans
+              message: vlan link must reference a declared ethernet or bond
+              rule: '!has(self.pxe) || !has(self.pxe.network) || !has(self.pxe.network.vlans)
+                || self.pxe.network.vlans.all(v, self.pxe.network.ethernets.exists(e,
+                e.name == v.link) || (has(self.pxe.network.bonds) && self.pxe.network.bonds.exists(b,
+                b.name == v.link)))'
           status:
             description: MachineStatus defines the observed state of a Machine.
             properties:
@@ -895,6 +1665,31 @@ spec:
                     description: |-
                       Image is the OCI image reference that was applied to the
                       nspawn machine.
+                    type: string
+                type: object
+              bootstrap:
+                description: |-
+                  Bootstrap records the bootstrap credential most recently issued to
+                  this Machine by TPM attestation.
+                properties:
+                  credentialID:
+                    description: |-
+                      CredentialID is the ID of the most recent bootstrap ServiceAccount
+                      token issued for this Machine, in the form the API server reports in
+                      the authentication.kubernetes.io/credential-id user extra
+                      (for example "JTI=<uuid>"). Kubelet client certificate requests made
+                      with the token are approved only for NodeName.
+                    type: string
+                  issuedAt:
+                    description: IssuedAt is when the credential was issued.
+                    format: date-time
+                    type: string
+                  nodeName:
+                    description: |-
+                      NodeName is the Kubernetes Node name the credential was issued for.
+                      It is the name written into the agent config served to the host, so
+                      later spec.kubernetes.nodeRef edits do not change which node the
+                      credential may claim.
                     type: string
                 type: object
               conditions:
@@ -975,8 +1770,75 @@ spec:
                       (e.g. "myconfig-v3").
                     type: string
                 type: object
+              isolation:
+                description: |-
+                  Isolation is the isolation mode the agent reports as applied on the
+                  host. Empty means the agent has not reported one. It is compared with
+                  spec.isolation to report drift. Only the agent writes it.
+                enum:
+                - ""
+                - nspawn
+                - none
+                - container
+                type: string
+              isolationChange:
+                description: |-
+                  IsolationChange reports the agent's latest attempt to move the node to
+                  the mode in spec.isolation during a repave. Only the agent writes it.
+                properties:
+                  lastTransitionTime:
+                    description: LastTransitionTime is when Phase last changed.
+                    format: date-time
+                    type: string
+                  message:
+                    description: |-
+                      Message explains the phase, including why a failed change failed and
+                      whether the node was rolled back.
+                    maxLength: 4096
+                    type: string
+                  phase:
+                    description: Phase is how far the change got.
+                    enum:
+                    - InProgress
+                    - Succeeded
+                    - Failed
+                    type: string
+                  reason:
+                    description: |-
+                      Reason is a machine-readable CamelCase reason for a refused change,
+                      such as UnsupportedMode or ReprovisionNotAllowed. Empty for a change
+                      that was attempted.
+                    maxLength: 64
+                    pattern: ^([A-Za-z][A-Za-z0-9]*)?$
+                    type: string
+                  strategy:
+                    description: Strategy is how the change was carried out.
+                    enum:
+                    - InPlace
+                    - Reprovision
+                    type: string
+                  targetMode:
+                    description: |-
+                      TargetMode is the mode the change was moving the node to. It is not
+                      limited to the modes this release can run: an agent reports a change it
+                      refused to a mode it does not know.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                required:
+                - phase
+                - targetMode
+                type: object
               message:
                 description: Message provides additional status information.
+                type: string
+              observedProvisioningFormat:
+                description: |-
+                  ObservedProvisioningFormat is the agent's explicit installation observation.
+                  It does not override desired replacement image settings.
+                enum:
+                - CloudInit
+                - Ignition
                 type: string
               phase:
                 description: |-
@@ -988,8 +1850,21 @@ spec:
                 properties:
                   certFingerprint:
                     description: |-
-                      CertFingerprint is the TLS certificate fingerprint for the
-                      Redfish endpoint, pinned on first connection.
+                      CertFingerprint is the legacy trust-on-first-use pin. Metalman copies
+                      it to spec.host.netboot.redfish.certFingerprint, then clears it.
+
+                      Legacy: use spec.host.netboot.redfish.certFingerprint.
+                    type: string
+                  observedAt:
+                    description: ObservedAt is when ObservedCertFingerprint was last
+                      observed.
+                    format: date-time
+                    type: string
+                  observedCertFingerprint:
+                    description: |-
+                      ObservedCertFingerprint is the certificate fingerprint metalman most
+                      recently observed. It is informational until an administrator copies
+                      it to spec.host.netboot.redfish.certFingerprint.
                     type: string
                 type: object
               ssh:
@@ -1012,6 +1887,16 @@ spec:
                 type: object
             type: object
         type: object
+        x-kubernetes-validations:
+        - fieldPath: .spec.allocationRef
+          message: allocationRef is immutable
+          rule: (has(self.spec) && has(self.spec.allocationRef)) == (has(oldSelf.spec)
+            && has(oldSelf.spec.allocationRef)) && (!has(self.spec) || !has(self.spec.allocationRef)
+            || self.spec.allocationRef == oldSelf.spec.allocationRef)
+        - fieldPath: .spec.fenced
+          message: fenced cannot be unset
+          rule: '!has(oldSelf.spec) || !has(oldSelf.spec.fenced) || !oldSelf.spec.fenced
+            || (has(self.spec) && has(self.spec.fenced) && self.spec.fenced)'
     served: true
     storage: true
     subresources:

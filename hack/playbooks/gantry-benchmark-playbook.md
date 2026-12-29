@@ -473,7 +473,7 @@ make -C hack/gantry-benchmark test
 ```
 
 Proxy mode only. Direct mode installs no proxy, so skip straight to
-[Enable Instrumentation](#enable-instrumentation).
+[Run The Full Lifecycle From The VM](#run-the-full-lifecycle-from-the-vm).
 
 Build and push the proxy image:
 

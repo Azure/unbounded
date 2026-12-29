@@ -30,8 +30,8 @@ unbounded-operator generates and reconciles.
 
 ## 1. Problem statement
 
-unbounded-operator generates and reconciles the workloads for five components:
-`net`, `machina`, `gantry` (cluster singletons) and `metalman`, `storage`
+unbounded-operator generates and reconciles the workloads for these components:
+`net`, `machina`, `gantry` (cluster singletons) and `metalman`
 (per-Site). Today a user's entire influence over the shape of those workloads is:
 
 - `spec.components.<c>.enabled` on the Site (`api/machina/v1alpha3/site_types.go:147`)
@@ -70,8 +70,8 @@ Every item is a field inside a `Deployment` or `DaemonSet` the operator already
 emits. None of them requires creating, renaming, or deleting an object. That
 observation shapes the entire design.
 
-Because the operator applies with server-side apply and `ForceOwnership`
-(`internal/operator/component/env.go:242`), there is no workaround. A
+Because the operator applies with server-side apply and forces ownership,
+there is no workaround. A
 `kubectl edit` on a managed workload is reverted on the next reconcile, and a
 GitOps controller managing the same object will fight the operator indefinitely.
 Users currently have no supported and no unsupported path.
@@ -140,10 +140,18 @@ Also not supported:
 - Patching RBAC, Services, webhooks, APIServices, ConfigMaps, or CRDs. Component
   configuration already has an escape hatch: the operator seeds each component
   ConfigMap only when absent and never overwrites user content
-  (`net.go:156-187`, `machina.go:155-205`, `gantry.go:236-267`,
-  `storage.go:115-154`).
+  (`net.go:156-187`, `machina.go:155-205`, `gantry.go:236-267`).
+
+  The one exception is `images.kubeProxy` ([§6.1](#61-document-schema)). The
+  managed kube-proxy DaemonSets are created by the net controller at runtime
+  rather than emitted by the operator, so no patch can reach their image, and
+  editing the net ConfigMap gives up everything this design adds: validation
+  before anything is written, scoped withholding and status. The field is
+  therefore delivered as a flag on the net controller Deployment, a workload
+  the operator does emit, and resolves, merges and fails exactly like an entry
+  targeting it.
 - Patching the operator's own Deployment, which is applied by
-  `cmd/kubectl-unbounded/app/install.go` under a different field manager and is
+  `kubectl unbounded install` under a different field manager and is
   not operator-managed.
 - Replacing the build-time `render-manifests` templating in `deploy/`. That
   remains how defaults are authored.
@@ -153,8 +161,8 @@ Also not supported:
 Five properties of the existing operator bound what any solution can look like.
 
 **3.1 One server-side-apply chokepoint.** Every object the operator writes goes
-through `Env.ApplyObject` (`internal/operator/component/env.go:240`) with field
-manager `unbounded-operator` and `client.ForceOwnership`. The four YAML-driven
+through a single apply function with field
+manager `unbounded-operator` and `client.ForceOwnership`. The YAML-driven
 components reach it via `applyManifestData` (`env.go:202-237`); `metalman`
 calls it directly (`metalman.go:49`). It is the only point both paths share.
 
@@ -165,25 +173,26 @@ mutation of its output.
 **3.3 Version lockstep is an explicit invariant.** Component images resolve as
 `<ImageRegistry>/<repository>:<ImageTag>` (`env.go:83`) where `ImageTag` is the
 operator's own compiled version (`cmd/unbounded-operator/main.go:207`).
-`internal/operator/manifests_guard_test.go` enforces that no embedded manifest
+An operator test enforces that no embedded manifest
 carries a floating tag. Any mechanism that can set an image is an opt-out from
 this invariant and must be treated as such.
 
 **3.4 The operator does not prune.** Nothing reconciles away an object the
 operator has stopped emitting. Cluster singletons are deliberately retained even
-when no Site enables them (`machina.go:57-69`). A mechanism that can rename or
+when no Sites remain. A mechanism that can rename or
 add resources therefore creates permanently orphaned objects.
 
-**3.5 Two different component scopes.** `net`, `machina`, and `gantry` are
-cluster singletons whose enablement is resolved as "any Site enables it"
-(`machina.go:47-55`, `gantry.go:81-95`). `metalman` and `storage` are per-Site,
-producing objects named from the Site (`metalman.go:100`, `storage.go:241`). Any
+**3.5 Two different component scopes.** `net` and `machina` are required cluster
+singletons whenever at least one Site exists. `gantry` is a cluster singleton
+whose enablement is resolved as "any Site enables it".
+`metalman` is per-Site,
+producing objects named from the Site (`metalman.go:100`). Any
 configuration surface hung off an individual Site is ambiguous for the
 singletons.
 
-**3.6 Two different generation paths.** Four components decode embedded YAML into
+**3.6 Two different generation paths.** Several components decode embedded YAML into
 `unstructured.Unstructured` and run a mutator (`net.go:115`, `machina.go:123`,
-`gantry.go:187`, `storage.go:223`). `metalman` builds a typed
+`gantry.go:187`). `metalman` builds a typed
 `appsv1.Deployment` in Go (`metalman.go:98-196`). A mechanism implemented at the
 YAML layer would not apply to `metalman`.
 
@@ -192,7 +201,7 @@ YAML layer would not apply to `metalman`.
 `apiVersion` and `kind` (`env.go:241`) and performs no kind assertion. The
 operator's ClusterRole grants `escalate` and `bind` on `roles`, `rolebindings`,
 `clusterroles`, and `clusterrolebindings`
-(`deploy/unbounded-operator/02-rbac.yaml.tmpl:60-66`), deliberately, so it can
+(`deploy/unbounded-operator/chart/templates/02-rbac.yaml:85-92`), deliberately, so it can
 install component RBAC granting permissions it does not itself hold. Any
 mechanism that can influence the GVK of an applied object can therefore mint a
 cluster-admin binding. GVK containment is not optional.
@@ -203,7 +212,6 @@ field restriction can achieve.
 | Workload | Privilege |
 |---|---|
 | `unbounded-net-node` | `hostNetwork: true`, `hostPID: true` (`deploy/net/node/03-daemonset.yaml.tmpl:32-33`), `privileged: true` on two containers (`:53`, `:108`), four hostPath mounts (`:125-137`) |
-| `unbounded-storage-supervisor` | `privileged: true` (`04-daemonset.yaml.tmpl:64`, `:100`), three hostPath mounts (`:103-111`) |
 | `metalman` | `HostNetwork: true` (`metalman.go:165`) |
 | `gantry` | `hostNetwork: false` by deliberate design decision, one hostPath cache mount (`daemonset.yaml.tmpl:99`, `:284`) |
 
@@ -214,14 +222,13 @@ on the fifth object leaves the first four updated. Any design that promises
 all-or-nothing across objects is promising something Kubernetes does not offer.
 
 **3.10 Components do more than apply objects.** Reconciliation is not reducible
-to "produce objects, apply them". The existing components perform at least five
+to "produce objects, apply them". The existing components perform several
 other kinds of operation:
 
 | Operation | Example |
 |---|---|
-| Create-if-absent, preserving user data | `ensureConfig` (`storage.go:115-154`, `net.go:156-187`) |
-| Adopt via optimistic-lock merge patch | `adoptConfig` (`storage.go:156-170`) |
-| Delete | `Cleanup` (`storage.go:78-90`), `cleanupLegacyNodeConfig` (`gantry.go:170-178`) |
+| Create-if-absent, preserving user data | `ensureConfig` (`net.go:156-187`) |
+| Delete | `cleanupLegacyNodeConfig` (`gantry.go:170-178`) |
 | Conditional retention | `resourcesExist` (`machina.go:57-69`) |
 | Shared objects rendered per Site | metalman RBAC (`metalman.go:45`), identical for every Site |
 
@@ -321,7 +328,7 @@ not named `unbounded-net-serving-ca`. It cannot create the overrides ConfigMap.
 one ConfigMap API call in the entire codebase:
 
 ```
-cmd/machina/machina/controller/cluster_info.go:63
+cmd/machina/internal/controller/cluster_info.go:63
     k.CoreV1().ConfigMaps(metav1.NamespacePublic).Get(ctx, "kube-root-ca.crt", ...)
 ```
 
@@ -434,7 +441,7 @@ Neither is attractive.
 **Error attribution.** A failed `krusty` build yields a string. Turning that into
 a per-component Site condition that tells a user which entry was wrong is
 awkward, and the operator's status model
-(`internal/operator/component/result.go`) is built around per-component
+is built around per-component
 attribution.
 
 Adopting it would also promote `sigs.k8s.io/kustomize/api` from a transitive
@@ -525,8 +532,8 @@ without inventing a merge tool.
 ```yaml
 apiVersion: overrides.unbounded-cloud.io/v1alpha1
 overrides:
-  - component: storage
-    kind: DaemonSet
+  - component: metalman
+    kind: Deployment
     sites: [edge-west, edge-east]
     patch:
       spec:
@@ -536,7 +543,7 @@ overrides:
               - key: edge
                 operator: Exists
             containers:
-              - name: run
+              - name: metalman
                 resources:
                   limits:
                     memory: 512Mi
@@ -545,7 +552,7 @@ overrides:
 | Field | Required | Meaning |
 |---|---|---|
 | `apiVersion` | yes | `overrides.unbounded-cloud.io/v1alpha1`. Missing or unrecognized is a hard error for that key. |
-| `component` | yes | One of `net`, `machina`, `gantry`, `metalman`, `storage`. Matched against `ClusterComponent.Name()` / `SiteComponent.Name()`. |
+| `component` | yes | One of `net`, `machina`, `gantry`, `metalman`. Matched against `ClusterComponent.Name()` / `SiteComponent.Name()`. |
 | `kind` | yes | `Deployment` or `DaemonSet`. |
 | `sites` | no | Per-Site components only. Absent matches every Site. An explicitly empty list is a validation error. Rejected on `net`, `machina`, and `gantry`. |
 | `addContainers` | no | Names of containers the entry intends to **create** rather than modify. See [§8.2](#82-adding-containers-requires-explicit-intent). |
@@ -555,9 +562,33 @@ overrides:
 
 `component` plus `kind` uniquely identifies every workload the operator emits
 today: only `net` emits two workloads and they differ by kind. Users never have
-to reconstruct derived names such as `unbounded-storage-<site>`.
+to reconstruct derived names such as `metalman-controller-<site>`.
 
 At least one of `patch` and `extraArgs` must be present.
+
+A document may also set `images`, alongside `overrides` or on its own:
+
+```yaml
+apiVersion: overrides.unbounded-cloud.io/v1alpha1
+images:
+  kubeProxy:
+    image: myregistry.example.com/kube-proxy
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `images.kubeProxy.image` | yes, when `kubeProxy` is set | Image of the managed kube-proxy DaemonSets. A reference with a tag or digest is used as-is; one without inherits the provider tag or searches the selected registry for the API server's exact major.minor.patch version with the highest numeric maintenance suffix. Automatic fallback never chooses `latest`; explicit versions remain unchanged. |
+
+This is the only typed field, and [§5.2](#52-why-not-a-typed-override-struct)
+argues against typed fields as *the* mechanism, which is a different question.
+The managed kube-proxy DaemonSets are created by the net controller, not the
+operator, so no path allowlist over the operator's workloads could reach their
+image. The field becomes an entry targeting `net`/`Deployment` that appends
+`--managed-kube-proxy-image=<image>` to the `controller` container, so it is
+validated by the controller's own image parser, hashed into that Deployment's
+override, and withheld on failure like any entry naming it. Two keys setting
+different images conflict, and so does an entry passing the flag itself while
+the field is set.
 
 ### 6.2 Parsing rules
 
@@ -583,8 +614,8 @@ anywhere.
 An entry resolves to zero or more concrete objects:
 
 - For `net`, `machina`, `gantry`: the single named workload of that kind.
-- For `metalman`, `storage`: one object per matched Site, named by the
-  component's own derivation (`metalman.go:100`, `storage.go:241`).
+- For `metalman`: one object per matched Site, named by the
+  component's own derivation (`metalman.go:100`).
 
 A name in `sites` that matches no existing Site is **reported, not fatal**.
 Writing the ConfigMap before creating the Site is legitimate, and deleting a
@@ -677,7 +708,7 @@ behavior**, which the mechanism follows except where
 | `affinity.nodeAffinity` `nodeSelectorTerms` | **Replace the whole list** | **User expressions ANDed into each operator term** |
 
 The three departures exist because raw semantics would silently destroy the
-mandatory Site affinity that `metalman` and `storage` depend on. See
+mandatory Site affinity that `metalman` depends on. See
 [§8.4](#84-additive-only-scheduling).
 
 The patch targets the **whole workload object**, not just the pod template, so
@@ -892,8 +923,8 @@ Also rejected:
 
 ### 8.4 Additive-only scheduling
 
-`metalman` and `storage` place their workloads with a mandatory Site affinity
-(`metalman.go:170`, `storage.go:261-268`) built by `SiteNodeAffinity`
+`metalman` places its workloads with a mandatory Site affinity
+(`metalman.go:170`) built by `SiteNodeAffinity`
 (`env.go:503-514`), which is `RequiredDuringSchedulingIgnoredDuringExecution`.
 
 `NodeSelectorTerms` carries no `patchMergeKey`
@@ -1102,7 +1133,7 @@ Dropping the operations instead leaves those workloads exactly as they are. The
 cluster holds the last good state because the operator does not write, which
 makes the behavior **restart-safe by construction**. This matters concretely:
 the operator runs `replicas: 1` with `strategy: Recreate`
-(`deploy/unbounded-operator/04-deployment.yaml.tmpl:13-16`), so it restarts on
+(`deploy/unbounded-operator/chart/templates/04-deployment.yaml:11-13`), so it restarts on
 every upgrade. An earlier revision cached last-known-good in memory, which that
 restart discards; the next apply would then have stripped every override. There
 is now no in-memory state to lose.
@@ -1302,12 +1333,11 @@ alone had nowhere to carry them, and they are the conditions users
 component that planned successfully but failed to write reports failure.
 
 Planning may **read** cluster state, since decisions like machina's retention
-check (`machina.go:57-69`) and storage's create-versus-adopt branch
-(`storage.go:115-154`) depend on it. It may not write.
+check (`machina.go:57-69`) depend on it. It may not write.
 
 **Config hashes are computed at plan time**, from either the observed ConfigMap
 or the embedded default about to be created, with the create-or-patch emitted as
-a separate operation in the same plan. Four of the five components stamp a hash
+a separate operation in the same plan. Several components stamp a hash
 into a pod template that they derive from a ConfigMap they may also be creating,
 so this is what lets planning stay side-effect free.
 
@@ -1319,7 +1349,7 @@ there. The config watch fires on that create and the next pass corrects it.
 **Within a component, operations execute in the order the component planned
 them.** An earlier draft sorted by kind and name, which would have silently
 reordered deliberate sequencing: gantry removes its legacy node config before
-applying anything, and storage writes a ConfigMap before the DaemonSet that
+applying anything, and net writes a ConfigMap before the DaemonSet that
 carries its hash. Components plan deterministically by walking sorted manifest
 lists, so preserving their order is still stable across passes.
 
@@ -1333,10 +1363,8 @@ Mapping the existing behavior onto operation kinds:
 | Existing code | Operation |
 |---|---|
 | `ApplyManifestFS` per object | `OpApply` |
-| `ensureConfig` create branch (`storage.go:136`, `net.go:174`) | `OpCreateIfAbsent` |
+| `ensureConfig` create branch (`net.go:174`) | `OpCreateIfAbsent` |
 | `ensureConfig` endpoint merge (`machina.go:155-205`) | `OpMergePatch` |
-| `adoptConfig` (`storage.go:156-170`) | `OpMergePatch` |
-| `Cleanup` (`storage.go:78-90`) | `OpDelete` |
 | `cleanupLegacyNodeConfig` (`gantry.go:170-178`) | `OpDelete` |
 | metalman support RBAC (`metalman.go:45`) | `OpApply` with `SharedKey` |
 | Workload apply | `OpApply` with `Overridable: true` |
@@ -1686,8 +1714,8 @@ in [§10.1](#101-the-operation-plan) splits this into `ClusterPlanner` and
 
 **Rendering was not separable from side effects.** Components write before they
 render: `ensureConfig` creates the component ConfigMap and returns the hash that
-the render then stamps (`net.go:64`, `gantry.go:109`, `machina.go:71`,
-`storage.go:136`). A pure render would either skip the hash, producing output
+the render then stamps (`net.go:64`, `gantry.go:109`, `machina.go:71`).
+A pure render would either skip the hash, producing output
 that does not match reality, or perform writes, which a read-only CLI command
 must not do. [§10.1](#101-the-operation-plan) resolves this by expressing the
 ConfigMap as an `OpCreateIfAbsent` operation and computing the hash read-only,
@@ -1752,7 +1780,7 @@ images survive upgrades indefinitely and are the most likely cause of an install
 that behaves unlike its reported version.
 
 The operator restarts on every upgrade: it runs `replicas: 1` with
-`strategy: Recreate` (`deploy/unbounded-operator/04-deployment.yaml.tmpl:13-16`).
+`strategy: Recreate` (`deploy/unbounded-operator/chart/templates/04-deployment.yaml:11-13`).
 Because the failure model holds no in-memory state
 ([§9.3](#93-invalid-overrides-skip-they-do-not-revert)), that restart changes
 nothing about override behavior.
@@ -1797,7 +1825,7 @@ a reader to discover:
 - Config-hash timing was unspecified. Hashes are computed at plan time, with a
   bounded self-healing race documented in [§10.1](#101-the-operation-plan).
 - Within-component operation order has to be preserved rather than sorted, or
-  gantry's legacy cleanup and storage's ConfigMap-before-DaemonSet sequencing
+  gantry's legacy cleanup and net's ConfigMap-before-DaemonSet sequencing
   silently reorder. (Superseded in part: order is now inferred from the kind,
   and emission order is preserved *within* a rank. See
   [§9.2](#92-execution-semantics).)
@@ -1981,10 +2009,10 @@ misreport.
 
 **Integration (real API server, kind).** There is no envtest in this repository
 and adding it would introduce a second real-API-server mechanism alongside the
-kind harness `e2e/operator/` already provides, so this coverage extends that
+operator's existing kind e2e harness, so this coverage extends that
 suite instead. It is guarded by `//go:build e2e` and runs in CI through the
 existing `operator-e2e-kind` workflow, whose path filters already cover
-`internal/operator` and `e2e/operator`.
+the operator.
 
 **It drives the real `SiteReconciler`.** The first implementation rebuilt a
 simplified copy of the reconcile pass, which meant the parts most likely to be
@@ -2016,7 +2044,7 @@ are real apiserver behavior:
 - The namespace is created by the operator rather than by the test, so every
   case above also depends on there being exactly one owner for it.
 
-**End to end (`e2e/operator/`).** A resources override rolls the target
+**End to end (kind).** A resources override rolls the target
 DaemonSet; removing it reverts; an image override sets `version-drift` and moves
 `SiteStatus.Overrides.Phase`.
 
@@ -2026,8 +2054,7 @@ manifests, failing on any container, volume, or mountPath that does not exist.
 
 This test earns its place. [§7.2](#72-extraargs) warns that container names are
 release-specific, and the first two revisions of this document violated that
-rule in their own examples: the storage example named a container `supervisor`
-when the containers are `install` and `run`, and the machina example named
+rule in their own examples: the machina example named
 `controller` when it is `machina-controller`. A design document that cannot keep
 its own examples resolvable is evidence that users will not either.
 

@@ -29,57 +29,107 @@ notices:
     license:
       - name: MIT License
         link: https://github.com/TanStack/table/blob/HEAD/LICENSE
-  - dependency: OpenSSL
-    ecosystem: native
-    copyright:
-      - Copyright (c) 1998-2025 The OpenSSL Project Authors
-      - Copyright (c) 1995-1998 Eric A. Young, Tim J. Hudson
-    license:
-      - name: Apache License, Version 2.0
-        link: https://github.com/openssl/openssl/blob/openssl-3.5.1/LICENSE.txt
-  - dependency: arc-swap
+  - dependency: aes
     ecosystem: cargo
     copyright:
-      - Copyright (c) 2017 arc-swap developers
+      - Copyright (c) 2018-2024 The RustCrypto Project Developers
+      - Copyright (c) 2018 Artyom Pavlov
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/arc-swap/1.9.1/source/LICENSE-APACHE
+        link: https://docs.rs/crate/aes/0.9.3/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/arc-swap/1.9.1/source/LICENSE-MIT
-  - dependency: bincode
+        link: https://docs.rs/crate/aes/0.9.3/source/LICENSE-MIT
+  - dependency: arrayvec
     ecosystem: cargo
     copyright:
-      - Copyright (c) 2014 Ty Overby
-    license:
-      - name: MIT License
-        link: https://docs.rs/crate/bincode/1.3.3/source/LICENSE.md
-  - dependency: blake3
-    ecosystem: cargo
-    copyright:
-      - Copyright 2019 Jack O'Connor and Samuel Neves
+      - Copyright (c) Ulrik Sverdrup "bluss" 2015-2023
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/blake3/1.8.5/source/LICENSE_A2
-      - name: Creative Commons Zero v1.0 Universal
-        link: https://docs.rs/crate/blake3/1.8.5/source/LICENSE_CC0
-  - dependency: cc
+        link: https://docs.rs/crate/arrayvec/0.7.9/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/arrayvec/0.7.9/source/LICENSE-MIT
+  - dependency: aws-lc-rs
     ecosystem: cargo
     copyright:
-      - Copyright (c) 2014 Alex Crichton
+      - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/cc/1.2.65/source/LICENSE-APACHE
-      - name: MIT License
-        link: https://docs.rs/crate/cc/1.2.65/source/LICENSE-MIT
-  - dependency: clap
+        link: https://docs.rs/crate/aws-lc-rs/1.19.0/source/LICENSE
+      - name: ISC License
+        link: https://docs.rs/crate/aws-lc-rs/1.19.0/source/LICENSE
+  - dependency: aws-lc-sys
     ecosystem: cargo
     copyright:
-      - Copyright (c) Individual contributors
+      - Copyright (c) 2014-2024 Google Inc.
+      - Copyright (c) 2025-2026 Google Inc.
+      - Copyright (c) 1998-2011 The OpenSSL Project. All rights reserved.
+      - Copyright (c) 1995-1998 Eric Young (eay@cryptsoft.com). All rights reserved.
+      - Copyright (c) The mlkem-native project authors.
+      - Copyright (c) The mldsa-native project authors.
+      - Copyright (c) 2015-2020 the fiat-crypto authors.
+      - Copyright 2008 Google Inc.
+      - Copyright (c) The Go Authors. All rights reserved.
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/clap/4.6.1/source/LICENSE-APACHE
+        link: https://docs.rs/crate/aws-lc-sys/0.47.0/source/LICENSE
+      - name: ISC License
+        link: https://docs.rs/crate/aws-lc-sys/0.47.0/source/LICENSE
       - name: MIT License
-        link: https://docs.rs/crate/clap/4.6.1/source/LICENSE-MIT
+        link: https://docs.rs/crate/aws-lc-sys/0.47.0/source/LICENSE
+      - name: BSD 3-Clause License
+        link: https://docs.rs/crate/aws-lc-sys/0.47.0/source/LICENSE
+      - name: MIT No Attribution License
+        link: https://docs.rs/crate/aws-lc-sys/0.47.0/source/LICENSE
+  - dependency: base64
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2015 Alice Maz
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/base64/0.22.1/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/base64/0.22.1/source/LICENSE-MIT
+  - dependency: crc32c
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2017-2025 Zack Owens
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/crc32c/0.6.9/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/crc32c/0.6.9/source/LICENSE-MIT
+  - dependency: crossbeam-channel
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2019 The Crossbeam Project Developers
+      - Copyright (c) 2009 The Go Authors. All rights reserved.
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-MIT
+      - name: Creative Commons Attribution 3.0
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-THIRD-PARTY
+      - name: BSD 3-Clause License
+        link: https://docs.rs/crate/crossbeam-channel/0.5.17/source/LICENSE-THIRD-PARTY
+  - dependency: crossbeam-queue
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2019 The Crossbeam Project Developers
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/crossbeam-queue/0.3.14/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/crossbeam-queue/0.3.14/source/LICENSE-MIT
+  - dependency: cudarc
+    ecosystem: cargo
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/cudarc/0.19.10/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/cudarc/0.19.10/source/LICENSE-MIT
   - dependency: d3-scale
     ecosystem: npm
     copyright:
@@ -87,20 +137,56 @@ notices:
     license:
       - name: ISC License
         link: https://github.com/d3/d3-scale/blob/HEAD/LICENSE
+  - dependency: ed25519-dalek
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
+    license:
+      - name: BSD 3-Clause License
+        link: https://docs.rs/crate/ed25519-dalek/2.2.0/source/LICENSE
+  - dependency: futures
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2016 Alex Crichton
+      - Copyright (c) 2017 The Tokio Authors
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/futures/0.3.34/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/futures/0.3.34/source/LICENSE-MIT
+  - dependency: getrandom
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2018-2024 The rust-random Project Developers
+      - Copyright (c) 2014 The Rust Project Developers
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/getrandom/0.2.17/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/getrandom/0.2.17/source/LICENSE-MIT
+  - dependency: ghash
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2019-2026 The RustCrypto Project Developers
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/ghash/0.6.0/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/ghash/0.6.0/source/LICENSE-MIT
   - dependency: github.com/Azure/azure-sdk-for-go/sdk/azcore
     ecosystem: go
     copyright:
       - Copyright (c) Microsoft Corporation.
     license:
       - name: MIT License
-        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/azcore/v1.23.1/LICENSE.txt
+        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/azcore/v1.24.1/LICENSE.txt
   - dependency: github.com/Azure/azure-sdk-for-go/sdk/azidentity
     ecosystem: go
     copyright:
       - Copyright (c) Microsoft Corporation.
     license:
       - name: MIT License
-        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/azidentity/v1.14.1/LICENSE.txt
+        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/azidentity/v1.15.0/LICENSE.txt
   - dependency: github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2
     ecosystem: go
     copyright:
@@ -198,7 +284,7 @@ notices:
       - Copyright (c) Microsoft Corporation. All rights reserved.
     license:
       - name: MIT License
-        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/storage/azblob/v1.8.0/LICENSE.txt
+        link: https://github.com/Azure/azure-sdk-for-go/blob/sdk/storage/azblob/v1.8.4/LICENSE.txt
   - dependency: github.com/DATA-DOG/go-sqlmock
     ecosystem: go
     copyright:
@@ -227,35 +313,35 @@ notices:
       - Copyright 2014-2015 Stripe, Inc.
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/aws/aws-sdk-go-v2/blob/v1.45.1/LICENSE.txt
+        link: https://github.com/aws/aws-sdk-go-v2/blob/v1.48.2/LICENSE.txt
   - dependency: github.com/aws/aws-sdk-go-v2/config
     ecosystem: go
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/aws/aws-sdk-go-v2/blob/config/v1.33.1/LICENSE.txt
+        link: https://github.com/aws/aws-sdk-go-v2/blob/config/v1.33.23/LICENSE.txt
   - dependency: github.com/aws/aws-sdk-go-v2/credentials
     ecosystem: go
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/aws/aws-sdk-go-v2/blob/credentials/v1.20.1/LICENSE.txt
+        link: https://github.com/aws/aws-sdk-go-v2/blob/credentials/v1.21.5/LICENSE.txt
   - dependency: github.com/aws/aws-sdk-go-v2/service/s3
     ecosystem: go
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.109.1/LICENSE.txt
+        link: https://github.com/aws/aws-sdk-go-v2/blob/service/s3/v1.117.0/LICENSE.txt
   - dependency: github.com/aws/smithy-go
     ecosystem: go
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/aws/smithy-go/blob/v1.28.1/LICENSE
+        link: https://github.com/aws/smithy-go/blob/v1.28.11/LICENSE
   - dependency: github.com/bougou/go-ipmi
     ecosystem: go
     copyright:
@@ -285,14 +371,21 @@ notices:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/containerd/containerd/blob/api/v1.11.1/LICENSE
+        link: https://github.com/containerd/containerd/blob/api/v1.12.0/LICENSE
   - dependency: github.com/containerd/containerd/v2
     ecosystem: go
     copyright:
       - Copyright 2012-2015 Docker, Inc.
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/containerd/containerd/blob/v2.3.4/LICENSE
+        link: https://github.com/containerd/containerd/blob/v2.4.2/LICENSE
+  - dependency: github.com/containerd/continuity
+    ecosystem: go
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/containerd/continuity/blob/v0.5.0/LICENSE
   - dependency: github.com/containerd/errdefs
     ecosystem: go
     copyright:
@@ -314,6 +407,20 @@ notices:
     license:
       - name: Apache License, Version 2.0
         link: https://github.com/containerd/typeurl/blob/v2.3.0/LICENSE
+  - dependency: github.com/containernetworking/cni
+    ecosystem: go
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/containernetworking/cni/blob/v1.3.1/LICENSE
+  - dependency: github.com/containernetworking/plugins
+    ecosystem: go
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/containernetworking/plugins/blob/v1.10.0/LICENSE
   - dependency: github.com/coreos/go-iptables
     ecosystem: go
     copyright:
@@ -321,13 +428,27 @@ notices:
     license:
       - name: Apache License, Version 2.0
         link: https://github.com/coreos/go-iptables/blob/v0.8.0/LICENSE
+  - dependency: github.com/distribution/reference
+    ecosystem: go
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/distribution/reference/blob/v0.6.0/LICENSE
   - dependency: github.com/dustin/go-humanize
     ecosystem: go
     copyright:
       - Copyright (c) 2005-2008  Dustin Sallings <dustin@spy.net>
     license:
       - name: MIT License
-        link: https://github.com/dustin/go-humanize/blob/v1.0.1/LICENSE
+        link: https://github.com/dustin/go-humanize/blob/v1.1.0/LICENSE
+  - dependency: github.com/evanphx/json-patch/v5
+    ecosystem: go
+    copyright:
+      - Copyright (c) 2014, Evan Phoenix
+    license:
+      - name: BSD 3-Clause License
+        link: https://github.com/evanphx/json-patch/blob/v5.9.11/LICENSE
   - dependency: github.com/fatih/color
     ecosystem: go
     copyright:
@@ -350,6 +471,14 @@ notices:
     license:
       - name: Apache License, Version 2.0
         link: https://github.com/go-logr/logr/blob/v1.4.4/LICENSE
+  - dependency: github.com/gofrs/flock
+    ecosystem: go
+    copyright:
+      - Copyright (c) 2018-2025, The Gofrs
+      - Copyright (c) 2015-2020, Tim Heckman
+    license:
+      - name: BSD 3-Clause License
+        link: https://github.com/gofrs/flock/blob/v0.13.2/LICENSE
   - dependency: github.com/golang-jwt/jwt/v5
     ecosystem: go
     copyright:
@@ -357,7 +486,7 @@ notices:
       - Copyright (c) 2021 golang-jwt maintainers
     license:
       - name: MIT License
-        link: https://github.com/golang-jwt/jwt/blob/v5.3.1/LICENSE
+        link: https://github.com/golang-jwt/jwt/blob/v5.4.0/LICENSE
   - dependency: github.com/google/cel-go
     ecosystem: go
     copyright:
@@ -388,9 +517,9 @@ notices:
       - Copyright (c) Intel Corporation
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/google/go-tpm-tools/blob/v0.4.9/LICENSE
+        link: https://github.com/google/go-tpm-tools/blob/v0.4.11/LICENSE
       - name: BSD 2-Clause License
-        link: https://github.com/google/go-tpm-tools/blob/v0.4.9/LICENSE
+        link: https://github.com/google/go-tpm-tools/blob/v0.4.11/LICENSE
   - dependency: github.com/google/licensecheck
     ecosystem: go
     copyright:
@@ -405,13 +534,20 @@ notices:
     license:
       - name: Apache License, Version 2.0
         link: https://github.com/google/renameio/blob/v2.0.2/LICENSE
+  - dependency: github.com/google/uuid
+    ecosystem: go
+    copyright:
+      - Copyright (c) 2009,2014 Google Inc. All rights reserved.
+    license:
+      - name: BSD 3-Clause License
+        link: https://github.com/google/uuid/blob/v1.6.0/LICENSE
   - dependency: github.com/insomniacslk/dhcp
     ecosystem: go
     copyright:
       - Copyright (c) 2018, Andrea Barberio
     license:
       - name: BSD 3-Clause License
-        link: https://github.com/insomniacslk/dhcp/blob/5adc3eb26f91/LICENSE
+        link: https://github.com/insomniacslk/dhcp/blob/c76316d4aa82/LICENSE
   - dependency: github.com/ipfs/go-cid
     ecosystem: go
     copyright:
@@ -419,6 +555,29 @@ notices:
     license:
       - name: MIT License
         link: https://github.com/ipfs/go-cid/blob/v0.6.2/LICENSE
+  - dependency: github.com/ipfs/go-datastore
+    ecosystem: go
+    copyright:
+      - Copyright (c) 2016 Juan Batiz-Benet
+    license:
+      - name: MIT License
+        link: https://github.com/ipfs/go-datastore/blob/v0.9.2/LICENSE
+  - dependency: github.com/klauspost/compress
+    ecosystem: go
+    copyright:
+      - Copyright (c) 2012 The Go Authors. All rights reserved.
+      - Copyright (c) 2019 Klaus Post. All rights reserved.
+      - Copyright 2016-2017 The New York Times Company
+      - Copyright (c) 2015 Klaus Post
+      - Copyright (c) 2011 The Snappy-Go Authors. All rights reserved.
+      - Copyright 2016 The filepathx Authors
+    license:
+      - name: BSD 3-Clause License
+        link: https://github.com/klauspost/compress/blob/v1.20.5/LICENSE
+      - name: Apache License, Version 2.0
+        link: https://github.com/klauspost/compress/blob/v1.20.5/LICENSE
+      - name: MIT License
+        link: https://github.com/klauspost/compress/blob/v1.20.5/LICENSE
   - dependency: github.com/lib/pq
     ecosystem: go
     copyright:
@@ -432,14 +591,14 @@ notices:
       - Copyright (c) 2014 Juan Batiz-Benet
     license:
       - name: MIT License
-        link: https://github.com/libp2p/go-libp2p/blob/v0.49.0/LICENSE
+        link: https://github.com/libp2p/go-libp2p/blob/v0.52.0/LICENSE
   - dependency: github.com/libp2p/go-libp2p-kad-dht
     ecosystem: go
     copyright:
       - Copyright (c) 2016 Protocol Labs, Inc.
     license:
       - name: MIT License
-        link: https://github.com/libp2p/go-libp2p-kad-dht/blob/v0.42.2/LICENSE
+        link: https://github.com/libp2p/go-libp2p-kad-dht/blob/v0.43.1/LICENSE
   - dependency: github.com/libp2p/go-msgio
     ecosystem: go
     copyright:
@@ -460,7 +619,7 @@ notices:
       - Copyright (c) 2014 Juan Batiz-Benet
     license:
       - name: MIT License
-        link: https://github.com/multiformats/go-multihash/blob/v0.2.3/LICENSE
+        link: https://github.com/multiformats/go-multihash/blob/v0.3.0/LICENSE
   - dependency: github.com/opencontainers/go-digest
     ecosystem: go
     copyright:
@@ -483,17 +642,20 @@ notices:
     license:
       - name: Apache License, Version 2.0
         link: https://github.com/opencontainers/umoci/blob/v0.6.0/COPYING
-  - dependency: github.com/oracle/oci-go-sdk/v65
+  - dependency: github.com/pelletier/go-toml/v2
     ecosystem: go
     copyright:
-      - Copyright (c) 2016, 2026, Oracle and/or its affiliates.  All rights reserved.
-      - Copyright (c) 2016, 2026 Oracle and/or its affiliates.
-      - Copyright (c) 2016, 2016, Oracle and/or its affiliates. All rights reserved.
+      - Copyright (c) 2021 - 2023 Thomas Pelletier
     license:
-      - name: UPL-1.0
-        link: https://github.com/oracle/oci-go-sdk/blob/v65.124.0/LICENSE.txt
-      - name: Apache License, Version 2.0
-        link: https://github.com/oracle/oci-go-sdk/blob/v65.124.0/LICENSE.txt
+      - name: MIT License
+        link: https://github.com/pelletier/go-toml/blob/v2.4.3/LICENSE
+  - dependency: github.com/pierrec/lz4/v4
+    ecosystem: go
+    copyright:
+      - Copyright (c) 2015, Pierre Curto
+    license:
+      - name: BSD 3-Clause License
+        link: https://github.com/pierrec/lz4/blob/v4.1.34/LICENSE
   - dependency: github.com/pin/tftp/v3
     ecosystem: go
     copyright:
@@ -516,7 +678,29 @@ notices:
       - Copyright 2010 The Go Authors
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/prometheus/client_golang/blob/v1.24.1/LICENSE
+        link: https://github.com/prometheus/client_golang/blob/v1.25.0/LICENSE
+  - dependency: github.com/prometheus/client_model
+    ecosystem: go
+    copyright:
+      - Copyright 2012-2015 The Prometheus Authors
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/prometheus/client_model/blob/v0.6.3/LICENSE
+  - dependency: github.com/prometheus/common
+    ecosystem: go
+    copyright:
+      - Copyright 2015 The Prometheus Authors
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/prometheus/common/blob/v0.74.0/LICENSE
+  - dependency: github.com/shirou/gopsutil/v4
+    ecosystem: go
+    copyright:
+      - Copyright (c) 2014, WAKAYAMA Shirou
+      - Copyright (c) 2009 The Go Authors. All rights reserved.
+    license:
+      - name: BSD 3-Clause License
+        link: https://github.com/shirou/gopsutil/blob/v4.26.11/LICENSE
   - dependency: github.com/spf13/cobra
     ecosystem: go
     copyright:
@@ -531,7 +715,7 @@ notices:
       - Copyright (c) 2012 The Go Authors. All rights reserved.
     license:
       - name: BSD 3-Clause License
-        link: https://github.com/spf13/pflag/blob/v1.0.10/LICENSE
+        link: https://github.com/spf13/pflag/blob/v1.1.0/LICENSE
   - dependency: github.com/stretchr/testify
     ecosystem: go
     copyright:
@@ -545,7 +729,7 @@ notices:
       - Copyright (c) 2017-2019 Gianluca Arbezzano
     license:
       - name: MIT License
-        link: https://github.com/testcontainers/testcontainers-go/blob/v0.44.0/LICENSE
+        link: https://github.com/testcontainers/testcontainers-go/blob/v0.45.0/LICENSE
   - dependency: github.com/vishvananda/netlink
     ecosystem: go
     copyright:
@@ -562,6 +746,51 @@ notices:
     license:
       - name: Apache License, Version 2.0
         link: https://github.com/vishvananda/netns/blob/v0.0.5/LICENSE
+  - dependency: go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp
+    ecosystem: go
+    copyright:
+      - Copyright 2009 The Go Authors.
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/open-telemetry/opentelemetry-go-contrib/blob/instrumentation/net/http/otelhttp/v0.72.0/LICENSE
+      - name: BSD 3-Clause License
+        link: https://github.com/open-telemetry/opentelemetry-go-contrib/blob/instrumentation/net/http/otelhttp/v0.72.0/LICENSE
+  - dependency: go.opentelemetry.io/otel
+    ecosystem: go
+    copyright:
+      - Copyright 2009 The Go Authors.
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/open-telemetry/opentelemetry-go/blob/v1.47.0/LICENSE
+      - name: BSD 3-Clause License
+        link: https://github.com/open-telemetry/opentelemetry-go/blob/v1.47.0/LICENSE
+  - dependency: go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc
+    ecosystem: go
+    copyright:
+      - Copyright 2009 The Go Authors.
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/open-telemetry/opentelemetry-go/blob/exporters/otlp/otlptrace/otlptracegrpc/v1.47.0/LICENSE
+      - name: BSD 3-Clause License
+        link: https://github.com/open-telemetry/opentelemetry-go/blob/exporters/otlp/otlptrace/otlptracegrpc/v1.47.0/LICENSE
+  - dependency: go.opentelemetry.io/otel/sdk
+    ecosystem: go
+    copyright:
+      - Copyright 2009 The Go Authors.
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/open-telemetry/opentelemetry-go/blob/sdk/v1.47.0/LICENSE
+      - name: BSD 3-Clause License
+        link: https://github.com/open-telemetry/opentelemetry-go/blob/sdk/v1.47.0/LICENSE
+  - dependency: go.opentelemetry.io/otel/trace
+    ecosystem: go
+    copyright:
+      - Copyright 2009 The Go Authors.
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/open-telemetry/opentelemetry-go/blob/trace/v1.47.0/LICENSE
+      - name: BSD 3-Clause License
+        link: https://github.com/open-telemetry/opentelemetry-go/blob/trace/v1.47.0/LICENSE
   - dependency: golang.org/x/crypto
     ecosystem: go
     copyright:
@@ -617,7 +846,7 @@ notices:
       - Copyright 2014 gRPC authors.
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/grpc/grpc-go/blob/v1.83.2/LICENSE
+        link: https://github.com/grpc/grpc-go/blob/v1.85.0/LICENSE
   - dependency: google.golang.org/protobuf
     ecosystem: go
     copyright:
@@ -636,25 +865,6 @@ notices:
         link: https://github.com/go-yaml/yaml/blob/v3.0.1/LICENSE
       - name: Apache License, Version 2.0
         link: https://github.com/go-yaml/yaml/blob/v3.0.1/LICENSE
-  - dependency: hmac
-    ecosystem: cargo
-    copyright:
-      - Copyright (c) 2017 Artyom Pavlov
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/hmac/0.12.1/source/LICENSE-APACHE
-      - name: MIT License
-        link: https://docs.rs/crate/hmac/0.12.1/source/LICENSE-MIT
-  - dependency: http
-    ecosystem: cargo
-    copyright:
-      - Copyright 2017 http-rs authors
-      - Copyright (c) 2017 http-rs authors
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/http/1.4.2/source/LICENSE-APACHE
-      - name: MIT License
-        link: https://docs.rs/crate/http/1.4.2/source/LICENSE-MIT
   - dependency: httparse
     ecosystem: cargo
     copyright:
@@ -664,6 +874,15 @@ notices:
         link: https://docs.rs/crate/httparse/1.10.1/source/LICENSE-APACHE
       - name: MIT License
         link: https://docs.rs/crate/httparse/1.10.1/source/LICENSE-MIT
+  - dependency: indexmap
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2016--2017
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/indexmap/2.14.2/source/LICENSE-MIT
   - dependency: io-uring
     ecosystem: cargo
     copyright:
@@ -671,44 +890,51 @@ notices:
       - Copyright (c) 2019 quininer@live.com
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/io-uring/0.6.4/source/LICENSE-APACHE
+        link: https://docs.rs/crate/io-uring/0.7.15/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/io-uring/0.6.4/source/LICENSE-MIT
+        link: https://docs.rs/crate/io-uring/0.7.15/source/LICENSE-MIT
   - dependency: k8s.io/api
     ecosystem: go
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/kubernetes/api/blob/v0.37.0/LICENSE
+        link: https://github.com/kubernetes/api/blob/v0.37.3/LICENSE
   - dependency: k8s.io/apiextensions-apiserver
     ecosystem: go
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/kubernetes/apiextensions-apiserver/blob/v0.37.0/LICENSE
+        link: https://github.com/kubernetes/apiextensions-apiserver/blob/v0.37.3/LICENSE
   - dependency: k8s.io/apimachinery
     ecosystem: go
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/kubernetes/apimachinery/blob/v0.37.0/LICENSE
+        link: https://github.com/kubernetes/apimachinery/blob/v0.37.3/LICENSE
+  - dependency: k8s.io/apiserver
+    ecosystem: go
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/kubernetes/apiserver/blob/v0.37.3/LICENSE
   - dependency: k8s.io/cli-runtime
     ecosystem: go
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/kubernetes/cli-runtime/blob/v0.37.0/LICENSE
+        link: https://github.com/kubernetes/cli-runtime/blob/v0.37.3/LICENSE
   - dependency: k8s.io/client-go
     ecosystem: go
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/kubernetes/client-go/blob/v0.37.0/LICENSE
+        link: https://github.com/kubernetes/client-go/blob/v0.37.3/LICENSE
   - dependency: k8s.io/klog/v2
     ecosystem: go
     copyright:
@@ -722,7 +948,14 @@ notices:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/kubernetes/kube-aggregator/blob/v0.37.0/LICENSE
+        link: https://github.com/kubernetes/kube-aggregator/blob/v0.37.3/LICENSE
+  - dependency: k8s.io/kubectl
+    ecosystem: go
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://github.com/kubernetes/kubectl/blob/v0.37.3/LICENSE
   - dependency: k8s.io/utils
     ecosystem: go
     copyright:
@@ -736,102 +969,50 @@ notices:
       - Copyright (c) The Rust Project Developers
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/libc/0.2.186/source/LICENSE-APACHE
+        link: https://docs.rs/crate/libc/0.2.190/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/libc/0.2.186/source/LICENSE-MIT
-  - dependency: libfabric
-    ecosystem: native
+        link: https://docs.rs/crate/libc/0.2.190/source/LICENSE-MIT
+  - dependency: libc
+    ecosystem: cargo
     copyright:
-      - Copyright (c) Intel Corporation. All rights reserved.
-      - Copyright (c) 2015-2019 Cisco Systems, Inc. All rights reserved.
+      - Copyright (c) The Rust Project Developers
     license:
-      - name: BSD 2-Clause License
-        link: https://github.com/ofiwg/libfabric/blob/v2.5.1/COPYING
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/libc/0.2.191/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/libc/0.2.191/source/LICENSE-MIT
   - dependency: modernc.org/sqlite
     ecosystem: go
     copyright:
       - Copyright (c) 2017 The Sqlite Authors. All rights reserved.
     license:
       - name: BSD 3-Clause License
-        link: https://gitlab.com/cznic/sqlite/-/blob/v1.57.0/LICENSE
-  - dependency: notify
-    ecosystem: cargo
-    copyright:
-      - See LICENSE file
-    license:
-      - name: Creative Commons Zero v1.0 Universal
-        link: https://docs.rs/crate/notify/6.1.1/source/LICENSE-CC0
+        link: https://gitlab.com/cznic/sqlite/-/blob/v1.63.0/LICENSE
   - dependency: oras.land/oras-go/v2
     ecosystem: go
     copyright:
       - Copyright 2021 ORAS Authors.
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/oras-project/oras-go/blob/v2.6.2/LICENSE
-  - dependency: pkg-config
+        link: https://github.com/oras-project/oras-go/blob/v2.7.0/LICENSE
+  - dependency: prometheus-client
     ecosystem: cargo
     copyright:
-      - Copyright (c) 2014 Alex Crichton
+      - Copyright (c) 2020 Max Inden
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/pkg-config/0.3.33/source/LICENSE-APACHE
+        link: https://docs.rs/crate/prometheus-client/0.23.1/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/pkg-config/0.3.33/source/LICENSE-MIT
-  - dependency: pprof
+        link: https://docs.rs/crate/prometheus-client/0.23.1/source/LICENSE-MIT
+  - dependency: rcgen
     ecosystem: cargo
     copyright:
-      - Copyright 2019 TiKV Project Authors.
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/pprof/0.15.0/source/LICENSE
-  - dependency: prometheus
-    ecosystem: cargo
-    copyright:
-      - Copyright 2019 TiKV Project Authors.
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/prometheus/0.13.4/source/LICENSE
-  - dependency: prost
-    ecosystem: cargo
-    copyright:
-      - See LICENSE file
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/prost/0.13.5/source/LICENSE
-  - dependency: prost-build
-    ecosystem: cargo
-    copyright:
-      - See LICENSE file
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/prost-build/0.13.5/source/LICENSE
-  - dependency: protoc-bin-vendored
-    ecosystem: cargo
-    copyright:
-      - See crate source
+      - Copyright (c) 2019-2022 est31 <MTest31@outlook.com> and contributors
     license:
       - name: MIT License
-        link: https://docs.rs/crate/protoc-bin-vendored/3.2.0/source/Cargo.toml.orig
-  - dependency: rand
-    ecosystem: cargo
-    copyright:
-      - Copyright 2018 Developers of the Rand project
-      - Copyright (c) 2014 The Rust Project Developers
-    license:
+        link: https://docs.rs/crate/rcgen/0.13.2/source/LICENSE
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/rand/0.8.6/source/LICENSE-APACHE
-      - name: MIT License
-        link: https://docs.rs/crate/rand/0.8.6/source/LICENSE-MIT
-  - dependency: rand_chacha
-    ecosystem: cargo
-    copyright:
-      - Copyright 2018 Developers of the Rand project
-      - Copyright (c) 2014 The Rust Project Developers
-    license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/rand_chacha/0.3.1/source/LICENSE-APACHE
-      - name: MIT License
-        link: https://docs.rs/crate/rand_chacha/0.3.1/source/LICENSE-MIT
+        link: https://docs.rs/crate/rcgen/0.13.2/source/LICENSE
   - dependency: react
     ecosystem: npm
     copyright:
@@ -846,22 +1027,48 @@ notices:
     license:
       - name: MIT License
         link: https://github.com/facebook/react/blob/HEAD/LICENSE
-  - dependency: reagraph
-    ecosystem: npm
+  - dependency: rustls
+    ecosystem: cargo
     copyright:
-      - See LICENSE file
+      - Copyright (c) 2016, Joseph Birr-Pixton <jpixton@gmail.com>
+      - Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/reaviz/reagraph/blob/HEAD/LICENSE
+        link: https://docs.rs/crate/rustls/0.23.46/source/LICENSE-APACHE
+      - name: ISC License
+        link: https://docs.rs/crate/rustls/0.23.46/source/LICENSE-ISC
+      - name: MIT License
+        link: https://docs.rs/crate/rustls/0.23.46/source/LICENSE-MIT
+  - dependency: rustls-pemfile
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2016, Joseph Birr-Pixton <jpixton@gmail.com>
+      - Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/rustls-pemfile/2.2.0/source/LICENSE-APACHE
+      - name: ISC License
+        link: https://docs.rs/crate/rustls-pemfile/2.2.0/source/LICENSE-ISC
+      - name: MIT License
+        link: https://docs.rs/crate/rustls-pemfile/2.2.0/source/LICENSE-MIT
   - dependency: serde
     ecosystem: cargo
     copyright:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/serde/1.0.228/source/LICENSE-APACHE
+        link: https://docs.rs/crate/serde/1.0.229/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/serde/1.0.228/source/LICENSE-MIT
+        link: https://docs.rs/crate/serde/1.0.229/source/LICENSE-MIT
+  - dependency: serde_json
+    ecosystem: cargo
+    copyright:
+      - See LICENSE file
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/serde_json/1.0.151/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/serde_json/1.0.151/source/LICENSE-MIT
   - dependency: sha2
     ecosystem: cargo
     copyright:
@@ -879,7 +1086,7 @@ notices:
       - See LICENSE file
     license:
       - name: Apache License, Version 2.0
-        link: https://github.com/kubernetes-sigs/controller-runtime/blob/v0.24.1/LICENSE
+        link: https://github.com/kubernetes-sigs/controller-runtime/blob/v0.25.3/LICENSE
   - dependency: sigs.k8s.io/yaml
     ecosystem: go
     copyright:
@@ -895,35 +1102,53 @@ notices:
         link: https://github.com/kubernetes-sigs/yaml/blob/v1.6.0/LICENSE
       - name: Apache License, Version 2.0
         link: https://github.com/kubernetes-sigs/yaml/blob/v1.6.0/LICENSE
-  - dependency: three
-    ecosystem: npm
-    copyright:
-      - Copyright © 2010-2025 three.js authors
-    license:
-      - name: MIT License
-        link: https://github.com/mrdoob/three.js/blob/HEAD/LICENSE
-  - dependency: time
+  - dependency: tokio
     ecosystem: cargo
     copyright:
-      - Copyright (c) Jacob Pratt et al.
+      - Copyright (c) Tokio Contributors
     license:
-      - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/time/0.3.53/source/LICENSE-Apache
       - name: MIT License
-        link: https://docs.rs/crate/time/0.3.53/source/LICENSE-MIT
+        link: https://docs.rs/crate/tokio/1.54.1/source/LICENSE
   - dependency: toml
     ecosystem: cargo
     copyright:
       - Copyright (c) Individual contributors
     license:
       - name: Apache License, Version 2.0
-        link: https://docs.rs/crate/toml/0.8.23/source/LICENSE-APACHE
+        link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-APACHE
       - name: MIT License
-        link: https://docs.rs/crate/toml/0.8.23/source/LICENSE-MIT
-  - dependency: twox-hash
+        link: https://docs.rs/crate/toml/0.9.12+spec-1.1.0/source/LICENSE-MIT
+  - dependency: tracing
     ecosystem: cargo
     copyright:
-      - Copyright (c) 2015 Jake Goulding
+      - Copyright (c) 2019 Tokio Contributors
     license:
       - name: MIT License
-        link: https://docs.rs/crate/twox-hash/1.6.3/source/LICENSE.txt
+        link: https://docs.rs/crate/tracing/0.1.44/source/LICENSE
+  - dependency: x509-parser
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2017 Pierre Chifflier
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/x509-parser/0.16.0/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/x509-parser/0.16.0/source/LICENSE-MIT
+  - dependency: zeroize
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2018-2026 The RustCrypto Project Developers
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/zeroize/1.9.0/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/zeroize/1.9.0/source/LICENSE-MIT
+  - dependency: zeroize
+    ecosystem: cargo
+    copyright:
+      - Copyright (c) 2018-2026 The RustCrypto Project Developers
+    license:
+      - name: Apache License, Version 2.0
+        link: https://docs.rs/crate/zeroize/1.9.2/source/LICENSE-APACHE
+      - name: MIT License
+        link: https://docs.rs/crate/zeroize/1.9.2/source/LICENSE-MIT

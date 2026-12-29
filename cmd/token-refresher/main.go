@@ -3,7 +3,7 @@
 
 package main
 
-import "github.com/Azure/unbounded/cmd/token-refresher/tokenrefresher"
+import "github.com/Azure/unbounded/cmd/token-refresher/internal/tokenrefresher"
 
 func main() {
 	tokenrefresher.Run()

@@ -37,11 +37,14 @@ spec:
         - operator: Exists
       # Prioritize scheduling - CNI is critical for pod networking
       priorityClassName: system-node-critical
+      # The operator pins NodeImage to its own release tag. IfNotPresent lets a
+      # remote node restart the CNI from its image cache while it can't reach
+      # the registry.
       initContainers:
         # Install CNI plugins to host
         - name: install-cni-plugins
           image: {{ .NodeImage }}
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           command:
             - /usr/local/bin/node-agent-init.sh
           volumeMounts:
@@ -54,7 +57,7 @@ spec:
       containers:
         - name: node
           image: {{ .NodeImage }}
-          imagePullPolicy: Always
+          imagePullPolicy: IfNotPresent
           env:
             - name: LOG_LEVEL
               valueFrom:
@@ -69,6 +72,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
           args:
             - -v=$(LOG_LEVEL)
             - --config-file=/etc/unbounded-net/config.yaml
@@ -82,6 +93,10 @@ spec:
           volumeMounts:
             - name: cni-conf
               mountPath: /host/etc/cni/net.d
+            - name: cni-bin
+              mountPath: /host/opt/cni/bin
+            - name: ipam-socket
+              mountPath: /run/unbounded-net
             - name: wireguard
               mountPath: /host/etc/wireguard
             - name: iproute2
@@ -121,6 +136,10 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
       volumes:
+        - name: ipam-socket
+          hostPath:
+            path: /run/unbounded-net
+            type: DirectoryOrCreate
         - name: cni-bin
           hostPath:
             path: /opt/cni/bin

@@ -10,7 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"sigs.k8s.io/yaml"
 
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 )
@@ -49,8 +52,29 @@ func TestBuildBOM(t *testing.T) {
 		t.Fatalf("release image count = %d, want %d", len(bom.Images), len(releaseImageNames))
 	}
 
-	if got, want := bom.Images[0].Reference, "registry.example.com/project/gantry:v1.2.3"; got != want {
+	if len(bom.Charts) != 1 {
+		t.Fatalf("release chart count = %d, want 1", len(bom.Charts))
+	}
+
+	if got, want := bom.Charts[0].Reference, "registry.example.com/project/charts/gantry:1.2.3"; got != want {
+		t.Fatalf("chart reference = %q, want %q", got, want)
+	}
+
+	if got, want := bom.Images[0].Reference, "registry.example.com/project/centerpivot:v1.2.3"; got != want {
 		t.Fatalf("first image reference = %q, want %q", got, want)
+	}
+
+	foundGantryNodeConfig := false
+
+	for _, image := range bom.Images {
+		if image.Name == "gantry-node-config" && image.Reference == "registry.example.com/project/gantry-node-config:v1.2.3" {
+			foundGantryNodeConfig = true
+			break
+		}
+	}
+
+	if !foundGantryNodeConfig {
+		t.Fatal("gantry-node-config image is missing from release BOM")
 	}
 
 	if bom.NodeBootstrap.ContainerdVersion != goalstates.ContainerdVersion ||
@@ -69,15 +93,24 @@ func TestBuildBOM(t *testing.T) {
 	}
 
 	foundOperatorManifest := false
+	foundGantryChart := false
 
 	for _, artifact := range bom.Artifacts {
 		if artifact.Name == "unbounded-operator-v1.2.3.yaml" && artifact.SignatureBundle == "unbounded-operator-v1.2.3.yaml.bundle.json" {
 			foundOperatorManifest = true
 		}
+
+		if artifact.Name == "gantry-1.2.3.tgz" && artifact.SignatureBundle == "gantry-1.2.3.tgz.bundle.json" {
+			foundGantryChart = true
+		}
 	}
 
 	if !foundOperatorManifest {
 		t.Fatal("signed operator manifest is missing from BOM artifacts")
+	}
+
+	if !foundGantryChart {
+		t.Fatal("signed Gantry chart is missing from BOM artifacts")
 	}
 }
 
@@ -138,5 +171,49 @@ func TestWriteBOMCreatesOutputDirectory(t *testing.T) {
 
 	if got.SchemaVersion != want.SchemaVersion || got.Release != want.Release {
 		t.Fatalf("BOM = %#v, want %#v", got, want)
+	}
+}
+
+// TestReleaseBOMCoversReleaseWorkflowImages fails when release.yaml builds and
+// signs an image matrix entry that the BOM does not list. An image missing
+// from the BOM is never digest-pinned or signature-checked by
+// hack/release/verify-release-artifacts.sh.
+func TestReleaseBOMCoversReleaseWorkflowImages(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", ".github", "workflows", "release.yaml"))
+	if err != nil {
+		t.Fatalf("read release workflow: %v", err)
+	}
+
+	var workflow struct {
+		Jobs map[string]struct {
+			Strategy struct {
+				Matrix struct {
+					Component []struct {
+						Name string `json:"name"`
+					} `json:"component"`
+				} `json:"matrix"`
+			} `json:"strategy"`
+		} `json:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &workflow); err != nil {
+		t.Fatalf("parse release workflow: %v", err)
+	}
+
+	jobs := []string{"component-images", "netboot-image"}
+	for _, job := range jobs {
+		components := workflow.Jobs[job].Strategy.Matrix.Component
+		if len(components) == 0 {
+			t.Fatalf("release workflow job %q has no component matrix", job)
+		}
+
+		for _, component := range components {
+			if !slices.Contains(releaseImageNames, component.Name) {
+				t.Errorf("release workflow job %q builds %q, which releaseImageNames does not list", job, component.Name)
+			}
+		}
+	}
+
+	if !slices.Contains(releaseImageNames, "racer-vllm") {
+		t.Error("releaseImageNames must list the amd64-only racer-vllm image")
 	}
 }

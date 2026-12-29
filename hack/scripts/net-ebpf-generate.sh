@@ -19,7 +19,7 @@
 #     bpf/btf-kernel-pin verbatim, and write bpf/vmlinux.h.
 #  8. Compute the sha256 of the new bpf/vmlinux.h.
 #  9. Regenerate bpf/btf-kernel-pin-hashes with both sha256s.
-# 10. Run `go generate ./internal/net/ebpf/...` to refresh bpf2go bindings.
+# 10. Run `go generate ./cmd/net/internal/ebpf/...` to refresh bpf2go bindings.
 
 set -euo pipefail
 
@@ -178,10 +178,10 @@ echo "==> writing bpf/btf-kernel-pin-hashes"
 } > "$hashes_file"
 
 echo "==> running go generate"
-(cd "$repo_root" && go generate ./internal/net/ebpf/...)
+(cd "$repo_root" && go generate ./cmd/net/internal/ebpf/...)
 
 echo
 echo "Regenerated:"
 echo "  $vmlinux_h"
 echo "  $hashes_file"
-echo "  $repo_root/internal/net/ebpf/unboundedencap_bpfel.{go,o}"
+echo "  $repo_root/cmd/net/internal/ebpf/unboundedencap_bpfel.{go,o}"

@@ -5,12 +5,13 @@ package agentbinary
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/Azure/unbounded/internal/fsutil"
+	"github.com/Azure/unbounded/pkg/agent/internal/utilio"
 )
 
 // PreflightHostDaemonActivation validates and plans a host-driven activation
@@ -25,6 +26,10 @@ func PreflightHostDaemonActivation(
 	}
 
 	if err := validateActivationOptions(opts); err != nil {
+		return ActivationPlan{}, err
+	}
+
+	if err := validateActivationDestinations(opts.Layout); err != nil {
 		return ActivationPlan{}, err
 	}
 
@@ -130,6 +135,26 @@ func PreflightHostDaemonActivation(
 	plan.Actions = activationActions(plan, opts.Layout)
 
 	return plan, nil
+}
+
+func validateActivationDestinations(layout Layout) error {
+	for _, path := range []string{layout.BluePath, layout.GreenPath} {
+		dir := filepath.Dir(path)
+		// Slots may not exist on a legacy install. Stat follows directory
+		// symlinks so the mount check also covers relocated host roots.
+		ancestor := utilio.NearestExistingDir(os.Stat, dir)
+
+		noexec, err := fsutil.MountedNoexec(ancestor)
+		if err != nil {
+			return fmt.Errorf("inspect agent activation destination %s: %w", dir, err)
+		}
+
+		if noexec {
+			return fmt.Errorf("agent activation destination %s is on a filesystem mounted noexec at %s; it must allow running programs", dir, ancestor)
+		}
+	}
+
+	return nil
 }
 
 func validateActivationOptions(opts ActivationOptions) error {
@@ -267,34 +292,15 @@ func readSymlinkState(path string) (bool, string, error) {
 }
 
 func filesDiffer(firstPath, secondPath string) (bool, error) {
-	first, err := fileSHA256(firstPath)
+	first, err := fsutil.FileSHA256(firstPath)
 	if err != nil {
 		return false, err
 	}
 
-	second, err := fileSHA256(secondPath)
+	second, err := fsutil.FileSHA256(secondPath)
 	if err != nil {
 		return false, err
 	}
 
 	return first != second, nil
-}
-
-func fileSHA256(path string) ([sha256.Size]byte, error) {
-	var digest [sha256.Size]byte
-
-	file, err := os.Open(path)
-	if err != nil {
-		return digest, err
-	}
-	defer file.Close() //nolint:errcheck // read error is authoritative
-
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
-		return digest, err
-	}
-
-	copy(digest[:], hasher.Sum(nil))
-
-	return digest, nil
 }

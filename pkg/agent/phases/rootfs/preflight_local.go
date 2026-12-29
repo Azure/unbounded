@@ -55,6 +55,9 @@ func (c nspawnMachineProvisioningChecker) Name() string {
 	return checkNSpawnMachineProvisioningName
 }
 
+// Check inspects the nspawn machine directory directly. It is nspawn-only
+// preflight, the rootfs counterpart of the host preflight machine checks, so
+// the MachineDir references here are intentional.
 func (c nspawnMachineProvisioningChecker) Check(context.Context) []preflight.Result {
 	if c.gs == nil || c.gs.MachineDir == "" {
 		return preflight.ResultsError(
@@ -152,7 +155,7 @@ func (c nspawnMachineProvisioningChecker) checkMachineDir() []preflight.Result {
 
 func (c nspawnMachineProvisioningChecker) checkCreatableDir(path, label string) []preflight.Result {
 	c.log.Debug("checking "+label, "path", path)
-	existing := nearestExistingParent(c.deps.stat, path)
+	existing := utilio.NearestExistingDir(c.deps.stat, path)
 
 	if err := c.deps.writeProbe(existing); err != nil {
 		return preflight.ResultsError(
@@ -165,21 +168,6 @@ func (c nspawnMachineProvisioningChecker) checkCreatableDir(path, label string) 
 	}
 
 	return nil
-}
-
-func nearestExistingParent(stat func(string) (fs.FileInfo, error), path string) string {
-	for {
-		if info, err := stat(path); err == nil && info.IsDir() {
-			return path
-		}
-
-		parent := filepath.Dir(path)
-		if parent == path {
-			return path
-		}
-
-		path = parent
-	}
 }
 
 func isDirEmpty(open func(string) (*os.File, error), dir string) (bool, error) {

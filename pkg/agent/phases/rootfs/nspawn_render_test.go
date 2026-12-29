@@ -5,10 +5,13 @@ package rootfs
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -16,6 +19,7 @@ import (
 
 	"github.com/Azure/unbounded/pkg/agent/config"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
+	"github.com/Azure/unbounded/pkg/agent/isolation/nspawn"
 )
 
 func TestServiceOverride_RenderedSnapshot(t *testing.T) {
@@ -43,7 +47,7 @@ func TestNSpawnRenderedScenarios(t *testing.T) {
 		"cpu-only": nspawnRenderScenarioData(),
 		"nvidia-gb300-rack-full": func() nspawnTemplateData {
 			data := nspawnRenderScenarioData()
-			data.NvidiaDeviceTargets = nvidiaNSpawnDeviceTargets([]string{
+			data.NvidiaDeviceTargets = nspawn.NvidiaDeviceTargets([]string{
 				"/dev/dri/card0",
 				"/dev/dri/card1",
 				"/dev/dri/card2",
@@ -80,17 +84,17 @@ func TestNSpawnRenderedScenarios(t *testing.T) {
 		}(),
 		"nvidia-all-helpers": func() nspawnTemplateData {
 			data := nspawnRenderScenarioData()
-			data.NvidiaDeviceTargets = nvidiaNSpawnDeviceTargets([]string{
+			data.NvidiaDeviceTargets = nspawn.NvidiaDeviceTargets([]string{
 				"/dev/nvidia0",
 				"/dev/nvidiactl",
 				"/dev/nvidia-uvm",
 				"/dev/dri/renderD128",
 			})
-			data.NvidiaBinDir = nvidiaHostBinDir(goalstates.NvidiaHost{
+			data.NvidiaBinDir = goalstates.NvidiaHost{
 				NvidiaSMIPath:     "/usr/bin/nvidia-smi",
 				NvidiaIMEXPath:    "/usr/bin/nvidia-imex",
 				NvidiaIMEXCtlPath: "/usr/bin/nvidia-imex-ctl",
-			})
+			}.HostBinDir()
 
 			return data
 		}(),
@@ -111,7 +115,7 @@ func TestServiceOverride_HostDevicesDeviceAllow(t *testing.T) {
 
 	data := defaultNSpawnTemplateData("kube1")
 	data.HostDevicePaths = []string{"/dev/kvm"}
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, "service-override.conf", data))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, "service-override.conf", data))
 
 	out := buf.String()
 
@@ -128,7 +132,7 @@ func TestServiceOverride_HostDeviceGroupSpecifiers(t *testing.T) {
 	t.Parallel()
 
 	var nspawnBuf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", nspawnTemplateData{
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", nspawnTemplateData{
 		BPFFSMountPath:               goalstates.BPFFSMountPath("kube1"),
 		ContainerImageArchiveDir:     goalstates.ContainerImageArchiveDir,
 		ContainerImageArchiveHostDir: goalstates.ContainerImageArchiveHostDir,
@@ -136,7 +140,7 @@ func TestServiceOverride_HostDeviceGroupSpecifiers(t *testing.T) {
 	}))
 
 	var overrideBuf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&overrideBuf, "service-override.conf", nspawnTemplateData{
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&overrideBuf, "service-override.conf", nspawnTemplateData{
 		MachineName:               "kube1",
 		BPFFSMountPath:            goalstates.BPFFSMountPath("kube1"),
 		HostDeviceGroupSpecifiers: []string{"char-input", "char-pts"},
@@ -150,16 +154,16 @@ func TestServiceOverride_HostDeviceGroupSpecifiers(t *testing.T) {
 func TestServiceOverride_MultipleHostDevices(t *testing.T) {
 	t.Parallel()
 
-	devices := []string{"/dev/kvm", "/dev/net/tun", "/dev/vhost-net", "/dev/sda", "/dev/infiniband/uverbs0"}
+	devices := []string{"/dev/kvm", "/dev/mshv", "/dev/net/tun", "/dev/vhost-net", "/dev/sda"}
 
 	var nspawnBuf bytes.Buffer
 
 	data := defaultNSpawnTemplateData("kube1")
 	data.HostDevicePaths = devices
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
 
 	var overrideBuf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&overrideBuf, "service-override.conf", data))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&overrideBuf, "service-override.conf", data))
 
 	// Every host device must get both a bind mount in the .nspawn config and a
 	// matching cgroup DeviceAllow in the service drop-in; otherwise the node is
@@ -168,6 +172,47 @@ func TestServiceOverride_MultipleHostDevices(t *testing.T) {
 		require.Contains(t, nspawnBuf.String(), "Bind="+dev)
 		require.Contains(t, overrideBuf.String(), "DeviceAllow="+dev+" rwm")
 	}
+}
+
+func TestNSpawnConfig_NVIDIAModesetDevice(t *testing.T) {
+	t.Parallel()
+
+	const modeset = "/dev/nvidia-modeset"
+
+	data := defaultNSpawnTemplateData("kube1")
+	data.NvidiaDeviceTargets = nspawn.NvidiaDeviceTargets([]string{modeset})
+
+	var nspawnBuf bytes.Buffer
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
+	require.Contains(t, nspawnBuf.String(), "Bind="+modeset)
+
+	var overrideBuf bytes.Buffer
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&overrideBuf, "service-override.conf", data))
+	require.Contains(t, overrideBuf.String(), "DeviceAllow="+modeset+" rwm")
+}
+
+func TestNSpawnConfig_NVIDIAGPUDirectStorage(t *testing.T) {
+	t.Parallel()
+
+	const nvidiaFS = "/dev/nvidia-fs0"
+
+	data := defaultNSpawnTemplateData("kube1")
+	data.NvidiaDeviceTargets = nspawn.NvidiaDeviceTargets([]string{"/dev/nvidia0", nvidiaFS})
+
+	var nspawnBuf bytes.Buffer
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
+	require.Contains(t, nspawnBuf.String(), "Bind="+nvidiaFS+"\n")
+	require.Contains(t, nspawnBuf.String(), "BindReadOnly=/run/udev\n")
+
+	var overrideBuf bytes.Buffer
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&overrideBuf, "service-override.conf", data))
+	require.Contains(t, overrideBuf.String(), "DeviceAllow="+nvidiaFS+" rwm")
+
+	data.NvidiaDeviceTargets = nil
+
+	nspawnBuf.Reset()
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
+	require.NotContains(t, nspawnBuf.String(), "/run/udev")
 }
 
 func TestServiceOverride_AMDGPUDevices(t *testing.T) {
@@ -180,10 +225,10 @@ func TestServiceOverride_AMDGPUDevices(t *testing.T) {
 	data := defaultNSpawnTemplateData("kube1")
 	data.AMDGPUDevicePaths = devices
 	data.AMDSysFSPaths = []string{"/sys/module/amdgpu", "/sys/class/kfd"}
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
 
 	var overrideBuf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&overrideBuf, "service-override.conf", data))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&overrideBuf, "service-override.conf", data))
 
 	for _, dev := range devices {
 		require.Contains(t, nspawnBuf.String(), "Bind="+dev)
@@ -200,8 +245,8 @@ func TestNSpawnConfig_NVIDIADriverRootMounts(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, "nspawn.conf", nspawnTemplateData{
-		NvidiaDeviceTargets: nvidiaNSpawnDeviceTargets([]string{"/dev/nvidia0"}),
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, "nspawn.conf", nspawnTemplateData{
+		NvidiaDeviceTargets: nspawn.NvidiaDeviceTargets([]string{"/dev/nvidia0"}),
 		NvidiaLibDirMounts: []goalstates.NvidiaLibDirMount{{
 			HostDir:      "/usr/lib/x86_64-linux-gnu",
 			ContainerDir: "/run/host-nvidia/0",
@@ -223,7 +268,7 @@ func TestNSpawnConfig_AdditionalHostMounts(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, "nspawn.conf", nspawnTemplateData{
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, "nspawn.conf", nspawnTemplateData{
 		AdditionalHostMounts: []config.AdditionalHostMount{
 			{Source: "/opt/config", Target: "/opt/config", ReadOnly: true},
 			{Source: "/var/lib/data", Target: "/data"},
@@ -232,6 +277,51 @@ func TestNSpawnConfig_AdditionalHostMounts(t *testing.T) {
 
 	require.Contains(t, buf.String(), "BindReadOnly=/opt/config:/opt/config")
 	require.Contains(t, buf.String(), "Bind=/var/lib/data:/data")
+}
+
+func TestNSpawnConfig_ImageVerifierMount(t *testing.T) {
+	t.Parallel()
+
+	machineDir := t.TempDir()
+	hostDir := t.TempDir()
+
+	const target = "/opt/containerd/image-verifier/bin"
+
+	targetPath := filepath.Join(machineDir, target)
+
+	cfg := config.AgentConfig{
+		MachineName: "machine-1",
+		NodeName:    "node-1",
+		AdditionalHostMounts: []config.AdditionalHostMount{{
+			Source: hostDir, Target: target, ReadOnly: true,
+		}},
+	}
+	data, err := json.Marshal(cfg)
+	require.NoError(t, err)
+
+	var decoded config.AgentConfig
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.NoError(t, config.ValidateAdditionalHostMounts(decoded.AdditionalHostMounts))
+
+	log := slog.New(slog.DiscardHandler)
+	gs, err := goalstates.ResolveMachine(log, &decoded, "machine-1", nil)
+	require.NoError(t, err)
+	require.Equal(t, cfg.AdditionalHostMounts, gs.RootFS.AdditionalHostMounts)
+	require.Len(t, gs.RootFS.AdditionalHostMounts, 1)
+
+	gs.RootFS.MachineDir = machineDir
+	gs.RootFS.NSpawnConfigFile = filepath.Join(machineDir, "machine.nspawn")
+	gs.RootFS.ServiceOverrideFile = filepath.Join(machineDir, "override.conf")
+	gs.RootFS.ConfigRegenerationFile = filepath.Join(machineDir, "config-regeneration.service")
+	require.NoError(t, writeNSpawnConfigs(log, gs.RootFS))
+
+	rendered, err := os.ReadFile(gs.RootFS.NSpawnConfigFile)
+	require.NoError(t, err)
+	require.Contains(t, string(rendered), "BindReadOnly="+hostDir+":"+target+"\n")
+	require.NotContains(t, string(rendered), "\nBind="+hostDir+":")
+
+	_, err = os.Stat(targetPath)
+	require.ErrorIs(t, err, os.ErrNotExist, "config generation must leave mountpoint creation to nspawn")
 }
 
 func TestNSpawnConfig_NvidiaIMEXDevice(t *testing.T) {
@@ -244,16 +334,16 @@ func TestNSpawnConfig_NvidiaIMEXDevice(t *testing.T) {
 		BPFFSMountPath:               goalstates.BPFFSMountPath("kube1"),
 		ContainerImageArchiveDir:     goalstates.ContainerImageArchiveDir,
 		ContainerImageArchiveHostDir: goalstates.ContainerImageArchiveHostDir,
-		NvidiaDeviceTargets:          nvidiaNSpawnDeviceTargets([]string{"/dev/nvidia-caps", channels}),
+		NvidiaDeviceTargets:          nspawn.NvidiaDeviceTargets([]string{"/dev/nvidia-caps", channels}),
 	}
 
 	var nspawnBuf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
 	require.Contains(t, nspawnBuf.String(), "Bind=/dev/nvidia-caps")
 	require.Contains(t, nspawnBuf.String(), "Bind="+channels)
 
 	var overrideBuf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&overrideBuf, "service-override.conf", data))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&overrideBuf, "service-override.conf", data))
 	require.Contains(t, overrideBuf.String(), "DeviceAllow=char-nvidia-caps rwm")
 	require.Contains(t, overrideBuf.String(), "DeviceAllow=char-nvidia-caps-imex-channels rwm")
 	require.NotContains(t, overrideBuf.String(), "DeviceAllow=/dev/nvidia-caps rwm")
@@ -261,31 +351,11 @@ func TestNSpawnConfig_NvidiaIMEXDevice(t *testing.T) {
 	require.NotContains(t, overrideBuf.String(), "DevicePolicy=")
 }
 
-func TestNvidiaHostBinDirFallsBackToIMEX(t *testing.T) {
-	t.Parallel()
-
-	require.Equal(t, "/usr/bin", nvidiaHostBinDir(goalstates.NvidiaHost{
-		NvidiaIMEXPath:    "/usr/bin/nvidia-imex",
-		NvidiaIMEXCtlPath: "/usr/bin/nvidia-imex-ctl",
-	}))
-}
-
-func TestPathsExcluding(t *testing.T) {
-	t.Parallel()
-
-	got := pathsExcluding(
-		[]string{"/dev/dri/card0", "/dev/dri/renderD128", "/dev/kfd"},
-		[]string{"/dev/dri/card0", "/dev/dri/renderD128"},
-	)
-
-	require.Equal(t, []string{"/dev/kfd"}, got)
-}
-
 func TestServiceOverride_BaseDeviceAllow(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, "service-override.conf", defaultNSpawnTemplateData("kube1")))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, "service-override.conf", defaultNSpawnTemplateData("kube1")))
 
 	out := buf.String()
 
@@ -313,18 +383,39 @@ func TestConfigRegenerationUnit(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, "config-regeneration.service", defaultNSpawnTemplateData("kube1")))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, "config-regeneration.service", defaultNSpawnTemplateData("kube1")))
 
 	out := buf.String()
 	require.Contains(t, out, "Description=Regenerate configuration for kube1")
 	require.Contains(t, out, "Wants=systemd-udev-settle.service")
 	require.Contains(t, out, "After=systemd-udev-settle.service")
 	require.Contains(t, out, "Type=oneshot")
-	require.Contains(t, out, "ExecStart=/usr/local/bin/unbounded-agent-nspawn-lifecycle nspawn-lifecycle pre-start kube1")
+	require.Contains(t, out, "ExecStart=/opt/unbounded/agent/bin/unbounded-agent-nspawn-lifecycle nspawn-lifecycle pre-start kube1")
 	require.NotContains(t, out, "ExecStart=-")
 	require.NotContains(t, out, "if [ ! -x")
 	require.Contains(t, out, "Restart=on-failure")
 	require.Contains(t, out, "RestartMode=direct")
+	require.Contains(t, out, "RestartSec=10s")
+
+	// A final allocation launch refusal must end the start, never let it
+	// through: the code is not restarted, and it is not a success.
+	require.Contains(t, out, "\nRestartPreventExitStatus="+strconv.Itoa(goalstates.NSpawnPreStartRefusedExitCode)+"\n")
+	require.NotContains(t, out, "SuccessExitStatus")
+	require.NotContains(t, out, "RemainAfterExit")
+}
+
+func TestConfigRegenerationUnit_WithoutRefusedExitCode(t *testing.T) {
+	t.Parallel()
+
+	data := defaultNSpawnTemplateData("kube1")
+	data.PreStartRefusedExitCode = 0
+
+	var buf bytes.Buffer
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, "config-regeneration.service", data))
+
+	out := buf.String()
+	require.NotContains(t, out, "RestartPreventExitStatus")
+	require.True(t, strings.HasSuffix(out, "\nRestartSec=10s\n"), "unit must end as before: %q", out)
 }
 
 func TestServiceOverride_NVIDIAReconcilesOnEveryStart(t *testing.T) {
@@ -333,8 +424,8 @@ func TestServiceOverride_NVIDIAReconcilesOnEveryStart(t *testing.T) {
 	data := defaultNSpawnTemplateData("kube1")
 
 	var buf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, "service-override.conf", data))
-	require.Contains(t, buf.String(), "ExecStartPost=/usr/local/bin/unbounded-agent-nspawn-lifecycle nspawn-lifecycle post-start kube1")
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, "service-override.conf", data))
+	require.Contains(t, buf.String(), "ExecStartPost=/opt/unbounded/agent/bin/unbounded-agent-nspawn-lifecycle nspawn-lifecycle post-start kube1")
 	require.NotContains(t, buf.String(), "ExecStartPost=-")
 	require.NotContains(t, buf.String(), "if [ ! -x")
 }
@@ -343,8 +434,181 @@ func TestServiceOverride_CPUNodesRunCommonPostStartHook(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, "service-override.conf", defaultNSpawnTemplateData("kube1")))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, "service-override.conf", defaultNSpawnTemplateData("kube1")))
 	require.Contains(t, buf.String(), "nspawn-lifecycle post-start")
+}
+
+func TestNSpawnLifecycleCommands(t *testing.T) {
+	t.Parallel()
+
+	helperPreStart, helperPostStart := nspawnLifecycleCommands(&goalstates.RootFS{}, "kube2")
+	require.Regexp(t, `^/\S+/unbounded-agent-nspawn-lifecycle nspawn-lifecycle pre-start kube2$`, helperPreStart)
+	require.Regexp(t, `^/\S+/unbounded-agent-nspawn-lifecycle nspawn-lifecycle post-start kube2$`, helperPostStart)
+
+	preStart, postStart := nspawnLifecycleCommands(&goalstates.RootFS{
+		NSpawnLifecycle: &config.NSpawnLifecycleConfig{
+			PreStartCommand:  "/usr/bin/systemctl start app-pre-start@%i.service",
+			PostStartCommand: "/usr/bin/systemctl start app-post-start@%i.service",
+		},
+	}, "kube2")
+	require.Equal(t, "/usr/bin/systemctl start app-pre-start@%i.service", preStart)
+	require.Equal(t, "/usr/bin/systemctl start app-post-start@%i.service", postStart)
+}
+
+func TestWriteNSpawnConfigs_ConfiguredLifecycleCommands(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	goalState := &goalstates.RootFS{
+		MachineDir:             filepath.Join(dir, "machines", "kube1"),
+		NSpawnConfigFile:       filepath.Join(dir, "kube1.nspawn"),
+		ServiceOverrideFile:    filepath.Join(dir, "override.conf"),
+		ConfigRegenerationFile: filepath.Join(dir, "unbounded-agent-regenerate-config@kube1.service"),
+		NSpawnLifecycle: &config.NSpawnLifecycleConfig{
+			PreStartCommand:  "/usr/bin/systemctl start app-pre-start@%i.service",
+			PostStartCommand: "/usr/bin/systemctl start app-post-start@%i.service",
+		},
+	}
+	require.NoError(t, writeNSpawnConfigs(slog.New(slog.DiscardHandler), goalState))
+
+	override, err := os.ReadFile(goalState.ServiceOverrideFile)
+	require.NoError(t, err)
+	require.Contains(t, string(override), "\nExecStartPost=/usr/bin/systemctl start app-post-start@%i.service\n")
+	require.NotContains(t, string(override), "unbounded-agent-nspawn-lifecycle")
+	require.Contains(t, string(override), "Requires=unbounded-agent-regenerate-config@kube1.service")
+
+	unit, err := os.ReadFile(goalState.ConfigRegenerationFile)
+	require.NoError(t, err)
+	require.Contains(t, string(unit), "\nExecStart=/usr/bin/systemctl start app-pre-start@%i.service\n")
+	require.NotContains(t, string(unit), "unbounded-agent-nspawn-lifecycle")
+	// The agent does not control a configured command's exit codes.
+	require.NotContains(t, string(unit), "RestartPreventExitStatus")
+}
+
+func TestWriteNSpawnConfigs_LifecycleHelperRefusedExitCode(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	goalState := &goalstates.RootFS{
+		MachineDir:             filepath.Join(dir, "machines", "kube1"),
+		NSpawnConfigFile:       filepath.Join(dir, "kube1.nspawn"),
+		ServiceOverrideFile:    filepath.Join(dir, "override.conf"),
+		ConfigRegenerationFile: filepath.Join(dir, "unbounded-agent-regenerate-config@kube1.service"),
+	}
+	require.NoError(t, writeNSpawnConfigs(slog.New(slog.DiscardHandler), goalState))
+
+	unit, err := os.ReadFile(goalState.ConfigRegenerationFile)
+	require.NoError(t, err)
+	require.Contains(t, string(unit), "nspawn-lifecycle pre-start kube1")
+	require.Contains(t, string(unit), "\nRestartPreventExitStatus="+strconv.Itoa(goalstates.NSpawnPreStartRefusedExitCode)+"\n")
+	require.NotContains(t, string(unit), "SuccessExitStatus")
+}
+
+func TestWriteNSpawnConfigs_RejectsInvalidLifecycleCommands(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	goalState := &goalstates.RootFS{
+		MachineDir:             filepath.Join(dir, "machines", "kube1"),
+		NSpawnConfigFile:       filepath.Join(dir, "kube1.nspawn"),
+		ServiceOverrideFile:    filepath.Join(dir, "override.conf"),
+		ConfigRegenerationFile: filepath.Join(dir, "unbounded-agent-regenerate-config@kube1.service"),
+		NSpawnLifecycle: &config.NSpawnLifecycleConfig{
+			PreStartCommand: "/usr/bin/systemctl start app-pre-start@%i.service",
+		},
+	}
+	require.ErrorContains(t, writeNSpawnConfigs(slog.New(slog.DiscardHandler), goalState), "NSpawnLifecycle.PostStartCommand")
+	require.NoFileExists(t, goalState.ServiceOverrideFile)
+	require.NoFileExists(t, goalState.ConfigRegenerationFile)
+}
+
+// fakeTask is a phases.Task that runs do.
+type fakeTask struct {
+	name string
+	do   func(context.Context) error
+}
+
+func (f *fakeTask) Name() string { return f.name }
+
+func (f *fakeTask) Do(ctx context.Context) error { return f.do(ctx) }
+
+func TestEnsureNSpawnConfig_RepairsHelperBeforeWriting(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		repairErr error
+	}{
+		"the repair runs before the files are written": {},
+		"a failed repair writes no files":              {repairErr: errors.New("copy failed")},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			goalState := &goalstates.RootFS{
+				MachineDir:             filepath.Join(dir, "machines", "kube1"),
+				NSpawnConfigFile:       filepath.Join(dir, "kube1.nspawn"),
+				ServiceOverrideFile:    filepath.Join(dir, "override.conf"),
+				ConfigRegenerationFile: filepath.Join(dir, "unbounded-agent-regenerate-config@kube1.service"),
+			}
+			task, ok := EnsureNSpawnConfig(slog.New(slog.DiscardHandler), goalState).(*ensureNSpawnConfig)
+			require.True(t, ok)
+
+			var filesAtRepair []string
+
+			task.repairHelper = &fakeTask{name: "repair-nspawn-lifecycle-helper", do: func(context.Context) error {
+				for _, path := range []string{goalState.NSpawnConfigFile, goalState.ServiceOverrideFile, goalState.ConfigRegenerationFile} {
+					if _, err := os.Stat(path); err == nil {
+						filesAtRepair = append(filesAtRepair, path)
+					}
+				}
+
+				return tc.repairErr
+			}}
+
+			err := task.Do(context.Background())
+
+			require.Empty(t, filesAtRepair, "files written before the helper was repaired")
+
+			if tc.repairErr != nil {
+				require.ErrorIs(t, err, tc.repairErr)
+				require.NoFileExists(t, goalState.ServiceOverrideFile)
+				require.NoFileExists(t, goalState.ConfigRegenerationFile)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.FileExists(t, goalState.ServiceOverrideFile)
+			require.FileExists(t, goalState.ConfigRegenerationFile)
+		})
+	}
+}
+
+func TestEnsureNSpawnConfig_RepairsTheHelperItsHooksRun(t *testing.T) {
+	t.Parallel()
+
+	for name, lifecycle := range map[string]*config.NSpawnLifecycleConfig{
+		"hooks run the helper": nil,
+		"hooks run configured commands": {
+			PreStartCommand:  "/usr/bin/systemctl start app-pre-start@%i.service",
+			PostStartCommand: "/usr/bin/systemctl start app-post-start@%i.service",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			task, ok := EnsureNSpawnConfig(slog.New(slog.DiscardHandler), &goalstates.RootFS{NSpawnLifecycle: lifecycle}).(*ensureNSpawnConfig)
+			require.True(t, ok)
+
+			repair, ok := task.repairHelper.(*ensureNSpawnLifecycleHelper)
+			require.True(t, ok)
+			require.Equal(t, "repair-nspawn-lifecycle-helper", repair.Name())
+			require.True(t, repair.onlyIfMissing)
+			require.Equal(t, lifecycle != nil, repair.skip)
+		})
+	}
 }
 
 func defaultNSpawnTemplateData(machineName string) nspawnTemplateData {
@@ -354,7 +618,9 @@ func defaultNSpawnTemplateData(machineName string) nspawnTemplateData {
 		ContainerImageArchiveDir:     goalstates.ContainerImageArchiveDir,
 		ContainerImageArchiveHostDir: goalstates.ContainerImageArchiveHostDir,
 		ConfigRegenerationUnit:       goalstates.ConfigRegenerationUnit(machineName),
-		AgentBinaryPath:              goalstates.NSpawnLifecycleBinaryPath,
+		PreStartCommand:              "/opt/unbounded/agent/bin/unbounded-agent-nspawn-lifecycle nspawn-lifecycle pre-start " + machineName,
+		PostStartCommand:             "/opt/unbounded/agent/bin/unbounded-agent-nspawn-lifecycle nspawn-lifecycle post-start " + machineName,
+		PreStartRefusedExitCode:      goalstates.NSpawnPreStartRefusedExitCode,
 	}
 }
 
@@ -367,7 +633,7 @@ func requireRenderedGolden(t *testing.T, name string, data nspawnTemplateData) {
 
 	for _, templateName := range []string{"nspawn.conf", "service-override.conf"} {
 		var buf bytes.Buffer
-		require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, templateName, data))
+		require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, templateName, data))
 		requireGolden(t, filepath.Join("testdata", "render", name+"."+templateName+".golden"), buf.String())
 	}
 }
@@ -391,7 +657,7 @@ func requireRenderedSnapshot(t *testing.T, goldenFile, templateName string, data
 	t.Helper()
 
 	var buf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, templateName, data))
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, templateName, data))
 
 	expected, err := os.ReadFile("testdata/" + goldenFile)
 	require.NoError(t, err)
@@ -469,7 +735,7 @@ func TestAdditionalHostMounts_ConfigToNSpawn(t *testing.T) {
 	// Step 4: render the nspawn.conf template with the resolved mounts and
 	// verify that the correct Bind / BindReadOnly directives are emitted.
 	var buf bytes.Buffer
-	require.NoError(t, nspawnTemplates.ExecuteTemplate(&buf, "nspawn.conf", nspawnTemplateData{
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&buf, "nspawn.conf", nspawnTemplateData{
 		BPFFSMountPath:               goalstates.BPFFSMountPath("machine-1"),
 		ContainerImageArchiveDir:     goalstates.ContainerImageArchiveDir,
 		ContainerImageArchiveHostDir: goalstates.ContainerImageArchiveHostDir,
@@ -483,4 +749,38 @@ func TestAdditionalHostMounts_ConfigToNSpawn(t *testing.T) {
 	require.Contains(t, out, "Bind=/var/lib/data:/data")
 	// The writable mount must not appear as a BindReadOnly entry.
 	require.NotContains(t, out, "BindReadOnly=/var/lib/data")
+}
+
+func TestNSpawnConfig_DeviceDirectoryMounts(t *testing.T) {
+	t.Parallel()
+
+	mounts := []config.AdditionalHostMount{
+		{
+			Source:      "/dev/infiniband",
+			Target:      "/dev/infiniband",
+			DeviceAllow: []string{"char-infiniband_verbs", "/dev/infiniband/rdma_cm"},
+		},
+		{
+			Source:      "/dev/dri",
+			Target:      "/dev/dri",
+			DeviceAllow: []string{"char-drm"},
+		},
+	}
+
+	data := defaultNSpawnTemplateData("kube1")
+	data.AdditionalHostMounts = mounts
+	data.MountDeviceAllow = nspawn.MountDeviceAllowEntries(mounts)
+
+	var nspawnBuf bytes.Buffer
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&nspawnBuf, "nspawn.conf", data))
+	require.Contains(t, nspawnBuf.String(), "Bind=/dev/infiniband:/dev/infiniband\n")
+	require.Contains(t, nspawnBuf.String(), "Bind=/dev/dri:/dev/dri\n")
+	require.NotContains(t, nspawnBuf.String(), "Bind=/dev/infiniband/")
+
+	var overrideBuf bytes.Buffer
+	require.NoError(t, nspawn.Templates.ExecuteTemplate(&overrideBuf, "service-override.conf", data))
+
+	for _, allow := range []string{"char-infiniband_verbs", "/dev/infiniband/rdma_cm", "char-drm"} {
+		require.Contains(t, overrideBuf.String(), "DeviceAllow="+allow+" rwm\n")
+	}
 }

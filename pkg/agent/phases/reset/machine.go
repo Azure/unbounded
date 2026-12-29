@@ -5,15 +5,15 @@ package reset
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log/slog"
-	"os"
-	"time"
 
-	"github.com/Azure/unbounded/internal/executil"
+	"github.com/Azure/unbounded/pkg/agent/goalstates"
+	"github.com/Azure/unbounded/pkg/agent/isolation/nspawn"
 	"github.com/Azure/unbounded/pkg/agent/phases"
 )
+
+// The machine lifecycle itself (disable, stop, terminate, remove, inventory)
+// lives in the nspawn backend; these tasks only place it in the reset order.
 
 type stopMachine struct {
 	log         *slog.Logger
@@ -29,65 +29,7 @@ func StopMachine(log *slog.Logger, machineName string) phases.Task {
 func (t *stopMachine) Name() string { return "stop-machine" }
 
 func (t *stopMachine) Do(ctx context.Context) error {
-	if err := executil.RunCmd(ctx, t.log, executil.Machinectl(), "disable", t.machineName); err != nil {
-		t.log.Warn("failed to disable machine (may not have been enabled)", "machine", t.machineName, "error", err)
-	}
-
-	if !machineExists(ctx, t.log, t.machineName) {
-		t.log.Info("machine not running, nothing to stop", "machine", t.machineName)
-		return nil
-	}
-
-	t.log.Info("stopping nspawn machine", "machine", t.machineName)
-
-	// Stop the systemd service that manages the nspawn container. This
-	// properly tears down mount namespaces and cgroups so that
-	// machinectl remove can succeed.
-	serviceName := fmt.Sprintf("systemd-nspawn@%s.service", t.machineName)
-
-	if !serviceIsActive(ctx, t.log, serviceName) {
-		t.log.Info("nspawn service already inactive, skipping stop", "service", serviceName)
-	} else if err := executil.RunCmd(ctx, t.log, executil.Systemctl(), "stop", serviceName); err != nil {
-		t.log.Warn("failed to stop nspawn service", "service", serviceName, "error", err)
-	}
-
-	// Wait up to 30 seconds for the machine to fully stop.
-	if t.waitForGone(ctx, 30*time.Second) {
-		return nil
-	}
-
-	// Force terminate if still registered.
-	if machineExists(ctx, t.log, t.machineName) {
-		t.log.Warn("machine did not stop gracefully, terminating", "machine", t.machineName)
-
-		if err := executil.RunCmd(ctx, t.log, executil.Machinectl(), "terminate", t.machineName); err != nil {
-			t.log.Warn("failed to terminate machine", "machine", t.machineName, "error", err)
-		}
-
-		// Wait up to 15 seconds for the terminate to take full effect.
-		t.waitForGone(ctx, 15*time.Second)
-	}
-
-	return ctx.Err()
-}
-
-// waitForGone polls machineExists until the machine disappears or the timeout
-// elapses. Returns true if the machine is gone.
-func (t *stopMachine) waitForGone(ctx context.Context, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if !machineExists(ctx, t.log, t.machineName) {
-			return true
-		}
-
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(time.Second):
-		}
-	}
-
-	return !machineExists(ctx, t.log, t.machineName)
+	return nspawn.Stop(ctx, t.log, t.machineName)
 }
 
 type removeMachine struct {
@@ -95,8 +37,8 @@ type removeMachine struct {
 	machineName string
 }
 
-// RemoveMachine returns a task that removes the machine rootfs using
-// machinectl and then force-removes the directory.
+// RemoveMachine returns a task that removes the machine rootfs and any
+// directory the machine tooling leaves behind.
 func RemoveMachine(log *slog.Logger, machineName string) phases.Task {
 	return &removeMachine{log: log, machineName: machineName}
 }
@@ -104,64 +46,25 @@ func RemoveMachine(log *slog.Logger, machineName string) phases.Task {
 func (t *removeMachine) Name() string { return "remove-machine" }
 
 func (t *removeMachine) Do(ctx context.Context) error {
-	machineDir := fmt.Sprintf("/var/lib/machines/%s", t.machineName)
-
-	// Skip entirely if the machine directory doesn't exist - nothing to remove.
-	if _, err := os.Stat(machineDir); errors.Is(err, os.ErrNotExist) {
-		t.log.Info("machine rootfs not present, nothing to remove", "machine", t.machineName)
-		return nil
-	}
-
-	t.log.Info("removing machine rootfs", "machine", t.machineName, "dir", machineDir)
-
-	// Retry machinectl remove with backoff. The image may briefly remain
-	// "busy" after the systemd-nspawn service stops while cgroup and mount
-	// teardown completes asynchronously.
-	const (
-		retryTimeout  = 60 * time.Second
-		retryInterval = 2 * time.Second
-	)
-
-	deadline := time.Now().Add(retryTimeout)
-
-	for time.Now().Before(deadline) {
-		err := executil.RunCmd(ctx, t.log, executil.Machinectl(), "remove", t.machineName)
-		if err == nil {
-			return nil // machinectl removed both image metadata and directory
-		}
-
-		if !machineExists(ctx, t.log, t.machineName) {
-			// Once machined no longer knows the machine, the nspawn service is stopped
-			// and the rootfs can be deleted directly. Some host configurations can still
-			// make machinectl remove fail at this point. Fedora with SELinux enforcing,
-			// for example, can deny systemd-machined permission to create its nspawn
-			// image lock file under /run/systemd/nspawn/locks, returning "Access denied"
-			// even though the machine is already gone.
-			break
-		}
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(retryInterval):
-		}
-	}
-
-	// Fallback: force-remove the directory if machinectl keeps failing.
-	t.log.Warn("machinectl remove did not succeed, force-removing directory", "dir", machineDir)
-	removeAllIfExists(t.log, machineDir)
-
-	return nil
+	return nspawn.Remove(ctx, t.log, t.machineName)
 }
 
-// machineExists checks whether the named nspawn machine is known to machinectl.
-func machineExists(ctx context.Context, log *slog.Logger, name string) bool {
-	err := executil.RunCmd(ctx, log, executil.Machinectl(), "show", name)
-	return err == nil
+// RegisteredMachine reports registration only after successful inventory.
+// Bootstrap callers must not treat a missing inspection tool as a clean host.
+func RegisteredMachine(ctx context.Context, log *slog.Logger, name string) (bool, error) {
+	return nspawn.Registered(ctx, log, name)
 }
 
-// serviceIsActive returns true if the named systemd service is currently active.
-func serviceIsActive(ctx context.Context, log *slog.Logger, service string) bool {
-	err := executil.RunCmd(ctx, log, executil.Systemctl(), "is-active", "--quiet", service)
-	return err == nil
+// FirstRegisteredMachine returns the name of the first node slot that is
+// registered, or the empty string if neither is. It inventories once rather
+// than per slot, and like RegisteredMachine it reports an uninspectable host as
+// an error rather than as a clean one.
+//
+// This is for questions about the host as a whole, where either slot being
+// occupied is what matters: whether it is safe to flush a ruleset shared by
+// every machine in the netns, for instance. A caller asking about the node it
+// is building or tearing down wants RegisteredMachine with that slot's name,
+// because a machine in the other slot answers a question it did not ask.
+func FirstRegisteredMachine(ctx context.Context, log *slog.Logger) (string, error) {
+	return nspawn.FirstRegistered(ctx, log, goalstates.NSpawnMachineKube1, goalstates.NSpawnMachineKube2)
 }

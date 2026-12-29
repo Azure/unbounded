@@ -15,10 +15,18 @@ make -C hack/gantry-benchmark deploy
 make -C hack/gantry-benchmark deploy-status
 ```
 
+To resize an existing deployment, update both `AKS_NODE_COUNT` and
+`BENCHMARK_NODE_COUNT`, then reconcile the node pool before the full stack:
+
+```bash
+make -C hack/gantry-benchmark deploy-scale
+make -C hack/gantry-benchmark deploy
+```
+
 The script is idempotent and rejects existing resources whose topology differs
 from the config. It owns the VNet/subnets, 1000-node AKS shape, two Premium ACRs,
 dedicated data endpoints, Private Endpoints/DNS, diagnostics, immutable branch
-images, containerd settings, deterministic node-side ACR routing, bounded
+images, deterministic node-side ACR routing, benchmark pull tuning, bounded
 Prometheus discovery, Gantry, and the private operator VM. It leaves the stack
 preflight-ready by default; set `START_BENCHMARK=true` in `deploy.env` only when
 the same invocation should start the benchmark after every deployment gate
@@ -26,6 +34,50 @@ passes.
 
 The deployment config contains names and topology only. Credentials remain in
 Azure managed identities and short-lived ACR tokens.
+
+### AKS Artifact Streaming
+
+Artifact Streaming is opt-in and preserves the classic deployment when unset:
+
+```bash
+BENCHMARK_ARTIFACT_STREAMING="true"
+```
+
+With that setting, deployment creates a one-node System pool and a separate
+`AKS_NODE_COUNT`-node User pool named `stream` by default. The benchmark,
+Gantry, containerd tuning, private DNS guard, and pull workload select only the
+User pool. The pool is created with AKS Artifact Streaming enabled; this cannot
+be added to an existing pool.
+
+The Helm release routes containerd through Gantry on port 5000 and chains
+Gantry's OCI upstream through the node-local AKS helper on port 8578. OverlayBD
+range requests use the same Gantry listener under `/blobs/`. Fail-open routing
+falls back to port 8578, preserving native Artifact Streaming if Gantry is
+unavailable.
+
+The operator lifecycle automatically uses the standalone path:
+
+```text
+enable -> prepare-gantry-standalone -> ACR conversion -> preflight -> run-gantry
+```
+
+Image preparation enables conversion on the workload repository and waits for
+the freshly pushed 40 GiB image conversion to succeed before state becomes
+preflight-ready. Preflight requires the containerd and OverlayBD configurator
+DaemonSets on every benchmark node and validates Gantry's `:8578?ns=` upstream.
+
+Use the same Make entrypoints as the classic deployment:
+
+```bash
+make -C hack/gantry-benchmark deploy-plan
+make -C hack/gantry-benchmark deploy
+make -C hack/gantry-benchmark operator-vm-run-standalone
+make -C hack/gantry-benchmark operator-vm-watch
+```
+
+Artifact Streaming currently supports the standalone lifecycle only. The
+classic two-phase `prepare`/`run` lifecycle remains unchanged and rejects the
+streaming flag rather than measuring an unconverted image.
 
 The workstation needs one valid Azure management-plane login before invoking
 `deploy.sh`; the script never invokes `az login`, `az acr login`, or workstation
@@ -41,17 +93,20 @@ for diagnosis or manual operation after full-stack deployment succeeds.
 When invoking the benchmark tool directly, it expects:
 
 - Exactly `BENCHMARK_NODE_COUNT` Ready, schedulable `linux/amd64` nodes.
-- A Ready `gantry-system/gantry` DaemonSet on every benchmark node.
+- A Helm release named `gantry` with a Ready `gantry-system/gantry` DaemonSet
+  on every benchmark node.
 - A dedicated Gantry ACR listed exactly once in Gantry's
   `upstream_registries` configuration, plus a different baseline ACR.
 - kube-prometheus-stack, the Prometheus Operator CRDs, kube-state-metrics, and
   a Grafana dashboard sidecar. The workflow installs benchmark-owned
   PodMonitors for Gantry and, in proxy mode, the proxy.
 - Containerd configured to read `/etc/containerd/certs.d`.
-- Containerd metrics listening on `0.0.0.0:10257` and debug logging enabled.
-  The managed node template in this repository configures both. Preflight
-  refuses to run without a containerd scrape from every target node, and the
-  node-observer DaemonSet fails if effective containerd log level is not debug.
+- Containerd configured by the deployment with a 30-minute no-progress timeout
+  and six concurrent transfer-service downloads. The benchmark changes no other
+  containerd daemon settings.
+- Containerd metrics listening on `0.0.0.0:10257`. Preflight refuses to run
+  without a containerd scrape from every target node. Debug logging is optional;
+  stock logging omits per-layer and image-unpack journal telemetry.
 - A private operator VM in the AKS VNet. The VM runs every benchmark command,
   builds and pushes both images, queries Azure telemetry, and stores artifacts.
 - Cluster permission to create privileged hostPath DaemonSets. Proxy mode also
@@ -114,9 +169,9 @@ Preflight validates the audit path end to end by creating a unique ConfigMap
 and requiring its create event to appear in `AKSAuditAdmin`. Merely being able
 to query an empty table is not sufficient.
 
-The workload is a Kubernetes Job with 300 completions and 300-way
-parallelism. Required hostname anti-affinity uses the run ID and phase, so the
-workflow proves that exactly one pull pod ran on each of 300 distinct nodes.
+The workload is a Kubernetes Job with `BENCHMARK_NODE_COUNT` completions and
+the same parallelism. Required hostname anti-affinity uses the run ID and phase,
+so the workflow proves that exactly one pull pod ran on each target node.
 Each pull container remains Running for 15 seconds after image startup so
 `AKSAuditAdmin` reliably captures a running status transition. The startup
 metric ends at that transition; the hold is not included in startup latency.
@@ -148,12 +203,12 @@ range-query envelopes at 10-second resolution for:
 
 The same artifact includes the observer-pod-to-node map, raw filtered
 containerd journal, and phase-bounded structured events for `PullImage`,
-successful pull completion, no-progress cancellation, `layer unpacked`, and
-`image unpacked`. Capture fails unless every observer pod has an event in the
-phase window. Containerd's
-`layer unpacked` duration spans fetch, apply, and snapshot commit; it is not a
-pure filesystem-write duration. Host disk metrics provide the independent
-filesystem pressure signal during that span.
+successful pull completion, and no-progress cancellation. When containerd
+debug logging is enabled, it also includes `layer unpacked` and `image unpacked`
+events. The artifact records journal pod coverage and whether unpack telemetry
+was available. Containerd's `layer unpacked` duration spans fetch, apply, and
+snapshot commit; it is not a pure filesystem-write duration. Host disk metrics
+remain the independent filesystem signal when unpack events are unavailable.
 
 Phase JSON also includes:
 
@@ -214,6 +269,15 @@ readiness, recent logs, and the final report. Podman 4.9 does not expose a
 machine-readable live push byte percentage, so the view reports that limitation
 instead of estimating it. Use `operator-vm-status` for a single snapshot.
 Override the refresh cadence with `WATCH_INTERVAL_SECONDS` (default 30).
+
+The same targets also detect benchmark batch workers. When the standard
+lifecycle is inactive, the watcher follows the active batch's progress and
+actual operator log. After the batch finishes, it retains the latest completed
+batch view unless a newer standard lifecycle has run. Multiple active batches
+are reported as an error rather than displaying an arbitrary worker.
+Batch log output is bounded to fit Azure Run Command's response limit.
+The watcher retries temporary "Run Command is in progress" conflicts; other
+Azure errors remain failures.
 
 For the Gantry pull phase, use the dedicated live monitor from the workstation:
 

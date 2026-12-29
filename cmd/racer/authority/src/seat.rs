@@ -1,0 +1,1129 @@
+//! Seat lifecycle on every Pod: primary Lease discovery, the seat lottery,
+//! seat renewal, and following committed state.
+//!
+//! Ordinary Pods only watch the single `racer-primary` Lease with an exact
+//! name field selector. They read a seat Lease only after a paced, jittered
+//! delay when the primary reports a vacancy, or when no primary is live.
+
+use crate::rules::seat::{self as rules, Lottery, SeatRenew};
+use crate::{
+    DiscoveredEndpoint, DiscoveredEndpoints, Error, annotations,
+    conn::{self as http, Conn},
+    kube::{KubeError, escape, paths, str_at},
+    lease, limits, pki,
+    rt::{self, Tcp},
+    rules::{
+        election::{self, LeaseObservation},
+        publication::{self, Image},
+        state::{self, lease_authority},
+    },
+    server,
+    shared::{PrimaryView, Seat, Shared},
+    tls::TlsStream,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    net::SocketAddr,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+impl PrimaryView {
+    /// Whether `node` holds a seat that is kept. A seat at or beyond
+    /// `desired` is being shrunk away (possibly ours, just released), so it
+    /// does not make the Node seated.
+    pub fn node_seated(&self, node: &str) -> bool {
+        self.seat_nodes.iter().take(self.desired).any(|n| n == node)
+    }
+
+    /// Whether the primary Lease looks held and renewed.
+    pub fn live(&self, changed_at: Option<Instant>, now: Instant) -> bool {
+        self.holder.is_some()
+            && changed_at.is_some_and(|t| now.duration_since(t) < limits::LEASE_DURATION)
+    }
+}
+
+/// Parse the endpoints annotation. Every endpoint trusts `ca`, the cluster
+/// CA annotation; without it there are no endpoints.
+pub fn parse_endpoints(value: Option<&String>, ca: Option<&String>) -> Vec<DiscoveredEndpoint> {
+    let Some(v) = value else { return Vec::new() };
+    let Some(ca) = ca.and_then(|c| STANDARD.decode(c).ok()) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(v) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|i| {
+            Some(DiscoveredEndpoint {
+                url: i["url"].as_str()?.to_owned(),
+                ca: ca.clone(),
+                generation: i["generation"].as_str()?.to_owned(),
+            })
+        })
+        .take(racer_wire::control::MAX_DISCOVERED_ENDPOINTS)
+        .collect()
+}
+
+/// Encode the endpoints annotation. The CA travels in its own annotation.
+pub fn encode_endpoints(endpoints: &[DiscoveredEndpoint]) -> String {
+    let v: Vec<_> = endpoints
+        .iter()
+        .map(|e| serde_json::json!({"url": e.url, "generation": e.generation}))
+        .collect();
+    serde_json::Value::Array(v).to_string()
+}
+
+/// Apply a primary Lease to the shared view and the endpoint list.
+pub fn apply_primary(
+    shared: &Shared,
+    obs: &LeaseObservation,
+    endpoints: &DiscoveredEndpoints,
+    changed: &RefCell<(String, Option<Instant>)>,
+) {
+    let now = crate::rt::now();
+    {
+        let mut c = changed.borrow_mut();
+        if c.0 != obs.resource_version {
+            *c = (obs.resource_version.clone(), Some(now));
+        }
+    }
+    let a = &obs.annotations;
+    let desired = a
+        .get(annotations::SEATS)
+        .and_then(|v| v.parse().ok())
+        .filter(|n| (1..=annotations::MAX_SEATS).contains(n));
+    let endpoint = a.get(annotations::ENDPOINT).cloned();
+    let view = PrimaryView {
+        holder: obs.spec.holder.clone(),
+        desired: desired.unwrap_or_else(|| initial_seats(shared)),
+        seat_nodes: a
+            .get(annotations::SEAT_NODES)
+            .and_then(|v| serde_json::from_str(v).ok())
+            .unwrap_or_default(),
+        claim_window: a
+            .get(annotations::CLAIM_WINDOW)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30),
+        endpoint,
+        reads_capacity: reads_capacity(obs, shared.primary.borrow().reads_capacity),
+    };
+    *shared.primary.borrow_mut() = view;
+    let list = parse_endpoints(
+        a.get(annotations::ENDPOINTS),
+        a.get(annotations::CLUSTER_CA),
+    );
+    let mut current = endpoints.write().unwrap_or_else(|e| e.into_inner());
+    if *current != list {
+        *current = list;
+    }
+    shared.primary_lease.notify();
+    shared.changed.notify();
+}
+
+/// Whether the holder of the primary Lease `obs` reads `capacity_bytes` in
+/// Pod reports. A vacant Lease, as after a release, keeps the `previous`
+/// answer, so a handover between such primaries leaves reports as they are.
+fn reads_capacity(obs: &LeaseObservation, previous: bool) -> bool {
+    let a = &obs.annotations;
+    match obs.spec.holder.as_deref() {
+        Some(holder) if !holder.is_empty() => a
+            .get(annotations::READS_CAPACITY)
+            .is_some_and(|uid| !uid.is_empty() && a.get(annotations::HOLDER_UID) == Some(uid)),
+        _ => previous,
+    }
+}
+
+/// Seat count used before any primary has written one.
+pub fn initial_seats(shared: &Shared) -> usize {
+    match shared.config.seats {
+        crate::SeatPolicy::Fixed(n) => n,
+        crate::SeatPolicy::Auto => limits::MIN_AUTO_SEATS,
+    }
+}
+
+fn jitter(shared: &Shared, stream: u32, max: Duration) -> Duration {
+    rules::jitter(
+        &shared.config.pod_uid,
+        &mut **shared.rng.borrow_mut(),
+        stream,
+        max,
+    )
+}
+
+/// Watch the primary Lease. One watch per Pod; no polling while it holds.
+pub async fn discovery(
+    shared: Rc<Shared>,
+    endpoints: DiscoveredEndpoints,
+    changed: Rc<RefCell<(String, Option<Instant>)>>,
+) {
+    let ns = shared.config.namespace.clone();
+    let query = format!(
+        "fieldSelector={}",
+        escape(&format!("metadata.name={}", annotations::PRIMARY_LEASE))
+    );
+    let mut rv = String::new();
+    let mut failures = 0u32;
+    while !shared.stopping.get() {
+        if rv.is_empty() {
+            match lease::get(&shared.api, &ns, annotations::PRIMARY_LEASE).await {
+                Ok(v) => {
+                    let o = lease::observe(&v);
+                    rv = o.resource_version.clone();
+                    apply_primary(&shared, &o, &endpoints, &changed);
+                    failures = 0;
+                }
+                Err(_) => {
+                    failures = (failures + 1).min(6);
+                    rt::sleep(
+                        Duration::from_secs(1 << failures)
+                            + jitter(&shared, failures, Duration::from_secs(5)),
+                    )
+                    .await;
+                    continue;
+                }
+            }
+        }
+        let Ok(mut watch) = shared.api.watch(&paths::leases(&ns), &query, &rv).await else {
+            rv.clear();
+            rt::sleep(Duration::from_secs(2) + jitter(&shared, 7, Duration::from_secs(5))).await;
+            continue;
+        };
+        loop {
+            match watch.next().await {
+                Ok(Some(e)) if e.kind == "BOOKMARK" => {
+                    rv = str_at(&e.object, &["metadata", "resourceVersion"]).into()
+                }
+                Ok(Some(e)) if e.kind == "DELETED" => {
+                    rv.clear();
+                    break;
+                }
+                Ok(Some(e)) => {
+                    let o = lease::observe(&e.object);
+                    rv = o.resource_version.clone();
+                    apply_primary(&shared, &o, &endpoints, &changed);
+                }
+                Ok(None) => break,
+                Err(KubeError::Gone) | Err(_) => {
+                    rv.clear();
+                    break;
+                }
+            }
+            if shared.stopping.get() {
+                return;
+            }
+        }
+    }
+}
+
+fn my_seat_annotations(shared: &Shared) -> BTreeMap<&'static str, Option<String>> {
+    let ready = shared
+        .ready()
+        .then(|| {
+            shared
+                .serving
+                .borrow()
+                .record
+                .as_ref()
+                .map(|r| r.sequence.to_string())
+        })
+        .flatten();
+    let mut a = BTreeMap::new();
+    a.insert(annotations::ENDPOINT, Some(endpoint_url(shared)));
+    a.insert(annotations::READY, ready);
+    a.insert(annotations::HOLDER_UID, Some(shared.config.pod_uid.clone()));
+    a.insert(annotations::HOLDER_NONCE, Some(shared.nonce.clone()));
+    a.insert(
+        annotations::HOLDER_NODE,
+        Some(shared.config.node_name.clone()),
+    );
+    a.insert(
+        annotations::CLUSTER_ID,
+        Some(shared.cluster.borrow().clone()),
+    );
+    a
+}
+
+/// `https://<pod ip>:<port>`.
+pub fn endpoint_url(shared: &Shared) -> String {
+    format!(
+        "https://{}",
+        SocketAddr::new(shared.config.pod_ip, shared.config.control_listen.port())
+    )
+}
+
+/// Build seat material. The serving identity follows once the cluster CA
+/// is known, see [`refresh_serving`].
+pub fn new_seat(shared: &Shared, index: usize) -> Result<Seat, Error> {
+    let seat = Seat {
+        index,
+        control: RefCell::new(None),
+        control_tls: RefCell::new(None),
+        lease: std::cell::Cell::new(state::Freshness::none()),
+        lease_uid: RefCell::new(String::new()),
+    };
+    refresh_serving(shared, &seat);
+    Ok(seat)
+}
+
+/// Issue the seat a serving identity from the cluster CA when it has none,
+/// when the CA changed, or when less than half its lifetime is left.
+/// Clients trust the CA, not the leaf, so a new identity takes effect for
+/// new connections at once. Returns whether the identity changed.
+pub fn refresh_serving(shared: &Shared, seat: &Seat) -> bool {
+    let Some(issuer) = shared.issuer.borrow().clone() else {
+        return false;
+    };
+    let now = crate::rt::wall_now();
+    let due =
+        seat.control.borrow().as_ref().is_none_or(|c| {
+            c.ca_der != issuer.der() || c.not_after < now + pki::SERVING_LIFETIME / 2
+        });
+    if !due {
+        return false;
+    }
+    let Ok(identity) = issuer.serving(&[shared.config.pod_ip], now, pki::SERVING_LIFETIME) else {
+        return false;
+    };
+    let Ok(tls) = identity.server_config(Some(shared.verifier.clone())) else {
+        return false;
+    };
+    *seat.control.borrow_mut() = Some(Rc::new(identity));
+    *seat.control_tls.borrow_mut() = Some(tls);
+    true
+}
+
+/// Compete for a seat when one is vacant. Paced to keep API load low.
+pub async fn lottery(shared: Rc<Shared>, primary_changed: Rc<RefCell<(String, Option<Instant>)>>) {
+    let ns = shared.config.namespace.clone();
+    let mut lottery = Lottery::default();
+    while !shared.stopping.get() {
+        let view = shared.primary.borrow().clone();
+        let plan = lottery.plan(
+            &rules::LotteryInputs {
+                holds_seat: shared.seat.borrow().is_some(),
+                cluster_known: !shared.cluster.borrow().is_empty(),
+                view: &view,
+                primary_changed_at: primary_changed.borrow().1,
+                node: &shared.config.node_name,
+                pod_uid: &shared.config.pod_uid,
+                initial_seats: initial_seats(&shared),
+            },
+            crate::rt::now(),
+            &mut **shared.rng.borrow_mut(),
+        );
+        let index = match plan {
+            rules::Plan::Idle(d) | rules::Plan::NoVacancy(d) => {
+                rt::sleep(d).await;
+                continue;
+            }
+            rules::Plan::Attempt { delay, index } => {
+                rt::sleep(delay).await;
+                index
+            }
+        };
+        if shared.seat.borrow().is_some() || shared.stopping.get() {
+            continue;
+        }
+        lottery.begin();
+        let name = annotations::seat_lease(index);
+        let Ok(object) = lease::get(&shared.lease_api, &ns, &name).await else {
+            continue;
+        };
+        let obs = lease::observe(&object);
+        if !lottery.observe(
+            index,
+            &obs,
+            crate::rt::now(),
+            &shared.config.node_name,
+            &shared.identity,
+        ) {
+            continue;
+        }
+        let Ok(seat) = new_seat(&shared, index) else {
+            continue;
+        };
+        let spec = election::claim(
+            &obs.spec,
+            &shared.config.pod_name,
+            &election::now_micro(crate::rt::wall_now()),
+        );
+        let started = crate::rt::now();
+        let body = lease::with(&object, &spec, &my_seat_annotations(&shared));
+        match lease::put(&shared.lease_api, &ns, &body).await {
+            Ok(v) => {
+                seat.lease.set(lease_authority(started));
+                *seat.lease_uid.borrow_mut() = obs.uid.clone();
+                let seat = Rc::new(seat);
+                *shared.seat.borrow_mut() = Some(seat.clone());
+                shared.changed.notify();
+                lottery.won();
+                let s = shared.clone();
+                let _ = rt::spawn(seat_task(
+                    s.clone(),
+                    seat.clone(),
+                    v,
+                    primary_changed.clone(),
+                ));
+                let _ = rt::spawn(follower(s.clone(), seat.clone()));
+                let _ = rt::spawn(crate::primary::contend(s, seat));
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+fn seat_still_mine(shared: &Shared, seat: &Rc<Seat>) -> bool {
+    shared
+        .seat
+        .borrow()
+        .as_ref()
+        .is_some_and(|s| Rc::ptr_eq(s, seat))
+}
+
+/// Whether the ready annotation in `object` differs from what this seat would
+/// write now.
+fn ready_changed(shared: &Shared, object: &serde_json::Value) -> bool {
+    let written = lease::observe(object)
+        .annotations
+        .get(annotations::READY)
+        .cloned();
+    my_seat_annotations(shared)
+        .remove(annotations::READY)
+        .flatten()
+        != written
+}
+
+/// Renew the seat Lease until it is lost, shrunk away, or the runtime stops.
+pub async fn seat_task(
+    shared: Rc<Shared>,
+    seat: Rc<Seat>,
+    mut object: serde_json::Value,
+    primary_changed: Rc<RefCell<(String, Option<Instant>)>>,
+) {
+    let ns = shared.config.namespace.clone();
+    let mut schedule = SeatRenew::new(crate::rt::now());
+    loop {
+        let generation = shared.changed.generation();
+        let _ = rt::deadline(schedule.next, shared.changed.changed(generation)).await;
+        if !seat_still_mine(&shared, &seat) {
+            return;
+        }
+        let now = crate::rt::now();
+        let view = shared.primary.borrow().clone();
+        let live = view.live(primary_changed.borrow().1, now);
+        let inputs = rules::RenewInputs::from_view(
+            live.then_some(&view),
+            seat.index,
+            &shared.config.node_name,
+            shared.is_primary.get(),
+            shared.stopping.get(),
+            ready_changed(&shared, &object),
+        );
+        match schedule.decide(now, inputs) {
+            rules::Action::Wait => continue,
+            rules::Action::Release => {
+                let spec = election::release(&lease::observe(&object).spec);
+                let a: BTreeMap<_, _> = my_seat_annotations(&shared)
+                    .into_keys()
+                    .map(|k| (k, None))
+                    .collect();
+                // Held across the clear so shutdown waits for the PUT.
+                let _releasing = shared.releasing();
+                shared.lose_seat();
+                let _ = rt::timeout(
+                    limits::API_TIMEOUT,
+                    lease::put(&shared.lease_api, &ns, &lease::with(&object, &spec, &a)),
+                )
+                .await;
+                return;
+            }
+            rules::Action::Renew => {}
+        }
+        if refresh_serving(&shared, &seat) {
+            shared.changed.notify();
+        }
+        let obs = lease::observe(&object);
+        let spec = election::renew(&obs.spec, &election::now_micro(crate::rt::wall_now()));
+        let body = lease::with(&object, &spec, &my_seat_annotations(&shared));
+        let started = crate::rt::now();
+        schedule.put_started(started);
+        match rt::timeout(
+            limits::LEASE_RENEW,
+            lease::put(&shared.lease_api, &ns, &body),
+        )
+        .await
+        {
+            Ok(Ok(v)) => {
+                object = v;
+                seat.lease.set(lease_authority(started));
+                shared.changed.notify();
+                schedule.put_ok(started);
+            }
+            Ok(Err(KubeError::Conflict)) => {
+                let read = lease::get(&shared.lease_api, &ns, &obs.name).await;
+                let same = read.as_ref().ok().map(|v| {
+                    crate::primary::same_term(
+                        &lease::observe(v),
+                        &shared.identity,
+                        &state::Term {
+                            lease_uid: seat.lease_uid.borrow().clone(),
+                            transitions: obs.spec.transitions,
+                            holder: String::new(),
+                        },
+                    )
+                });
+                match schedule.conflict(same, crate::rt::now()) {
+                    rules::Conflict::Retry => {
+                        if let Ok(v) = read {
+                            object = v;
+                        }
+                    }
+                    rules::Conflict::Lose => {
+                        shared.lose_seat();
+                        return;
+                    }
+                    rules::Conflict::Later => {}
+                }
+            }
+            _ => schedule.put_failed(crate::rt::now()),
+        }
+        if !seat.lease.get().fresh(crate::rt::now()) {
+            shared.lose_seat();
+            return;
+        }
+    }
+}
+
+/// Read the state Secret, keep serving state, and copy images from the primary.
+pub async fn follower(shared: Rc<Shared>, seat: Rc<Seat>) {
+    while seat_still_mine(&shared, &seat) && !shared.stopping.get() {
+        let started = crate::rt::now();
+        // Taken before the read: a primary Lease change (a commit publishes
+        // its sequence there) that arrives while the read is in flight may
+        // not be in what it returned, so it wakes the next read (Known
+        // issue 48). `changed` is taken after the read, because the read's
+        // own `install_record` notifies it.
+        let lease = shared.primary_lease.generation();
+        let _ = follow_once(&shared, started).await;
+        let generation = shared.changed.generation();
+        let _ = rt::timeout(
+            crate::limits::FOLLOW_INTERVAL,
+            futures::future::select(
+                std::pin::pin!(shared.primary_lease.changed(lease)),
+                std::pin::pin!(shared.changed.changed(generation)),
+            ),
+        )
+        .await;
+        // Wake on every change, but read at most every second.
+        rt::sleep_until(started + Duration::from_secs(1)).await;
+    }
+}
+
+/// Read and install committed state once.
+pub async fn follow_once(shared: &Shared, started: Instant) -> Result<(), Error> {
+    let installs = shared.serving.borrow().installs;
+    let secret = shared
+        .lease_api
+        .get(&paths::state(&shared.config.namespace))
+        .await?;
+    let uid = str_at(&secret, &["metadata", "uid"]);
+    let initialized = !str_at(
+        &secret,
+        &["metadata", "annotations", annotations::INITIALIZED],
+    )
+    .is_empty();
+    let decoded = secret["data"][annotations::STATE_KEY]
+        .as_str()
+        .map(|s| STANDARD.decode(s).map_err(|_| ()));
+    let cluster = shared.cluster.borrow().clone();
+    let read = rules::read(&rules::SecretRead {
+        cluster: &cluster,
+        uid,
+        initialized,
+        markers_match: !initialized || state_markers_match(&secret, uid),
+        data: decoded.as_ref().map(|d| d.as_deref().map_err(|_| ())),
+        accepted_before: shared.serving.borrow().high_water.is_some(),
+    });
+    let record = match read {
+        rules::Read::Install(r) => *r,
+        rules::Read::Uninitialized => return Ok(()),
+        rules::Read::FailClosed => {
+            fail_closed(shared);
+            return Err(Error::InvalidState);
+        }
+    };
+    let superseded = {
+        let s = shared.serving.borrow();
+        rules::superseded(installs != s.installs, s.high_water.as_ref(), &record)
+    };
+    if superseded {
+        // The primary committed while this read was in flight.
+        return Ok(());
+    }
+    install_record(shared, record, started).map_err(|_| Error::InvalidState)?;
+    let need_image = {
+        let s = shared.serving.borrow();
+        let Some(r) = s.record.as_ref() else {
+            return Err(Error::InvalidState);
+        };
+        rules::need_image(
+            r,
+            s.image.as_ref().map(|i| &i.record),
+            shared.is_primary.get(),
+        )
+    };
+    if need_image {
+        fetch_image(shared).await?;
+    }
+    Ok(())
+}
+
+/// Initialized markers and `data.cluster` must all equal the Secret UID.
+pub fn state_markers_match(secret: &serde_json::Value, uid: &str) -> bool {
+    let a = |k: &str| str_at(secret, &["metadata", "annotations", k]).to_owned();
+    let cluster = secret["data"][annotations::CLUSTER_KEY]
+        .as_str()
+        .and_then(|v| STANDARD.decode(v).ok())
+        .and_then(|v| String::from_utf8(v).ok());
+    a(annotations::INITIALIZED) == uid
+        && a(annotations::CLUSTER_ID) == uid
+        && cluster.as_deref() == Some(uid)
+}
+
+/// Stop serving: state is missing or invalid.
+pub fn fail_closed(shared: &Shared) {
+    let mut s = shared.serving.borrow_mut();
+    s.record = None;
+    s.confirmed = None;
+    s.image = None;
+    s.bundle = None;
+    shared.last_error.set(Some(Error::InvalidState));
+    drop(s);
+    shared.changed.notify();
+}
+
+/// Install a committed record confirmed at `confirmed`.
+#[must_use = "a refused record means the runtime failed closed"]
+pub fn install_record(
+    shared: &Shared,
+    record: state::StateRecord,
+    confirmed: Instant,
+) -> Result<(), state::StateError> {
+    let cluster = shared.cluster.borrow().clone();
+    let mut s = shared.serving.borrow_mut();
+    if crate::rules::shell::accept_record(s.high_water.as_ref(), &record).is_err() {
+        // A rollback is never accepted.
+        drop(s);
+        fail_closed(shared);
+        return Err(state::StateError::Rollback);
+    }
+    let generation = record.keyring.generation;
+    if s.bundle.as_ref().is_none_or(|(g, _)| *g != generation)
+        || s.record
+            .as_ref()
+            .is_none_or(|r| r.keyring != record.keyring)
+    {
+        s.bundle = record
+            .keyring
+            .bundle(&cluster)
+            .ok()
+            .filter(|b| !b.peer_trust_roots.is_empty() && generation != 0)
+            .and_then(|b| racer_wire::control::encode_bundle(&b).ok())
+            .map(|bytes| (generation, Arc::new(bytes)));
+        s.roots = record.keyring.root_ders();
+        shared.verifier.set_roots(&s.roots);
+        let issuer = record
+            .keyring
+            .ca
+            .as_ref()
+            .and_then(|ca| pki::ClusterIssuer::new(ca).ok())
+            .map(Rc::new);
+        *shared.issuer.borrow_mut() = issuer;
+    }
+    s.high_water = Some(record.clone());
+    s.record = Some(record);
+    s.confirmed = Some(confirmed);
+    s.installs += 1;
+    drop(s);
+    if let Some(seat) = shared.seat.borrow().clone() {
+        refresh_serving(shared, &seat);
+    }
+    shared.changed.notify();
+    Ok(())
+}
+
+/// Copy the committed image from the primary and verify it.
+async fn fetch_image(shared: &Shared) -> Result<(), Error> {
+    let url = shared
+        .primary
+        .borrow()
+        .endpoint
+        .clone()
+        .ok_or(Error::Unavailable)?;
+    let roots = shared.roots();
+    let address: SocketAddr = url
+        .strip_prefix("https://")
+        .ok_or(Error::Unavailable)?
+        .parse()
+        .map_err(|_| Error::Unavailable)?;
+    let token = zeroize::Zeroizing::new(
+        rt::read_file(&shared.config.control_token, limits::MAX_TOKEN_BYTES * 2)
+            .await
+            .map_err(|_| Error::Unavailable)?,
+    );
+    let token = std::str::from_utf8(&token).map_err(|_| Error::Unavailable)?;
+    let token = zeroize::Zeroizing::new(token.trim().to_owned());
+    let tls = server::ca_client(&roots)?;
+    let body = rt::timeout(Duration::from_secs(60), async {
+        let tcp = Tcp::connect(address)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
+        let mut conn = Conn::new(
+            TlsStream::client(tcp, tls, name)
+                .await
+                .map_err(|_| Error::Unavailable)?,
+        );
+        let bearer = zeroize::Zeroizing::new(format!("Bearer {}", token.as_str()));
+        let request = zeroize::Zeroizing::new(http::request(
+            "GET",
+            &address.to_string(),
+            server::REPLICA_PATH,
+            &[("Authorization", &bearer)],
+            &[],
+        ));
+        conn.tls
+            .write_all(&request)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let head = conn
+            .read_head(false, limits::MAX_HEAD_BYTES)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .ok_or(Error::Unavailable)?;
+        if head.status != 200 {
+            return Err(Error::Unavailable);
+        }
+        conn.read_response_body(&head, racer_wire::control::MAX_PUBLICATION_BYTES)
+            .await
+            .map_err(|_| Error::Unavailable)
+    })
+    .await??;
+    let cluster = shared.cluster.borrow().clone();
+    let record = shared
+        .serving
+        .borrow()
+        .record
+        .clone()
+        .ok_or(Error::Unavailable)?;
+    let committed = publication::Record {
+        sequence: record.sequence,
+        membership_version: record.membership_version,
+        content_hash: record.content_hash.clone(),
+        membership_hash: record.membership_hash.clone(),
+    };
+    let p =
+        publication::verify_image(&body, &cluster, &committed).map_err(|_| Error::Unavailable)?;
+    let mut s = shared.serving.borrow_mut();
+    if s.record
+        .as_ref()
+        .is_none_or(|r| r.sequence != committed.sequence)
+    {
+        return Err(Error::Unavailable);
+    }
+    let image = Image::new(committed, p, body, s.image.as_ref());
+    s.image = Some(image);
+    drop(s);
+    shared.changed.notify();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kube::fake;
+    use crate::{rules::election::Observer, rules::seat::claim_views};
+    use std::time::SystemTime;
+
+    #[test]
+    fn serving_identity_follows_the_cluster_ca() {
+        fake::run(|_, kube| async move {
+            let shared = crate::shared::tests::shared(kube);
+            // No CA yet: the seat has no serving identity and is not ready.
+            let seat = new_seat(&shared, 0).unwrap();
+            assert!(seat.control.borrow().is_none());
+            assert!(!refresh_serving(&shared, &seat));
+            let issuer = Rc::new(crate::pki::tests::cluster_issuer(SystemTime::now()));
+            *shared.issuer.borrow_mut() = Some(issuer.clone());
+            assert!(refresh_serving(&shared, &seat));
+            let first = seat.control.borrow().clone().unwrap();
+            assert_eq!(first.ca_der, issuer.der());
+            assert!(seat.control_tls.borrow().is_some());
+            // A fresh identity is kept.
+            assert!(!refresh_serving(&shared, &seat));
+            // A new claim gets one at once.
+            assert!(new_seat(&shared, 1).unwrap().control.borrow().is_some());
+            // Another CA replaces it in place, without draining the seat.
+            let other = Rc::new(crate::pki::tests::cluster_issuer(SystemTime::now()));
+            *shared.issuer.borrow_mut() = Some(other.clone());
+            assert!(refresh_serving(&shared, &seat));
+            assert_eq!(seat.control.borrow().as_ref().unwrap().ca_der, other.der());
+        });
+    }
+
+    fn observed_seat(index: usize, node: &str) -> LeaseObservation {
+        LeaseObservation {
+            name: annotations::seat_lease(index),
+            resource_version: format!("{index}-old"),
+            spec: election::LeaseSpec {
+                holder: Some(format!("old-pod-{index}")),
+                duration_secs: limits::LEASE_DURATION.as_secs() as u32,
+                ..Default::default()
+            },
+            annotations: BTreeMap::from([(annotations::HOLDER_NODE.into(), node.into())]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stale_unselected_observations_do_not_block_a_vacant_seat() {
+        let seen = BTreeMap::from([
+            (0, observed_seat(0, "other-node")),
+            (1, observed_seat(1, "my-node")),
+        ]);
+        let mut observer = Observer::default();
+        let start = crate::rt::now();
+        for observation in seen.values() {
+            observer.observe(observation, start);
+        }
+        let now = start + limits::LEASE_DURATION;
+        let views = claim_views(&seen, &observer, 1, now);
+        assert_eq!(
+            election::seat_to_claim(&views, 3, "my-node", "new-pod/nonce"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn selected_seat_checks_keep_live_same_node_protection() {
+        let mut seen = BTreeMap::from([
+            (0, observed_seat(0, "my-node")),
+            (1, observed_seat(1, "my-node")),
+        ]);
+        let mut observer = Observer::default();
+        let start = crate::rt::now();
+        for observation in seen.values() {
+            observer.observe(observation, start);
+        }
+        let now = start + limits::LEASE_DURATION;
+        seen.get_mut(&0).unwrap().resource_version = "0-fresh".into();
+        observer.observe(&seen[&0], now);
+        let views = claim_views(&seen, &observer, 1, now);
+        assert_eq!(
+            election::seat_to_claim(&views, 3, "my-node", "new-pod/nonce"),
+            None
+        );
+        let views = claim_views(&seen, &observer, 0, now);
+        assert_eq!(
+            election::seat_to_claim(&views, 3, "other-node", "new-pod/nonce"),
+            None
+        );
+    }
+
+    /// Only a holder that set the annotation to its own UID reads capacity:
+    /// an older primary taking over keeps the annotation of its predecessor.
+    #[test]
+    fn reads_capacity_follows_the_holder() {
+        let mut obs = LeaseObservation::default();
+        obs.spec.holder = Some("new".into());
+        obs.annotations
+            .insert(annotations::HOLDER_UID.into(), "u1".into());
+        assert!(!reads_capacity(&obs, true));
+        obs.annotations
+            .insert(annotations::READS_CAPACITY.into(), "u1".into());
+        assert!(reads_capacity(&obs, false));
+        // An older primary claims: new holder UID, stale annotation.
+        obs.spec.holder = Some("old".into());
+        obs.annotations
+            .insert(annotations::HOLDER_UID.into(), "u2".into());
+        assert!(!reads_capacity(&obs, true));
+        // Vacant: unchanged.
+        obs.spec.holder = None;
+        obs.annotations.clear();
+        assert!(reads_capacity(&obs, true));
+        assert!(!reads_capacity(&obs, false));
+        obs.spec.holder = Some(String::new());
+        assert!(reads_capacity(&obs, true));
+    }
+
+    #[test]
+    fn node_seated_ignores_seats_being_shrunk_away() {
+        let view = PrimaryView {
+            desired: 2,
+            seat_nodes: vec!["a".into(), String::new(), "b".into()],
+            ..Default::default()
+        };
+        assert!(view.node_seated("a"));
+        // Seat 2 is beyond desired: its Node may claim a kept seat.
+        assert!(!view.node_seated("b"));
+        assert!(!view.node_seated("c"));
+        let none = PrimaryView { desired: 0, ..view };
+        assert!(!none.node_seated("a"));
+    }
+
+    #[test]
+    fn endpoints_annotation_roundtrip() {
+        let e = vec![DiscoveredEndpoint {
+            url: "https://10.0.0.1:8443".into(),
+            ca: vec![1, 2, 3],
+            generation: "0-1".into(),
+        }];
+        let s = encode_endpoints(&e);
+        let ca = STANDARD.encode([1, 2, 3]);
+        assert_eq!(parse_endpoints(Some(&s), Some(&ca)), e);
+        // Without the CA annotation nothing can be trusted.
+        assert!(parse_endpoints(Some(&s), None).is_empty());
+        assert!(parse_endpoints(Some(&"x".to_owned()), Some(&ca)).is_empty());
+        assert!(parse_endpoints(None, Some(&ca)).is_empty());
+    }
+
+    #[test]
+    fn primary_liveness() {
+        let v = PrimaryView {
+            holder: Some("p/0000000000000000".into()),
+            ..Default::default()
+        };
+        let t = crate::rt::now();
+        assert!(v.live(Some(t), t));
+        assert!(!v.live(Some(t), t + limits::LEASE_DURATION));
+        assert!(!v.live(None, t));
+        assert!(!PrimaryView::default().live(Some(t), t));
+    }
+
+    fn record(sequence: u64) -> state::StateRecord {
+        let hash = |c: char| {
+            if sequence == 0 {
+                String::new()
+            } else {
+                c.to_string().repeat(64)
+            }
+        };
+        state::StateRecord {
+            version: state::VERSION,
+            cluster: "c1c1c1c1-0000-4000-8000-000000000001".into(),
+            term: state::Term {
+                lease_uid: "l".into(),
+                transitions: 1,
+                holder: "p/00".into(),
+            },
+            writer_pod_uid: "u".into(),
+            sequence,
+            membership_version: sequence,
+            content_hash: hash(char::from(b'a' + sequence as u8)),
+            membership_hash: hash('b'),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rollback_refused_after_fail_closed() {
+        crate::kube::fake::run(|_api, kube| async move {
+            let shared = crate::shared::tests::shared(kube);
+            install_record(&shared, record(5), crate::rt::now()).unwrap();
+            assert_eq!(shared.serving.borrow().record.as_ref().unwrap().sequence, 5);
+            fail_closed(&shared);
+            // An older record must not be accepted just because the current
+            // one was cleared.
+            assert_eq!(
+                install_record(&shared, record(4), crate::rt::now()),
+                Err(state::StateError::Rollback)
+            );
+            assert!(shared.serving.borrow().record.is_none());
+            install_record(&shared, record(6), crate::rt::now()).unwrap();
+            assert_eq!(shared.serving.borrow().record.as_ref().unwrap().sequence, 6);
+        });
+    }
+
+    #[test]
+    fn wiped_markers_after_accepting_state_fail_closed() {
+        crate::kube::fake::run(|api, kube| async move {
+            let shared = crate::shared::tests::shared(kube);
+            let uid = shared.cluster.borrow().clone();
+            let path = paths::state(&shared.config.namespace);
+            let r = record(3);
+            api.put_object(
+                &path,
+                serde_json::json!({"metadata": {"name": "racer-state", "uid": uid,
+                    "annotations": {annotations::INITIALIZED: uid, annotations::CLUSTER_ID: uid}},
+                    "data": {annotations::CLUSTER_KEY: STANDARD.encode(&uid),
+                        annotations::STATE_KEY: STANDARD.encode(state::encode(&r).unwrap())}}),
+            );
+            shared.is_primary.set(true);
+            follow_once(&shared, crate::rt::now()).await.unwrap();
+            assert_eq!(shared.serving.borrow().record.as_ref().unwrap().sequence, 3);
+            // Markers and data removed on the same Secret: not a fresh install.
+            api.put_object(
+                &path,
+                serde_json::json!({"metadata": {"name": "racer-state", "uid": uid}}),
+            );
+            assert!(follow_once(&shared, crate::rt::now()).await.is_err());
+            assert!(shared.serving.borrow().record.is_none());
+        });
+    }
+
+    #[test]
+    fn follower_rollback_fails_closed_without_panic() {
+        crate::kube::fake::run(|api, kube| async move {
+            let shared = crate::shared::tests::shared(kube);
+            let uid = shared.cluster.borrow().clone();
+            let path = paths::state(&shared.config.namespace);
+            let put = |r: &state::StateRecord| {
+                api.put_object(
+                    &path,
+                    serde_json::json!({"metadata": {"name": "racer-state", "uid": uid,
+                        "annotations": {annotations::INITIALIZED: uid, annotations::CLUSTER_ID: uid}},
+                        "data": {annotations::CLUSTER_KEY: STANDARD.encode(&uid),
+                            annotations::STATE_KEY: STANDARD.encode(state::encode(r).unwrap())}}),
+                );
+            };
+            shared.is_primary.set(true);
+            put(&record(5));
+            follow_once(&shared, crate::rt::now()).await.unwrap();
+            put(&record(4));
+            assert!(follow_once(&shared, crate::rt::now()).await.is_err());
+            assert!(shared.serving.borrow().record.is_none());
+            assert!(
+                follow_once(&shared, crate::rt::now()).await.is_err(),
+                "stays closed"
+            );
+        });
+    }
+
+    /// The primary commits while its own follower's read is
+    /// in flight; the read answers the record the commit replaced. That is
+    /// older news, not a rollback, and the primary keeps serving.
+    #[test]
+    fn a_commit_during_the_primarys_follower_read_does_not_fail_closed() {
+        crate::kube::fake::run(|api, kube| async move {
+            let shared = crate::shared::tests::shared(kube);
+            let uid = shared.cluster.borrow().clone();
+            let path = paths::state(&shared.config.namespace);
+            let put = |r: &state::StateRecord| {
+                api.put_object(
+                    &path,
+                    serde_json::json!({"metadata": {"name": "racer-state", "uid": uid,
+                        "annotations": {annotations::INITIALIZED: uid, annotations::CLUSTER_ID: uid}},
+                        "data": {annotations::CLUSTER_KEY: STANDARD.encode(&uid),
+                            annotations::STATE_KEY: STANDARD.encode(state::encode(r).unwrap())}}),
+                );
+            };
+            shared.is_primary.set(true);
+            put(&record(4));
+            follow_once(&shared, crate::rt::now()).await.unwrap();
+            let delay = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(300));
+            api.delay_gets(delay);
+            let read = follow_once(&shared, crate::rt::now());
+            let commit = async {
+                rt::sleep(Duration::from_millis(100)).await;
+                // `primary.rs` `reconcile`: write, then install.
+                put(&record(5));
+                install_record(&shared, record(5), crate::rt::now()).unwrap();
+            };
+            let (read, ()) = futures::future::join(read, commit).await;
+            assert!(read.is_ok(), "{read:?}");
+            let sequence = shared.serving.borrow().record.as_ref().map(|r| r.sequence);
+            assert_eq!(sequence, Some(5));
+            assert_eq!(shared.last_error.get(), None);
+            // A rollback read after the commit is still refused.
+            api.delay_gets(std::sync::Arc::new(0.into()));
+            put(&record(4));
+            assert!(follow_once(&shared, crate::rt::now()).await.is_err());
+            assert!(shared.serving.borrow().record.is_none());
+        });
+    }
+
+    /// A primary Lease change (a commit) that arrives while
+    /// the follower's read is in flight wakes the next read at the 1 s floor
+    /// instead of after `crate::limits::FOLLOW_INTERVAL`.
+    #[test]
+    fn follower_rereads_after_a_lease_change_during_its_read() {
+        crate::kube::fake::run(|api, kube| async move {
+            let shared = crate::shared::tests::shared(kube);
+            let uid = shared.cluster.borrow().clone();
+            let path = paths::state(&shared.config.namespace);
+            let put = |r: &state::StateRecord| {
+                api.put_object(
+                    &path,
+                    serde_json::json!({"metadata": {"name": "racer-state", "uid": uid,
+                        "annotations": {annotations::INITIALIZED: uid, annotations::CLUSTER_ID: uid}},
+                        "data": {annotations::CLUSTER_KEY: STANDARD.encode(&uid),
+                            annotations::STATE_KEY: STANDARD.encode(state::encode(r).unwrap())}}),
+                );
+            };
+            // The primary installs no image from itself.
+            shared.is_primary.set(true);
+            put(&record(4));
+            let delay = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(400));
+            api.delay_gets(delay.clone());
+            let seat = Rc::new(new_seat(&shared, 0).unwrap());
+            *shared.seat.borrow_mut() = Some(seat.clone());
+            let started = crate::rt::now();
+            rt::spawn(follower(shared.clone(), seat)).unwrap();
+            // The first read is in flight and answers sequence 4: the fake
+            // answers with the object as of arrival, 400 ms later. Wait for
+            // the arrival itself rather than a fixed host-time sleep.
+            let arrived = || {
+                api.requests()
+                    .iter()
+                    .any(|(method, target)| method == "GET" && target.starts_with(path.as_str()))
+            };
+            while !arrived() {
+                assert!(
+                    crate::rt::now() < started + Duration::from_secs(10),
+                    "the follower never read"
+                );
+                rt::sleep(Duration::from_millis(1)).await;
+            }
+            put(&record(5));
+            let endpoints: DiscoveredEndpoints = Default::default();
+            let changed = RefCell::new((String::new(), None));
+            let mut lease = LeaseObservation {
+                resource_version: "7".into(),
+                ..Default::default()
+            };
+            lease
+                .annotations
+                .insert(annotations::SEQUENCE.into(), "5".into());
+            apply_primary(&shared, &lease, &endpoints, &changed);
+            let sequence = || shared.serving.borrow().record.as_ref().map(|r| r.sequence);
+            while sequence().is_none() {
+                assert!(
+                    crate::rt::now() < started + Duration::from_secs(10),
+                    "the in-flight read never answered"
+                );
+                rt::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(
+                sequence(),
+                Some(4),
+                "the in-flight read predates the change"
+            );
+            // Next read at the 1 s floor, answered 400 ms later. Without the
+            // wake it would wait out FOLLOW_INTERVAL after the first read.
+            while sequence() != Some(5) {
+                assert!(
+                    crate::rt::now() < started + crate::limits::FOLLOW_INTERVAL,
+                    "woken by the change during the read"
+                );
+                rt::sleep(Duration::from_millis(10)).await;
+            }
+            shared.stopping.set(true);
+            shared.changed.notify();
+        });
+    }
+}

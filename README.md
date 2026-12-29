@@ -123,6 +123,49 @@ After a few minutes your remote node appears with status **Ready**.
 For the full walkthrough including pod networking verification, see the
 [Getting Started Guide](https://unbounded-cloud.io/guides/getting-started/).
 
+### AKS Flex: create the entire cluster with one script
+
+Create one AKS system node and three automatically bootstrapped VMSS workers,
+with Unbounded networking and Gantry:
+
+```bash
+bash hack/scripts/aks-flex-cluster.sh \
+    --name my-flex-cluster \
+    --location canadacentral \
+    --subscription "<subscription-uuid>" \
+    --yes
+```
+
+Requires an authenticated Azure CLI >= 2.90.0 and a subscription supporting the
+AKS Flex preview. Run `bash hack/scripts/aks-flex-cluster.sh --help` for tools
+and options; add `--plan` to preview without creating resources.
+
+Keep the state directory (`tmp/aks-flex/my-flex-cluster/` by default), which
+contains the kubeconfig and SSH key. Rerun with the same arguments to resume
+provisioning. Scale workers separately with `az vmss scale`; reruns preserve
+capacity. The script is not an upgrade or teardown tool.
+
+For ARM64 Flex workers, add `--worker-arch arm64`. This selects the ARM64
+Ubuntu 24.04 host and agent archive, with `Standard_D4ps_v6` as the default
+worker VM size; the system node keeps its existing AMD64 default.
+
+For a streaming-capable build, add `--artifact-streaming` to preload NBD before
+Flex bootstrap and enable operator-managed Gantry Artifact Streaming only on the
+Flex workers. The setting is pinned in deployment state and applies to new VMSS
+instances after scale-out. ARM64 streaming is experimental; successful ACR
+conversion does not by itself establish runtime compatibility.
+
+To install an unreleased build, use `--plugin-binary /path/to/kubectl-unbounded`,
+`--image-registry ghcr.io/myorg`, and `--operator-image unbounded-operator:TAG`.
+Publish the required component images under that registry with tags matching
+the operator's compiled version. These selections are pinned in the deployment
+state, so reruns cannot silently switch the installer or images.
+
+Gantry starts without ACR authentication. See the
+[ACR attachment guide](docs/content/guides/gantry.md#acr-attachment-and-explicit-authentication-on-flex-nodes)
+to enable it with a compatible plugin/operator; the script's pinned `v0.8.0`
+baseline does not include managed authentication.
+
 ## Documentation
 
 Full documentation is available at **[unbounded-cloud.io](https://unbounded-cloud.io/)**.

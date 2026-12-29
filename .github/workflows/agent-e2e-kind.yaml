@@ -7,14 +7,17 @@ on:
   pull_request:
     paths:
       - cmd/agent/**
+      - cmd/machina/**
+      - cmd/agent-artifacts-builder/**
       - cmd/kubectl-unbounded/**
-      - internal/cloudprovider/**
       - pkg/agent/**
       - internal/provision/**
       - internal/agentartifacts/**
-      - internal/kube/**
+      - internal/bootstraptoken/**
+      - internal/hostroot/**
+      - internal/fsutil/**
+      - internal/executil/**
       - hack/agent/e2e-kind/**
-      - hack/cmd/agent-artifacts-builder/**
       - deploy/machina/crd/**
       - deploy/machina/*.yaml.tmpl
       - deploy/net/crd/**
@@ -25,6 +28,9 @@ on:
       - go.mod
       - go.sum
       - .github/workflows/agent-e2e-kind.yaml
+      - .github/actions/setup-go-cached/**
+      - .github/actions/apt-install-cached/**
+      - .github/actions/agent-e2e-*/**
   push:
     # release-* included so a cherry-pick onto a release branch gets the same
     # post-merge validation as main. The pull_request trigger above is
@@ -32,14 +38,17 @@ on:
     branches: [main, release-*]
     paths:
       - cmd/agent/**
+      - cmd/machina/**
+      - cmd/agent-artifacts-builder/**
       - cmd/kubectl-unbounded/**
-      - internal/cloudprovider/**
       - pkg/agent/**
       - internal/provision/**
       - internal/agentartifacts/**
-      - internal/kube/**
+      - internal/bootstraptoken/**
+      - internal/hostroot/**
+      - internal/fsutil/**
+      - internal/executil/**
       - hack/agent/e2e-kind/**
-      - hack/cmd/agent-artifacts-builder/**
       - deploy/machina/crd/**
       - deploy/machina/*.yaml.tmpl
       - deploy/net/crd/**
@@ -50,38 +59,88 @@ on:
       - go.mod
       - go.sum
       - .github/workflows/agent-e2e-kind.yaml
+      - .github/actions/setup-go-cached/**
+      - .github/actions/apt-install-cached/**
+      - .github/actions/agent-e2e-*/**
   workflow_dispatch:
+
+concurrency:
+  group: agent-e2e-kind-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
   packages: read
 
+env:
+  ACL_IMAGE_SOURCE: gallery
+  ACL_IMAGE_RESOURCE_GROUP: unbounded-dev-infra-westus2
+
 jobs:
-  agent-e2e:
-    name: agent e2e (host ${{ matrix.host-base-os }}, nspawn ${{ matrix.nspawn-base-os }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - host-base-os: ubuntu2404
-            nspawn-base-os: ubuntu2404
-          # Fedora, AlmaLinux, and CentOS Stream cover RPM hosts with Azure Linux nspawn.
+  # The Azure Container Linux image needs a federated Azure login, which forks
+  # do not get, and a static matrix cannot drop one entry conditionally. The ACL
+  # entry is left out rather than failed; see hack/agent/e2e-kind/README.md.
+  select-hosts:
+    name: select host matrix
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - name: Select hosts
+        id: select
+        env:
+          # Absent for non-pull_request events, where secrets are available.
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          # Checked for presence only; the Azure login needs all three.
+          ACL_SECRET_PREFIX: ${{ env.ACL_IMAGE_SOURCE == 'manifest' && 'ACL_IMAGE' || 'ACL_GALLERY' }}
+          ACL_CLIENT_ID: ${{ secrets[format('{0}_CLIENT_ID', env.ACL_IMAGE_SOURCE == 'manifest' && 'ACL_IMAGE' || 'ACL_GALLERY')] }}
+          ACL_TENANT_ID: ${{ secrets[format('{0}_TENANT_ID', env.ACL_IMAGE_SOURCE == 'manifest' && 'ACL_IMAGE' || 'ACL_GALLERY')] }}
+          ACL_SUBSCRIPTION_ID: ${{ secrets[format('{0}_SUBSCRIPTION_ID', env.ACL_IMAGE_SOURCE == 'manifest' && 'ACL_IMAGE' || 'ACL_GALLERY')] }}
+        run: |
+          set -euo pipefail
+
+          # Fedora and AlmaLinux cover RPM hosts with Azure Linux nspawn.
           # Azure Linux 3 does not currently publish a QEMU-ready VHD that this
           # e2e can boot directly as the host VM.
-          - host-base-os: fedora
-            nspawn-base-os: azlinux3
-          - host-base-os: almalinux9
-            nspawn-base-os: azlinux3
-          - host-base-os: almalinux10
-            nspawn-base-os: azlinux3
-          - host-base-os: centosstream9
-            nspawn-base-os: azlinux3
-          - host-base-os: centosstream10
-            nspawn-base-os: azlinux3
-          - host-base-os: ubuntu2604
-            nspawn-base-os: ubuntu2604
+          hosts='[
+            {"host-base-os":"ubuntu2404","nspawn-base-os":"ubuntu2404","timeout":60},
+            {"host-base-os":"fedora","nspawn-base-os":"azlinux3","timeout":60},
+            {"host-base-os":"almalinux9","nspawn-base-os":"azlinux3","timeout":60},
+            {"host-base-os":"almalinux10","nspawn-base-os":"azlinux3","timeout":60},
+            {"host-base-os":"ubuntu2604","nspawn-base-os":"ubuntu2604","timeout":60}
+          ]'
+
+          # Azure Container Linux gets longer: it downloads a 630 MiB image and
+          # boots a 31 GiB sparse overlay through OVMF.
+          acl='{"host-base-os":"acl","nspawn-base-os":"azlinux3","timeout":75}'
+
+          if [ -n "${HEAD_REPO}" ] && [ "${HEAD_REPO}" != "${GITHUB_REPOSITORY}" ]; then
+            echo "::notice::Azure Container Linux is skipped for forks: its image needs Azure credentials"
+          elif [ -z "${ACL_CLIENT_ID}" ] || [ -z "${ACL_TENANT_ID}" ] || [ -z "${ACL_SUBSCRIPTION_ID}" ]; then
+            echo "::notice::Azure Container Linux is skipped: ${ACL_SECRET_PREFIX}_CLIENT_ID, ${ACL_SECRET_PREFIX}_TENANT_ID and ${ACL_SECRET_PREFIX}_SUBSCRIPTION_ID are not all configured"
+          else
+            hosts="$(printf '%s' "${hosts}" | jq -c ". + [${acl}]")"
+          fi
+
+          printf 'matrix=%s\n' "$(printf '%s' "${hosts}" | jq -c '{include: .}')" >> "${GITHUB_OUTPUT}"
+
+  agent-e2e:
+    name: agent e2e (host ${{ matrix.host-base-os }}, nspawn ${{ matrix.nspawn-base-os }})
+    needs: select-hosts
+    runs-on: ubuntu-26.04
+    timeout-minutes: ${{ matrix.timeout }}
+    permissions:
+      contents: read
+      packages: read
+      # The federated login for the Azure Container Linux image. Permissions
+      # cannot vary by matrix entry, so every entry gets it, and only the ACL
+      # entry's Azure login step uses it. Pull requests from forks never get
+      # an OIDC token, whatever this says.
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select-hosts.outputs.matrix) }}
     env:
       KIND_CLUSTER_NAME: agent-e2e-${{ matrix.host-base-os }}-${{ matrix.nspawn-base-os }}
       VM_NAME: agent-e2e-${{ matrix.host-base-os }}-${{ matrix.nspawn-base-os }}
@@ -93,6 +152,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Azure login
+        if: matrix.host-base-os == 'acl'
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets[format('{0}_CLIENT_ID', env.ACL_IMAGE_SOURCE == 'manifest' && 'ACL_IMAGE' || 'ACL_GALLERY')] }}
+          tenant-id: ${{ secrets[format('{0}_TENANT_ID', env.ACL_IMAGE_SOURCE == 'manifest' && 'ACL_IMAGE' || 'ACL_GALLERY')] }}
+          subscription-id: ${{ secrets[format('{0}_SUBSCRIPTION_ID', env.ACL_IMAGE_SOURCE == 'manifest' && 'ACL_IMAGE' || 'ACL_GALLERY')] }}
+
+      # Exported for later e2e.py processes, so the job uses one build. The
+      # image is downloaded and verified on every run, never put in the Actions
+      # cache: a pull request from a fork can restore the base branch's caches,
+      # and the image is only readable with the Azure login above.
+      - name: Resolve the Azure Container Linux build
+        if: matrix.host-base-os == 'acl'
+        run: python3 ./hack/agent/e2e-kind/e2e.py resolve-host-image
+
       - name: Set up test control plane
         uses: ./.github/actions/agent-e2e-kind-control-plane
         with:
@@ -102,82 +177,14 @@ jobs:
       - name: Set up machina resources
         uses: ./.github/actions/agent-e2e-machina-setup
 
-      # No Machine CR pre-created; agent self-registers during bootstrap.
-      - name: Run agent to join VM to cluster
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose run-agent
+      - name: Run shared host lifecycle suite
+        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose run-suite --suite lifecycle
 
-      - name: Wait for node to become Ready
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose wait-for-node
-
-      - name: Validate host and nspawn distro pair
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-host-nspawn-distro
-
-      - name: Validate controller health after join
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-controllers-healthy
-
-      - name: Dump persisted agent config
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose dump-persisted-agent-config
-
-      - name: Validate kube-proxy on all nodes
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-kube-proxy
-
-      - name: Validate Machine CR (self-registered)
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-machine-cr-created
-
-      - name: Validate node restart operation
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-node-reboot-operation
-
-      - name: Validate host-driven agent upgrade
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-host-agent-upgrade
-
-      - name: Validate agent upgrade operation
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-agent-upgrade-operation
-
-      - name: Validate agent upgrade rollback
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-agent-upgrade-rollback
-
-      - name: Validate workload on agent node
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-workload
-
-      - name: Reset agent on VM
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose reset-agent
-
-      - name: Delete Machine CR
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose delete-machine-cr
-
-      # Rejoin: run the agent again on the same VM after reset.
-      - name: Ensure Kind bridge attachment for rejoin
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose ensure-kind-bridge
-
-      - name: Rejoin agent to cluster
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose run-agent
-
-      - name: Wait for node to become Ready (rejoin)
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose wait-for-node
-
-      - name: Validate host and nspawn distro pair (rejoin)
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-host-nspawn-distro
-
-      - name: Validate controller health after rejoin
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-controllers-healthy
-
-      - name: Dump persisted agent config (rejoin)
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose dump-persisted-agent-config
-
-      - name: Validate kube-proxy on all nodes (rejoin)
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-kube-proxy
-
-      - name: Validate Machine CR (rejoin)
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-machine-cr-created
-
-      - name: Validate node restart operation (rejoin)
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-node-reboot-operation
-
-      - name: Validate workload on rejoined agent node
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-workload
-
-      - name: Validate node repave upgrade
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-node-repave-upgrade
+      - name: Run fresh-instance bootstrap suite
+        run: |
+          python3 ./hack/agent/e2e-kind/e2e.py --verbose retire-lifecycle-vm
+          python3 ./hack/agent/e2e-kind/e2e.py --verbose launch-vm
+          python3 ./hack/agent/e2e-kind/e2e.py --verbose run-suite --suite fresh-bootstrap
 
       - name: Collect logs
         if: always()
@@ -189,9 +196,60 @@ jobs:
         if: always()
         run: python3 ./hack/agent/e2e-kind/e2e.py --verbose cleanup
 
+  agent-bootstrap-recovery:
+    name: agent ${{ matrix.title }} (Ubuntu)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: bootstrap-recovery
+            title: bootstrap recovery
+            suite: bootstrap-recovery
+          - id: ssh-registration
+            title: SSH registration
+            suite: ssh-registration
+          # A host installed by the last release before the host root, linked
+          # and then moved. That release cannot be installed on an immutable
+          # host, so one conventional host covers it.
+          - id: host-root-migration
+            title: host root migration
+            suite: migration
+    env:
+      KIND_CLUSTER_NAME: agent-${{ matrix.id }}
+      VM_NAME: agent-${{ matrix.id }}
+      VM_SUBNET: "192.168.100"
+      VM_IP: "192.168.100.10"
+      AGENT_MACHINE_NAME: agent-${{ matrix.id }}
+      HOST_BASE_OS: ubuntu2404
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up test control plane
+        uses: ./.github/actions/agent-e2e-kind-control-plane
+        with:
+          cluster-name: ${{ env.KIND_CLUSTER_NAME }}
+          vm-subnet: ${{ env.VM_SUBNET }}
+      - name: Set up machina resources
+        uses: ./.github/actions/agent-e2e-machina-setup
+      - name: Run the ${{ matrix.title }} suite
+        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose run-suite --suite ${{ matrix.suite }}
+      - name: Verify strict reset
+        if: matrix.suite == 'bootstrap-recovery'
+        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose reset-agent
+      - name: Collect logs
+        if: always()
+        uses: ./.github/actions/agent-e2e-kind-logs
+        with:
+          artifact-name: agent-${{ matrix.id }}-logs
+      - name: Cleanup
+        if: always()
+        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose cleanup
+
   agent-config-e2e:
     name: agent config e2e
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
       KIND_CLUSTER_NAME: agent-config-e2e
@@ -200,11 +258,13 @@ jobs:
       VM_IP: "192.168.110.10"
       AGENT_MACHINE_NAME: agent-config-e2e
       GITHUB_TOKEN: ${{ github.token }}
+      CONFIG_SCENARIO_WORKERS: "2"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up test control plane
+        id: control-plane
         uses: ./.github/actions/agent-e2e-kind-control-plane
         with:
           cluster-name: ${{ env.KIND_CLUSTER_NAME }}
@@ -215,7 +275,22 @@ jobs:
         uses: ./.github/actions/agent-e2e-machina-setup
 
       - name: Discover and validate node configs
-        run: python3 ./hack/agent/e2e-kind/e2e.py --verbose validate-node-configs
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          python3 ./hack/agent/e2e-kind/monitor_suite.py --timeout 2700 -- \
+            python3 ./hack/agent/e2e-kind/e2e.py --verbose run-suite --suite configuration \
+            2>&1 | tee logs/configuration-suite.log
+
+      # Every job restores the Go build cache from the control-plane action.
+      # This job builds every binary the other jobs build, so it alone saves
+      # the cache, and only from push runs.
+      - name: Save Go build cache
+        uses: ./.github/actions/setup-go-cached
+        with:
+          phase: save
+          profile: e2e-agent
+          save-build-cache: "true"
 
       - name: Collect logs
         if: always()

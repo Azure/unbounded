@@ -6,6 +6,7 @@ package v1alpha3
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	unboundednetv1alpha1 "github.com/Azure/unbounded/api/net/v1alpha1"
 )
@@ -24,11 +25,10 @@ func init() {
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Node CIDRs",type=string,JSONPath=".spec.nodeCidrs"
 // +kubebuilder:printcolumn:name="Pod CIDR Assignments",type=string,JSONPath=".spec.podCidrAssignments"
-// +kubebuilder:printcolumn:name="Machina",type=boolean,JSONPath=".spec.components.machina.enabled",priority=1
 // +kubebuilder:printcolumn:name="Metalman",type=boolean,JSONPath=".spec.components.metalman.enabled",priority=1
-// +kubebuilder:printcolumn:name="Storage",type=boolean,JSONPath=".spec.components.storage.enabled",priority=1
 // +kubebuilder:printcolumn:name="Gantry",type=boolean,JSONPath=".spec.components.gantry.enabled",priority=1
 // +kubebuilder:printcolumn:name="Token Refresher",type=boolean,JSONPath=".spec.components.tokenRefresher.enabled",priority=1
+// +kubebuilder:printcolumn:name="Center Pivot",type=boolean,JSONPath=".spec.components.centerPivot.enabled",priority=1
 // +kubebuilder:printcolumn:name="Overrides",type=string,JSONPath=".status.overrides.phase",priority=1
 // +kubebuilder:printcolumn:name="Nodes",type=integer,JSONPath=".status.nodeCount"
 // +kubebuilder:printcolumn:name="Slices",type=integer,JSONPath=".status.sliceCount"
@@ -68,10 +68,10 @@ type SiteSpec struct {
 	// CNI config is written and all same-site nodes are tunnel peers.
 	// When false, only tunnel links to gateway pools for other sites are created,
 	// allowing an external CNI plugin to manage intra-site networking.
-	// Pod CIDR assignment is also disabled when manageCniPlugin is false,
-	// regardless of the assignmentEnabled setting on individual podCidrAssignments
-	// rules. The podCidrAssignments are still required to define the CIDR ranges
-	// used for inter-site routing.
+	// Omitted assignmentEnabled values on podCidrAssignments default to this
+	// setting. Explicit assignmentEnabled values override that default.
+	// The podCidrAssignments are still required to define the CIDR ranges
+	// used for inter-site routing, even when assignment is disabled.
 	// +optional
 	ManageCniPlugin *bool `json:"manageCniPlugin,omitempty"`
 
@@ -108,26 +108,41 @@ type SiteSpec struct {
 	Components SiteComponents `json:"components,omitempty"`
 }
 
+// PodCIDRAssignmentEnabled resolves an assignment's explicit setting or the
+// site's CNI management default without persisting an inherited value.
+func (s SiteSpec) PodCIDRAssignmentEnabled(assignment unboundednetv1alpha1.PodCidrAssignment) bool {
+	if assignment.AssignmentEnabled != nil {
+		return *assignment.AssignmentEnabled
+	}
+
+	return s.ManageCniPlugin == nil || *s.ManageCniPlugin
+}
+
+// CenterPivotEnabled reports whether the Site enables centerpivot and names
+// the Nebraska URL and apps it needs.
+func (s SiteSpec) CenterPivotEnabled() bool {
+	spec := s.Components.CenterPivot
+
+	return spec != nil && ComponentEnabled(&spec.SiteComponentSpec) && spec.NebraskaURL != "" && len(spec.Apps) > 0
+}
+
 // SiteComponents declares optional components managed by the unbounded operator.
-// Networking (unbounded-net) is not a component: it is a cluster singleton the
+// Networking (unbounded-net) and machina are required cluster singletons the
 // operator deploys whenever at least one Site exists.
 //
 // Each field corresponds to a component reconciler registered with the operator.
 // To add a new component, add a typed field here and implement
-// component.ClusterComponent or component.SiteComponent in a package under
-// internal/operator/components, then register it in operator.DefaultRegistry.
+// component.ClusterComponent or component.SiteComponent in the operator, then
+// register it in operator.DefaultRegistry.
 type SiteComponents struct {
-	// Machina configures the machina controller for this site.
+	// Machina is a deprecated compatibility setting and is ignored.
+	// Machina is required and cannot be disabled.
 	// +optional
 	Machina *MachinaComponentSpec `json:"machina,omitempty"`
 
 	// Metalman configures the Metalman PXE controller for this site.
 	// +optional
 	Metalman *MetalmanComponentSpec `json:"metalman,omitempty"`
-
-	// Storage configures the unbounded-storage supervisor for this site.
-	// +optional
-	Storage *StorageComponentSpec `json:"storage,omitempty"`
 
 	// Gantry configures the gantry peer-to-peer OCI distribution agent for this
 	// site. Gantry defaults to enabled; set
@@ -144,6 +159,11 @@ type SiteComponents struct {
 	// +optional
 	// +kubebuilder:default={enabled: true}
 	TokenRefresher *TokenRefresherComponentSpec `json:"tokenRefresher,omitempty"`
+
+	// CenterPivot updates the Site's Azure Container Linux nodes from
+	// Nebraska. It is disabled unless enabled is true.
+	// +optional
+	CenterPivot *CenterPivotComponentSpec `json:"centerPivot,omitempty"`
 }
 
 // SiteComponentSpec contains common component configuration. Components install
@@ -162,7 +182,8 @@ type SiteComponentSpec struct {
 	Enabled *bool `json:"enabled,omitempty"`
 }
 
-// MachinaComponentSpec configures the machina controller for a site.
+// MachinaComponentSpec is a deprecated compatibility setting and is ignored.
+// Machina is required and cannot be disabled.
 type MachinaComponentSpec struct {
 	SiteComponentSpec `json:",inline"`
 }
@@ -175,19 +196,19 @@ type MetalmanComponentSpec struct {
 	// +optional
 	DHCPAutoInterface *bool `json:"dhcpAutoInterface,omitempty"`
 
+	// AgentBaseURL is the base URL Metalman downloads the unbounded-agent
+	// release tarball from before serving it to hosts. It must use the GitHub
+	// releases layout (<base>/latest/download/<asset> and
+	// <base>/download/<tag>/<asset>), so a mirror of the release assets works.
+	// Defaults to the upstream GitHub releases URL.
+	// +optional
+	AgentBaseURL string `json:"agentBaseURL,omitempty"`
+
 	// Replicas is the desired number of Metalman replicas. Defaults to 1 when
 	// omitted.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
-}
-
-// StorageComponentSpec configures unbounded-storage for a site. Storage daemon
-// config is held in the operator-managed ConfigMap
-// unbounded-storage-config-<site>: the operator creates it from the embedded
-// default when absent and preserves/adopts it when present.
-type StorageComponentSpec struct {
-	SiteComponentSpec `json:",inline"`
 }
 
 // GantryComponentSpec configures the gantry peer-to-peer OCI distribution agent
@@ -196,11 +217,153 @@ type StorageComponentSpec struct {
 // sets enabled to false.
 type GantryComponentSpec struct {
 	SiteComponentSpec `json:",inline"`
+
+	// ArtifactStreaming configures Gantry as the node-local range proxy for
+	// AKS ACR Artifact Streaming. It is disabled when omitted. Because Gantry is
+	// a cluster singleton, every Site that enables it must use the same node
+	// selector.
+	// +optional
+	ArtifactStreaming *GantryArtifactStreamingSpec `json:"artifactStreaming,omitempty"`
+}
+
+// GantryArtifactStreamingSpec selects the AKS nodes whose Azure-managed
+// OverlayBD installation should be configured to use Gantry.
+type GantryArtifactStreamingSpec struct {
+	// Enabled controls the Gantry range endpoint and OverlayBD configurator.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+
+	// NodeSelector must select only AKS node pools with Artifact Streaming
+	// enabled. It is required when Enabled is true.
+	// +kubebuilder:validation:MinProperties=1
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 }
 
 // TokenRefresherComponentSpec configures bootstrap token refresh for a Site.
 type TokenRefresherComponentSpec struct {
 	SiteComponentSpec `json:",inline"`
+}
+
+// CenterPivotComponentSpec configures centerpivot, which updates a Site's
+// Azure Container Linux nodes from Nebraska, the update server ACL uses. It
+// updates the nodes labeled centerpivot.unbounded-cloud.io/managed=true.
+// +kubebuilder:validation:XValidation:rule="!has(self.enabled) || !self.enabled || (has(self.nebraskaURL) && has(self.apps) && size(self.apps) > 0)",message="nebraskaURL and apps are required when centerPivot is enabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.enabled) || !self.enabled || duration(has(self.updateTimeout) ? self.updateTimeout : '2h') >= duration('40m') + duration(has(self.statusDeadline) ? self.statusDeadline : '5m') + duration(has(self.statusDeadline) ? self.statusDeadline : '5m') + duration(has(self.drainDeadline) ? self.drainDeadline : '30m') + duration(has(self.restartDeadline) ? self.restartDeadline : '30m')",message="updateTimeout must fit staging (20m plus statusDeadline), drainDeadline, finalizing (10m plus statusDeadline), restartDeadline, and 10m to spare"
+type CenterPivotComponentSpec struct {
+	SiteComponentSpec `json:",inline"`
+
+	// NebraskaURL is Nebraska's update endpoint, such as
+	// https://nebraska.example.com/v1/update. Required when enabled.
+	// +kubebuilder:validation:XValidation:rule="isURL(self) && url(self).getScheme() == 'https' && url(self).getHostname() != ''",message="must be an https URL with a host, such as https://nebraska.example.com/v1/update"
+	// +optional
+	NebraskaURL string `json:"nebraskaURL,omitempty"`
+
+	// Apps are the Nebraska applications the Site's nodes run, one for each
+	// image flavor, such as ACL with NVIDIA drivers and ACL with AMD
+	// drivers. A node runs the app its centerpivot.unbounded-cloud.io/app
+	// label names, or the only app, when there is one. Required when
+	// enabled.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=32
+	// +optional
+	Apps []CenterPivotApp `json:"apps,omitempty"`
+
+	// CAConfigMap names a ConfigMap in the namespace Unbounded's components
+	// run in (unbounded-system by default) whose ca.crt key holds the
+	// certificates that sign Nebraska's. The image's certificates are used
+	// when it is empty. No node is checked for an update while the ConfigMap
+	// it names, or its ca.crt, is missing.
+	// +optional
+	CAConfigMap string `json:"caConfigMap,omitempty"`
+
+	// MaxUnavailable is how many of the Site's managed nodes may be updating
+	// or unavailable at once: a signed 32-bit integer or a whole percentage
+	// from "0%" to "100%" without leading zeros. Positive percentages round
+	// down to at least one node. Nonpositive integers and "0%" stop new
+	// updates. Defaults to 1.
+	// +kubebuilder:validation:XIntOrString
+	// +kubebuilder:validation:XValidation:rule="(type(self) == int && self >= -2147483648 && self <= 2147483647) || (type(self) == string && self.matches('^(0|[1-9][0-9]?|100)%$'))",message="maxUnavailable must be a signed 32-bit integer or a whole percentage from 0% to 100% without leading zeros"
+	// +optional
+	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+
+	// CheckInterval is how often each node is checked for an update. Defaults
+	// to 1h.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
+	// +optional
+	CheckInterval *metav1.Duration `json:"checkInterval,omitempty"`
+
+	// UpdateTimeout must be no longer than the update timeout of the nodes'
+	// Nebraska groups. Every update ends its Nebraska grant at least 10m
+	// before it, so staging, the drain, finalizing, and the restart, each
+	// to its deadline, must fit in it, with 10m to spare. Defaults to 2h.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
+	// +optional
+	UpdateTimeout *metav1.Duration `json:"updateTimeout,omitempty"`
+
+	// StatusDeadline is how long the node's agent has to answer a request.
+	// It has its own timeout plus this to finish it: 20m for a stage, and
+	// 10m for a finalize. A node whose agent misses either is held.
+	// Defaults to 5m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
+	// +optional
+	StatusDeadline *metav1.Duration `json:"statusDeadline,omitempty"`
+
+	// DrainDeadline is how long moving a node's pods may take. Defaults to
+	// 30m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
+	// +optional
+	DrainDeadline *metav1.Duration `json:"drainDeadline,omitempty"`
+
+	// RestartDeadline is how long a node has to come back running the new
+	// version. Defaults to 30m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
+	// +optional
+	RestartDeadline *metav1.Duration `json:"restartDeadline,omitempty"`
+
+	// RecoveryDeadline is how long the workloads moved off a node have to
+	// recover after it comes back. Defaults to 30m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
+	// +optional
+	RecoveryDeadline *metav1.Duration `json:"recoveryDeadline,omitempty"`
+
+	// SettleTime is how long to wait after the moved workloads recover
+	// before the next node starts. Defaults to 5m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="must be a positive duration, such as 30m or 1h"
+	// +optional
+	SettleTime *metav1.Duration `json:"settleTime,omitempty"`
+
+	// DeleteEmptyDirData lets the drain move pods with emptyDir volumes,
+	// losing their data, like kubectl drain --delete-emptydir-data.
+	// +optional
+	DeleteEmptyDirData bool `json:"deleteEmptyDirData,omitempty"`
+
+	// MovePodsWithNoController lets the drain delete pods that no controller
+	// recreates, like kubectl drain --force.
+	// +optional
+	MovePodsWithNoController bool `json:"movePodsWithNoController,omitempty"`
+}
+
+// CenterPivotApp is a Nebraska application a Site's nodes may run.
+type CenterPivotApp struct {
+	// Name is what a node's centerpivot.unbounded-cloud.io/app label calls
+	// the app.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Required
+	Name string `json:"name"`
+
+	// AppID is the app's Nebraska application ID.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:Required
+	AppID string `json:"appID"`
+
+	// DefaultTrack is the Nebraska track for the app's nodes without the
+	// centerpivot.unbounded-cloud.io/track label. A node with neither isn't
+	// updated.
+	// +optional
+	DefaultTrack string `json:"defaultTrack,omitempty"`
 }
 
 // SiteStatus defines the observed state of Site.
@@ -215,7 +378,7 @@ type SiteStatus struct {
 
 	// Conditions report the last observed state of site components. One
 	// condition is published per component (for example NetReady, MachinaReady,
-	// MetalmanReady, StorageReady) so callers can `kubectl wait` on a Site.
+	// MetalmanReady) so callers can `kubectl wait` on a Site.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

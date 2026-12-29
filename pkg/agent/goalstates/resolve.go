@@ -22,7 +22,13 @@ const (
 	hostDistroUbuntu2404  = "ubuntu2404"
 	hostDistroUbuntu2604  = "ubuntu2604"
 	hostDistroAzureLinux3 = "azlinux3"
-	hostOSReleasePath     = "/etc/os-release"
+	// hostDistroAzureContainerLinux identifies Azure Container Linux, an
+	// immutable Flatcar-derived image that reports ID=azurelinux and a 3.x
+	// VERSION_ID but is a different operating system from Azure Linux 3: its
+	// /usr is read-only and it ships no usable package manager. It must stay
+	// distinguishable so host-side phases can branch on those properties.
+	hostDistroAzureContainerLinux = "azurecontainerlinux"
+	hostOSReleasePath             = "/etc/os-release"
 )
 
 // MachineGoalState holds the fully resolved goal state for provisioning and
@@ -39,15 +45,20 @@ type resolveNVIDIAHostFunc func(string) (NvidiaHost, error)
 // systemd-nspawn configuration for a machine. Unlike ResolveMachine, it does
 // not resolve network-dependent node services such as LocalDNS.
 func ResolveNSpawnConfig(cfg *config.AgentConfig, machineName string) (*RootFS, error) {
-	return resolveNSpawnConfig(cfg, machineName, ResolveNvidiaHost)
+	return resolveNSpawnConfig(cfg, machineName, ResolveNvidiaHost, true)
 }
 
 func resolveNSpawnConfig(
 	cfg *config.AgentConfig,
 	machineName string,
 	resolveNVIDIA resolveNVIDIAHostFunc,
+	requireNVIDIA bool,
 ) (*RootFS, error) {
 	if err := config.ValidateAdditionalHostDevices(cfg.AdditionalHostDevices); err != nil {
+		return nil, err
+	}
+
+	if err := config.ValidateNSpawnLifecycle(cfg.NSpawnLifecycle); err != nil {
 		return nil, err
 	}
 
@@ -62,7 +73,7 @@ func resolveNSpawnConfig(
 	}
 
 	nvidiaRequired := len(nvidia.GPUDevicePaths) > 0
-	if nvidiaRequired && !NVIDIAStateAvailable(nvidia) {
+	if requireNVIDIA && nvidiaRequired && !NVIDIAStateAvailable(nvidia) {
 		return nil, fmt.Errorf("%w for machine %s: fresh host state is incomplete", ErrNVIDIAStateUnavailable, machineName)
 	}
 
@@ -88,6 +99,7 @@ func resolveNSpawnConfig(
 		AMD:                    ResolveAMDHost(),
 		HostDevices:            DiscoverHostDevices(cfg.AdditionalHostDevices),
 		AdditionalHostMounts:   additionalHostMounts,
+		NSpawnLifecycle:        cfg.NSpawnLifecycle.DeepCopy(),
 	}, nil
 }
 
@@ -95,7 +107,17 @@ func resolveNSpawnConfig(
 // resolves the complete goal state for the named nspawn machine from an agent
 // config and caller-provided download overrides.
 func ResolveMachine(log *slog.Logger, cfg *config.AgentConfig, machineName string, downloads *DownloadOverrides) (*MachineGoalState, error) {
-	return resolveMachine(log, cfg, machineName, downloads, ResolveNvidiaHost)
+	return resolveMachine(log, cfg, machineName, downloads, ResolveNvidiaHost, true)
+}
+
+// ResolveMachineForPreflight resolves diagnostic inputs without enforcing NVIDIA
+// readiness or initializing devices. The named host checks report driver failures.
+// NVIDIA fields are best-effort and may be empty until devices are initialized.
+// Its result must not be used to provision or start a worker.
+func ResolveMachineForPreflight(log *slog.Logger, cfg *config.AgentConfig, machineName string, downloads *DownloadOverrides) (*MachineGoalState, error) {
+	return resolveMachine(log, cfg, machineName, downloads, func(arch string) (NvidiaHost, error) {
+		return resolveNvidiaHostWithReadiness(arch, false)
+	}, false)
 }
 
 func resolveMachine(
@@ -104,10 +126,11 @@ func resolveMachine(
 	machineName string,
 	downloads *DownloadOverrides,
 	resolveNVIDIA resolveNVIDIAHostFunc,
+	requireNVIDIA bool,
 ) (*MachineGoalState, error) {
 	sandboxImage := cfg.CRI.Containerd.SandboxImage
 
-	nspawnConfig, err := resolveNSpawnConfig(cfg, machineName, resolveNVIDIA)
+	nspawnConfig, err := resolveNSpawnConfig(cfg, machineName, resolveNVIDIA, requireNVIDIA)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +148,7 @@ func resolveMachine(
 	nvidia := nspawnConfig.Nvidia
 	amd := nspawnConfig.AMD
 
-	ociImage := ResolveOCIImage(log, cfg.OCIImage, len(nvidia.GPUDevicePaths) > 0)
+	ociImage := cfg.MirrorReference(ResolveOCIImage(log, cfg.OCIImage, len(nvidia.GPUDevicePaths) > 0))
 
 	kubelet, err := resolveKubelet(cfg)
 	if err != nil {
@@ -147,9 +170,9 @@ func resolveMachine(
 		containerdVersion = ContainerdVersion
 	}
 
-	runcVersion := cfg.CRI.Runc.Version
-	if runcVersion == "" {
-		runcVersion = RunCVersion
+	runcVersion, err := resolveRunCVersion(log, kernel, cfg.CRI.Runc.Version, downloads)
+	if err != nil {
+		return nil, err
 	}
 
 	cniVersion := cfg.CNI.PluginVersion
@@ -176,11 +199,15 @@ func resolveMachine(
 		AMD:                    amd,
 		HostDevices:            nspawnConfig.HostDevices,
 		AdditionalHostMounts:   nspawnConfig.AdditionalHostMounts,
+		NSpawnLifecycle:        nspawnConfig.NSpawnLifecycle,
 	}
+
+	toolkit := nvidiaToolkitFor(cfg)
 
 	containerd := ResolveContainerd(ContainerdOptions{
 		SandboxImage:   sandboxImage,
 		NvidiaRequired: nspawnConfig.Nvidia.Required,
+		NvidiaToolkit:  toolkit,
 	})
 
 	nodeStart := &NodeStart{
@@ -190,9 +217,11 @@ func resolveMachine(
 		MachineDir:      filepath.Join("/var/lib/machines", machineName),
 		Containerd:      containerd,
 		Gantry:          ResolveGantry(cfg.Gantry),
+		RegistryMirror:  cfg.RegistryMirror,
 		Kubelet:         kubelet,
 		LocalDNS:        localDNS,
 		Nvidia:          nvidia,
+		NvidiaToolkit:   toolkit,
 	}
 
 	return &MachineGoalState{
@@ -240,7 +269,8 @@ func resolveKubelet(cfg *config.AgentConfig) (Kubelet, error) {
 	// "no kubelet auth method configured" if attestation is also absent.
 	// Genuine misconfigurations (both fields set, or ExecCredential
 	// without a Command) are still caught here.
-	if cfg.Kubelet.Auth.BootstrapToken != "" || cfg.Kubelet.Auth.ExecCredential != nil {
+	if len(cfg.Kubelet.KubeconfigData) == 0 &&
+		(cfg.Kubelet.Auth.BootstrapToken != "" || cfg.Kubelet.Auth.ExecCredential != nil) {
 		if err := cfg.Kubelet.Auth.Validate(); err != nil {
 			return zero, fmt.Errorf("kubelet auth: %w", err)
 		}
@@ -256,7 +286,9 @@ func resolveKubelet(cfg *config.AgentConfig) (Kubelet, error) {
 
 	return Kubelet{
 		KubeletBinPath:          filepath.Join("/"+BinDir, "kubelet"),
+		ConfigDir:               cfg.Kubelet.ConfigDir,
 		KubeletAuthInfo:         cfg.Kubelet.Auth,
+		KubeconfigData:          slices.Clone(cfg.Kubelet.KubeconfigData),
 		APIServer:               cfg.Kubelet.ApiServer,
 		CACertData:              caCert,
 		ClusterDNS:              cfg.Cluster.ClusterDNS,
@@ -309,7 +341,10 @@ func defaultOCIImageForHostDistro(hostDistro string, nvidiaGPUAvailable bool) st
 		}
 
 		return DefaultUbuntu2604OCIImage
-	case hostDistroAzureLinux3:
+	case hostDistroAzureLinux3, hostDistroAzureContainerLinux:
+		// Azure Container Linux shares the Azure Linux 3 kernel and userland ABI,
+		// and the rootfs runs on the host kernel rather than supplying its own, so
+		// the Azure Linux 3 rootfs is the correct image for both.
 		if nvidiaGPUAvailable {
 			return DefaultAzureLinux3NvidiaOCIImage
 		}
@@ -343,6 +378,10 @@ func hostDistroFromOSRelease(path string) (string, error) {
 }
 
 func hostDistroFromOSReleaseData(data []byte) string {
+	return hostDistroFromOSReleaseValues(osReleaseValues(data))
+}
+
+func osReleaseValues(data []byte) map[string]string {
 	values := make(map[string]string)
 
 	for _, rawLine := range strings.Split(string(data), "\n") {
@@ -359,12 +398,20 @@ func hostDistroFromOSReleaseData(data []byte) string {
 		values[key] = normalizeOSReleaseValue(value)
 	}
 
-	return hostDistroFromOSReleaseValues(values)
+	return values
 }
 
 func hostDistroFromOSReleaseValues(values map[string]string) string {
 	id := normalizeOSReleaseID(values["ID"])
 	versionID := values["VERSION_ID"]
+
+	// Azure Container Linux must be classified before anything else. It reports
+	// ID=azurelinux with VERSION_ID=3.0.x, so it otherwise matches both the
+	// azurelinux case below and the RPM-family fallback, and would be
+	// indistinguishable from mutable Azure Linux 3.
+	if isAzureContainerLinux(values) {
+		return hostDistroAzureContainerLinux
+	}
 
 	switch id {
 	case "ubuntu":
@@ -385,6 +432,74 @@ func hostDistroFromOSReleaseValues(values map[string]string) string {
 	}
 
 	return ""
+}
+
+// isAzureContainerLinux reports whether the os-release values describe Azure
+// Container Linux.
+//
+// VARIANT_ID=azurecontainerlinux is the authoritative signal. The ID_LIKE check
+// is a deliberate second signal so that a future image which drops VARIANT_ID
+// does not silently regress into being treated as mutable Azure Linux 3. Azure
+// Container Linux is Flatcar-derived and advertises ID_LIKE=flatcar, which no
+// Azure Linux 3 image does. Requiring the azurelinux ID alongside it keeps a
+// plain Flatcar host from being claimed.
+func isAzureContainerLinux(values map[string]string) bool {
+	if normalizeOSReleaseID(values["VARIANT_ID"]) == hostDistroAzureContainerLinux {
+		return true
+	}
+
+	id := normalizeOSReleaseID(values["ID"])
+	if id != "azurelinux" && id != "azlinux" {
+		return false
+	}
+
+	for _, like := range strings.Fields(normalizeOSReleaseID(values["ID_LIKE"])) {
+		if like == "flatcar" {
+			return true
+		}
+	}
+
+	return false
+}
+
+// HostIsImageManaged reports whether this host's OS content is delivered as an
+// image rather than as packages.
+//
+// On such a host the required tools are a property of the image: /usr is a
+// read-only dm-verity mount, so nothing can be installed into it, and the
+// presence of a package manager binary says nothing about whether package
+// installation is supported. Callers use this to validate prerequisites and
+// report a missing one, instead of trying to remediate it.
+func HostIsImageManaged() bool {
+	return HostDistroIsImageManaged(detectHostDistro())
+}
+
+// HostIsAzureContainerLinux reports whether the host runs Azure Container
+// Linux.
+func HostIsAzureContainerLinux() bool {
+	return detectHostDistro() == hostDistroAzureContainerLinux
+}
+
+// HostMachineIDMounts returns the host mounts that show a node its host's
+// identity: on Azure Container Linux, the host's /etc/machine-id, read-only,
+// at HostMachineIDPath. Other hosts get none.
+func HostMachineIDMounts() []config.AdditionalHostMount {
+	return hostMachineIDMounts(HostIsAzureContainerLinux())
+}
+
+func hostMachineIDMounts(isACL bool) []config.AdditionalHostMount {
+	if !isACL {
+		return nil
+	}
+
+	return []config.AdditionalHostMount{{Source: "/etc/machine-id", Target: HostMachineIDPath, ReadOnly: true}}
+}
+
+// HostDistroIsImageManaged reports whether a detected host distro is
+// image-managed. Split out from HostIsImageManaged so it can be tested without
+// a real /etc/os-release.
+func HostDistroIsImageManaged(hostDistro string) bool {
+	return hostDistro == hostDistroAzureContainerLinux
 }
 
 func isRPMBasedOSRelease(id, idLike string) bool {

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import importlib.util
 import json
 import os
 import signal
@@ -33,6 +34,7 @@ NODE_LABEL_KEY = "unbounded-cloud.io/smoke-test"
 NODE_LABEL_VALUE = "metalman"
 METALMAN_NAMESPACE = "unbounded-system"
 METALMAN_CONTROLLER_SA = "metalman-controller"
+MACHINA_CONTROLLER_SA = "machina-controller"
 VM_NAME = "unbounded-metal-smoke"
 NET_NAME = "unbounded-metal-smoke"
 SUBNET = "192.168.200"
@@ -60,6 +62,7 @@ AGENT_IMAGE_NAME = f"localhost:{REGISTRY_PORT}/unbounded/agent-ubuntu2404:smoke"
 # bridge IP so the VM can reach the registry over the virtual network.
 AGENT_IMAGE_NAME_VM = f"{SERVER_IP}:{REGISTRY_PORT}/unbounded/agent-ubuntu2404:smoke"
 BINARY = REPO_ROOT / "bin" / "metalman"
+MACHINA_BINARY = REPO_ROOT / "bin" / "machina"
 AGENT_BINARY = REPO_ROOT / "bin" / "unbounded-agent"
 KUBECTL_UNBOUNDED = REPO_ROOT / "bin" / "kubectl-unbounded"
 SERIAL_SOCK = TMPDIR / "console.sock"
@@ -67,8 +70,23 @@ QGA_SOCK = TMPDIR / "qga.sock"
 # The nspawn machine name used by the agent (must match the constant in
 # cmd/agent/internal/goalstates/constants.go - NSpawnMachineKube1).
 NSPAWN_MACHINE = "kube1"
+# Isolation mode under test, from SMOKE_ISOLATION: nspawn, none or container.
+# Empty keeps today's behavior: no spec.isolation is set and the host runs the
+# default nspawn mode. none and container are not exercised by default. A new
+# mode is added to SMOKE_ISOLATION_MODES and to isolation_debug_commands.
+# container is experimental: metalman serve-pxe runs with
+# --experimental-container-isolation for it (metalman_isolation_args), so the
+# agent configuration it renders opts in.
+SMOKE_ISOLATION_MODES = ("nspawn", "none", "container")
+SMOKE_ISOLATION = os.environ.get("SMOKE_ISOLATION", "")
+if SMOKE_ISOLATION and SMOKE_ISOLATION not in SMOKE_ISOLATION_MODES:
+    sys.exit(f"SMOKE_ISOLATION must be one of {', '.join(SMOKE_ISOLATION_MODES)}, got {SMOKE_ISOLATION!r}")
+# Agent-owned units of the none mode (pkg/agent/isolation/none/units.go).
+NONE_UNITS = ("unbounded-containerd.service", "unbounded-kubelet.service")
 
 KUBECTL = "kubectl"
+# The kind cluster the smoke runs against; its container is kind-control-plane.
+KIND_CLUSTER = "kind"
 VIRSH = ["virsh", "--connect", "qemu:///system"]
 DEVNULL = subprocess.DEVNULL
 
@@ -77,6 +95,35 @@ _procs: list[subprocess.Popen[Any]] = []
 
 def log(msg: str) -> None:
     print(f"==> {msg}", file=sys.stderr)
+
+
+def _load_kind_kubeconfig() -> Any:
+    path = REPO_ROOT / "hack" / "agent" / "e2e-kind" / "kind_kubeconfig.py"
+    spec = importlib.util.spec_from_file_location("kind_kubeconfig", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+kind_kubeconfig = _load_kind_kubeconfig()
+
+
+def pin_kind_kubeconfig(directory: Path = TMPDIR) -> Path:
+    """Point every kubeconfig reader at the kind cluster's own kubeconfig.
+
+    The smoke creates Machines, secrets and RBAC. Run against the default
+    kubeconfig, they would go to whatever its current-context names, which
+    another shell can change mid-run. Stops before anything else when the
+    kubeconfig is not the kind cluster's alone.
+    """
+    try:
+        path = kind_kubeconfig.pin(REPO_ROOT, KIND_CLUSTER, path=directory / "kind.kubeconfig")
+    except kind_kubeconfig.KubeconfigError as exc:
+        # Not die(): its debug collection would run kubectl.
+        sys.exit(f"FAIL: refusing to run the smoke: {exc}")
+    log(f"Using kubeconfig {path} (context {kind_kubeconfig.kind_context(KIND_CLUSTER)})")
+    return path
 
 
 def die(msg: str) -> None:
@@ -208,6 +255,53 @@ def guest_exec(command: str, timeout: int = 30) -> tuple[int, str, str]:
         time.sleep(0.5)
 
 
+def metalman_isolation_args() -> list[str]:
+    """Return the serve-pxe flags the isolation mode under test needs.
+
+    container is experimental: without the flag metalman neither starts the
+    HostReplace nor renders an agent configuration for the Machine, and the
+    agent would refuse the mode without the opt-in the flag writes."""
+    if SMOKE_ISOLATION == "container":
+        return ["--experimental-container-isolation"]
+    return []
+
+
+def isolation_debug_commands() -> list[tuple[str, str]]:
+    """Return the node-stack diagnostics for the isolation mode under test."""
+    if SMOKE_ISOLATION == "none":
+        # The node stack is agent-owned host units; there is no machine.
+        return [
+            ("node stack unit status (none)", f"systemctl --no-pager status {' '.join(NONE_UNITS)}"),
+            ("node stack journal (none)", (
+                "journalctl --no-pager -n 200 " + " ".join(f"-u {u}" for u in NONE_UNITS)
+            )),
+        ]
+    if SMOKE_ISOLATION == "container":
+        # The supervising units are unbounded-node-<slot>.service
+        # (container.UnitName); exec and logs go through the node stack itself.
+        return [
+            ("node stack unit status (container)", "systemctl --no-pager status 'unbounded-node-*.service'"),
+            ("node stack logs (container)", "unbounded-agent logs --lines 200"),
+            ("node stack units (container)", "unbounded-agent exec -- systemctl --no-pager list-units"),
+        ]
+    return [
+        ("machinectl list", "machinectl list --no-pager"),
+        ("nspawn machine status", f"machinectl status {NSPAWN_MACHINE} --no-pager"),
+        ("kubelet journal (nspawn)", (
+            f"systemd-run --pipe --wait --machine={NSPAWN_MACHINE} "
+            "journalctl --no-pager -n 200 -u kubelet.service"
+        )),
+        ("containerd journal (nspawn)", (
+            f"systemd-run --pipe --wait --machine={NSPAWN_MACHINE} "
+            "journalctl --no-pager -n 100 -u containerd.service"
+        )),
+        ("kubelet service status (nspawn)", (
+            f"systemd-run --pipe --wait --machine={NSPAWN_MACHINE} "
+            "systemctl --no-pager status kubelet.service"
+        )),
+    ]
+
+
 def collect_debug_logs() -> None:
     """Use the QEMU guest agent to dump kubelet and agent debug information.
 
@@ -226,20 +320,7 @@ def collect_debug_logs() -> None:
         # Agent and service logs.
         ("systemctl status", "systemctl --no-pager status"),
         ("unbounded-agent journal", "journalctl --no-pager -n 200 -u cloud-final.service"),
-        ("machinectl list", "machinectl list --no-pager"),
-        ("nspawn machine status", f"machinectl status {NSPAWN_MACHINE} --no-pager"),
-        ("kubelet journal (nspawn)", (
-            f"systemd-run --pipe --wait --machine={NSPAWN_MACHINE} "
-            "journalctl --no-pager -n 200 -u kubelet.service"
-        )),
-        ("containerd journal (nspawn)", (
-            f"systemd-run --pipe --wait --machine={NSPAWN_MACHINE} "
-            "journalctl --no-pager -n 100 -u containerd.service"
-        )),
-        ("kubelet service status (nspawn)", (
-            f"systemd-run --pipe --wait --machine={NSPAWN_MACHINE} "
-            "systemctl --no-pager status kubelet.service"
-        )),
+        *isolation_debug_commands(),
     ]
     for label, cmd in commands:
         log(f"  --- {label} ---")
@@ -622,6 +703,99 @@ def machine_status() -> str | None:
     return result.stdout.strip() or None
 
 
+def machine_jsonpath(jsonpath: str, machine: str = NODE_NAME) -> str:
+    """Return a Machine jsonpath value, or an empty string when it is unset."""
+    result = subprocess.run(
+        [KUBECTL, "get", f"machines.{API_GROUP}", machine,
+         "-o", f"jsonpath={{{jsonpath}}}"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def wait_for_machine_value(
+    jsonpath: str,
+    description: str,
+    timeout: int = 600,
+    machine: str = NODE_NAME,
+) -> str:
+    """Wait for a non-empty Machine jsonpath value and return it."""
+    log(f"  Waiting for {description}...")
+    for elapsed in range(timeout):
+        check_procs()
+        value = machine_jsonpath(jsonpath, machine)
+        if value:
+            log(f"  Observed {description}")
+            return value
+        if elapsed > 0 and elapsed % 30 == 0:
+            log(f"    ({elapsed}s) {description} not recorded yet")
+        time.sleep(1)
+    die(f"Timed out waiting for {description}")
+
+
+def patch_machine_netboot(netboot: dict[str, Any], machine: str = NODE_NAME) -> None:
+    """Merge a patch into spec.host.netboot."""
+    patch = {"spec": {"host": {"netboot": netboot}}}
+    kubectl([
+        "patch", f"machines.{API_GROUP}", machine,
+        "--type=merge", "-p", json.dumps(patch),
+    ])
+
+
+def trust_observed_redfish_certificate(machine: str = NODE_NAME, timeout: int = 600) -> str:
+    """Simulate `kubectl unbounded machine trust` for the Redfish certificate."""
+    existing = machine_jsonpath(".spec.host.netboot.redfish.certFingerprint", machine)
+    if existing:
+        log("  Redfish certificate fingerprint is already trusted")
+        return existing
+    fingerprint = wait_for_machine_value(
+        ".status.redfish.observedCertFingerprint",
+        "observed Redfish certificate fingerprint",
+        timeout,
+        machine,
+    )
+    patch_machine_netboot({"redfish": {"certFingerprint": fingerprint}}, machine)
+    log(f"  Trusted Redfish certificate fingerprint {fingerprint}")
+    return fingerprint
+
+
+def wait_machine_condition(
+    condition_type: str,
+    status: str = "True",
+    timeout: int = 300,
+    machine: str = NODE_NAME,
+) -> None:
+    """Wait for a Machine condition to reach the requested status."""
+    log(f"  Waiting for Machine condition {condition_type}={status}...")
+    for elapsed in range(timeout):
+        check_procs()
+        result = subprocess.run(
+            [KUBECTL, "get", f"machines.{API_GROUP}", machine, "-o", "json"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            try:
+                conditions = json.loads(result.stdout).get("status", {}).get("conditions", [])
+            except json.JSONDecodeError:
+                conditions = []
+            for condition in conditions:
+                if condition.get("type") != condition_type:
+                    continue
+                if condition.get("status") == status:
+                    log(f"  Machine condition {condition_type}={status}")
+                    return
+                if elapsed > 0 and elapsed % 30 == 0:
+                    log(
+                        f"    ({elapsed}s) {condition_type} status={condition.get('status', '')}"
+                        f" reason={condition.get('reason', '')}"
+                    )
+                break
+        time.sleep(1)
+    die(f"Timed out waiting for Machine condition {condition_type}={status}")
+
+
 def wait_k8s_node(name: str, timeout: int = 1800) -> None:
     log(f"  Waiting for Kubernetes Node '{name}' to appear...")
     last_status: str | None = None
@@ -892,18 +1066,14 @@ def create_machine_operation(
     name: str,
     kind: str,
     *,
-    machine_ref: str | None = NODE_NAME,
-    site_selector: str | None = None,
+    machine_ref: str = NODE_NAME,
     ttl_seconds: int = 3600,
 ) -> str:
     spec: dict[str, Any] = {
         "operationKind": kind,
+        "machineRef": machine_ref,
         "ttlSecondsAfterFinished": ttl_seconds,
     }
-    if site_selector is not None:
-        spec["machineSelector"] = {"matchLabels": {f"{API_GROUP}/site": site_selector}}
-    elif machine_ref is not None:
-        spec["machineRef"] = machine_ref
 
     operation = {
         "apiVersion": API_VERSION,
@@ -913,6 +1083,50 @@ def create_machine_operation(
     }
     kubectl(["apply", "-f", "-"], input=json.dumps(operation).encode(), stdout=DEVNULL)
     return name
+
+
+def create_selector_operation(name: str, kind: str, site: str, *, ttl_seconds: int = 3600) -> str:
+    operation = {
+        "apiVersion": API_VERSION,
+        "kind": "MachineOperation",
+        "metadata": {"name": name},
+        "spec": {
+            "operationKind": kind,
+            "machineSelector": {"matchLabels": {f"{API_GROUP}/site": site}},
+            "ttlSecondsAfterFinished": ttl_seconds,
+        },
+    }
+    kubectl(["apply", "-f", "-"], input=json.dumps(operation).encode(), stdout=DEVNULL)
+    return name
+
+
+def wait_selector_operation_complete(name: str, *, machines: int, timeout: int = 1800) -> None:
+    """Wait for a selector operation. Its status carries counts, not targets."""
+    log(f"  Waiting for selector MachineOperation '{name}' to complete...")
+    for elapsed in range(timeout):
+        check_procs()
+        result = subprocess.run(
+            [KUBECTL, "get", f"machineoperations.{API_GROUP}", name, "-o", "json"],
+            capture_output=True, text=True,
+        )
+        if result.returncode == 0:
+            status = json.loads(result.stdout).get("status", {})
+            phase = status.get("phase", "")
+            message = status.get("message", "")
+            summary = status.get("summary", {})
+            if phase == "Complete":
+                if summary.get("total") != machines or summary.get("complete") != machines:
+                    die(f"MachineOperation '{name}' completed with unexpected summary: {summary}")
+                log(f"  MachineOperation '{name}' completed: {message}")
+                return
+            if phase == "Failed":
+                die(f"MachineOperation '{name}' failed: {message}; summary={summary}")
+            if elapsed > 0 and elapsed % 30 == 0:
+                log(f"    ({elapsed}s) MachineOperation phase={phase or 'empty'} message={message or 'empty'}")
+        elif elapsed > 0 and elapsed % 30 == 0:
+            log(f"    ({elapsed}s) MachineOperation '{name}' not found yet")
+        time.sleep(1)
+    die(f"Timed out waiting for MachineOperation '{name}'")
 
 
 def run_kubectl_unbounded_operation(args: list[str], log_name: str) -> subprocess.Popen[Any]:
@@ -941,6 +1155,24 @@ def assert_log_contains(path: Path, needle: str) -> None:
         die(f"Expected {path} to contain {needle!r}")
 
 
+def assert_isolation_mode_applied() -> None:
+    """Check the host recorded the requested isolation mode and, for none, that
+    the agent-owned units are active and no nspawn machine exists."""
+    log(f"Checking applied isolation mode {SMOKE_ISOLATION!r}")
+    code, out, err = guest_exec(
+        "grep -h '\"Isolation\"' /etc/unbounded/agent/*-applied-config.json", timeout=30)
+    if code != 0 or SMOKE_ISOLATION not in out:
+        die(f"applied config does not record Isolation={SMOKE_ISOLATION}: {out.strip()} {err.strip()}")
+    if SMOKE_ISOLATION == "none":
+        for unit in NONE_UNITS:
+            code, out, _ = guest_exec(f"systemctl is-active {unit}", timeout=30)
+            if code != 0:
+                die(f"{unit} is not active in none mode: {out.strip()}")
+        code, out, _ = guest_exec("machinectl list --no-legend 2>/dev/null | wc -l", timeout=30)
+        if out.strip() not in ("", "0"):
+            die(f"none mode must not run an nspawn machine, machinectl lists: {out.strip()}")
+
+
 def run_operation_smoke_suite() -> None:
     log("Running bare-metal MachineOperation smoke suite")
 
@@ -957,19 +1189,29 @@ def run_operation_smoke_suite() -> None:
     wait_node_boot_id_changed(NODE_NAME, boot_id, timeout=600)
     boot_id = get_node_boot_id(NODE_NAME)
 
-    reboot = create_machine_operation(
-        "smoke-selector-host-reboot",
-        "HostReboot",
-        machine_ref=None,
-        site_selector=SITE,
-    )
-    wait_machine_operation_complete(reboot, timeout=600)
+    # By selector: machina-controller creates one operation for the machine
+    # and metalman executes it.
+    reboot = create_selector_operation("smoke-selector-host-reboot", "HostHardReboot", SITE)
+    wait_selector_operation_complete(reboot, machines=1, timeout=600)
     wait_vm_state("running", timeout=180)
     wait_k8s_node(NODE_NAME, timeout=300)
     wait_node_boot_id_changed(NODE_NAME, boot_id, timeout=600)
 
+    if SMOKE_ISOLATION in ("none", "container"):
+        # Soft reboot restarts the node stack only. In none mode the node
+        # shares the host kernel boot ID, so it must not change. The container
+        # mode's boot ID behavior has not been checked on a real node, so only
+        # readiness is asserted for it.
+        boot_id = get_node_boot_id(NODE_NAME)
+        node_reboot = create_machine_operation("smoke-node-reboot", "NodeReboot")
+        wait_machine_operation_complete(node_reboot, timeout=600)
+        wait_k8s_node(NODE_NAME, timeout=300)
+        if SMOKE_ISOLATION == "none" and get_node_boot_id(NODE_NAME) != boot_id:
+            die("NodeReboot changed the host boot ID; it must restart only the node stack")
+
 
 def main() -> None:
+    pin_kind_kubeconfig()
     signal.signal(signal.SIGINT, _sigint_handler)
     atexit.register(cleanup)
 
@@ -1107,8 +1349,12 @@ def main() -> None:
     log("Rendering machina and net manifests")
     run(["make", "machina-manifests", "net-manifests"], cwd=str(REPO_ROOT))
 
-    log("Building metalman, kubectl-unbounded, and unbounded-agent (parallel)")
+    log("Building metalman, machina, kubectl-unbounded, and unbounded-agent (parallel)")
     go_builds: list[tuple[str, subprocess.Popen[Any]]] = [
+        ("machina", subprocess.Popen(
+            ["go", "build", "-o", str(MACHINA_BINARY), "./cmd/machina"],
+            cwd=str(REPO_ROOT),
+        )),
         ("metalman", subprocess.Popen(
             ["go", "build", "-o", str(BINARY), "./cmd/metalman"],
             cwd=str(REPO_ROOT),
@@ -1137,6 +1383,14 @@ def main() -> None:
     kubectl(["apply", "--server-side", "--force-conflicts", "-f", str(REPO_ROOT / "deploy" / "machina" / "rendered" / "01-namespace.yaml")])
     kubectl(["apply", "--server-side", "--force-conflicts", "-f", str(REPO_ROOT / "deploy" / "machina" / "crd")])
     kubectl(["apply", "--server-side", "--force-conflicts", "-f", str(REPO_ROOT / "deploy" / "machina" / "rendered" / "06-metalman-rbac.yaml")])
+    # machina-controller turns a selector MachineOperation into one operation
+    # per machine, which metalman then executes. It needs its role and the
+    # policy that guards the status of selector operations.
+    kubectl(["apply", "--server-side", "--force-conflicts", "-f", str(REPO_ROOT / "deploy" / "machina" / "rendered" / "02-rbac.yaml")])
+    kubectl(["apply", "--server-side", "--force-conflicts", "-f",
+             str(REPO_ROOT / "deploy" / "machina" / "rendered" / "09-machineoperation-parent-status-policy.yaml")])
+    # Earlier releases auto-approved any kubelet client CSR from metalman tokens.
+    run_quiet([KUBECTL, "delete", "clusterrolebinding", "metalman:node-autoapprove-bootstrap", "--ignore-not-found"], check=True)
 
     log("Creating Kubernetes resources")
     kubectl(["-n", NODE_NS, "create", "secret", "generic",
@@ -1218,21 +1472,23 @@ def main() -> None:
             "labels": {f"{API_GROUP}/site": SITE},
         },
         "spec": {
-            "pxe": {
-                "image": IMAGE_NAME,
-                "redfish": {
-                    "url": redfish_url,
-                    "username": "",
-                    "deviceID": VM_NAME,
-                    "passwordRef": {"name": "bmc-pass", "key": "password", "namespace": NODE_NS},
+            "host": {
+                "netboot": {
+                    "image": IMAGE_NAME,
+                    "redfish": {
+                        "url": redfish_url,
+                        "username": "",
+                        "deviceID": VM_NAME,
+                        "passwordRef": {"name": "bmc-pass", "key": "password", "namespace": NODE_NS},
+                    },
+                    "dhcpLeases": [{
+                        "mac": MAC_ADDRESS,
+                        "ipv4": NODE_IP,
+                        "subnetMask": "255.255.255.0",
+                        "gateway": GATEWAY,
+                        "dns": [DNS_SERVER],
+                    }],
                 },
-                "dhcpLeases": [{
-                    "mac": MAC_ADDRESS,
-                    "ipv4": NODE_IP,
-                    "subnetMask": "255.255.255.0",
-                    "gateway": GATEWAY,
-                    "dns": [DNS_SERVER],
-                }],
             },
             "agent": {
                 "image": AGENT_IMAGE_NAME_VM,
@@ -1243,6 +1499,8 @@ def main() -> None:
             },
         },
     }
+    if SMOKE_ISOLATION:
+        protonode["spec"]["isolation"] = SMOKE_ISOLATION
     kubectl(["apply", "-f", "-"], input=json.dumps(protonode).encode(),
             stdout=DEVNULL)
     log("  Resources created")
@@ -1262,11 +1520,32 @@ def main() -> None:
         "--leader-elect-lease-duration=60s",
         "--leader-elect-renew-deadline=40s",
         "--leader-elect-retry-period=5s",
+        *metalman_isolation_args(),
     ], TMPDIR / "serve.log")
     log(f"  serve PID={proc.pid}")
 
+    log("Starting machina-controller")
+    machina_kubeconfig = TMPDIR / "machina-controller.kubeconfig"
+    write_service_account_kubeconfig(METALMAN_NAMESPACE, MACHINA_CONTROLLER_SA, machina_kubeconfig)
+    machina_config = TMPDIR / "machina-config.yaml"
+    # metalman's health probe already listens on 8081.
+    machina_config.write_text(
+        f'apiServerEndpoint: "{server_url}"\n'
+        'metricsAddr: "127.0.0.1:18080"\nprobeAddr: "127.0.0.1:18081"\nenableLeaderElection: false\n',
+        encoding="utf-8",
+    )
+    machina_proc = spawn([
+        "env", f"KUBECONFIG={machina_kubeconfig}", f"POD_NAMESPACE={METALMAN_NAMESPACE}",
+        str(MACHINA_BINARY), "controller", f"--config={machina_config}",
+    ], TMPDIR / "machina.log")
+    log(f"  machina-controller PID={machina_proc.pid}")
+
     time.sleep(2)
     check_procs()
+
+    log("Trusting the observed Redfish certificate")
+    trust_observed_redfish_certificate()
+    wait_machine_condition("RedfishReachable", "True", timeout=300)
 
     log("Triggering HostReplace through kubectl-unbounded")
     operation_log = TMPDIR / "kubectl-host-replace.log"
@@ -1289,6 +1568,9 @@ def main() -> None:
     wait_k8s_node(NODE_NAME, timeout=900)
     assert_node_ready(NODE_NAME, timeout=720)
     assert_node_label(NODE_NAME, NODE_LABEL_KEY, NODE_LABEL_VALUE)
+
+    if SMOKE_ISOLATION:
+        assert_isolation_mode_applied()
 
     run_operation_smoke_suite()
 

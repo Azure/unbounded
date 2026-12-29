@@ -65,7 +65,7 @@ status:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `assignmentEnabled` | `*bool` | No | Enables this assignment (default: `true`). Disabled assignments are ignored. |
+| `assignmentEnabled` | `*bool` | No | Enables this assignment. When omitted, inherits `manageCniPlugin` (default: `true`). Explicit `true` or `false` overrides that default. |
 | `cidrBlocks` | `[]string` | No | CIDR pools to allocate from (IPv4 and/or IPv6). |
 | `nodeBlockSizes.ipv4` | `int` | No | IPv4 subnet size for node allocations (default: `/24` when IPv4 pools exist). |
 | `nodeBlockSizes.ipv6` | `int` | No | IPv6 subnet size for node allocations (default: first IPv6 pool prefix + 16). |
@@ -87,17 +87,35 @@ The controller registers a validating admission webhook that enforces:
 
 The `manageCniPlugin` field controls whether the node agent manages CNI configuration and intra-site WireGuard peers:
 
+The node agent reads this field only at startup. Restart the node agents after changing it to apply the new CNI-management mode; it is not switched during reconciliation.
+
 | Value | CNI Config | Same-Site WireGuard Peers | Pod CIDR Assignment | Gateway WireGuard Links |
 |-------|------------|---------------------------|---------------------|------------------------|
-| `true` (default) | Written | Created | Enabled | Created |
-| `false` | **Not written** | **Not created** | **Disabled** | Created |
+| `true` (default) | Written | Created | Enabled by default | Created |
+| `false` | **Not written** | **Not created** | Disabled by default | Created |
 
-When `manageCniPlugin` is `false`, pod CIDR assignment by the controller is disabled even if `assignmentEnabled: true` is set on individual `podCidrAssignments` rules. The `podCidrAssignments` entries are still required because their CIDR blocks define the pod address ranges used for inter-site routing.
+When `manageCniPlugin` is `false`, omitted `assignmentEnabled` values resolve to `false`. Set `assignmentEnabled: true` on an individual `podCidrAssignments` rule to have the controller allocate Node PodCIDRs while an external CNI manages networking. Explicit `false` disables a rule regardless of `manageCniPlugin`. Omitted values are resolved dynamically, not persisted, so they follow later changes to `manageCniPlugin`. Existing explicit values remain unchanged. The `podCidrAssignments` entries are still required because their CIDR blocks define the pod address ranges used for inter-site routing.
 
 **Use `manageCniPlugin: false` when:**
 - Using an external CNI plugin (e.g., Cilium, Calico) for intra-site networking
 - unbounded-net should only handle cross-site routing via gateways
 - The external CNI manages pod-to-pod communication and pod CIDR allocation within the site
+
+### Local CIDR Routing
+
+`spec.localCidrs` excludes destinations from gateway forwarding, including learned
+gateway route advertisements, tunnel allowed IPs, BPF entries, and aggregate overlay
+routes. An exclusion inside a broader routed prefix splits that prefix so the
+remaining destinations still use gateways. IPv4 and IPv6 are supported.
+Direct mesh peers retain their pod routes even when those routes overlap a
+local CIDR. On gateway nodes, local destinations remain conntrack-tracked so
+traffic leaving through the host network can be masqueraded.
+
+Changes to local CIDRs and Site pod-CIDR pools are reconciled without restarting
+the node agent. Gateway nodes also reconcile aggregate routes and conntrack-bypass
+rules when any Site's pod-CIDR pools or node CIDRs change.
+
+### External CNI Example
 
 **Example -- site with an existing CNI plugin:**
 ```yaml
@@ -363,6 +381,8 @@ flowchart TD
     W -->|Yes| OK[Included in Pool Status]
 ```
 
+A node that matches the `nodeSelector` of any GatewayPool is left out of SiteNodeSlices, even when a SitePeering with `meshNodes: true` covers its Site. Other nodes can reach it only as a gateway peer of the pool it is assigned to. A node that matches several pools is assigned to the first one by name. A selector that matches every node of a Site therefore leaves the Site with no SiteNodeSlices and no mesh peers. Select gateway nodes with a dedicated label, such as `unbounded-cloud.io/unbounded-net-gateway: "true"`.
+
 ### Gateway Peer IP Resolution
 
 When connecting to a gateway peer, the node agent resolves the endpoint IP:
@@ -463,11 +483,24 @@ status:
 | `spec.gatewayPool` | `string` | Yes | GatewayPool this node belongs to. |
 | `spec.site` | `string` | No | Site name (derived from node labels). |
 | `status.lastUpdated` | `string` | - | Read-only. Last heartbeat timestamp. |
+| `status.forwardingMTU` | `integer` | No | Effective local forwarding MTU in bytes, published after successful dataplane reconciliation. |
 | `status.routes` | `map[string]GatewayNodeRoute` | - | Read-only. Route advertisements keyed by CIDR. |
 | `status.routes[].type` | `string` | - | Route source type: `NodeCidr`, `PodCidr`, or `RoutedCidr`. |
 | `status.routes[].source` | `GatewayNodePathHop` | - | Originating object for this route (`type` + `name`). |
 | `status.routes[].intermediateHops` | `[]GatewayNodePathHop` | - | Additional path objects between source and destination. |
 | `status.routes[].paths` | `[][]GatewayNodePathHop` | - | Full end-to-end paths. Each item is an ordered hop sequence from origin to local advertiser (max 100). |
+
+Workers apply `status.forwardingMTU` from their next-hop gateway and candidate
+gateways in intermediate pools on accepted paths. This includes shared-interface
+limits even when a worker does not use the route that imposed the limit.
+Gateways do not consume other gateways' published MTUs, avoiding feedback that
+could prevent a previous minimum from increasing.
+
+Install the updated GatewayPoolNode CRD before upgrading agents so the API server
+preserves this optional field. Older gateways without the field retain
+topology-derived MTU handling; the additional shared-interface protection requires
+the updated gateway agent and CRD. Gateway peers whose GatewayPoolNode object is
+missing are not used as route destinations.
 
 ---
 
@@ -502,8 +535,8 @@ spec:
   healthCheckSettings:
     enabled: true
     detectMultiplier: 3
-    receiveInterval: 300ms
-    transmitInterval: 300ms
+    receiveInterval: 15s
+    transmitInterval: 15s
 
   # Optional: Tunnel encapsulation type (WireGuard, IPIP, GENEVE, VXLAN, None, or Auto; default: Auto)
   tunnelProtocol: Auto
@@ -548,14 +581,15 @@ When sites are peered via SitePeering:
 
 The node agent resolves health check settings per route scope:
 
-- `Site.spec.healthCheckSettings`: node-to-node routes within the same site.
-- `SitePeering.spec.healthCheckSettings`: node-to-node routes between sites in that peering.
-- `GatewayPool.spec.healthCheckSettings`: routes from nodes to peers in that gateway pool.
+- `Site.spec.healthCheckSettings` applies to node-to-node routes within the same site.
+- `SitePeering.spec.healthCheckSettings` applies to node-to-node routes between sites in that peering.
+- `GatewayPool.spec.healthCheckSettings` governs same-pool gateway peers.
+- `GatewayPoolPeering.spec.healthCheckSettings` applies to routes between gateway pools in that peering.
 
-For routes to gateway pool peers, precedence is:
-
-1. `SiteGatewayPoolAssignment.spec.healthCheckSettings` (site-to-pool relationships)
-2. `GatewayPool.spec.healthCheckSettings` (gateway-to-gateway relationships)
+For mesh peers, an explicit gateway-pool or pool-peering profile wins, followed by a `SiteGatewayPoolAssignment`, a `SitePeering`, and then the peer's `Site`.
+For node-to-gateway peers, the node's site/pool assignment governs; gateway nodes use their explicit peer profile or the peer's pool profile, with a remote-site/pool assignment as fallback.
+Shared-tunnel gateway peers may fall back to the local site's profile when no governing association exists; WireGuard gateway peers do not use that site fallback.
+An explicitly disabled governing profile blocks every fallback.
 
 If multiple peerings define conflicting health check settings for the same site or gateway pool,
 peerings are processed in deterministic name order, and the first profile is kept.
@@ -682,7 +716,7 @@ The `tunnelProtocol` on a SiteGatewayPoolAssignment overrides the Site's `tunnel
 
 ## GatewayPoolPeering
 
-GatewayPoolPeering defines peering between gateway pools, enabling cross-pool routing. Pools listed in a GatewayPoolPeering will establish WireGuard tunnels between their gateway nodes.
+GatewayPoolPeering defines peering between gateway pools, enabling cross-pool routing. Pools listed in a GatewayPoolPeering establish links between their gateway nodes using the selected tunnel protocol.
 
 ### Specification
 
@@ -704,7 +738,8 @@ spec:
   healthCheckSettings:
     enabled: true
 
-  # Optional: Tunnel encapsulation type (WireGuard, IPIP, GENEVE, VXLAN, None, or Auto; default: Auto)
+  # Optional: Highest-priority protocol for cross-pool gateway links
+  # Auto uses endpoint-based defaults rather than lower-scope overrides
   tunnelProtocol: Auto
 
   # Optional: Tunnel MTU for routes in this scope (576-9000)
@@ -718,8 +753,18 @@ spec:
 | `spec.enabled` | `*bool` | No | Whether this object is active. Defaults to `true`. When `false`, it is treated as if it does not exist. |
 | `spec.gatewayPools` | `[]string` | No | Gateway pool names to peer together. |
 | `spec.healthCheckSettings` | `HealthCheckSettings` | No | Health check settings for inter-pool routes. |
-| `spec.tunnelProtocol` | `string` | No | Tunnel encapsulation: `WireGuard`, `IPIP`, `GENEVE`, `VXLAN`, `None`, or `Auto` (default). When `Auto`, links using external IPs use WireGuard and links using only internal IPs use GENEVE. |
+| `spec.tunnelProtocol` | `string` | No | Highest-priority protocol for gateway links between different pools joined by this peering: `WireGuard`, `IPIP`, `GENEVE`, `VXLAN`, `None`, or `Auto`. Omitted values preserve the existing GatewayPool/Site fallback. Explicit `Auto` uses endpoint-based ConfigMap preferences, normally WireGuard for external IPs and GENEVE for internal IPs, without inheriting a lower-scope protocol. |
 | `spec.tunnelMTU` | `*int32` | No | Tunnel MTU for routes in this scope (576-9000). |
+
+An explicit peering protocol takes precedence over GatewayPool, Site, and
+SiteGatewayPoolAssignment settings on the cross-pool gateway link. It does not
+affect ordinary site-to-gateway links or gateways that share a local pool.
+All of a gateway's pool memberships participate in peering selection. If multiple
+enabled peerings specify conflicting protocols for its link to a remote pool,
+the first peering in lexicographic name order wins and the node agent logs the
+conflict. An unset protocol does not mask another peering's explicit setting.
+Updating or removing the override reconciles existing links without restarting
+the node agent.
 
 ---
 

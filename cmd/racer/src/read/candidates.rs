@@ -1,0 +1,2997 @@
+//! Ranked acquisition and copy-only predecessor probes. Only a validated local
+//! candidate can mint origin authority; request headers never change placement.
+
+use super::flight::AcquisitionBudget;
+use crate::error::Error;
+use crate::error::Operation;
+use crate::error::Result;
+use crate::model::AttemptId;
+use crate::model::MetadataSelector;
+use crate::model::ObjectId;
+use crate::model::PageNumber;
+use crate::peer::Requester;
+use crate::peer::forwarding::VerifiedResponse;
+use crate::peer::protocol::FetchMode;
+use crate::peer::protocol::Operation as PeerOperation;
+use crate::peer::protocol::PeerRequest;
+use crate::peer::protocol::PeerResponse;
+use crate::runtime::RequestScope;
+use crate::security::CredentialCrypto;
+use crate::security::OriginContext;
+use crate::telemetry::Detail;
+use crate::telemetry::Event;
+use crate::telemetry::Failure;
+use crate::telemetry::Metrics;
+use crate::telemetry::Observer;
+use crate::telemetry::Stage;
+use crate::telemetry::{
+    CandidateAttempt, CandidateFinal, CandidateOperation, CandidateOutcome, CandidateSite,
+    CandidateTrail,
+};
+use crate::topology::Candidates;
+use crate::topology::Placement;
+use crate::topology::RouteBudget;
+use racer_io::deadline::Deadline;
+use racer_wire::control::NodeId;
+use std::rc::Rc;
+use std::sync::Arc;
+#[cfg(test)]
+use std::time::Instant;
+
+pub struct OriginAuthority {
+    diagnostic: CandidateTrail,
+    membership: std::sync::Arc<crate::topology::Membership>,
+    node: NodeId,
+    object: ObjectId,
+    page: PageNumber,
+    predecessor_evidence: Vec<ProbeOutcome>,
+    rank: usize,
+    /// Minted by [`CandidatePolicy::local_authority`] for a passthrough cache
+    /// on the local route: this node calls its own origin without ranking.
+    local: bool,
+}
+use racer_core::read::acquisition::{
+    Effect as AcqEffectOf, Input as AcqInputOf, Io, Phase as AcqPhase, RankAnswer, RankBasis,
+    Report as AcqReport, Terminal,
+};
+use racer_core::read::effect::EffectIds;
+use racer_core::read::walk::{
+    ArrayVec, FillConfig, MAX_HANDOFF, Mode as WalkMode, NOT_MEMBER, Notes, Outcome as WalkOutcome,
+    Probe, Ranked, RemainingEnd, RemainingWalk, Reply as FillReply, RouteMode, SilenceNote,
+};
+pub use racer_core::read::{ProbeOutcome, ReplicaSelection};
+pub(crate) use racer_core::read::{VisitOrder, replica_score, visit_order};
+
+type Machine =
+    racer_core::read::walk::Fill<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
+type AcqEffect = AcqEffectOf<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
+pub(crate) type AcqInput =
+    AcqInputOf<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
+pub(crate) type AcqIo = Io<Candidates, Arc<crate::topology::Membership>, VerifiedResponse>;
+
+/// One read's acquisition: the racer-core acquisition machine (`racer_core::read::walk::Fill`) that decides it,
+/// and what only the dataplane holds while performing its effects.
+pub(crate) struct Acquisition {
+    machine: Machine,
+    ids: EffectIds,
+    out: std::collections::VecDeque<AcqEffect>,
+    /// The caller's membership version (diagnostics).
+    membership: u64,
+    /// Whether the outstanding probe acquires.
+    acquire: bool,
+    /// A dataplane error racer-core cannot represent, for its failure.
+    error: Option<Error>,
+    /// Whether the walk entered its remaining-copy phase.
+    remaining: bool,
+    authority: Option<OriginAuthority>,
+    pub(crate) trail: CandidateTrail,
+}
+
+impl Acquisition {
+    /// `error` as racer-core sees it; the dataplane error is kept for the
+    /// read's failure.
+    fn core_error(&mut self, error: Error) -> racer_core::read::Error {
+        racer_core::read::Error::try_from(error).unwrap_or_else(|_| {
+            self.error = Some(error);
+            racer_core::read::Error::Internal
+        })
+    }
+
+    /// Why the walk that last ended at origin had authority.
+    pub(crate) fn origin_reason(&self) -> Option<racer_core::read::walk::OriginReason> {
+        self.machine.origin_reason
+    }
+
+    /// The ranking the walk probes.
+    pub(crate) fn candidates(&self) -> &Candidates {
+        self.machine.current().expect("ranked")
+    }
+
+    /// Feed `input` to the machine and queue what it plans.
+    pub(crate) fn feed(
+        &mut self,
+        input: AcqInput,
+        budget: &mut AcquisitionBudget,
+        now: std::time::Instant,
+    ) -> Result<()> {
+        let mut out = Vec::new();
+        self.machine
+            .on(input, budget, now, &mut self.ids, &mut out)
+            .map_err(|_| Error::Internal)?;
+        self.out.extend(out);
+        if self.machine.phase() == AcqPhase::Remaining && !self.remaining {
+            self.remaining = true;
+            self.trail = CandidateTrail {
+                site: CandidateSite::RemainingCopy,
+                ..Default::default()
+            };
+        }
+        Ok(())
+    }
+
+    /// The next effect to perform. The machine always plans one until done.
+    pub(crate) fn next(&mut self) -> Result<AcqEffect> {
+        self.out.pop_front().ok_or(Error::Internal)
+    }
+
+    /// The dataplane error for the machine's failure `error`.
+    pub(crate) fn error(&mut self, error: racer_core::read::Error) -> Error {
+        match (self.error.take(), error) {
+            (Some(error), racer_core::read::Error::Internal) => error,
+            (_, error) => Error::from(error),
+        }
+    }
+}
+
+/// The owners of `candidates` as member positions.
+fn positions(candidates: &Candidates) -> ArrayVec<u32, MAX_HANDOFF> {
+    candidates
+        .ordered
+        .iter()
+        .map(|node| {
+            candidates
+                .membership
+                .position(node)
+                .map_or(NOT_MEMBER, |p| p as u32)
+        })
+        .take(MAX_HANDOFF)
+        .collect()
+}
+
+/// How an exchange ended before classification, for the candidate trail.
+fn raw_outcome(response: &Result<VerifiedResponse>) -> CandidateOutcome {
+    match response {
+        Err(error) => CandidateOutcome::Error(*error),
+        Ok(response) => match response.response() {
+            PeerResponse::Miss => CandidateOutcome::Miss,
+            response => match super::response_error(response) {
+                Some(error) => CandidateOutcome::ResponseError(error),
+                None => CandidateOutcome::Success,
+            },
+        },
+    }
+}
+
+/// The scope of one peer attempt under `plan`. A child, not a clone: a clone shares
+/// cancellation, so timing it out would cancel the caller too.
+fn attempt_scope(
+    scope: &RequestScope,
+    plan: &racer_core::read::walk::AttemptPlan,
+) -> Result<RequestScope> {
+    let mut attempt_scope = scope.child(scope.request, plan.overall)?;
+    attempt_scope.set_candidate_idle(plan.idle)?;
+    attempt_scope.set_candidate_total(plan.attempt_end)?;
+    attempt_scope.body_deadlines = Some((plan.overall, plan.share));
+    attempt_scope.set_candidate_body_budget(plan.observation, plan.complete_by)?;
+    Ok(attempt_scope)
+}
+
+pub struct CandidatePolicy {
+    /// Time and entropy for this worker's candidate walks.
+    ctx: racer_io::WorkerCtx,
+    /// This worker's detached driver queue, shared with its other owners.
+    drivers: Rc<crate::drivers::DriverQueue>,
+    replica_selection: ReplicaSelection,
+    attempt_timeout: std::time::Duration,
+    observer: Observer,
+    pub(super) node: NodeId,
+    placement: Rc<Placement>,
+    peers: Rc<Requester>,
+    credentials: Rc<CredentialCrypto>,
+    published: Arc<crate::control::cell::PublicationCell<crate::control::Snapshot>>,
+    /// Timer for waiting on a destination that is behind. Without one, the walk skips it as before.
+    reactor: Option<Rc<crate::runtime::Reactor>>,
+    /// Test only: wait without a timer, returning at once.
+    #[cfg(test)]
+    pub(crate) instant_stale_wait: std::cell::Cell<bool>,
+    /// Silence pings in flight ([`MAX_PINGS_IN_FLIGHT`]).
+    pub(crate) pings: Rc<std::cell::Cell<usize>>,
+}
+
+/// Counts one silence ping in flight until its task ends or is dropped.
+struct PingFlight(Rc<std::cell::Cell<usize>>);
+
+impl PingFlight {
+    fn new(count: Rc<std::cell::Cell<usize>>) -> Self {
+        count.set(count.get() + 1);
+        Self(count)
+    }
+}
+
+impl Drop for PingFlight {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+pub(crate) use racer_core::liveness::MAX_PINGS_IN_FLIGHT;
+
+#[derive(Clone, Copy)]
+enum RequestMode {
+    SharedRoute,
+    FundedRoute,
+}
+impl CandidatePolicy {
+    pub fn new(
+        node: NodeId,
+        placement: Rc<Placement>,
+        peers: Rc<Requester>,
+        credentials: Rc<CredentialCrypto>,
+        published: Arc<crate::control::cell::PublicationCell<crate::control::Snapshot>>,
+        ctx: racer_io::WorkerCtx,
+        drivers: Rc<crate::drivers::DriverQueue>,
+    ) -> Self {
+        Self {
+            ctx,
+            drivers,
+            // Low-level construction keeps canonical order; the service reads
+            // its selection from configuration (default `Spread`).
+            replica_selection: ReplicaSelection::Primary,
+            attempt_timeout: std::time::Duration::from_secs(30),
+            observer: Observer::default(),
+            node,
+            placement,
+            peers,
+            credentials,
+            published,
+            reactor: None,
+            #[cfg(test)]
+            instant_stale_wait: std::cell::Cell::new(false),
+            pings: Rc::default(),
+        }
+    }
+
+    /// Whether this policy can wait for a destination that is behind.
+    fn can_wait(&self) -> bool {
+        #[cfg(test)]
+        if self.instant_stale_wait.get() {
+            return true;
+        }
+        self.reactor.is_some()
+    }
+
+    /// Let readers wait for a destination that is behind this node's membership instead of skipping
+    /// it.
+    /// This worker's time and entropy.
+    pub(crate) fn drivers(&self) -> &Rc<crate::drivers::DriverQueue> {
+        &self.drivers
+    }
+
+    pub(crate) fn ctx(&self) -> &racer_io::WorkerCtx {
+        &self.ctx
+    }
+
+    pub(crate) fn with_reactor(mut self, reactor: Rc<crate::runtime::Reactor>) -> Self {
+        self.reactor = Some(reactor);
+        self
+    }
+
+    /// Sleep until `until` under the request's scope. `false` without a
+    /// timer.
+    async fn stale_sleep(&self, until: std::time::Instant, scope: &RequestScope) -> Result<bool> {
+        #[cfg(test)]
+        if self.instant_stale_wait.get() {
+            return Ok(true);
+        }
+        let Some(reactor) = &self.reactor else {
+            return Ok(false);
+        };
+        reactor.sleep_until(until, scope).await?;
+        Ok(true)
+    }
+
+    pub(crate) fn with_observer(mut self, observer: Observer) -> Self {
+        self.observer = observer;
+        self
+    }
+
+    /// Choose how a non-owner requester orders its attempts across owners.
+    pub(crate) fn with_replica_selection(mut self, selection: ReplicaSelection) -> Self {
+        self.replica_selection = selection;
+        self
+    }
+
+    /// The order in which this node, as a non-owner, visits `candidates`.
+    /// Owners never use this: they probe predecessors in canonical order.
+    /// Allocation-free: neighbor checks binary-search the overlay graph.
+    pub(crate) fn visit_order(
+        &self,
+        candidates: &Candidates,
+        object: &ObjectId,
+        page: PageNumber,
+    ) -> VisitOrder {
+        let ordered = &candidates.ordered;
+        let order = visit_order(
+            self.replica_selection,
+            ordered.len(),
+            |rank| {
+                candidates
+                    .membership
+                    .is_neighbor(&self.node, &ordered[rank])
+            },
+            |rank| replica_score(&self.node, object, page, &ordered[rank]),
+        );
+        if self.replica_selection != ReplicaSelection::Spread {
+            return order;
+        }
+        // Visit an older later owner before the newer owner that displaced it, which would fetch
+        // the page again.
+        let order = racer_core::read::lineage_first(
+            order,
+            &candidates
+                .ordered
+                .iter()
+                .map(|node| candidates.membership.since(node))
+                .collect::<Vec<_>>(),
+            |rank| {
+                candidates
+                    .membership
+                    .is_neighbor(&self.node, &ordered[rank])
+            },
+        );
+        // Owners that left this node's request unanswered go after the others, silent ones last.
+        let health = self.peers.link_health();
+        racer_core::read::demote_unanswered(order, |rank| health.answering(&ordered[rank]))
+    }
+
+    /// Bound each local peer exchange independently of the authenticated operation ceiling.
+    pub(crate) fn with_attempt_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.attempt_timeout = timeout;
+        self
+    }
+
+    pub fn candidates(
+        &self,
+        membership: std::sync::Arc<crate::topology::Membership>,
+        object: &ObjectId,
+        page: PageNumber,
+    ) -> Candidates {
+        self.placement.rank(membership, object, page)
+    }
+
+    pub fn is_candidate(&self, candidates: &Candidates) -> bool {
+        candidates
+            .ordered
+            .iter()
+            .take(3)
+            .any(|node| node == &self.node)
+    }
+    /// Retention must not own this policy: its requester can retain the writer
+    /// through transport reclamation, closing a cycle back to retention.
+    pub(crate) fn ownership_callback(self: &Rc<Self>) -> Rc<dyn Fn(&crate::model::PageId) -> bool> {
+        let policy = Rc::downgrade(self);
+        Rc::new(move |page| {
+            policy
+                .upgrade()
+                .is_some_and(|policy| policy.owns_current(page))
+        })
+    }
+    /// Retention is a hint from CURRENT publication, not the read's leased route.
+    /// Ownership is computed on demand and contributes no storage pin.
+    pub(super) fn owns_current(&self, page: &crate::model::PageId) -> bool {
+        self.published
+            .current()
+            .ok()
+            .flatten()
+            .is_some_and(|snapshot| {
+                self.placement.is_owner(
+                    &snapshot.membership,
+                    &page.version.object,
+                    page.number,
+                    &self.node,
+                )
+            })
+    }
+
+    pub fn candidates_scoped<'a>(
+        &'a self,
+        membership: std::sync::Arc<crate::topology::Membership>,
+        object: &ObjectId,
+        page: PageNumber,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, Candidates> {
+        self.placement
+            .rank_scoped(membership, object, page, Some(scope))
+    }
+
+    pub fn resolve<'a>(
+        &'a self,
+        candidates: Candidates,
+        context: &'a OriginContext,
+        operation: PeerOperation,
+        scope: &'a RequestScope,
+    ) -> Operation<'a, CandidateResolution> {
+        Box::pin(async move {
+            let mut budget = super::default_budget(scope);
+            self.resolve_with_budget(candidates, context, operation, scope, &mut budget)
+                .await
+        })
+    }
+
+    pub fn resolve_with_budget<'a>(
+        &'a self,
+        candidates: Candidates,
+        context: &'a OriginContext,
+        operation: PeerOperation,
+        scope: &'a RequestScope,
+        budget: &'a mut AcquisitionBudget,
+    ) -> Operation<'a, CandidateResolution> {
+        self.resolve_epoch(candidates, context, operation, scope, budget, |response| {
+            Box::pin(async move { Ok(response) })
+        })
+    }
+
+    /// Resolve candidates with the walk alone.
+    fn resolve_epoch<'a, T: 'a>(
+        &'a self,
+        candidates: Candidates,
+        context: &'a OriginContext,
+        operation: PeerOperation,
+        scope: &'a RequestScope,
+        budget: &'a mut AcquisitionBudget,
+        mut validate: impl FnMut(VerifiedResponse) -> Operation<'a, T> + 'a,
+    ) -> Operation<'a, CandidateResolution<T>> {
+        Box::pin(async move {
+            let mut a = self.acquisition(candidates, &operation, scope, true);
+            let mut copy = None;
+            a.feed(
+                AcqInputOf::Start { local_hit: false },
+                budget,
+                self.ctx.now(),
+            )?;
+            loop {
+                match a.next()?.split() {
+                    Err(Terminal::Report(report)) => {
+                        self.report(&a, report, &operation);
+                    }
+                    Err(Terminal::Done(done)) => {
+                        return match done.result {
+                            Ok(_) => Ok(CandidateResolution::Copy(copy.expect("a validated copy"))),
+                            Err(error) => {
+                                let error = a.error(error);
+                                Err(self
+                                    .failed(&mut a, error, done.notes, &operation, scope, budget))
+                            }
+                        };
+                    }
+                    Ok(Io::Origin { authority, .. }) => {
+                        scope.check()?;
+                        self.authority(&mut a, authority.rank, &operation);
+                        return Ok(CandidateResolution::Origin(
+                            a.authority.take().expect("origin authority"),
+                        ));
+                    }
+                    Ok(Io::Publish { .. }) => {
+                        unreachable!("a walk-only acquisition never publishes")
+                    }
+                    Ok(io) => {
+                        let input = self
+                            .perform(
+                                &mut a,
+                                io,
+                                context,
+                                &operation,
+                                scope,
+                                budget,
+                                &mut validate,
+                                &mut copy,
+                            )
+                            .await;
+                        a.feed(input, budget, self.ctx.now())?;
+                    }
+                }
+            }
+        })
+    }
+
+    /// A read's acquisition over the caller's ranking `candidates`: the walk
+    /// alone (`walk_only`), or the whole fill.
+    pub(crate) fn acquisition(
+        &self,
+        candidates: Candidates,
+        operation: &PeerOperation,
+        scope: &RequestScope,
+        walk_only: bool,
+    ) -> Acquisition {
+        // Without a timer, the walk skips a destination that is behind instead of waiting for it.
+        let config = FillConfig {
+            operation: operation_kind(operation),
+            walk_only,
+            scope: scope.deadline.0,
+            stale_wait: self.can_wait(),
+        };
+        Acquisition {
+            membership: candidates.membership.version.0,
+            machine: Machine::new(config, candidates, self.ctx.now()),
+            ids: EffectIds::new(),
+            out: Default::default(),
+            acquire: false,
+            error: None,
+            remaining: false,
+            authority: None,
+            trail: CandidateTrail::default(),
+        }
+    }
+
+    /// Perform one effect the machine planned and return its answer. The
+    /// caller performs origin fetches and publications itself; a
+    /// validated copy lands in `copy`.
+    #[allow(clippy::too_many_arguments)] // The interpreter borrows the read's distinct inputs.
+    pub(crate) async fn perform<'a, T: 'a>(
+        &'a self,
+        a: &mut Acquisition,
+        io: AcqIo,
+        context: &'a OriginContext,
+        operation: &PeerOperation,
+        scope: &RequestScope,
+        budget: &mut AcquisitionBudget,
+        validate: &mut (impl FnMut(VerifiedResponse) -> Operation<'a, T> + 'a),
+        copy: &mut Option<T>,
+    ) -> AcqInput {
+        // A dataplane error is kept only for the step that reported it.
+        a.error = None;
+        let (object, page) = operation_identity(operation);
+        let now = || self.ctx.now();
+        match io {
+            Io::Rank { id, basis, .. } => {
+                let result = self
+                    .rank_for(a, basis, context, object, page, scope, budget)
+                    .await
+                    .map_err(|error| a.core_error(error));
+                AcqInputOf::Ranked { id, result }
+            }
+            Io::Refresh { id, .. } => {
+                let latest = match self.published.current() {
+                    Ok(latest) => latest.map(|published| published.membership.clone()),
+                    Err(error) => {
+                        let error = a.core_error(error);
+                        return AcqInputOf::Membership {
+                            id,
+                            latest: Err(error),
+                            recent_previous: None,
+                        };
+                    }
+                };
+                // Version - 1, when still resolvable by peers that adopted
+                // the current one (replaced within
+                // `PREVIOUS_MEMBERSHIP_WITHIN`) and listing this node.
+                let recent_previous = a
+                    .candidates()
+                    .membership
+                    .version
+                    .0
+                    .checked_sub(1)
+                    .and_then(|previous| {
+                        self.published
+                            .resolve_recent(
+                                previous,
+                                now(),
+                                racer_core::read::walk::PREVIOUS_MEMBERSHIP_WITHIN,
+                            )
+                            .ok()
+                            .flatten()
+                    })
+                    .filter(|previous| previous.member(&self.node).is_ok());
+                AcqInputOf::Membership {
+                    id,
+                    latest: Ok(latest.map(|latest| (latest.version.0, latest))),
+                    recent_previous,
+                }
+            }
+            Io::Send {
+                id, probe, dest, ..
+            } => {
+                self.probe(a, id, probe, dest, context, operation, scope, budget)
+                    .await
+            }
+            Io::Validate { id, answer } => {
+                let validated = validated_copy(answer, operation, a.acquire, validate).await;
+                note_validation(&mut a.trail, &validated);
+                let result = match validated {
+                    Ok(Ok(validated)) => {
+                        *copy = Some(validated);
+                        Ok(None)
+                    }
+                    Ok(Err(outcome)) => Ok(Some(outcome)),
+                    Err(error) => Err(a.core_error(error)),
+                };
+                AcqInputOf::Validated { id, result }
+            }
+            Io::Batch {
+                id,
+                targets,
+                remaining_opportunities,
+                ..
+            } => {
+                let membership = a.candidates().membership.clone();
+                let result = match self
+                    .granted_batch(
+                        &membership,
+                        &targets,
+                        remaining_opportunities,
+                        context,
+                        operation,
+                        scope,
+                        budget.deadline(),
+                        validate,
+                        &mut a.trail,
+                    )
+                    .await
+                {
+                    Ok(Some(validated)) => {
+                        *copy = Some(validated);
+                        Ok(true)
+                    }
+                    Ok(None) => Ok(false),
+                    Err(error) => Err(a.core_error(error)),
+                };
+                AcqInputOf::Batched { id, result }
+            }
+            Io::Sleep { id, until } => {
+                let result = self
+                    .stale_sleep(until, scope)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| a.core_error(error));
+                AcqInputOf::Timer { id, result }
+            }
+            Io::Origin { .. } | Io::Publish { .. } => {
+                unreachable!("the caller performs origin fetches and publications")
+            }
+        }
+    }
+
+    /// A ranking the walk asked for, as member positions of its membership.
+    #[allow(clippy::too_many_arguments)] // The ranking borrows the read's distinct inputs.
+    async fn rank_for(
+        &self,
+        a: &Acquisition,
+        basis: RankBasis<Candidates, Arc<crate::topology::Membership>>,
+        context: &OriginContext,
+        object: &ObjectId,
+        page: PageNumber,
+        scope: &RequestScope,
+        budget: &AcquisitionBudget,
+    ) -> Result<RankAnswer<Candidates, Arc<crate::topology::Membership>>> {
+        let candidates = match basis {
+            RankBasis::Verify(candidates) => {
+                check_budget(scope, budget)?;
+                if object != &context.object {
+                    return Err(Error::InvalidRequest);
+                }
+                // Public Candidates values are not authority.
+                // Recompute before origin.
+                let expected = self
+                    .candidates_scoped(candidates.membership.clone(), object, page, scope)
+                    .await?;
+                if expected.ordered != candidates.ordered {
+                    return Err(Error::IncompatibleMembership);
+                }
+                candidates
+            }
+            RankBasis::Latest(latest) => {
+                check_budget(scope, budget)?;
+                self.candidates_scoped(latest, object, page, scope).await?
+            }
+            RankBasis::Fallback(previous) => {
+                self.candidates_scoped(previous, object, page, scope)
+                    .await?
+            }
+            RankBasis::Previous { version } => {
+                // Ranking failures are not errors; the walk just goes without.
+                let now = self.ctx.now();
+                let previous = self
+                    .published
+                    .resolve(version, now)
+                    .ok()
+                    .flatten()
+                    .ok_or(Error::Unavailable)?;
+                // Ask predecessors under the previous membership only while
+                // peers that adopted the current one still hold it in grace
+                // (`PREVIOUS_MEMBERSHIP_WITHIN`); a lease held only here says
+                // nothing about a peer.
+                let recent = self
+                    .published
+                    .resolve_recent(
+                        version,
+                        now,
+                        racer_core::read::walk::PREVIOUS_MEMBERSHIP_WITHIN,
+                    )
+                    .ok()
+                    .flatten()
+                    .filter(|recent| recent.member(&self.node).is_ok());
+                let previous = self
+                    .candidates_scoped(previous, object, page, scope)
+                    .await?;
+                // Previous owners that are no longer members are not asked.
+                let current = a.candidates();
+                let owners: ArrayVec<u32, MAX_HANDOFF> = previous
+                    .ordered
+                    .iter()
+                    .map(|node| {
+                        current
+                            .membership
+                            .position(node)
+                            .map_or(NOT_MEMBER, |p| p as u32)
+                    })
+                    .take(MAX_HANDOFF)
+                    .collect();
+                return Ok(RankAnswer {
+                    ranked: Ranked {
+                        recent_member: recent.is_some(),
+                        ..Ranked::new(version, &owners, None)
+                    },
+                    ranking: None,
+                    recent,
+                });
+            }
+        };
+        if candidates.ordered.is_empty() || candidates.ordered.len() > 3 {
+            return Err(Error::IncompatibleMembership);
+        }
+        Ok(RankAnswer {
+            ranked: self.ranked(&candidates, object, page),
+            ranking: Some(candidates),
+            recent: None,
+        })
+    }
+
+    /// What the walk needs from `candidates`: the owners as member
+    /// positions and a non-owner's visit order.
+    fn ranked(&self, candidates: &Candidates, object: &ObjectId, page: PageNumber) -> Ranked {
+        let membership = &candidates.membership;
+        let rank = candidates
+            .ordered
+            .iter()
+            .position(|node| node == &self.node);
+        let mut ranked = Ranked::new(membership.version.0, &positions(candidates), rank);
+        ranked.members = membership.pool_size(&object.cache);
+        if rank.is_none() {
+            ranked.order = self.visit_order(candidates, object, page);
+        }
+        ranked
+    }
+
+    /// Send one probe the walk planned and report how it ended.
+    #[allow(clippy::too_many_arguments)] // The probe borrows the read's distinct inputs.
+    async fn probe(
+        &self,
+        a: &mut Acquisition,
+        id: racer_core::read::effect::EffectId,
+        probe: Probe,
+        dest: u32,
+        context: &OriginContext,
+        operation: &PeerOperation,
+        scope: &RequestScope,
+        budget: &mut AcquisitionBudget,
+    ) -> AcqInput {
+        let current = a.candidates();
+        let membership = current.membership.clone();
+        let destination = membership.members()[dest as usize].node.clone();
+        let request_membership = match (a.machine.previous(), probe.previous) {
+            (Some(previous), true) => previous.clone(),
+            _ => membership,
+        };
+        let remaining = a.machine.phase() == AcqPhase::Remaining;
+        a.acquire = probe.mode == WalkMode::Acquire;
+        let mut exchanged = Exchanged::default();
+        let response = self
+            .request_traced(
+                &request_membership,
+                &destination,
+                context,
+                operation,
+                if a.acquire {
+                    FetchMode::Acquire
+                } else {
+                    FetchMode::CopyOnly
+                },
+                scope,
+                a.machine.request_budget(budget),
+                probe.remaining_opportunities,
+                if probe.route == RouteMode::FundedRoute {
+                    RequestMode::FundedRoute
+                } else {
+                    RequestMode::SharedRoute
+                },
+                Some((&mut a.trail, probe.canonical as u8)),
+                &mut exchanged,
+            )
+            .await;
+        let mut answer = None;
+        let reply = match response {
+            Ok(response) => {
+                let authenticated = response.origin().node() == &destination;
+                let kind = response.response().kind();
+                if kind.has_payload() {
+                    answer = Some(response);
+                }
+                FillReply::Answer {
+                    kind,
+                    authenticated,
+                }
+            }
+            // Sent but unanswered within the attempt's own bound.
+            Err(_) if exchanged.timed_out && !remaining => FillReply::TimedOut,
+            Err(error) => FillReply::Failed {
+                error: a.core_error(error),
+                // A local failure before the request went out (planning, sealing, admission)
+                // is no evidence about the destination.
+                sent: exchanged.sent,
+                scope_live: scope.check().is_ok(),
+            },
+        };
+        AcqInputOf::Replied { id, reply, answer }
+    }
+
+    /// Apply what the machine reported: silence evidence. Origin outcomes are recorded where
+    /// the caller performs the fetch.
+    pub(crate) fn report(&self, a: &Acquisition, report: AcqReport, operation: &PeerOperation) {
+        let AcqReport::Evidence {
+            evidence,
+            dest,
+            sent,
+            ..
+        } = report;
+        let Some(current) = a.machine.current() else {
+            return;
+        };
+        let destination = &current.membership.members()[dest as usize].node;
+        let health = self.peers.link_health();
+        let page = match operation {
+            PeerOperation::Page { page, .. } => Some(page),
+            _ => None,
+        };
+        match (evidence.silence, page) {
+            // The destination answered this node: it is not hung.
+            (Some(SilenceNote::Answered), _) => health.silence_answered(destination),
+            // It shed the request: busy, not hung. A reader's later walks visit it after the page's
+            // other owners for a while.
+            (Some(SilenceNote::Shed), Some(id)) => health.silence_shed(destination, id.clone()),
+            // A probe of the page's rank 0 asks whether rank 0 answers at all: `poll_pings` sends
+            // the ping. Any other timeout only demotes the owner in this node's visit order.
+            (Some(SilenceNote::TimedOut { needed }), Some(id)) => {
+                health.silence_timed_out(destination, id.clone(), sent, needed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Record why the read failed and return the dataplane error. `notes`
+    /// are the final step's evidence notes.
+    pub(crate) fn failed(
+        &self,
+        a: &mut Acquisition,
+        mut error: Error,
+        notes: u16,
+        operation: &PeerOperation,
+        scope: &RequestScope,
+        budget: &AcquisitionBudget,
+    ) -> Error {
+        let phase = a.machine.phase();
+        if phase == AcqPhase::Walk && a.machine.funding {
+            a.trail.site = CandidateSite::Funding;
+        }
+        if notes & (Notes::EXHAUSTED | Notes::EXHAUSTED_FUNDING) != 0
+            || (phase == AcqPhase::Walk && error == Error::VersionUnavailable)
+        {
+            if let Err(stop) = check_budget(scope, budget) {
+                error = stop;
+            } else if error == Error::Unavailable {
+                if notes & Notes::EXHAUSTED != 0 {
+                    a.trail.site = CandidateSite::Exhausted;
+                }
+                self.observer.record(
+                    Failure::new(Stage::CandidateExhausted, Error::Unavailable)
+                        .request(scope)
+                        .detail(Detail::Budget {
+                            attempts: budget.remaining_attempts(),
+                        }),
+                );
+            }
+        }
+        match phase {
+            AcqPhase::Walk => self.record_final(
+                operation,
+                a.membership,
+                scope,
+                budget,
+                error,
+                std::mem::take(&mut a.trail),
+            ),
+            AcqPhase::Remaining => match (a.machine.remaining_end, &a.authority) {
+                (Some(RemainingEnd::None), Some(authority)) => {
+                    // Record the miss diagnostic; the walk classifies it.
+                    self.final_origin_miss(authority, operation, scope, budget);
+                }
+                _ => {
+                    let membership = a
+                        .machine
+                        .current()
+                        .map_or(a.membership, |c| c.membership.version.0);
+                    self.record_final(
+                        operation,
+                        membership,
+                        scope,
+                        budget,
+                        error,
+                        std::mem::take(&mut a.trail),
+                    );
+                }
+            },
+            AcqPhase::Origin => {}
+        }
+        error
+    }
+
+    /// The origin authority the walk ended with at `rank`.
+    pub(crate) fn authority<'a>(
+        &self,
+        a: &'a mut Acquisition,
+        rank: usize,
+        operation: &PeerOperation,
+    ) -> &'a OriginAuthority {
+        let (object, page) = operation_identity(operation);
+        if a.machine.funding {
+            a.trail.site = CandidateSite::Funding;
+        }
+        let current = a.machine.current().expect("ranked");
+        a.authority.insert(OriginAuthority {
+            diagnostic: a.trail.clone(),
+            membership: current.membership.clone(),
+            node: self.node.clone(),
+            object: object.clone(),
+            page,
+            predecessor_evidence: a.machine.evidence.to_vec(),
+            rank,
+            local: false,
+        })
+    }
+
+    /// Grant this node origin access for `object`/`page` without ranking or
+    /// asking peers. Only a cache published as passthrough with the local
+    /// route qualifies; the origin is always this node's own origin socket.
+    pub(crate) fn local_authority(
+        &self,
+        membership: std::sync::Arc<crate::topology::Membership>,
+        object: &ObjectId,
+        page: PageNumber,
+        mode: racer_wire::control::CacheMode,
+    ) -> Result<OriginAuthority> {
+        if mode != racer_wire::control::CacheMode::PassthroughLocal {
+            return Err(Error::Unauthorized);
+        }
+        let authority = OriginAuthority {
+            diagnostic: CandidateTrail::default(),
+            membership,
+            node: self.node.clone(),
+            object: object.clone(),
+            page,
+            predecessor_evidence: Vec::new(),
+            rank: 0,
+            local: true,
+        };
+        authority.validate(object, page)?;
+        Ok(authority)
+    }
+
+    /// Send a run of granted probes at once (`Step::Granted`): copy-only, each on its own grant
+    /// (`racer_core::read::walk::granted_budget`), all sharing the first
+    /// probe's time share, so the run costs one round trip instead of one per
+    /// target. Waits for every answer before validating, so no exchange is
+    /// left running; returns the first validated copy in probe order. Any
+    /// other answer, and any transport failure while `scope` still runs, is
+    /// a miss, as for a sequential granted probe.
+    #[allow(clippy::too_many_arguments)] // The batch borrows the walk's distinct inputs.
+    async fn granted_batch<'a, T>(
+        &'a self,
+        membership: &std::sync::Arc<crate::topology::Membership>,
+        targets: &[u32],
+        remaining_opportunities: u32,
+        context: &'a OriginContext,
+        operation: &PeerOperation,
+        scope: &RequestScope,
+        deadline: std::time::Instant,
+        validate: &mut (impl FnMut(VerifiedResponse) -> Operation<'a, T> + 'a),
+        trail: &mut CandidateTrail,
+    ) -> Result<Option<T>> {
+        let mut grants: Vec<(AcquisitionBudget, Exchanged)> = targets
+            .iter()
+            .map(|_| {
+                (
+                    racer_core::read::walk::granted_budget(deadline),
+                    Exchanged::default(),
+                )
+            })
+            .collect();
+        let node = |p: &u32| &membership.members()[*p as usize].node;
+        let sent = self.ctx.now();
+        let responses = futures::future::join_all(targets.iter().zip(grants.iter_mut()).map(
+            |(target, (grant, exchanged))| {
+                self.request_traced(
+                    membership,
+                    node(target),
+                    context,
+                    operation,
+                    FetchMode::CopyOnly,
+                    scope,
+                    grant,
+                    remaining_opportunities,
+                    RequestMode::FundedRoute,
+                    None,
+                    exchanged,
+                )
+            },
+        ))
+        .await;
+        // Silence evidence as for a sequential granted probe: the destination's own answer clears
+        // it, a timeout only demotes (a granted target is never rank 0).
+        if let PeerOperation::Page { page: id, .. } = operation {
+            for ((target, (_, exchanged)), response) in targets.iter().zip(&grants).zip(&responses)
+            {
+                let destination = node(target);
+                match response {
+                    Ok(response) if response.origin().node() == destination => {
+                        self.peers.link_health().silence_answered(destination);
+                    }
+                    Err(_) if exchanged.timed_out => {
+                        let _ = self.peers.link_health().silence_timed_out(
+                            destination,
+                            id.clone(),
+                            sent,
+                            racer_core::liveness::NO_PING,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for response in responses {
+            match response {
+                Ok(response)
+                    if matches!(
+                        response.response(),
+                        PeerResponse::StaleMembership | PeerResponse::Overloaded
+                    ) => {}
+                Ok(response) => {
+                    let validated = validated_copy(response, operation, false, validate).await;
+                    note_validation(trail, &validated);
+                    match validated {
+                        Ok(Ok(copy)) => return Ok(Some(copy)),
+                        Ok(Err(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) if peer_outcome(error).is_some() || scope.check().is_ok() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    /// After an origin version miss, old copies on later candidates remain useful.
+    /// This path never asks another node to start acquisition.
+    pub fn remaining_copy<'a>(
+        &'a self,
+        candidates: &'a Candidates,
+        context: &'a OriginContext,
+        operation: &'a PeerOperation,
+        scope: &'a RequestScope,
+        budget: &'a mut AcquisitionBudget,
+    ) -> Operation<'a, Option<VerifiedResponse>> {
+        self.remaining_validated_copy(candidates, context, operation, scope, budget, |response| {
+            Box::pin(async move { Ok(response) })
+        })
+    }
+
+    pub(crate) fn remaining_validated_copy<'a, T: 'a>(
+        &'a self,
+        candidates: &'a Candidates,
+        context: &'a OriginContext,
+        operation: &'a PeerOperation,
+        scope: &'a RequestScope,
+        budget: &'a mut AcquisitionBudget,
+        mut validate: impl FnMut(VerifiedResponse) -> Operation<'a, T> + 'a,
+    ) -> Operation<'a, Option<T>> {
+        Box::pin(async move {
+            let mut trail = CandidateTrail {
+                site: CandidateSite::RemainingCopy,
+                ..Default::default()
+            };
+            let result = async {
+                check_budget(scope, budget)?;
+                let rank = candidates
+                    .ordered
+                    .iter()
+                    .position(|node| node == &self.node)
+                    .ok_or(Error::Unauthorized)?;
+                let mut walk = RemainingWalk::new(rank, candidates.ordered.len());
+                let end = loop {
+                    let probe = match walk.next_probe() {
+                        Ok(probe) => probe,
+                        Err(end) => break end,
+                    };
+                    let outcome = match self
+                        .request_traced(
+                            &candidates.membership,
+                            &candidates.ordered[probe.canonical],
+                            context,
+                            operation,
+                            FetchMode::CopyOnly,
+                            scope,
+                            budget,
+                            probe.remaining_opportunities,
+                            RequestMode::SharedRoute,
+                            Some((&mut trail, probe.index as u8)),
+                            &mut Exchanged::default(),
+                        )
+                        .await
+                    {
+                        Ok(response) => {
+                            let validated =
+                                validated_copy(response, operation, false, &mut validate).await;
+                            note_validation(&mut trail, &validated);
+                            match validated? {
+                                Ok(copy) => return Ok(Some(copy)),
+                                Err(outcome) => WalkOutcome::Probe(outcome),
+                            }
+                        }
+                        Err(error) => match peer_outcome(error) {
+                            Some(outcome) => WalkOutcome::Transport(outcome),
+                            None => return Err(error),
+                        },
+                    };
+                    walk.complete(outcome);
+                };
+                check_budget(scope, budget)?;
+                match end {
+                    RemainingEnd::Unavailable => Err(Error::Unavailable),
+                    RemainingEnd::None | RemainingEnd::Copy => Ok(None),
+                }
+            }
+            .await;
+            if let Err(error) = &result {
+                trail.site = CandidateSite::RemainingCopy;
+                self.record_final(
+                    operation,
+                    candidates.membership.version.0,
+                    scope,
+                    budget,
+                    *error,
+                    trail,
+                );
+            }
+            result
+        })
+    }
+
+    /// Request a peer copy using the accepted membership and remaining budget.
+    #[allow(clippy::too_many_arguments)] // Preserve explicit route and request authorization inputs.
+    pub(super) async fn request(
+        &self,
+        membership: &std::sync::Arc<crate::topology::Membership>,
+        destination: &NodeId,
+        context: &OriginContext,
+        operation: &PeerOperation,
+        mode: FetchMode,
+        scope: &RequestScope,
+        budget: &mut AcquisitionBudget,
+        remaining_opportunities: u32,
+    ) -> Result<VerifiedResponse> {
+        self.request_mode(
+            membership,
+            destination,
+            context,
+            operation,
+            mode,
+            scope,
+            budget,
+            remaining_opportunities,
+            RequestMode::SharedRoute,
+        )
+        .await
+    }
+    /// Request a peer copy using the selected delivery mode.
+    #[allow(clippy::too_many_arguments)] // Forward route policy without introducing a parameter shim.
+    async fn request_mode(
+        &self,
+        membership: &std::sync::Arc<crate::topology::Membership>,
+        destination: &NodeId,
+        context: &OriginContext,
+        operation: &PeerOperation,
+        mode: FetchMode,
+        scope: &RequestScope,
+        budget: &mut AcquisitionBudget,
+        remaining_opportunities: u32,
+        request_mode: RequestMode,
+    ) -> Result<VerifiedResponse> {
+        self.request_traced(
+            membership,
+            destination,
+            context,
+            operation,
+            mode,
+            scope,
+            budget,
+            remaining_opportunities,
+            request_mode,
+            None,
+            &mut Exchanged::default(),
+        )
+        .await
+    }
+    /// Request a peer copy and record its route evidence when tracing is enabled.
+    #[allow(clippy::too_many_arguments)] // Keep the optional borrowed trace separate from route state.
+    async fn request_traced(
+        &self,
+        membership: &std::sync::Arc<crate::topology::Membership>,
+        destination: &NodeId,
+        context: &OriginContext,
+        operation: &PeerOperation,
+        mode: FetchMode,
+        scope: &RequestScope,
+        budget: &mut AcquisitionBudget,
+        remaining_opportunities: u32,
+        request_mode: RequestMode,
+        trail: Option<(&mut CandidateTrail, u8)>,
+        exchanged: &mut Exchanged,
+    ) -> Result<VerifiedResponse> {
+        self.request_delivered(
+            membership,
+            destination,
+            context,
+            operation,
+            mode,
+            scope,
+            budget,
+            remaining_opportunities,
+            request_mode,
+            trail,
+            exchanged,
+        )
+        .await
+    }
+
+    /// Request a peer copy.
+    #[allow(clippy::too_many_arguments)] // Keep the optional borrowed trace separate from route state.
+    async fn request_delivered(
+        &self,
+        membership: &std::sync::Arc<crate::topology::Membership>,
+        destination: &NodeId,
+        context: &OriginContext,
+        operation: &PeerOperation,
+        mode: FetchMode,
+        scope: &RequestScope,
+        budget: &mut AcquisitionBudget,
+        remaining_opportunities: u32,
+        request_mode: RequestMode,
+        trail: Option<(&mut CandidateTrail, u8)>,
+        exchanged: &mut Exchanged,
+    ) -> Result<VerifiedResponse> {
+        *exchanged = Exchanged::default();
+        let mut remote = [b'?'; 36];
+        if trail.is_some() && racer_crypto::identity::canonical_uuid(&destination.0) {
+            remote.copy_from_slice(destination.0.as_bytes());
+        }
+        let mut facts = CandidateAttempt {
+            destination: remote,
+            membership: membership.version.0,
+            rank: trail.as_ref().map_or(u8::MAX, |(_, rank)| *rank),
+            acquire: matches!(mode, FetchMode::Acquire),
+            attempt: None,
+            site: CandidateSite::Prepare,
+            raw: None,
+            effective: None,
+            stop: None,
+            attempts: budget.remaining_attempts(),
+            overall: if trail.is_some() {
+                crate::telemetry::timestamp(scope.clock(), budget.deadline())
+            } else {
+                0
+            },
+            share: 0,
+            cap: 0,
+        };
+        let result = async {
+            check_budget(scope, budget)?;
+            // A destination this node holds silent fails at once, before any credit is spent; its
+            // own pings go out.
+            if !matches!(mode, FetchMode::Ping) && self.peers.link_health().silent(destination) {
+                return Err(Error::Unavailable);
+            }
+            // racer-core reserves the remote credits before sending and derives
+            // the share, local cap, and body budget. Lost responses cannot refund
+            // uncertain work; no retry gets fresh credits.
+            let now = self.ctx.now();
+            let plan = racer_core::read::walk::plan_attempt(
+                budget,
+                racer_core::read::walk::AttemptInputs {
+                    now,
+                    caller_deadline: scope.deadline.0,
+                    remaining_opportunities,
+                    route: match request_mode {
+                        RequestMode::SharedRoute => RouteMode::SharedRoute,
+                        RequestMode::FundedRoute => RouteMode::FundedRoute,
+                    },
+                    mode: if matches!(mode, FetchMode::Acquire) {
+                        WalkMode::Acquire
+                    } else {
+                        WalkMode::CopyOnly
+                    },
+                    attempt_timeout: self.attempt_timeout,
+                },
+            )?;
+            let overall = plan.overall;
+            let attempt_end = plan.attempt_end;
+            let attempts = plan.remote_attempts;
+            // The local exchange may time out before the authenticated contract. Shortening
+            // the latter per attempt would make a later update renew provider authority.
+            let signed_deadline = overall;
+            if trail.is_some() {
+                facts.overall = crate::telemetry::timestamp(scope.clock(), overall);
+                facts.share = crate::telemetry::timestamp(scope.clock(), plan.share);
+                facts.cap = crate::telemetry::timestamp(scope.clock(), attempt_end);
+            }
+            let attempt_scope = attempt_scope(scope, &plan)?;
+            let mut bytes = [0; 16];
+            self.ctx
+                .rng
+                .fill(&mut bytes)
+                .map_err(|_| Error::Unavailable)?;
+            let attempt = AttemptId(bytes);
+            facts.attempt = Some(attempt);
+            let credentials = &self.credentials;
+            // Sealing is synchronous, but can still use up a very short time share.
+            let mut signed_scope = attempt_scope.clone();
+            signed_scope.deadline.0 = signed_deadline;
+            let origin = credentials.seal(context, attempt, &signed_scope);
+            check_budget(scope, budget)?;
+            let origin = origin.map_err(|error| match error {
+                Error::DeadlineExceeded => Error::Unavailable,
+                error => error,
+            })?;
+            let request = PeerRequest {
+                operation: copy_operation(operation, mode),
+                origin,
+                route: RouteBudget {
+                    membership: membership.version,
+                    request: scope.request,
+                    attempt,
+                    destination: destination.clone(),
+                    remaining_attempts: attempts,
+                    deadline: Deadline(signed_deadline),
+                },
+            };
+            let registration = scope.cancellation.subscribe()?;
+            let mut exchange: Operation<'_, VerifiedResponse> =
+                self.peers
+                    .request(request, membership.clone(), &attempt_scope);
+            let mut stopped = None;
+            facts.site = CandidateSite::Exchange;
+            exchanged.sent = true;
+            let response = std::future::poll_fn(|cx| {
+                registration.register(cx.waker());
+                if stopped.is_none() {
+                    stopped = check_budget(scope, budget)
+                        .and_then(|()| attempt_scope.check())
+                        .err();
+                    if stopped.is_some() {
+                        let _ = attempt_scope.cancel();
+                    }
+                }
+                // Keep polling after cancellation: a timeout is not a completion
+                // fence and must not release accepted I/O before the peer returns.
+                exchange.as_mut().poll(cx)
+            })
+            .await;
+            facts.raw = Some(raw_outcome(&response));
+            self.observe_exchange(&response, scope, attempt, budget);
+            // A verified `StaleMembership` comes from a node that could not resolve this request's
+            // membership, so the remote credits it carried were never used: return them.
+            if let Ok(response) = &response
+                && matches!(response.response(), PeerResponse::StaleMembership)
+            {
+                budget.refund_remote(attempts)?;
+            }
+            check_budget(scope, budget)?;
+            let stop = stopped.or_else(|| attempt_scope.check().err());
+            facts.stop = stop;
+            // The caller's scope and budget still hold here, so a deadline is
+            // the attempt's own bound: the request was sent and is unanswered
+            // (`WalkOutcome::TimedOut`).
+            match stop {
+                Some(Error::DeadlineExceeded) => {
+                    exchanged.timed_out = true;
+                    Err(Error::Unavailable)
+                }
+                Some(error) => Err(error),
+                None => match response {
+                    Err(Error::DeadlineExceeded) => {
+                        exchanged.timed_out = true;
+                        Err(Error::Unavailable)
+                    }
+                    result => result,
+                },
+            }
+        }
+        .await;
+        facts.effective = result.as_ref().err().copied();
+        facts.attempts = budget.remaining_attempts();
+        if let Some((trail, _)) = trail {
+            trail.site = facts.site;
+            trail.recent.push(facts);
+        }
+        result
+    }
+
+    /// Record a failed exchange, or a response that refused the request for load or membership.
+    fn observe_exchange(
+        &self,
+        response: &Result<VerifiedResponse>,
+        scope: &RequestScope,
+        attempt: AttemptId,
+        budget: &AcquisitionBudget,
+    ) {
+        let (stage, error) = match response {
+            Err(error) => (Stage::CandidateExchange, *error),
+            Ok(response) => match super::response_error(response.response()) {
+                Some(
+                    error @ (Error::Overloaded
+                    | Error::FlightFull
+                    | Error::Unavailable
+                    | Error::VersionUnavailable
+                    | Error::IncompatibleMembership),
+                ) if !matches!(response.response(), PeerResponse::Miss) => {
+                    (Stage::CandidateResponse, error)
+                }
+                _ => return,
+            },
+        };
+        self.observer.record(
+            Failure::new(stage, error)
+                .request(scope)
+                .attempt(attempt)
+                .detail(Detail::Budget {
+                    attempts: budget.remaining_attempts(),
+                }),
+        );
+    }
+
+    /// This worker's link health (tests set its silence timing).
+    #[cfg(test)]
+    pub(crate) fn link_health(&self) -> Rc<crate::topology::LinkHealth> {
+        self.peers.link_health()
+    }
+
+    /// Send due silence pings (`racer_core::liveness`), at most [`MAX_PINGS_IN_FLIGHT`] at a time,
+    /// each on its own detached driver task and fixed route grant (never a reader's budget). Call
+    /// once per worker service turn.
+    pub(crate) fn poll_pings(self: &Rc<Self>, now: std::time::Instant, metrics: &Metrics) {
+        let health = self.peers.link_health();
+        let room = MAX_PINGS_IN_FLIGHT.saturating_sub(self.pings.get());
+        if room == 0 {
+            return;
+        }
+        for (peer, page) in health.due_pings(now, room) {
+            let Ok(permit) = self.drivers.reserve() else {
+                // No driver slot this turn: the ping's slot goes stale and
+                // the next timeout asks again.
+                return;
+            };
+            let flight = PingFlight::new(self.pings.clone());
+            let policy = self.clone();
+            let metrics = metrics.clone();
+            let health = health.clone();
+            permit.submit_detached(Box::pin(async move {
+                let _flight = flight;
+                metrics.record(Event::SilencePingSent, 1);
+                let answered = policy.ping(&peer, &page).await;
+                let now = policy.ctx.now();
+                if health.ping_outcome(&peer, answered, now) {
+                    metrics.record(Event::SilencePeerSilent, 1);
+                }
+                Ok::<(), Error>(())
+            }));
+        }
+    }
+
+    /// Ping `peer` about `page` (mode `ping`, answered `Miss` at once), and
+    /// classify the result (`racer_core::liveness::ping_verdict`).
+    async fn ping(&self, peer: &NodeId, page: &crate::model::PageId) -> Option<bool> {
+        let ctx = self.ctx.clone();
+        let deadline = ctx.now() + self.attempt_timeout;
+        let mut id = [0; 16];
+        ctx.rng.fill(&mut id).ok()?;
+        let scope =
+            RequestScope::with_clock(crate::model::RequestId(id), deadline, ctx.clock).ok()?;
+        let membership = self.published.current().ok()??.membership.clone();
+        let context = OriginContext {
+            object: page.version.object.clone(),
+            metadata: None,
+            authorization: None,
+        };
+        let operation = PeerOperation::Page {
+            page: page.clone(),
+            mode: FetchMode::Ping,
+        };
+        // A fresh grant: one local exchange and no remote attempts.
+        let mut budget = AcquisitionBudget::new(deadline, 1);
+        let mut exchanged = Exchanged::default();
+        let response = self
+            .request_traced(
+                &membership,
+                peer,
+                &context,
+                &operation,
+                FetchMode::Ping,
+                &scope,
+                &mut budget,
+                1,
+                RequestMode::FundedRoute,
+                None,
+                &mut exchanged,
+            )
+            .await;
+        racer_core::liveness::ping_verdict(match response {
+            Ok(response) => Ok((
+                response.origin().node() == peer,
+                matches!(response.response(), PeerResponse::Unavailable),
+            )),
+            Err(error) => Err(exchanged.timed_out || matches!(error, Error::DeadlineExceeded)),
+        })
+    }
+
+    pub fn origin_miss_error(&self, authority: &OriginAuthority) -> Error {
+        racer_core::read::origin_miss_error(&authority.predecessor_evidence).into()
+    }
+    pub(super) fn final_origin_miss(
+        &self,
+        authority: &OriginAuthority,
+        operation: &PeerOperation,
+        scope: &RequestScope,
+        budget: &AcquisitionBudget,
+    ) -> Error {
+        let error = self.origin_miss_error(authority);
+        let mut trail = authority.diagnostic.clone();
+        trail.site = CandidateSite::OriginMiss;
+        self.record_final(
+            operation,
+            authority.membership.version.0,
+            scope,
+            budget,
+            error,
+            trail,
+        );
+        error
+    }
+    fn record_final(
+        &self,
+        operation: &PeerOperation,
+        membership: u64,
+        scope: &RequestScope,
+        budget: &AcquisitionBudget,
+        error: Error,
+        trail: CandidateTrail,
+    ) {
+        let kind = match operation {
+            PeerOperation::Page { .. } => CandidateOperation::Page,
+            PeerOperation::Metadata { .. } => CandidateOperation::Metadata,
+            PeerOperation::Prefetch { .. } => CandidateOperation::Page,
+        };
+        self.observer.candidate_final(CandidateFinal {
+            failure: Failure::new(Stage::CandidateExhausted, error)
+                .request(scope)
+                .detail(Detail::Budget {
+                    attempts: budget.remaining_attempts(),
+                }),
+            operation: kind,
+            page: operation_identity(operation).1.0,
+            membership,
+            trail,
+        });
+    }
+}
+
+fn note_validation<T>(
+    trail: &mut CandidateTrail,
+    result: &Result<std::result::Result<T, ProbeOutcome>>,
+) {
+    let outcome = match result {
+        Err(error) => CandidateOutcome::Error(*error),
+        Ok(Err(ProbeOutcome::UnusableCopy)) => CandidateOutcome::UnusableCopy,
+        _ => return,
+    };
+    if let Some((_, mut facts)) = trail.recent.iter().last() {
+        facts.site = CandidateSite::Validation;
+        facts.raw = Some(outcome);
+        facts.effective = result.as_ref().err().copied();
+        trail.recent.push(facts);
+    }
+    trail.site = CandidateSite::Validation;
+}
+
+#[cfg(test)]
+#[test]
+fn candidate_final_validation_tail_preserves_identity_and_omissions() {
+    let mut trail = CandidateTrail::default();
+    let facts = CandidateAttempt {
+        destination: [b'f'; 36],
+        membership: 9,
+        rank: 2,
+        acquire: true,
+        attempt: Some(AttemptId([7; 16])),
+        site: CandidateSite::Exchange,
+        raw: Some(CandidateOutcome::Success),
+        effective: None,
+        stop: None,
+        attempts: 3,
+        overall: 100,
+        share: 50,
+        cap: 75,
+    };
+    trail.recent.push(facts);
+    note_validation::<()>(&mut trail, &Ok(Ok(())));
+    assert_eq!(trail.recent.total(), 1);
+    note_validation::<()>(&mut trail, &Ok(Err(ProbeOutcome::UnusableCopy)));
+    let (_, unusable) = trail.recent.iter().last().unwrap();
+    assert!(matches!(unusable.raw, Some(CandidateOutcome::UnusableCopy)));
+    assert!(unusable.effective.is_none());
+    assert_eq!(unusable.attempt, facts.attempt);
+    assert_eq!(unusable.destination, facts.destination);
+    note_validation::<()>(&mut trail, &Err(Error::Unauthorized));
+    let (_, rejected) = trail.recent.iter().last().unwrap();
+    assert!(matches!(
+        rejected.raw,
+        Some(CandidateOutcome::Error(Error::Unauthorized))
+    ));
+    assert_eq!(rejected.effective, Some(Error::Unauthorized));
+    assert_eq!(rejected.attempts, 3);
+    for _ in 0..3 {
+        trail.recent.push(facts);
+    }
+    assert_eq!(trail.recent.len(), 4);
+    assert_eq!(trail.recent.total() - trail.recent.len() as u64, 2);
+}
+
+fn check_budget(scope: &RequestScope, budget: &AcquisitionBudget) -> Result<()> {
+    scope.check()?;
+    if scope.clock().now() >= budget.deadline() {
+        Err(Error::DeadlineExceeded)
+    } else {
+        Ok(())
+    }
+}
+
+/// A validated peer copy or the evidence authorizing an origin request.
+#[allow(clippy::large_enum_variant)] // Keep origin evidence inline without allocating per resolution.
+pub enum CandidateResolution<T = VerifiedResponse> {
+    Copy(T),
+
+    Origin(OriginAuthority),
+}
+
+async fn validated_copy<'a, T>(
+    response: VerifiedResponse,
+    operation: &PeerOperation,
+    acquire: bool,
+    validate: &mut (impl FnMut(VerifiedResponse) -> Operation<'a, T> + 'a),
+) -> Result<std::result::Result<T, ProbeOutcome>> {
+    let result = match classify(response.response(), operation, acquire) {
+        Ok(Some(outcome)) => return Ok(Err(outcome)),
+        Ok(None) => validate(response).await,
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(copy) => Ok(Ok(copy)),
+        // Only page content validation is recoverable here. Transport/security
+        // errors never enter this helper, and Unauthorized remains terminal.
+        Err(error)
+            if racer_core::read::Error::try_from(error).is_ok_and(|error| {
+                racer_core::read::unusable_copy(error, operation_kind(operation)).is_some()
+            }) =>
+        {
+            Ok(Err(ProbeOutcome::UnusableCopy))
+        }
+        Err(error) => Err(error),
+    }
+}
+impl OriginAuthority {
+    /// This grant as if it followed `evidence` from its predecessors.
+    #[cfg(test)]
+    pub(crate) fn with_predecessor_evidence(mut self, evidence: Vec<ProbeOutcome>) -> Self {
+        self.predecessor_evidence = evidence;
+        self
+    }
+    /// The canonical rank this authority was granted at.
+    #[cfg(test)]
+    pub(crate) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    pub fn validate(&self, object: &ObjectId, page: PageNumber) -> Result<()> {
+        racer_core::read::validate_origin_authority(
+            racer_core::read::AuthorityFacts {
+                object: &self.object,
+                page: self.page,
+                rank: self.rank,
+                predecessor_evidence: self.predecessor_evidence.len(),
+                member: self.membership.member(&self.node).is_ok(),
+                local: self.local,
+            },
+            object,
+            page,
+        )
+        .map_err(Error::from)
+    }
+}
+
+fn operation_identity(operation: &PeerOperation) -> (&ObjectId, PageNumber) {
+    match operation {
+        PeerOperation::Page { page, .. } => (&page.version.object, page.number),
+        PeerOperation::Metadata { object, .. } => (object, PageNumber(0)),
+        PeerOperation::Prefetch { version, action } => (
+            &version.object,
+            PageNumber(action.pages().first().copied().unwrap_or(0)),
+        ),
+    }
+}
+fn copy_operation(operation: &PeerOperation, mode: FetchMode) -> PeerOperation {
+    match operation {
+        PeerOperation::Page { page, .. } => PeerOperation::Page {
+            page: page.clone(),
+            mode,
+        },
+        PeerOperation::Metadata {
+            object, selector, ..
+        } => PeerOperation::Metadata {
+            object: object.clone(),
+            selector: selector.clone(),
+            mode,
+        },
+        // Prefetch actions are always acquire-mode; the probe mode is not applied.
+        PeerOperation::Prefetch { version, action } => PeerOperation::Prefetch {
+            version: version.clone(),
+            action: action.clone(),
+        },
+    }
+}
+/// Payload-free shape of `operation` for racer-core classification.
+pub(crate) fn operation_kind(operation: &PeerOperation) -> racer_core::read::OperationKind {
+    use racer_core::read::OperationKind;
+    match operation {
+        PeerOperation::Page { .. } => OperationKind::Page,
+        PeerOperation::Metadata { selector, .. } => OperationKind::Metadata {
+            fresh: matches!(selector, MetadataSelector::Fresh),
+        },
+        PeerOperation::Prefetch { .. } => OperationKind::Prefetch,
+    }
+}
+
+// `acquire` describes the actual probe, which may be CopyOnly even when the
+// caller's operation requests acquisition (predecessors and remaining copies).
+// racer-core owns the outcome table; this supplies payload identity checks.
+fn classify(
+    response: &PeerResponse,
+    operation: &PeerOperation,
+    acquire: bool,
+) -> Result<Option<ProbeOutcome>> {
+    racer_core::read::classify(response.kind(), operation_kind(operation), acquire, || {
+        validate_payload(response, operation)
+    })
+}
+
+/// Payload identity and content checks for a response whose kind answers the
+/// operation's kind. Mismatches are corrupt records.
+fn validate_payload(response: &PeerResponse, operation: &PeerOperation) -> Result<()> {
+    match (response, operation) {
+        (
+            PeerResponse::Page {
+                metadata,
+                ciphertext,
+            },
+            PeerOperation::Page { page, .. },
+        ) if &ciphertext.envelope().page == page && metadata.version == page.version => metadata
+            .immutable()
+            .validate_page(ciphertext.envelope())
+            .map_err(Error::from),
+        (
+            PeerResponse::Metadata(metadata),
+            PeerOperation::Metadata {
+                object, selector, ..
+            },
+        ) if &metadata.version.object == object => {
+            if let MetadataSelector::Pinned(etag) = selector
+                && &metadata.version.etag != etag
+            {
+                return Err(Error::CorruptRecord);
+            }
+            Ok(())
+        }
+        _ => Err(Error::CorruptRecord),
+    }
+}
+
+/// How far one peer exchange got.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Exchanged {
+    /// Sent but unanswered within the attempt's own bound.
+    pub(super) timed_out: bool,
+    /// The request was handed to the peer transport; failures before that
+    /// (planning, sealing, admission) are local.
+    pub(super) sent: bool,
+}
+
+/// A failed peer exchange as racer-core sees it. Dataplane errors without a core counterpart
+/// (`Replay`, `StaleFlight`, a prefetch batch mismatch, `BadGateway`, ...) come from one peer's
+/// answer or a protocol mismatch with it, so they become `Internal`, which the walk treats as
+/// that owner's unusable copy and moves on (`racer_core::read::walk::transport_outcome`).
+fn peer_core_error(error: Error) -> racer_core::read::Error {
+    racer_core::read::Error::try_from(error).unwrap_or(racer_core::read::Error::Internal)
+}
+
+/// Walk evidence for a failed peer exchange; `None` ends the read.
+fn peer_outcome(error: Error) -> Option<ProbeOutcome> {
+    racer_core::read::walk::transport_outcome(peer_core_error(error))
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::model::CacheKey;
+    use crate::model::ExpiresAt;
+    use crate::model::ObjectMetadata;
+    use crate::model::ObjectVersion;
+    use crate::model::StrongEtag;
+    use racer_wire::control::CacheId;
+    use std::cell::RefCell;
+    #[test]
+    fn candidate_failure_routes_spend_initial_allowance() {
+        let env = racer_io::Env::host();
+        struct Routes(RefCell<Vec<u32>>);
+        impl Routes {
+            fn request<'a>(
+                &'a self,
+                request: PeerRequest,
+                _: std::sync::Arc<crate::topology::Membership>,
+                _: &'a RequestScope,
+            ) -> Operation<'a, VerifiedResponse> {
+                self.0.borrow_mut().push(request.route.remaining_attempts);
+                Box::pin(async { Err(Error::Unavailable) })
+            }
+        }
+        let (membership, placement, context, scope, credentials) = fixture(&env);
+        let peers = Rc::new(Routes(RefCell::new(Vec::new())));
+        let policy = CandidatePolicy::new(
+            NodeId("outside".into()),
+            placement,
+            Requester::scripted(env.ctx.clock.clone(), peers.clone(), Routes::request),
+            credentials,
+            Arc::new(crate::control::cell::PublicationCell::new(
+                crate::control::Snapshot::retention(2),
+            )),
+            racer_io::WorkerCtx::host(),
+            std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+        );
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
+        let result = futures::executor::block_on(policy.resolve_with_budget(
+            policy.candidates(membership, &context.object, PageNumber(0)),
+            &context,
+            PeerOperation::Metadata {
+                object: context.object.clone(),
+                selector: MetadataSelector::Fresh,
+                mode: FetchMode::Acquire,
+            },
+            &scope,
+            &mut budget,
+        ));
+        assert!(matches!(result, Err(Error::Unavailable)));
+        let routes = peers.0.borrow();
+        assert_eq!(routes.len(), 3);
+        assert_eq!(
+            routes.iter().sum::<u32>() + routes.len() as u32 + budget.remaining_attempts(),
+            16
+        );
+    }
+    fn object() -> ObjectId {
+        ObjectId {
+            cache: CacheId("33333333-3333-4333-8333-333333333333".into()),
+            key: CacheKey([0; 32]),
+        }
+    }
+    struct ProbePeer {
+        calls: RefCell<Vec<(NodeId, bool)>>,
+        error: Error,
+    }
+    impl ProbePeer {
+        fn request<'a>(
+            &'a self,
+            request: PeerRequest,
+            _: std::sync::Arc<crate::topology::Membership>,
+            _: &'a RequestScope,
+        ) -> Operation<'a, VerifiedResponse> {
+            let copy = matches!(
+                request.operation,
+                PeerOperation::Metadata {
+                    mode: FetchMode::CopyOnly,
+                    ..
+                } | PeerOperation::Page {
+                    mode: FetchMode::CopyOnly,
+                    ..
+                }
+            );
+            self.calls
+                .borrow_mut()
+                .push((request.route.destination, copy));
+            Box::pin(async move { Err(self.error) })
+        }
+    }
+    pub(crate) fn fixture(
+        env: &racer_io::Env,
+    ) -> (
+        std::sync::Arc<crate::topology::Membership>,
+        Rc<Placement>,
+        OriginContext,
+        RequestScope,
+        Rc<CredentialCrypto>,
+    ) {
+        use crate::admission::AdmissionPolicy;
+        use crate::model::RequestId;
+        use crate::topology::Member;
+        use crate::topology::Membership;
+        use racer_crypto::identity::KeyEpochs;
+        use racer_crypto::identity::Keyring;
+        use racer_wire::control::ClusterId;
+        use racer_wire::control::MembershipVersion;
+        let membership = std::sync::Arc::new(
+            Membership::validate(
+                MembershipVersion(1),
+                (0..4)
+                    .map(|n| Member {
+                        node: NodeId(format!("22222222-2222-4222-8222-{n:012}")),
+                        shares: std::num::NonZeroU32::new(4).unwrap(),
+                        peer_endpoint: format!("127.0.0.1:{}", 8000 + n),
+                        rails: vec![],
+                        site: "site1".into(),
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let context = OriginContext {
+            object: object(),
+            metadata: None,
+            authorization: None,
+        };
+        let scope = RequestScope::on(
+            &env.ctx.clock,
+            RequestId([0; 16]),
+            Instant::now() + std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        let admission = Rc::new(flow_control::Quotas::new(AdmissionPolicy::new(
+            crate::test_support::cluster::config(false).limits,
+        )));
+        let keys = Rc::new(Keyring::new(
+            ClusterId("cluster".into()),
+            NodeId("local".into()),
+            std::sync::Arc::new(KeyEpochs::with_clock(crate::enrollment::wall_clock(
+                &env.ctx.clock,
+            ))),
+        ));
+        (
+            membership,
+            Rc::new(Placement::new(16)),
+            context,
+            scope,
+            Rc::new(CredentialCrypto::new(keys, admission, env.ctx.clone().rng)),
+        )
+    }
+    fn spread_membership(count: usize) -> std::sync::Arc<crate::topology::Membership> {
+        use crate::topology::Member;
+        use crate::topology::Membership;
+        std::sync::Arc::new(
+            Membership::validate(
+                racer_wire::control::MembershipVersion(1),
+                (0..count)
+                    .map(|i| Member {
+                        node: NodeId(format!("33333333-3333-4333-8333-{i:012}")),
+                        shares: std::num::NonZeroU32::new(4).unwrap(),
+                        peer_endpoint: format!("127.0.0.1:{}", 9000 + i),
+                        rails: vec![],
+                        site: String::new(),
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn spread_policy(
+        env: &racer_io::Env,
+        node: NodeId,
+        selection: ReplicaSelection,
+    ) -> CandidatePolicy {
+        let peers = Rc::new(RecordedPeer {
+            calls: RefCell::new(vec![]),
+            error: Error::Unavailable,
+        });
+        policy(env, node, peers).with_replica_selection(selection)
+    }
+
+    #[test]
+    fn policy_visit_order_is_deterministic_on_a_full_mesh() {
+        let env = racer_io::Env::host();
+        let membership = spread_membership(100);
+        let placement = Placement::new(64);
+        for requester in membership.members().iter().take(20) {
+            let spread = spread_policy(&env, requester.node.clone(), ReplicaSelection::Spread);
+            let primary = spread_policy(&env, requester.node.clone(), ReplicaSelection::Primary);
+            for page in 0..64 {
+                let candidates = placement.rank(membership.clone(), &object(), PageNumber(page));
+                if candidates.ordered.contains(&requester.node) {
+                    continue;
+                }
+                let order = spread.visit_order(&candidates, &object(), PageNumber(page));
+                assert_eq!(
+                    order,
+                    spread.visit_order(&candidates, &object(), PageNumber(page)),
+                    "same requester and page must keep the same replica"
+                );
+                assert_eq!(
+                    primary
+                        .visit_order(&candidates, &object(), PageNumber(page))
+                        .ranks()
+                        .collect::<Vec<_>>(),
+                    vec![0, 1, 2]
+                );
+                // Every owner is a neighbor in a full mesh.
+                assert!(order.ranks().all(|rank| {
+                    membership.is_neighbor(&requester.node, &candidates.ordered[rank])
+                }));
+                let mut ranks: Vec<_> = order.ranks().collect();
+                ranks.sort_unstable();
+                assert_eq!(ranks, vec![0, 1, 2]);
+            }
+        }
+    }
+
+    /// A reader whose first choice arrived in the membership chain after a later owner visits that
+    /// older owner first, which may hold the copy it fetched while it ranked higher. Primary keeps
+    /// the canonical order; with no arrivals in the chain nothing changes.
+    #[test]
+    fn spread_visits_an_older_later_owner_before_a_newer_owner() {
+        use crate::topology::Membership;
+        let env = racer_io::Env::host();
+        let all = spread_membership(12);
+        let placement = Placement::new(64);
+        let mut moved = 0;
+        for page in 0..32 {
+            let ranked = placement.rank(all.clone(), &object(), PageNumber(page));
+            let newest = ranked.ordered[0].clone();
+            // `newest` arrives in version 2; the others were in version 1.
+            let before = Membership::validate(
+                racer_wire::control::MembershipVersion(1),
+                all.members()
+                    .iter()
+                    .filter(|m| m.node != newest)
+                    .cloned()
+                    .collect(),
+            )
+            .unwrap();
+            let chain = std::sync::Arc::new(
+                Membership::validate_with_predecessor(
+                    racer_wire::control::MembershipVersion(2),
+                    all.members().to_vec(),
+                    Some(&before),
+                )
+                .unwrap(),
+            );
+            let candidates = placement.rank(chain.clone(), &object(), PageNumber(page));
+            assert_eq!(candidates.ordered, ranked.ordered);
+            for requester in all.members() {
+                if candidates.ordered.contains(&requester.node) {
+                    continue;
+                }
+                let spread = spread_policy(&env, requester.node.clone(), ReplicaSelection::Spread);
+                let plain = spread
+                    .visit_order(&ranked, &object(), PageNumber(page))
+                    .ranks()
+                    .collect::<Vec<_>>();
+                let lineage = spread
+                    .visit_order(&candidates, &object(), PageNumber(page))
+                    .ranks()
+                    .collect::<Vec<_>>();
+                if plain[0] == 0 {
+                    // The newer rank 0 goes after the first older owner.
+                    let mut expected = plain.clone();
+                    expected[..2].rotate_left(1);
+                    assert_eq!(lineage, expected, "page {page}");
+                    moved += 1;
+                } else {
+                    assert_eq!(lineage, plain, "page {page}");
+                }
+                let primary =
+                    spread_policy(&env, requester.node.clone(), ReplicaSelection::Primary);
+                assert_eq!(
+                    primary
+                        .visit_order(&candidates, &object(), PageNumber(page))
+                        .ranks()
+                        .collect::<Vec<_>>(),
+                    vec![0, 1, 2]
+                );
+            }
+        }
+        assert!(moved > 0);
+    }
+
+    #[test]
+    fn spread_splits_first_choice_evenly_across_neighbor_replicas() {
+        let env = racer_io::Env::host();
+        // Four members form a complete graph, so every owner is a neighbor.
+        let membership = membership();
+        let placement = Placement::new(64);
+        let mut counts = [0usize; 3];
+        let mut total = 0;
+        for requester in membership.members() {
+            let policy = spread_policy(&env, requester.node.clone(), ReplicaSelection::Spread);
+            for page in 0..3000 {
+                let candidates = placement.rank(membership.clone(), &object(), PageNumber(page));
+                if candidates.ordered.contains(&requester.node) {
+                    continue;
+                }
+                assert!(
+                    candidates
+                        .ordered
+                        .iter()
+                        .all(|owner| membership.is_neighbor(&requester.node, owner))
+                );
+                let first = policy
+                    .visit_order(&candidates, &object(), PageNumber(page))
+                    .get(0)
+                    .unwrap();
+                counts[first] += 1;
+                total += 1;
+            }
+        }
+        assert!(total > 2000, "{total}");
+        for count in counts {
+            let share = count as f64 / total as f64;
+            assert!((0.28..0.39).contains(&share), "{counts:?}");
+        }
+    }
+
+    #[test]
+    fn spread_noncandidate_funds_out_of_order_owner_by_canonical_rank() {
+        let env = racer_io::Env::host();
+        futures::executor::block_on(async {
+            let membership = membership();
+            let placement = Placement::new(8);
+            let local = membership
+                .members()
+                .iter()
+                .find(|member| {
+                    !placement
+                        .rank(membership.clone(), &object(), PageNumber(0))
+                        .ordered
+                        .contains(&member.node)
+                })
+                .unwrap()
+                .node
+                .clone();
+            // Find a page whose spread order visits a non-primary owner first.
+            let probe = spread_policy(&env, local.clone(), ReplicaSelection::Spread);
+            let (page, candidates, order) = (0..256)
+                .map(PageNumber)
+                .find_map(|page| {
+                    let candidates = placement.rank(membership.clone(), &object(), page);
+                    if candidates.ordered.contains(&local) {
+                        return None;
+                    }
+                    let order = probe.visit_order(&candidates, &object(), page);
+                    (order.get(0) == Some(2)).then_some((page, candidates, order))
+                })
+                .expect("some page visits rank 2 first");
+            for selection in [ReplicaSelection::Primary, ReplicaSelection::Spread] {
+                let peers = Rc::new(FundedPeer::default());
+                let policy = CandidatePolicy::new(
+                    local.clone(),
+                    Rc::new(Placement::new(8)),
+                    Requester::scripted(env.ctx.clock.clone(), peers.clone(), FundedPeer::request),
+                    probe.credentials.clone(),
+                    probe.published.clone(),
+                    racer_io::WorkerCtx::host(),
+                    std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+                )
+                .with_replica_selection(selection);
+                let context = OriginContext {
+                    object: object(),
+                    metadata: None,
+                    authorization: None,
+                };
+                let scope = scope();
+                let mut budget = AcquisitionBudget::new(scope.deadline.0, 32);
+                let operation = PeerOperation::Page {
+                    page: crate::model::PageId {
+                        version: crate::model::ObjectVersion {
+                            object: object(),
+                            etag: crate::model::StrongEtag::test_value("v1"),
+                        },
+                        number: page,
+                    },
+                    mode: FetchMode::Acquire,
+                };
+                assert!(matches!(
+                    policy
+                        .resolve_with_budget(
+                            candidates.clone(),
+                            &context,
+                            operation,
+                            &scope,
+                            &mut budget
+                        )
+                        .await,
+                    Err(Error::Unavailable)
+                ));
+                let calls = peers.calls.borrow();
+                let visited: Vec<_> = calls.iter().map(|(to, ..)| to.clone()).collect();
+                let expected: Vec<usize> = match selection {
+                    ReplicaSelection::Primary => vec![0, 1, 2],
+                    ReplicaSelection::Spread => order.ranks().collect(),
+                };
+                assert_eq!(
+                    visited,
+                    expected
+                        .iter()
+                        .map(|rank| candidates.ordered[*rank].clone())
+                        .collect::<Vec<_>>()
+                );
+                assert!(calls.iter().all(|(_, copy, ..)| !copy));
+                if selection == ReplicaSelection::Spread {
+                    // Rank 2 visited first: it must be able to ask rank 0 to
+                    // acquire, probe rank 1, and then reach origin itself, over
+                    // failure routes (`owner_funding` less the exchange).
+                    let (_, _, attempts) = &calls[0];
+                    assert_eq!(*attempts, racer_core::read::walk::owner_funding(2) - 1);
+                } else {
+                    // Primary first: shared route, shared credits.
+                    assert!(!calls.is_empty());
+                }
+            }
+        });
+    }
+
+    /// Records each request's destination, mode, and route funding, then fails.
+    #[derive(Default)]
+    struct FundedPeer {
+        #[allow(clippy::type_complexity)]
+        calls: RefCell<Vec<(NodeId, bool, u32)>>,
+    }
+    impl FundedPeer {
+        fn request<'a>(
+            &'a self,
+            request: PeerRequest,
+            _: std::sync::Arc<crate::topology::Membership>,
+            _: &'a RequestScope,
+        ) -> Operation<'a, VerifiedResponse> {
+            Box::pin(async move {
+                let copy = matches!(
+                    request.operation,
+                    PeerOperation::Page {
+                        mode: FetchMode::CopyOnly,
+                        ..
+                    }
+                );
+                self.calls.borrow_mut().push((
+                    request.route.destination,
+                    copy,
+                    request.route.remaining_attempts,
+                ));
+                Err(Error::Unavailable)
+            })
+        }
+    }
+
+    #[test]
+    fn only_candidates_mint_authority_after_ordered_copy_probes() {
+        let env = racer_io::Env::host();
+        ordered_predecessor_probes(&env, 4);
+    }
+    fn ordered_predecessor_probes(env: &racer_io::Env, attempts: u32) {
+        let (membership, placement, context, scope, credentials) = fixture(env);
+        let ordered = placement
+            .rank(membership.clone(), &context.object, PageNumber(0))
+            .ordered;
+        let peer = Rc::new(ProbePeer {
+            calls: RefCell::new(vec![]),
+            error: Error::Unavailable,
+        });
+        let policy = CandidatePolicy::new(
+            ordered[2].clone(),
+            placement,
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
+            credentials,
+            Arc::new(crate::control::cell::PublicationCell::new(
+                crate::control::Snapshot::retention(2),
+            )),
+            racer_io::WorkerCtx::host(),
+            std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+        );
+        let candidates = policy.candidates(membership, &context.object, PageNumber(0));
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, attempts);
+        let result = futures::executor::block_on(policy.resolve_with_budget(
+            candidates,
+            &context,
+            PeerOperation::Metadata {
+                object: context.object.clone(),
+                selector: MetadataSelector::Fresh,
+                mode: FetchMode::Acquire,
+            },
+            &scope,
+            &mut budget,
+        ))
+        .unwrap();
+        let CandidateResolution::Origin(authority) = result else {
+            panic!("must grant third candidate after probes")
+        };
+        authority.validate(&context.object, PageNumber(0)).unwrap();
+        assert_eq!(
+            *peer.calls.borrow(),
+            vec![(ordered[0].clone(), true), (ordered[1].clone(), true)]
+        );
+        assert_eq!(budget.remaining_attempts(), attempts - 2);
+        assert_eq!(
+            authority.validate(&context.object, PageNumber(1)),
+            Err(Error::Unauthorized)
+        );
+    }
+    #[test]
+    fn noncandidate_never_gets_origin_and_auth_failure_is_not_miss_evidence() {
+        let env = racer_io::Env::host();
+        let (membership, placement, context, scope, credentials) = fixture(&env);
+        let peer = Rc::new(ProbePeer {
+            calls: RefCell::new(vec![]),
+            error: Error::Unauthorized,
+        });
+        let ordered = placement
+            .rank(membership.clone(), &context.object, PageNumber(0))
+            .ordered;
+        let policy = CandidatePolicy::new(
+            ordered[1].clone(),
+            placement.clone(),
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
+            credentials.clone(),
+            Arc::new(crate::control::cell::PublicationCell::new(
+                crate::control::Snapshot::retention(2),
+            )),
+            racer_io::WorkerCtx::host(),
+            std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+        );
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, 4);
+        let result = futures::executor::block_on(policy.resolve_with_budget(
+            policy.candidates(membership.clone(), &context.object, PageNumber(0)),
+            &context,
+            PeerOperation::Metadata {
+                object: context.object.clone(),
+                selector: MetadataSelector::Fresh,
+                mode: FetchMode::Acquire,
+            },
+            &scope,
+            &mut budget,
+        ));
+        // A rank 0 answer that failed verification no longer ends the read (it used to return
+        // `Unauthorized`), but it is still not miss evidence: the origin authority records it
+        // as transient, so an origin miss cannot claim absence.
+        let Ok(CandidateResolution::Origin(authority)) = result else {
+            panic!("rank 1 must fall through to origin")
+        };
+        assert_eq!(
+            authority.predecessor_evidence,
+            vec![ProbeOutcome::UnusableCopy]
+        );
+        assert_eq!(policy.origin_miss_error(&authority), Error::Unavailable);
+        let peer = Rc::new(ProbePeer {
+            calls: RefCell::new(vec![]),
+            error: Error::Unavailable,
+        });
+        let policy = CandidatePolicy::new(
+            NodeId("outside".into()),
+            placement,
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
+            credentials,
+            Arc::new(crate::control::cell::PublicationCell::new(
+                crate::control::Snapshot::retention(2),
+            )),
+            racer_io::WorkerCtx::host(),
+            std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+        );
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
+        let result = futures::executor::block_on(policy.resolve_with_budget(
+            policy.candidates(membership, &context.object, PageNumber(0)),
+            &context,
+            PeerOperation::Metadata {
+                object: context.object.clone(),
+                selector: MetadataSelector::Fresh,
+                mode: FetchMode::Acquire,
+            },
+            &scope,
+            &mut budget,
+        ));
+        assert!(matches!(result, Err(Error::Unavailable)));
+        assert_eq!(peer.calls.borrow().len(), 3);
+        assert!(peer.calls.borrow().iter().all(|(_, copy)| !copy));
+    }
+    /// One owner's failed exchange is that owner's failure, not the read's: errors without a
+    /// core counterpart (replay, stale flight, protocol mismatch) and failed verification move
+    /// the walk to the next owner instead of ending it as `Internal`.
+    #[test]
+    fn peer_exchange_failure_tries_next_owner() {
+        let env = racer_io::Env::host();
+        for error in [
+            Error::Replay,
+            Error::StaleFlight,
+            Error::Unauthorized,
+            Error::Internal,
+            Error::InvalidRequest,
+            Error::CorruptRecord,
+            Error::MissingKey,
+            Error::BadGateway,
+        ] {
+            let (membership, placement, context, scope, credentials) = fixture(&env);
+            let peer = Rc::new(ProbePeer {
+                calls: RefCell::new(vec![]),
+                error,
+            });
+            let policy = CandidatePolicy::new(
+                NodeId("outside".into()),
+                placement,
+                Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
+                credentials,
+                Arc::new(crate::control::cell::PublicationCell::new(
+                    crate::control::Snapshot::retention(2),
+                )),
+                racer_io::WorkerCtx::host(),
+                std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+            );
+            let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
+            let result = futures::executor::block_on(policy.resolve_with_budget(
+                policy.candidates(membership, &context.object, PageNumber(0)),
+                &context,
+                PeerOperation::Metadata {
+                    object: context.object.clone(),
+                    selector: MetadataSelector::Fresh,
+                    mode: FetchMode::Acquire,
+                },
+                &scope,
+                &mut budget,
+            ));
+            assert_eq!(peer.calls.borrow().len(), 3, "{error:?}");
+            assert!(
+                matches!(result, Err(Error::Unavailable)),
+                "{error:?}: {:?}",
+                result.err()
+            );
+        }
+        // The caller's own scope ending stays terminal.
+        let (membership, placement, context, scope, credentials) = fixture(&env);
+        let peer = Rc::new(ProbePeer {
+            calls: RefCell::new(vec![]),
+            error: Error::Canceled,
+        });
+        let policy = CandidatePolicy::new(
+            NodeId("outside".into()),
+            placement,
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
+            credentials,
+            Arc::new(crate::control::cell::PublicationCell::new(
+                crate::control::Snapshot::retention(2),
+            )),
+            racer_io::WorkerCtx::host(),
+            std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+        );
+        let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
+        let result = futures::executor::block_on(policy.resolve_with_budget(
+            policy.candidates(membership, &context.object, PageNumber(0)),
+            &context,
+            PeerOperation::Metadata {
+                object: context.object.clone(),
+                selector: MetadataSelector::Fresh,
+                mode: FetchMode::Acquire,
+            },
+            &scope,
+            &mut budget,
+        ));
+        assert_eq!(peer.calls.borrow().len(), 1);
+        assert!(matches!(result, Err(Error::Canceled)), "{:?}", result.err());
+    }
+
+    /// A failure before the request leaves this node is reported as not sent, so the walk does
+    /// not count it against the destination; a transport failure after handing it over is.
+    #[test]
+    fn exchange_reports_whether_the_request_was_sent() {
+        let env = racer_io::Env::host();
+        let (membership, placement, context, scope, credentials) = fixture(&env);
+        let peer = Rc::new(ProbePeer {
+            calls: RefCell::new(vec![]),
+            error: Error::Unavailable,
+        });
+        let policy = CandidatePolicy::new(
+            NodeId("outside".into()),
+            placement,
+            Requester::scripted(env.ctx.clock.clone(), peer.clone(), ProbePeer::request),
+            credentials,
+            Arc::new(crate::control::cell::PublicationCell::new(
+                crate::control::Snapshot::retention(2),
+            )),
+            racer_io::WorkerCtx::host(),
+            std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+        );
+        let destination = membership.members()[0].node.clone();
+        let operation = PeerOperation::Metadata {
+            object: context.object.clone(),
+            selector: MetadataSelector::Fresh,
+            mode: FetchMode::CopyOnly,
+        };
+        let exchange = || {
+            let mut budget = AcquisitionBudget::new(scope.deadline.0, 4);
+            let mut exchanged = Exchanged::default();
+            let result = futures::executor::block_on(policy.request_traced(
+                &membership,
+                &destination,
+                &context,
+                &operation,
+                FetchMode::CopyOnly,
+                &scope,
+                &mut budget,
+                1,
+                RequestMode::SharedRoute,
+                None,
+                &mut exchanged,
+            ));
+            (result.err(), exchanged.sent)
+        };
+        assert_eq!(exchange(), (Some(Error::Unavailable), true));
+        assert_eq!(peer.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn signed_failure_classification_preserves_auth_and_version_distinctions() {
+        let operation = PeerOperation::Metadata {
+            object: object(),
+            selector: MetadataSelector::Fresh,
+            mode: FetchMode::CopyOnly,
+        };
+        assert_eq!(
+            classify(&PeerResponse::OriginRejected, &operation, false),
+            Err(Error::OriginRejected)
+        );
+        assert_eq!(
+            classify(&PeerResponse::VersionUnavailable, &operation, false),
+            Ok(Some(ProbeOutcome::VersionUnavailable))
+        );
+        assert_eq!(
+            classify(&PeerResponse::Overloaded, &operation, false),
+            Ok(Some(ProbeOutcome::Overloaded))
+        );
+    }
+    #[test]
+    fn authoritative_absence_is_terminal_only_for_actual_fresh_acquire() {
+        let mut operation = PeerOperation::Metadata {
+            object: object(),
+            selector: MetadataSelector::Fresh,
+            mode: FetchMode::Acquire,
+        };
+        assert_eq!(
+            classify(&PeerResponse::NotFound, &operation, true),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            classify(&PeerResponse::NotFound, &operation, false),
+            Err(Error::Unauthorized)
+        );
+        assert_eq!(
+            classify(&PeerResponse::Miss, &operation, true),
+            Ok(Some(ProbeOutcome::CopyMiss))
+        );
+        if let PeerOperation::Metadata { selector, .. } = &mut operation {
+            *selector = MetadataSelector::Pinned(StrongEtag::test_value("old"));
+        }
+        assert_eq!(
+            classify(&PeerResponse::NotFound, &operation, true),
+            Err(Error::Unauthorized)
+        );
+    }
+    #[test]
+    fn metadata_copy_must_match_object_and_explicit_pin() {
+        let operation = PeerOperation::Metadata {
+            object: object(),
+            selector: MetadataSelector::Pinned(StrongEtag::test_value("v1")),
+            mode: FetchMode::CopyOnly,
+        };
+        let mut metadata = ObjectMetadata {
+            content_type: None,
+            version: ObjectVersion {
+                object: object(),
+                etag: StrongEtag::test_value("v1"),
+            },
+            length: 0,
+            expires_at: ExpiresAt::from_system_time(std::time::UNIX_EPOCH).unwrap(),
+        };
+        assert_eq!(
+            classify(&PeerResponse::Metadata(metadata.clone()), &operation, false),
+            Ok(None)
+        );
+        metadata.version.etag = StrongEtag::test_value("v2");
+        assert_eq!(
+            classify(&PeerResponse::Metadata(metadata.clone()), &operation, false),
+            Err(Error::CorruptRecord)
+        );
+        metadata.version.etag = StrongEtag::test_value("v1");
+        metadata.version.object.key = CacheKey([1; 32]);
+        assert_eq!(
+            classify(&PeerResponse::Metadata(metadata), &operation, false),
+            Err(Error::CorruptRecord)
+        );
+    }
+
+    struct RecordedPeer {
+        calls: RefCell<Vec<(NodeId, bool)>>,
+        error: Error,
+    }
+    impl RecordedPeer {
+        fn request<'a>(
+            &'a self,
+            request: PeerRequest,
+            _: std::sync::Arc<crate::topology::Membership>,
+            _scope: &'a RequestScope,
+        ) -> Operation<'a, VerifiedResponse> {
+            Box::pin(async move {
+                let copy = match request.operation {
+                    PeerOperation::Page { mode, .. } | PeerOperation::Metadata { mode, .. } => {
+                        matches!(mode, FetchMode::CopyOnly)
+                    }
+                    PeerOperation::Prefetch { .. } => false,
+                };
+                self.calls
+                    .borrow_mut()
+                    .push((request.route.destination, copy));
+                Err(self.error)
+            })
+        }
+    }
+    fn membership() -> std::sync::Arc<crate::topology::Membership> {
+        use crate::topology::Member;
+        use crate::topology::Membership;
+        use racer_wire::control::MembershipVersion;
+        std::sync::Arc::new(
+            Membership::validate(
+                MembershipVersion(1),
+                (0..4)
+                    .map(|i| Member {
+                        node: NodeId(format!("22222222-2222-4222-8222-{i:012}")),
+                        shares: std::num::NonZeroU32::new(4).unwrap(),
+                        peer_endpoint: format!("127.0.0.1:{}", 8000 + i),
+                        rails: vec![],
+                        site: String::new(),
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        )
+    }
+    fn policy(env: &racer_io::Env, node: NodeId, peers: Rc<RecordedPeer>) -> CandidatePolicy {
+        use racer_crypto::identity::KeyEpochs;
+        use racer_crypto::identity::Keyring;
+        let config = crate::test_support::cluster::config(false);
+        let admission = Rc::new(flow_control::Quotas::new(
+            crate::admission::AdmissionPolicy::new(config.limits),
+        ));
+        let keys = Rc::new(Keyring::new(
+            config.cluster,
+            node.clone(),
+            std::sync::Arc::new(KeyEpochs::with_clock(crate::enrollment::wall_clock(
+                &racer_io::Clock::host(),
+            ))),
+        ));
+        CandidatePolicy::new(
+            node,
+            Rc::new(Placement::new(8)),
+            Requester::scripted(env.ctx.clock.clone(), peers, RecordedPeer::request),
+            Rc::new(CredentialCrypto::new(
+                keys,
+                admission,
+                racer_io::WorkerCtx::host().rng,
+            )),
+            Arc::new(crate::control::cell::PublicationCell::new(
+                crate::control::Snapshot::retention(2),
+            )),
+            racer_io::WorkerCtx::host(),
+            std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+        )
+    }
+    fn scope() -> RequestScope {
+        RequestScope::host(
+            crate::model::RequestId([7; 16]),
+            Instant::now() + std::time::Duration::from_secs(60),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn ownership_weak_callback_releases_network_reclamation_graph_and_is_neutral_after_drop() {
+        use crate::memory::{BufferPool, MemoryCache};
+        use crate::peer::forwarding::Forwarding;
+        use crate::peer::protocol::{SecurityCodec, Signatures};
+        use crate::peer::transport::Transfers;
+        use crate::store::page_table::PageTable;
+        use racer_crypto::identity::{Certificates, KeyEpochs, Keyring};
+        let env = racer_io::Env::host();
+
+        for _ in 0..3 {
+            let config = crate::test_support::cluster::config(false);
+            let admission = Rc::new(flow_control::Quotas::new(
+                crate::admission::AdmissionPolicy::new(config.limits.clone()),
+            ));
+            let reactor = Rc::new(crate::runtime::Reactor::new(admission.clone(), &env));
+            let keys = Rc::new(Keyring::new(
+                config.cluster.clone(),
+                config.node.clone(),
+                Arc::new(KeyEpochs::with_clock(crate::enrollment::wall_clock(
+                    &racer_io::Clock::host(),
+                ))),
+            ));
+            let published = crate::test_support::published_membership(Arc::new(
+                crate::topology::Membership::validate(
+                    racer_wire::control::MembershipVersion(1),
+                    vec![crate::topology::Member {
+                        node: config.node.clone(),
+                        shares: std::num::NonZeroU32::new(1).unwrap(),
+                        peer_endpoint: "127.0.0.1:7443".into(),
+                        rails: vec![],
+                        site: String::new(),
+                    }],
+                )
+                .unwrap(),
+            ));
+            let availability = Rc::new(crate::control::Availability::new(
+                published.clone(),
+                keys.clone(),
+            ));
+            let buffers = BufferPool::new(admission.clone());
+            let memory = Rc::new(MemoryCache::new(buffers.clone(), availability.clone()));
+            let index = Rc::new(PageTable::new(
+                crate::model::WorkerId(0),
+                1,
+                availability.clone(),
+                racer_io::Clock::host(),
+            ));
+            let writer = Rc::new(crate::store::StoreWriter::new(
+                index,
+                Rc::new(page_alloc::Segments::new(config.segment_bytes.unwrap())),
+                Rc::new(page_alloc::Slab::new(
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("target/ownership-unopened-slab"),
+                    config.slab_bytes.unwrap(),
+                    config.segment_bytes.unwrap(),
+                    crate::model::PAGE_BYTES as usize + crate::store::MAX_HEADER_BYTES + 16,
+                )),
+                admission.clone(),
+                reactor.clone(),
+                buffers.clone(),
+                availability,
+            ));
+            let retention = writer.retention();
+            let weak_writer = Rc::downgrade(&writer);
+            let weak_memory = Rc::downgrade(&memory);
+            let weak_retention = Rc::downgrade(&retention);
+            let http = Rc::new(crate::http::new_pool(reactor.clone(), admission.clone(), 1));
+            let io = Rc::new(crate::http::new_io(
+                reactor,
+                crate::http::Codec::new(crate::peer::protocol::MAX_ENVELOPE_HEAD),
+                admission.clone(),
+                crate::model::PAGE_BYTES + 16,
+            ));
+            let signatures = Rc::new(Signatures::new(
+                keys.clone(),
+                Rc::new(Certificates::new(config.cluster, keys.clone())),
+                racer_io::WorkerCtx::host(),
+            ));
+            // Real network requester/transport plus the same strong reclamation
+            // captures as production. No I/O or slab file is opened in this test.
+            let transfers = Rc::new(
+                Transfers::new(
+                    http,
+                    io,
+                    admission.clone(),
+                    Rc::new(SecurityCodec::new(admission.clone(), buffers)),
+                    signatures.clone(),
+                )
+                .with_reclamation(move |cache, bytes| {
+                    memory.reclaim_idle(
+                        crate::admission::ResourceClass::Ciphertext,
+                        Some(cache),
+                        bytes,
+                        |page, ciphertext| writer.discard_idle_copy(page, ciphertext),
+                    );
+                    writer.reclaim_ciphertext(Some(cache), bytes);
+                }),
+            );
+            let requester = Rc::new(Requester::new(
+                Rc::new(crate::topology::Paths::new(Rc::new(
+                    crate::topology::LinkHealth::on(env.ctx.clock.clone()),
+                ))),
+                Rc::new(Forwarding::new(signatures)),
+                transfers,
+                Rc::new(
+                    crate::peer::PeerNetwork::new(
+                        config.node.clone(),
+                        published.clone(),
+                        racer_io::Clock::host(),
+                    )
+                    .unwrap(),
+                ),
+            ));
+            let policy = Rc::new(CandidatePolicy::new(
+                config.node,
+                Rc::new(Placement::new(1)),
+                requester,
+                Rc::new(CredentialCrypto::new(
+                    keys,
+                    admission,
+                    racer_io::WorkerCtx::host().rng,
+                )),
+                published,
+                racer_io::WorkerCtx::host(),
+                std::rc::Rc::new(crate::drivers::DriverQueue::new(1024)),
+            ));
+            let weak_policy = Rc::downgrade(&policy);
+            let callback = policy.ownership_callback();
+            retention.set_ownership(callback.clone());
+            let page = crate::model::PageId {
+                version: ObjectVersion {
+                    object: object(),
+                    etag: StrongEtag::test_value("v1"),
+                },
+                number: PageNumber(0),
+            };
+            assert!(callback(&page));
+            assert_eq!(Rc::strong_count(&policy), 1);
+            drop(retention);
+            assert!(weak_retention.upgrade().is_some());
+            drop(policy);
+            assert!(weak_policy.upgrade().is_none());
+            assert!(weak_writer.upgrade().is_none());
+            assert!(weak_memory.upgrade().is_none());
+            assert!(weak_retention.upgrade().is_none());
+            assert!(!callback(&page));
+        }
+    }
+    #[test]
+    fn backup_probes_only_predecessors_in_order_before_scoped_origin_authority() {
+        let env = racer_io::Env::host();
+        ordered_predecessor_probes(&env, 3);
+    }
+    #[test]
+    fn noncandidate_acquires_from_candidates_and_never_mints_origin_authority() {
+        let env = racer_io::Env::host();
+        futures::executor::block_on(async {
+            let membership = membership();
+            let candidates = Placement::new(8).rank(membership.clone(), &object(), PageNumber(0));
+            let local = membership
+                .members()
+                .iter()
+                .find(|member| !candidates.ordered.contains(&member.node))
+                .unwrap()
+                .node
+                .clone();
+            let peers = Rc::new(RecordedPeer {
+                calls: RefCell::new(vec![]),
+                error: Error::Unavailable,
+            });
+            let policy = policy(&env, local, peers.clone());
+            let context = OriginContext {
+                object: object(),
+                metadata: None,
+                authorization: None,
+            };
+            let scope = scope();
+            let mut budget = AcquisitionBudget::new(scope.deadline.0, 16);
+            let operation = PeerOperation::Metadata {
+                object: object(),
+                selector: MetadataSelector::Fresh,
+                mode: FetchMode::Acquire,
+            };
+            assert!(matches!(
+                policy
+                    .resolve_with_budget(candidates, &context, operation, &scope, &mut budget)
+                    .await,
+                Err(Error::Unavailable)
+            ));
+            assert_eq!(peers.calls.borrow().len(), 3);
+            assert!(peers.calls.borrow().iter().all(|(_, copy)| !copy));
+        });
+    }
+    #[test]
+    fn peer_auth_failure_is_not_predecessor_miss_evidence() {
+        let env = racer_io::Env::host();
+        futures::executor::block_on(async {
+            let candidates = Placement::new(8).rank(membership(), &object(), PageNumber(0));
+            let peers = Rc::new(RecordedPeer {
+                calls: RefCell::new(vec![]),
+                error: Error::Unauthorized,
+            });
+            let policy = policy(&env, candidates.ordered[1].clone(), peers.clone());
+            let context = OriginContext {
+                object: object(),
+                metadata: None,
+                authorization: None,
+            };
+            let scope = scope();
+            let mut budget = AcquisitionBudget::new(scope.deadline.0, 3);
+            let operation = PeerOperation::Metadata {
+                object: object(),
+                selector: MetadataSelector::Fresh,
+                mode: FetchMode::Acquire,
+            };
+            // Formerly terminal `Unauthorized`; now the walk moves on, recording the failure as
+            // transient evidence rather than a miss.
+            let Ok(CandidateResolution::Origin(authority)) = policy
+                .resolve_with_budget(candidates, &context, operation, &scope, &mut budget)
+                .await
+            else {
+                panic!("rank 1 must fall through to origin")
+            };
+            assert_eq!(
+                authority.predecessor_evidence,
+                vec![ProbeOutcome::UnusableCopy]
+            );
+            assert_eq!(policy.origin_miss_error(&authority), Error::Unavailable);
+            assert_eq!(peers.calls.borrow().len(), 1);
+        });
+    }
+    #[test]
+    fn origin_version_miss_cannot_claim_absence_when_predecessor_was_unreachable() {
+        let env = racer_io::Env::host();
+        let membership = membership();
+        let ranked = Placement::new(8).rank(membership.clone(), &object(), PageNumber(0));
+        let peers = Rc::new(RecordedPeer {
+            calls: RefCell::new(vec![]),
+            error: Error::Unavailable,
+        });
+        let policy = policy(&env, ranked.ordered[1].clone(), peers);
+        let mut authority = OriginAuthority {
+            diagnostic: CandidateTrail::default(),
+            membership,
+            node: ranked.ordered[1].clone(),
+            object: object(),
+            page: PageNumber(0),
+            predecessor_evidence: vec![ProbeOutcome::Unreachable],
+            rank: 1,
+            local: false,
+        };
+        assert_eq!(policy.origin_miss_error(&authority), Error::Unavailable);
+        authority.predecessor_evidence = vec![ProbeOutcome::CopyMiss];
+        assert_eq!(
+            policy.origin_miss_error(&authority),
+            Error::VersionUnavailable
+        );
+    }
+}

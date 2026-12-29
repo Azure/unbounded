@@ -6,7 +6,7 @@ description: "Deep dive into unbounded-net system design, dataplane, data flows,
 
 This document provides a detailed overview of unbounded-net's architecture,
 components, and their interactions. For a conceptual introduction, see the
-[Networking Concepts]({{< relref "concepts/networking" >}}) page.
+[Networking Concepts](https://unbounded-cloud.io/concepts/networking/) page.
 
 ## System Overview
 
@@ -108,8 +108,9 @@ with the `manageCniPlugin` field.
 ### Configuring the Primary Site
 
 For the Site that maps to your existing cluster, set `manageCniPlugin: false`.
-This automatically disables pod CIDR assignment for that site regardless of the
-`assignmentEnabled` value on individual `podCidrAssignments` rules. The
+This disables pod CIDR assignment by default. An explicit
+`assignmentEnabled: true` on a `podCidrAssignments` rule still enables assignment
+without managing the existing CNI. The
 `podCidrAssignments` block is still required: it defines the CIDR ranges that the
 other sites and gateways use to route traffic back to the primary cluster's pods.
 
@@ -125,7 +126,7 @@ spec:
   # config or mesh same-site nodes, and pod CIDR assignment is disabled.
   manageCniPlugin: false
   podCidrAssignments:
-      # Pod CIDR assignment is disabled by manageCniPlugin: false, but the CIDR
+      # Omitted assignmentEnabled inherits false, but the CIDR
       # range is still declared so other sites can route to these pods.
     - cidrBlocks:
         - "10.244.0.0/16"
@@ -133,7 +134,7 @@ spec:
 
 When initializing the site with the CLI, pass `--manage-cni-plugin=false` so the
 generated Site resource is configured the same way. See the
-[Bring Your Own Cluster]({{< relref "guides/existing-cluster" >}}) guide for the
+[Bring Your Own Cluster](https://unbounded-cloud.io/guides/existing-cluster/) guide for the
 end-to-end workflow.
 
 ### Division of Responsibilities
@@ -181,7 +182,7 @@ The `tunnelProtocol` field on CRD specs controls selection. When set to `Auto`
 **security-wins rule** ensures that if any scope explicitly sets `WireGuard`,
 the link uses WireGuard regardless of other scopes.
 
-See [Routing Flows]({{< relref "reference/networking/routing-flows" >}}) for
+See [Routing Flows](https://unbounded-cloud.io/reference/networking/routing-flows/) for
 the full protocol selection algorithm.
 
 ## Tunnel Dataplane
@@ -249,9 +250,10 @@ and upserts desired entries, keeping IPv4 and IPv6 tries synchronized.
 ### Gateway Health Checks
 
 Node agents send UDP probes over WireGuard tunnels at configurable intervals
-(default 1s). Failure detection uses `detectMultiplier * max(transmitInterval,
-receiveInterval)`. On failure, route metrics are increased to deprioritize
-unhealthy paths. On recovery, metrics are restored.
+(default 15s). Failure detection uses `detectMultiplier * max(transmitInterval,
+receiveInterval)`, which is 45s with the default multiplier of 3. On failure,
+route metrics are increased to deprioritize unhealthy paths. On recovery,
+metrics are restored.
 
 ### Status Aggregation
 
@@ -328,11 +330,11 @@ single-gateway failures.
 
 ## Next Steps
 
-- **[Custom Resources]({{< relref "reference/networking/custom-resources" >}})** --
+- **[Custom Resources](https://unbounded-cloud.io/reference/networking/custom-resources/)** --
   Full CRD specifications.
-- **[Configuration]({{< relref "reference/networking/configuration" >}})** --
+- **[Configuration](https://unbounded-cloud.io/reference/networking/configuration/)** --
   All flags and settings.
-- **[Routing Flows]({{< relref "reference/networking/routing-flows" >}})** --
+- **[Routing Flows](https://unbounded-cloud.io/reference/networking/routing-flows/)** --
   Packet-level routing details.
-- **[Operations]({{< relref "reference/networking/operations" >}})** --
+- **[Operations](https://unbounded-cloud.io/reference/networking/operations/)** --
   Deployment and troubleshooting.

@@ -333,7 +333,7 @@ also resets `rp_filter` on remaining interfaces when an interface is deleted, so
 Without this, the kernel drops decapsulated packets because their source IP
 (an overlay pod IP) is not reachable via the interface they arrived on.
 
-See `cmd/unbounded-net-node/ebpf_geneve_config.go:disableRPFilter()`, which is
+See `cmd/net/unbounded-net-node/ebpf_geneve_config.go:disableRPFilter()`, which is
 called from all tunnel datapaths (eBPF, kernel GENEVE, kernel VXLAN). Writes go
 through `/proc/1/root/proc/sys/` to bypass the container procfs overlay.
 
@@ -355,7 +355,7 @@ This is critical because:
   decapsulated frame (wrong destination MAC).
 
 Both the BPF program (`derive_mac_from_ipv4()` in `bpf/unbounded_encap.c`) and
-the Go control plane (`TunnelMACFromIP()` in `internal/net/ebpf/tunnel_map.go`) must
+the Go control plane (`TunnelMACFromIP()` in `cmd/net/internal/ebpf/tunnel_map.go`) must
 produce identical values.
 
 For IPv6 underlay, the last 4 bytes of the IPv6 address are used:
@@ -389,8 +389,8 @@ Instead:
 This ensures that during the reconcile window, all tunnel destinations are
 consistent and no stale entries cause misdirected packets.
 
-See `cmd/unbounded-net-node/site_watch_reconcile.go` and
-`internal/net/ebpf/tunnel_map.go:Reconcile()`.
+See `cmd/net/unbounded-net-node/site_watch_reconcile.go` and
+`cmd/net/internal/ebpf/tunnel_map.go:Reconcile()`.
 
 #### BPF ECMP: Multi-Nexthop with HRW Hashing
 
@@ -579,11 +579,11 @@ returns `WireGuard`.
 | Area                     | File                                                      |
 |--------------------------|-----------------------------------------------------------|
 | BPF program              | `bpf/unbounded_encap.c`                                   |
-| BPF map management       | `internal/net/ebpf/tunnel_map.go`                                  |
-| eBPF tunnel setup        | `cmd/unbounded-net-node/ebpf_geneve_config.go`            |
-| WireGuard config         | `cmd/unbounded-net-node/wireguard_config.go`              |
+| BPF map management       | `cmd/net/internal/ebpf/tunnel_map.go`                                  |
+| eBPF tunnel setup        | `cmd/net/unbounded-net-node/ebpf_geneve_config.go`            |
+| WireGuard config         | `cmd/net/unbounded-net-node/wireguard_config.go`              |
 | Gateway policy routing   | `pkg/netlink/gateway_policy_manager.go`                   |
 | Route manager            | `pkg/netlink/route_manager.go`                            |
-| Protocol selection       | `cmd/unbounded-net-node/encapsulation.go`                 |
-| Reconcile orchestration  | `cmd/unbounded-net-node/site_watch_reconcile.go`          |
+| Protocol selection       | `cmd/net/unbounded-net-node/encapsulation.go`                 |
+| Reconcile orchestration  | `cmd/net/unbounded-net-node/site_watch_reconcile.go`          |
 | CRD types                | `pkg/apis/unboundednet/v1alpha1/types.go`                 |

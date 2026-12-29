@@ -7,10 +7,14 @@
 # Handles all setup (Kind cluster, networking, VM, bridge attachment) and
 # runs the full linear test sequence end-to-end. Cleans up on exit.
 #
-# Test flow:
-#   1. Start node without Machine CR (agent self-registers)
-#   2. Wait for node to become Ready and validate Machine CR + workload
-#   3. Reset, rejoin, validate again
+# Scenario definitions are shared with CI in e2e.py. E2E_SUITE selects a focused
+# suite; the default runs lifecycle followed by configuration scenarios.
+#
+# ISOLATION_MODE (nspawn, none or container) selects where the node stack runs
+# and is passed to the bootstrap as --isolation, together with
+# --experimental-container-isolation. Unset keeps the default nspawn behavior.
+# Use E2E_SUITE=isolation-operations with any mode, and
+# E2E_SUITE=isolation-matrix with it unset. See README.md.
 #
 # Prerequisites (Fedora):
 #   sudo dnf install -y qemu-system-x86 qemu-img genisoimage iptables docker-ce docker-ce-cli containerd.io
@@ -62,6 +66,17 @@ export VM_IP="${VM_IP:-${VM_SUBNET}.10}"
 export AGENT_MACHINE_NAME="${AGENT_MACHINE_NAME:-agent-e2e}"
 export AGENT_DEBUG="${AGENT_DEBUG:-}"
 export KIND_EXPERIMENTAL_PROVIDER="${KIND_EXPERIMENTAL_PROVIDER:-docker}"
+
+# Every kubectl, kind and e2e.py call uses the Kind cluster's own kubeconfig,
+# never the user's default one: its current-context can change under a running
+# suite (another shell, another session) and send the suite's bootstrap tokens
+# and Machines to a real cluster. kind writes the cluster's context here, and
+# e2e.py rewrites the same file from `kind get kubeconfig` and checks it.
+KIND_CONTEXT="kind-${KIND_CLUSTER_NAME}"
+export KUBECONFIG="${E2E_KUBECONFIG:-${REPO_ROOT}/tmp/e2e-kind/${KIND_CLUSTER_NAME}.kubeconfig}"
+mkdir -p "$(dirname "${KUBECONFIG}")"
+
+python3 -m unittest discover -s "${REPO_ROOT}/hack/agent/e2e-kind" -p 'test_*.py'
 
 BRIDGE="virbr-e2e"
 KIND_CONTAINER="${KIND_CLUSTER_NAME}-control-plane"
@@ -136,10 +151,14 @@ cleanup_forwarding() {
 }
 
 cleanup() {
+    if [[ "${KEEP_ENV:-0}" == "1" ]]; then
+        info "KEEP_ENV=1: preserving VM/cluster for inspection"
+        return
+    fi
     info "Running cleanup..."
     cleanup_forwarding "${BRIDGE}"
     python3 "$E2E" "${E2E_ARGS[@]}" cleanup 2>/dev/null || true
-    kind delete cluster --name "${KIND_CLUSTER_NAME}" 2>/dev/null || true
+    kind delete cluster --name "${KIND_CLUSTER_NAME}" --kubeconfig "${KUBECONFIG}" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -177,10 +196,28 @@ info "All preflight checks passed"
 # ---------------------------------------------------------------------------
 if kind get clusters 2>/dev/null | grep -qx "${KIND_CLUSTER_NAME}"; then
     info "Kind cluster '${KIND_CLUSTER_NAME}' already exists, reusing"
+    if [[ -z "${E2E_KUBECONFIG:-}" ]]; then
+        kind get kubeconfig --name "${KIND_CLUSTER_NAME}" > "${KUBECONFIG}.tmp"
+        chmod 0600 "${KUBECONFIG}.tmp"
+        mv "${KUBECONFIG}.tmp" "${KUBECONFIG}"
+    fi
 else
     info "Creating Kind cluster '${KIND_CLUSTER_NAME}'..."
-    kind create cluster --name "${KIND_CLUSTER_NAME}"
+    # Wait for the node to be Ready, as CI's kind-action does. The bridge is
+    # attached and kindnet patched next; doing that before kindnet has written
+    # its CNI config can leave the node without one, and setup then times out
+    # waiting for controllers that cannot be scheduled.
+    kind create cluster --name "${KIND_CLUSTER_NAME}" --kubeconfig "${KUBECONFIG}" --wait 2m
 fi
+
+# Refuse to touch a cluster that is not this Kind cluster.
+contexts="$(kubectl config get-contexts -o name 2>/dev/null || true)"
+current="$(kubectl config current-context 2>/dev/null || true)"
+if [[ "${contexts}" != "${KIND_CONTEXT}" || "${current}" != "${KIND_CONTEXT}" ]]; then
+    error "kubeconfig ${KUBECONFIG} must hold only context ${KIND_CONTEXT} and use it; it holds [${contexts//$'\n'/ }], current '${current}'"
+    exit 1
+fi
+info "Using kubeconfig ${KUBECONFIG} (context ${KIND_CONTEXT})"
 
 # ---------------------------------------------------------------------------
 # Kind networking for VM
@@ -202,13 +239,17 @@ setup_forwarding "${BRIDGE}"
 # of the hostname (which is unresolvable from the VM).
 info "Patching kindnet DaemonSet..."
 PATCH="{\"spec\":{\"template\":{\"spec\":{\"containers\":[{\"name\":\"kindnet-cni\",\"env\":[{\"name\":\"CONTROL_PLANE_ENDPOINT\",\"value\":\"${KIND_IP}:6443\"}]}]}}}}"
-kubectl -n kube-system patch daemonset kindnet --type=strategic -p "${PATCH}"
-kubectl -n kube-system rollout status daemonset/kindnet --timeout=60s
+kubectl --context "${KIND_CONTEXT}" -n kube-system patch daemonset kindnet --type=strategic -p "${PATCH}"
+kubectl --context "${KIND_CONTEXT}" -n kube-system rollout status daemonset/kindnet --timeout=60s
 
 # ---------------------------------------------------------------------------
 # QEMU VM
 # ---------------------------------------------------------------------------
-python3 "$E2E" "${E2E_ARGS[@]}" create-vm
+if [[ "${E2E_SUITE:-all}" == "configuration" || "${E2E_SUITE:-all}" == "setup" ]]; then
+    python3 "$E2E" "${E2E_ARGS[@]}" create-vm-bridge
+else
+    python3 "$E2E" "${E2E_ARGS[@]}" create-vm
+fi
 
 # Attach Kind container to VM bridge via a veth pair so that the VM
 # subnet is directly reachable at L2.
@@ -233,49 +274,30 @@ fi
 python3 "$E2E" "${E2E_ARGS[@]}" configure-kind-node-ip
 
 # ---------------------------------------------------------------------------
-# Install Machine CRD
+# Shared controller setup
 # ---------------------------------------------------------------------------
-python3 "$E2E" "${E2E_ARGS[@]}" install-machine-crd
+python3 "$E2E" "${E2E_ARGS[@]}" run-suite --suite setup
 
 # ---------------------------------------------------------------------------
-# Initial join: agent self-registers Machine CR
+# Shared suites
 # ---------------------------------------------------------------------------
-echo ""
-echo "============================================"
-echo "  Phase 1: Initial join (no pre-existing CR)"
-echo "============================================"
-echo ""
-
-python3 "$E2E" "${E2E_ARGS[@]}" run-agent
-python3 "$E2E" "${E2E_ARGS[@]}" wait-for-node
-python3 "$E2E" "${E2E_ARGS[@]}" validate-host-nspawn-distro
-python3 "$E2E" "${E2E_ARGS[@]}" validate-node-config
-python3 "$E2E" "${E2E_ARGS[@]}" dump-persisted-agent-config
-python3 "$E2E" "${E2E_ARGS[@]}" validate-kube-proxy
-python3 "$E2E" "${E2E_ARGS[@]}" validate-machine-cr-created
-python3 "$E2E" "${E2E_ARGS[@]}" validate-workload
-
-# ---------------------------------------------------------------------------
-# Reset and rejoin
-# ---------------------------------------------------------------------------
-echo ""
-echo "============================================"
-echo "  Phase 2: Reset and rejoin"
-echo "============================================"
-echo ""
-
-python3 "$E2E" "${E2E_ARGS[@]}" reset-agent
-python3 "$E2E" "${E2E_ARGS[@]}" delete-machine-cr
-
-python3 "$E2E" "${E2E_ARGS[@]}" ensure-kind-bridge
-python3 "$E2E" "${E2E_ARGS[@]}" run-agent
-python3 "$E2E" "${E2E_ARGS[@]}" wait-for-node
-python3 "$E2E" "${E2E_ARGS[@]}" validate-host-nspawn-distro
-python3 "$E2E" "${E2E_ARGS[@]}" validate-node-config
-python3 "$E2E" "${E2E_ARGS[@]}" dump-persisted-agent-config
-python3 "$E2E" "${E2E_ARGS[@]}" validate-kube-proxy
-python3 "$E2E" "${E2E_ARGS[@]}" validate-machine-cr-created
-python3 "$E2E" "${E2E_ARGS[@]}" validate-workload
+if [[ "${E2E_SUITE:-all}" != "all" ]]; then
+    if [[ "${E2E_SUITE}" != "setup" ]]; then
+        python3 "$E2E" "${E2E_ARGS[@]}" run-suite --suite "${E2E_SUITE}"
+    fi
+    exit
+fi
+python3 "$E2E" "${E2E_ARGS[@]}" run-suite --suite lifecycle
+python3 "$E2E" "${E2E_ARGS[@]}" retire-lifecycle-vm
+python3 "$E2E" "${E2E_ARGS[@]}" launch-vm
+python3 "$E2E" "${E2E_ARGS[@]}" run-suite --suite fresh-bootstrap
+python3 "$E2E" "${E2E_ARGS[@]}" retire-lifecycle-vm
+# Its scenarios supply their own agent, which an Ignition host never boots.
+if [[ "${HOST_BASE_OS:-}" == "acl" ]]; then
+    echo "Skipping the configuration suite, which does not run on Azure Container Linux"
+else
+    python3 "$E2E" "${E2E_ARGS[@]}" run-suite --suite configuration
+fi
 
 # ---------------------------------------------------------------------------
 # Done (cleanup runs via trap)

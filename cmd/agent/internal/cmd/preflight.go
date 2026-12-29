@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Azure/unbounded/cmd/agent/internal/installstate"
 	"github.com/Azure/unbounded/internal/provision"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/phases/host"
@@ -28,11 +29,20 @@ type preflightHandler struct {
 	failOnWarnings        bool
 	output                string
 	writer                io.Writer
+	checks                []preflight.Checker
+	overrides             *configOverrides
+	// installation is the install-state store admission reads. Nil means the
+	// host's default store; tests point it at a temporary directory.
+	installation *installstate.Store
 }
 
 func newCmdPreflight(cmdCtx *CommandContext) *cobra.Command {
 	handler := &preflightHandler{cmdCtx: cmdCtx, writer: os.Stdout}
 
+	return handler.command()
+}
+
+func (handler *preflightHandler) command() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "preflight",
 		Short: "Run non-mutating preflight checks",
@@ -43,6 +53,7 @@ func newCmdPreflight(cmdCtx *CommandContext) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&handler.configPath, "config", "", "Path to agent config file")
+	handler.overrides = addIsolationFlag(cmd)
 	cmd.Flags().StringSliceVar(
 		&handler.ignorePreflightErrors,
 		"ignore-preflight-errors",
@@ -68,7 +79,12 @@ func (h *preflightHandler) execute(ctx context.Context) error {
 		}
 	}
 
-	cfg, err := loadConfig(logger)
+	var overrides configOverrides
+	if h.overrides != nil {
+		overrides = *h.overrides
+	}
+
+	cfg, err := loadConfigWith(logger, overrides)
 	if err != nil {
 		return err
 	}
@@ -77,12 +93,33 @@ func (h *preflightHandler) execute(ctx context.Context) error {
 		return fmt.Errorf("validate agent config: %w", err)
 	}
 
+	id, err := bootstrapIdentity(cfg)
+	if err != nil {
+		return err
+	}
+
+	installation := h.installation
+	if installation == nil {
+		installation = installstate.DefaultStore()
+	}
+
+	_, disposition, err := installstate.Admit(installation, id.MachineName, id.ConfigFingerprint)
+	if err != nil {
+		return err
+	}
+
+	if disposition == installstate.AlreadyComplete {
+		// Admission is non-mutating. start rechecks ownership under lock before
+		// verifying or repairing daemon assets, without the original artifacts.
+		return h.writeReport(preflight.Report{})
+	}
+
 	downloads, _, err := provision.ResolveDownloadOverridesWithOfflineArtifacts(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("resolve download overrides: %w", err)
 	}
 
-	goalState, err := goalstates.ResolveMachine(
+	goalState, err := goalstates.ResolveMachineForPreflight(
 		logger,
 		&cfg.AgentConfig,
 		goalstates.NSpawnMachineKube1,
@@ -92,11 +129,28 @@ func (h *preflightHandler) execute(ctx context.Context) error {
 		return fmt.Errorf("resolve goal state: %w", err)
 	}
 
-	checks := preflight.Flatten(
-		host.Preflight(logger, cfg.AgentConfig, goalState),
-		nodestart.Preflight(logger, cfg.AgentConfig, goalState),
-		rootfs.Preflight(logger, cfg.AgentConfig, goalState),
-	)
+	checks := h.checks
+	if checks == nil {
+		checks = preflight.Flatten(
+			host.Preflight(logger, cfg.AgentConfig, goalState),
+			nodestart.Preflight(logger, cfg.AgentConfig, goalState),
+			rootfs.Preflight(logger, cfg.AgentConfig, goalState),
+		)
+	}
+
+	if disposition == installstate.Resume {
+		// A resumed installation owns the artifacts a clean host must not have.
+		// Bind addresses remain checked, and accept only owned listeners.
+		var filtered []preflight.Checker
+
+		for _, check := range checks {
+			if check.Name() != host.CheckExistingDeploymentName {
+				filtered = append(filtered, check)
+			}
+		}
+
+		checks = filtered
+	}
 
 	opts := preflight.Options{
 		IgnoreErrors:   h.ignorePreflightErrors,
@@ -104,6 +158,10 @@ func (h *preflightHandler) execute(ctx context.Context) error {
 	}
 	report := preflight.Run(ctx, checks, opts)
 
+	return h.writeReport(report)
+}
+
+func (h *preflightHandler) writeReport(report preflight.Report) error {
 	switch strings.ToLower(h.output) {
 	case "", "text":
 		if err := writePreflightText(h.writer, report); err != nil {

@@ -38,6 +38,9 @@ EOF
 # Store the BMC's Redfish password
 kubectl create secret generic bmc-node-01-pass --from-literal=password=example-password
 
+# Review the observed BMC certificate fingerprint and pin it
+kubectl unbounded machine trust node-01
+
 # Repave the node via PXE
 kubectl unbounded machine repave node-01
 ```
@@ -120,10 +123,33 @@ A mostly-trusted network between the controller and the bare metal hosts is
 assumed. Bootstrap tokens (Kubernetes ServiceAccount tokens) are issued to
 nodes based on source IP - the controller looks up the Machine whose NIC
 matches the requesting IP and issues a short-lived token for that node.
+The source IP is the direct TCP peer address. `X-Forwarded-For`, `X-Real-IP`,
+and `Forwarded` headers are ignored, so metalman is not supported behind an
+HTTP proxy.
 
 Bootstrap tokens are delivered using the standard TPM 2.0 credential encryption workflow.
 The client's endorsement key (EK) public key is stored in `status.tpm.ekPublicKey` when first seen.
 So it's possible to prove that the bootstrap token was delivered only to trusted hosts.
+
+Before returning the token, metalman records its credential ID (`JTI=<jti>`)
+in `status.bootstrap.credentialID` and `status.bootstrap.issuedAt`, in the
+same status update as the EK pin. Re-attesting replaces it. This requires
+Kubernetes 1.30+ (ServiceAccount tokens with a `jti`); otherwise attestation
+fails. The served agent config pins the node name to the Machine's node name
+(`spec.kubernetes.nodeRef.name`, else the Machine name).
+
+The token is scoped to its Machine:
+
+- Metalman approves kubelet client CSRs from `metalman-bootstrap` only if the
+  CSR's `authentication.kubernetes.io/credential-id` extra matches exactly one
+  Machine's `status.bootstrap.credentialID` and the CN is
+  `system:node:<status.bootstrap.nodeName>` for that Machine. Otherwise it
+  denies them. Each instance decides only CSRs whose credential is recorded on
+  a Machine of its own Site and leaves the rest pending.
+  kube-controller-manager does not auto-approve them.
+- A ValidatingAdmissionPolicy lets the ServiceAccount update only its own
+  Machine's status, without changing `status.tpm` or `status.bootstrap`. It
+  cannot create Machines.
 
 #### Sites
 
@@ -216,7 +242,14 @@ interface name such as `eth0`. It also passes the lease DNS servers, configures
 the installer network without DHCP, and writes matching MAC-based static netplan
 configuration into the installed system before its first boot. It disables
 cloud-init network rendering so fallback DHCP configuration cannot conflict with
-that file. The default netboot image serves the same lease as NoCloud
+that file. Set `holdLease: true` on a `dhcpLeases` entry to also run a DHCPv4
+client on the provisioning NIC so the site DHCP server keeps the lease for the
+static address and does not hand it to another host. Routes, DNS, NTP, hostname,
+and domains from DHCP are ignored. The client identifies with the NIC MAC so
+reservations keyed by MAC match. Metalman answers only PXE and HTTP boot
+firmware for a held lease, not the installed OS, so the OS holds the lease
+with the site DHCP server. Leave it unset for DHCP-free provisioning.
+The default netboot image serves the same lease as NoCloud
 `network-config`. If `spec.host.netboot.targetDisk` is
 set, the installer writes the image to that disk; otherwise it falls back to
 automatic disk selection.
@@ -255,10 +288,33 @@ spec:
         key: password
 ```
 
-The BMC password is read from a Secret in the same namespace (key: `password`).
-On first connection, the controller captures the BMC's TLS certificate
-fingerprint and pins it in `status.redfish.certFingerprint` for subsequent
-requests.
+The BMC password is read from the Secret named by `passwordRef`. The key
+defaults to `password` when `passwordRef.key` is omitted.
+
+When `spec.host.netboot.redfish.certFingerprint` is empty, metalman observes
+the BMC's TLS certificate, records it in
+`status.redfish.observedCertFingerprint`, and reports
+`RedfishReachable=False` with reason `CertificateNotTrusted`. Verify the
+fingerprint and run `kubectl unbounded machine trust node-01` to pin it into
+`spec.host.netboot.redfish.certFingerprint`. Metalman then connects only to a
+BMC that presents that certificate. After a legitimate certificate rotation,
+verify the new observation and run `kubectl unbounded machine trust node-01
+--replace`.
+
+#### Trusting a Machine
+
+`kubectl unbounded machine trust NAME` reviews the observed Redfish
+fingerprint and pins it into the Machine spec. It accepts:
+
+| Flag | Purpose |
+|------|---------|
+| `--yes` | Skip confirmation. |
+| `--replace` | Replace an existing fingerprint. |
+| `--redfish-cert-fingerprint` | Supply a verified fingerprint instead of the observed value. |
+| `--timeout` | Bound the wait for the Redfish reachability check (default `2m`; `0` waits indefinitely). |
+
+The command does not reboot the machine. After the Redfish fingerprint is
+pinned, the command waits for `RedfishReachable=True`.
 
 To repave a node with BMC access:
 

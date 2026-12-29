@@ -1,0 +1,35 @@
+# Copyright (c) Microsoft Corporation.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Publish Orca development image
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: orca-image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Main's required pre-merge checks gate publication; do not rerun CI here.
+  # Signed release images and SBOMs are handled by release.yaml.
+  publish-orca:
+    name: Publish Orca Image (main)
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/multiarch-image.yaml
+    with:
+      name: orca
+      file: images/orca/Containerfile
+      tags: |
+        main
+        main-${{ github.sha }}
+      build-args: |
+        VERSION=main-${{ github.sha }}
+        GIT_COMMIT=${{ github.sha }}
+      cache-scope: orca

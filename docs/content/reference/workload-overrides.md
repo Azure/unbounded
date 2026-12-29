@@ -28,7 +28,7 @@ it generates before applying.
 every affected Site, and therefore to cluster-admin.**
 
 This is a property of the mechanism, not a limitation that could be tightened.
-`unbounded-net-node` and `unbounded-storage-supervisor` already run with
+`unbounded-net-node` already runs with
 `hostNetwork`, `hostPID`, `privileged: true` containers and hostPath mounts of
 the host root filesystem. Against pods in that state, changing a container
 image, changing its arguments, injecting an environment variable, or adding a
@@ -37,8 +37,8 @@ sidecar is arbitrary code execution on every node in the Site. Rejecting
 those are already present.
 
 `gantry` and `machina-controller` are not in that state, but it makes no
-difference to the conclusion: reaching any node is enough, and both `net` and
-`storage` are reachable from a single ConfigMap key.
+difference to the conclusion: reaching any node is enough, and `net` is
+reachable from a single ConfigMap key.
 
 Consequently:
 
@@ -82,15 +82,15 @@ data:
   overrides.yaml: |
     apiVersion: overrides.unbounded-cloud.io/v1alpha1
     overrides:
-      - component: storage
-        kind: DaemonSet
+      - component: metalman
+        kind: Deployment
         sites: [edge-west]
         patch:
           spec:
             template:
               spec:
                 containers:
-                  - name: run
+                  - name: metalman
                     resources:
                       limits:
                         memory: 512Mi
@@ -100,9 +100,10 @@ data:
 
 | Field | Required | Meaning |
 |---|---|---|
-| `component` | yes | `net`, `machina`, `gantry`, `token-refresher`, `metalman` or `storage`. |
-| `kind` | yes | The kind that component emits. With `component` this identifies every workload the operator emits, so you never write a derived per-Site name. A pair the component cannot produce, such as `machina`/`DaemonSet`, is rejected rather than left to match nothing. |
-| `sites` | no | **Per-Site components only**, meaning `metalman` and `storage`. Naming it on `net`, `machina`, `gantry` or `token-refresher` is an error, because those are cluster singletons and there is one of each for the whole cluster. **Omit it to match every Site.** An empty list is an error, since it is far likelier to be a mistake than an intent to match nothing. |
+| `component` | yes | `net`, `machina`, `gantry`, `token-refresher`, `racer`, `centerpivot` or `metalman`. |
+| `kind` | yes | The kind that component emits. With `component` this selects matching workloads. A pair the component cannot produce, such as `machina`/`DaemonSet`, is rejected rather than left to match nothing. |
+| `name` | no | Exact workload name, not a container name. Omit to match all workloads of the selected component and kind. For example, `name: gantry` excludes the `gantry-overlaybd-config` DaemonSet. Requires an operator version supporting this field. |
+| `sites` | no | **Per-Site components only**, meaning `metalman`. Naming it on `net`, `machina`, `gantry`, `token-refresher`, `racer` or `centerpivot` is an error, because those are cluster singletons and there is one of each for the whole cluster. **Omit it to match every Site.** An empty list is an error, since it is far likelier to be a mistake than an intent to match nothing. |
 | `patch` | no | A strategic merge patch against the whole workload object, so `metadata.labels`, `metadata.annotations`, `spec.replicas` and the pod template are all reachable. |
 | `extraArgs` | no | Arguments to append, keyed by container name. See below. |
 | `addContainers` | no | Names of containers this entry intends to create rather than modify. |
@@ -110,7 +111,11 @@ data:
 
 At least one of `patch` and `extraArgs` must be present.
 
-Each component emits one kind, except `net`:
+A document can also set `images`, next to `overrides`, for the one image no
+workload the operator emits declares. See
+[Overriding the managed kube-proxy image](#overriding-the-managed-kube-proxy-image).
+
+Each component emits one kind, except `net`, `racer` and `centerpivot`:
 
 | Component | Kinds | Per-Site |
 |---|---|---|
@@ -118,8 +123,9 @@ Each component emits one kind, except `net`:
 | `machina` | `Deployment` | no |
 | `gantry` | `DaemonSet` | no |
 | `token-refresher` | `Deployment` | no |
+| `racer` | `Deployment` and `DaemonSet` | no |
+| `centerpivot` | `Deployment` and `DaemonSet` | no |
 | `metalman` | `Deployment` | yes |
-| `storage` | `DaemonSet` | yes |
 
 ### Always use `extraArgs` to add arguments
 
@@ -184,7 +190,7 @@ cheapest way to never meet this.
 
 `nodeSelector`, `tolerations` and `affinity` are combined with the operator's own
 constraints rather than replacing them, because the operator relies on them:
-`metalman` and `storage` place their workloads with a mandatory per-Site node
+`metalman` places its workloads with a mandatory per-Site node
 affinity, and replacing it would let two Sites' workloads run on the same nodes.
 
 Node affinity terms are ORed by Kubernetes, so combining yours with the
@@ -223,7 +229,8 @@ does not depend on the check being exhaustive:
 | `metadata.resourceVersion` | The operator applies rather than updates, so a `resourceVersion` here is always wrong. Watch for this when pasting from `kubectl get -o yaml`. |
 | `status` | Owned by the workload controller, not by the operator. Also easy to paste in by accident. |
 | `spec.template.spec.serviceAccountName` | Retargeting borrows another identity's API permissions. |
-| `hostNetwork`, `hostPID`, `hostIPC` | Deliberate per-component decisions. |
+| `hostNetwork`, `hostPID`, `hostIPC` | Deliberate per-component decisions. One exception: a `racer` `DaemonSet` entry may set `hostNetwork` to a boolean, because RDMA devices that connect through the RDMA connection manager (such as Azure MANA) need the dataplane in the host network namespace. Set `dnsPolicy: ClusterFirstWithHostNet` with it. |
+| `RACER_*` env on the `racer` dataplane | An added `RACER_*` variable must be a setting the `racer-settings` ConfigMap accepts, with a valid literal `value`. `RACER_CONTROL_SEATS` and `RACER_NVIDIA` are refused, because the operator reads them from `racer-settings`. Prefer `racer-settings`. |
 | Labels and annotations under `unbounded-cloud.io/` | They carry config hashes, Site scoping and override visibility. |
 | `spec.replicas` on `metalman` | The Site owns it: set `spec.components.metalman.replicas`. See below. |
 | Repointing an operator-declared mount | Mount identity is `(container, mountPath)`, because `volumeMounts` merge on `mountPath` rather than on name, so protecting them by name would be bypassable. Mounting a *different* volume at a path the operator already mounts is refused; adjusting the same mount, for example `readOnly`, is not. |
@@ -524,6 +531,7 @@ worth knowing before an incident.
 | Failure | What is withheld |
 |---|---|
 | An entry fails validation | Only the workloads that entry could have resolved to, matched on its `component`, `kind` and `sites`. |
+| `images.kubeProxy` fails validation | Only the net controller Deployment, which is the only workload it changes. |
 | An entry names a component that is not recognized | Nothing. Entries resolve by component, so it could never have matched a workload. |
 | A ConfigMap key fails to parse | **Every** overridable workload, on every Site. The entries in that key were never read, so there is no way to know what they would have changed. |
 | The ConfigMap cannot be read at all | As above. |
@@ -563,6 +571,60 @@ An overridden image is recorded on the workload as an
 `unbounded-cloud.io/version-drift` annotation, on the Site status, and called out
 by `kubectl unbounded overrides status`.
 
+## Overriding the managed kube-proxy image
+
+The managed kube-proxy DaemonSets are not workloads the operator emits: the net
+controller creates one per Site at runtime, so no patch can reach them. Their
+image is set at the top level of a document instead, next to `overrides`:
+
+```yaml
+apiVersion: overrides.unbounded-cloud.io/v1alpha1
+images:
+  kubeProxy:
+    image: myregistry.example.com/kube-proxy
+```
+
+A document may set `images` alone or alongside an `overrides` list. The image
+takes one of two forms:
+
+- **With a tag or digest**, such as `myregistry.example.com/kube-proxy:v1.34.2`,
+  it is used as-is, without Kubernetes discovery or registry search. This also
+  applies to an explicitly supplied `:latest` tag.
+- **Without one**, it takes the tag of the image the cluster's own
+  `kube-system/kube-proxy` DaemonSet runs, so a mirror of the provider's
+  kube-proxy keeps the provider's version. Only the tag carries over, not its
+  digest. Without a provider tag, the controller searches the override's
+  registry/repository for the API server's major.minor.patch version, preferring
+  the highest numeric maintenance suffix. For a `1.36.2` cluster,
+  `v1.36.2-2` wins over `v1.36.2-1` and `v1.36.2`; without maintenance tags,
+  it uses the exact matching tag. A registry port, as in
+  `localhost:5000/kube-proxy`, is not a tag.
+
+Fallback selection never chooses `latest`. Registry searches are anonymous;
+failure to discover a valid server version or a matching registry tag leaves
+managed kube-proxy unstarted instead of guessing an image. See
+[Managed kube-proxy](https://unbounded-cloud.io/reference/networking/configuration/#managed-kube-proxy)
+for lookup limits and failure handling.
+
+The operator passes the image to the net controller as its
+`--managed-kube-proxy-image` flag, on the `controller` container of the
+`unbounded-net-controller` Deployment, so it takes precedence over
+`controller.managedKubeProxy.image` in the `unbounded-net-config` ConfigMap.
+Changing it rolls the net controller, which works out the image once when it
+starts and updates every managed kube-proxy DaemonSet to match.
+
+Otherwise it behaves like an entry targeting the `net` Deployment:
+
+- A malformed image withholds only the net controller Deployment.
+- Two keys setting different images are rejected, with both named. Two keys
+  setting the same image are fine.
+- While `images.kubeProxy` is set, an entry that passes
+  `--managed-kube-proxy-image` itself, through `extraArgs` or a replaced `args`
+  list, is rejected, so the image is only ever set in one place.
+- The net controller Deployment carries the usual override annotations, with
+  the source written as `<key>:images.kubeProxy`. It gets no `version-drift`
+  annotation, because the controller's own image is unchanged.
+
 ## Annotations on an overridden workload
 
 Every overridden workload carries these, which is the fastest way to answer
@@ -571,7 +633,7 @@ Every overridden workload carries these, which is the fastest way to answer
 | Annotation | Meaning |
 |---|---|
 | `unbounded-cloud.io/override-hash` | Hash of the entries merged into this object. The matching desired hash is in `Site.status.overrides`, computed over the same set, so the two are directly comparable. |
-| `unbounded-cloud.io/override-source` | The ConfigMap keys and entry indices that shaped the object, for example `resources.yaml[0],sidecar.yaml[2]`. Truncated to `,+N more` past 8 KiB, since Kubernetes caps all annotations on an object at 256 KiB and the hash is the authoritative record. |
+| `unbounded-cloud.io/override-source` | The ConfigMap keys and entry indices that shaped the object, for example `resources.yaml[0],sidecar.yaml[2]`, or `kube-proxy.yaml:images.kubeProxy` for an `images` setting. Truncated to `,+N more` past 8 KiB, since Kubernetes caps all annotations on an object at 256 KiB and the hash is the authoritative record. |
 | `unbounded-cloud.io/version-drift` | Present only when an override changed a container image. |
 
 These keys are reserved: a patch that writes anything under

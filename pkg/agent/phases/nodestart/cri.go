@@ -13,9 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"text/template"
 
-	"github.com/Azure/unbounded/internal/executil"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 	"github.com/Azure/unbounded/pkg/agent/internal/utilio"
 	"github.com/Azure/unbounded/pkg/agent/phases"
@@ -37,11 +37,27 @@ const (
 
 type configureContainerd struct {
 	goalState *goalstates.NodeStart
+
+	// skipUnit leaves the containerd service unit alone. Host-native backends
+	// own their unit and must never write the distro's containerd.service.
+	skipUnit bool
+
+	// configPath is where the main configuration is written. Empty means
+	// goalstates.ContainerdConfigPath, the path the nspawn machine's
+	// containerd reads. A host-native backend passes its own path so the
+	// distro's /etc/containerd/config.toml is never written.
+	configPath string
+
+	changeTracker
 }
 
 // ConfigureContainerd returns a task that writes the containerd configuration, systemd unit,
 // and optional GPU drop-in configs into the machine rootfs. It runs before the nspawn machine
 // is started, so all paths are relative to the machine directory on the host filesystem.
+//
+// The agent reaches this work through StartNode, which builds the task directly
+// so it can tell whether the configuration it wrote differed. This entry point
+// remains for callers outside the agent that compose phases themselves.
 func ConfigureContainerd(goalState *goalstates.NodeStart) phases.Task {
 	return &configureContainerd{goalState: goalState}
 }
@@ -53,14 +69,16 @@ func (c *configureContainerd) Do(_ context.Context) error {
 		return fmt.Errorf("ensure containerd config: %w", err)
 	}
 
-	if !c.goalState.Gantry.Disabled {
-		if err := c.ensureGantryHostsConfig(); err != nil {
-			return fmt.Errorf("ensure Gantry containerd hosts config: %w", err)
+	if !c.goalState.Gantry.Disabled || containerdMirrorHost(c.goalState.RegistryMirror) != "" {
+		if err := c.ensureContainerdHostsConfig(); err != nil {
+			return fmt.Errorf("ensure containerd registry hosts config: %w", err)
 		}
 	}
 
-	if err := c.ensureContainerdServiceUnit(); err != nil {
-		return fmt.Errorf("ensure containerd service unit: %w", err)
+	if !c.skipUnit {
+		if err := c.ensureContainerdServiceUnit(); err != nil {
+			return fmt.Errorf("ensure containerd service unit: %w", err)
+		}
 	}
 
 	if err := c.ensureGPUDropInConfigs(); err != nil {
@@ -86,13 +104,18 @@ func (c *configureContainerd) ensureContainerdConfig() error {
 		return err
 	}
 
-	dest := filepath.Join(c.goalState.MachineDir, goalstates.ContainerdConfigPath)
+	configPath := c.configPath
+	if configPath == "" {
+		configPath = goalstates.ContainerdConfigPath
+	}
 
-	return utilio.WriteFile(dest, buf.Bytes(), 0o644)
+	dest := c.goalState.Root().Path(configPath)
+
+	return c.write(dest, buf.Bytes(), 0o644)
 }
 
-func (c *configureContainerd) ensureGantryHostsConfig() error {
-	dest := filepath.Join(c.goalState.MachineDir, goalstates.ContainerdDefaultHostsPath)
+func (c *configureContainerd) ensureContainerdHostsConfig() error {
+	dest := c.goalState.Root().Path(goalstates.ContainerdDefaultHostsPath)
 
 	existing, err := os.ReadFile(dest)
 	switch {
@@ -109,7 +132,56 @@ func (c *configureContainerd) ensureGantryHostsConfig() error {
 		return err
 	}
 
-	return utilio.WriteFile(dest, []byte(gantryHostsConfig), 0o644)
+	content := containerdHostsConfig(!c.goalState.Gantry.Disabled, c.goalState.RegistryMirror)
+
+	return c.write(dest, []byte(content), 0o644)
+}
+
+// containerdHostsConfig renders the managed containerd hosts.toml. The managed
+// marker is always the first line so the managed-file check and the reset code
+// recognize the file. The Gantry block is included when gantryEnabled, and a
+// registry mirror block when registryMirror names a host. An empty result means
+// no hosts file is needed.
+func containerdHostsConfig(gantryEnabled bool, registryMirror string) string {
+	gantryBlock := strings.TrimPrefix(gantryHostsConfig, gantryHostsManagedMarker+"\n")
+
+	mirrorHost := containerdMirrorHost(registryMirror)
+
+	if !gantryEnabled && mirrorHost == "" {
+		return ""
+	}
+
+	var b strings.Builder
+
+	b.WriteString(gantryHostsManagedMarker)
+
+	if gantryEnabled {
+		b.WriteString("\n")
+		b.WriteString(gantryBlock)
+	}
+
+	if mirrorHost != "" {
+		b.WriteString("\n[host.\"")
+		b.WriteString(mirrorHost)
+		b.WriteString("\"]\n  capabilities = [\"pull\", \"resolve\"]\n")
+	}
+
+	return b.String()
+}
+
+// containerdMirrorHost normalizes a registry mirror to a containerd host URL,
+// keeping an explicit HTTP or HTTPS scheme and defaulting to plain HTTP.
+func containerdMirrorHost(mirror string) string {
+	mirror = strings.TrimRight(mirror, "/")
+	switch {
+	case mirror == "":
+		return ""
+	case strings.HasPrefix(mirror, "http://"), strings.HasPrefix(mirror, "https://"):
+	default:
+		mirror = "http://" + mirror
+	}
+
+	return mirror
 }
 
 func hasGantryHostsManagedMarker(content []byte) bool {
@@ -134,9 +206,9 @@ func (c *configureContainerd) ensureContainerdServiceUnit() error {
 		return err
 	}
 
-	dest := filepath.Join(c.goalState.MachineDir, goalstates.SystemdSystemDir, goalstates.SystemdUnitContainerd)
+	dest := c.goalState.Root().Path(filepath.Join(goalstates.SystemdSystemDir, goalstates.SystemdUnitContainerd))
 
-	return utilio.WriteFile(dest, buf.Bytes(), 0o644)
+	return c.write(dest, buf.Bytes(), 0o644)
 }
 
 // ensureGPUDropInConfigs manages GPU-related containerd drop-in configs.
@@ -146,7 +218,7 @@ func (c *configureContainerd) ensureGPUDropInConfigs() error {
 	nvidia := c.goalState.Containerd.NvidiaRuntime
 
 	return ensureDropInConfig(
-		c.goalState.MachineDir,
+		c.goalState.Root().Path("/"),
 		filepath.Base(goalstates.NvidiaRuntimeDropInPath),
 		nvidia.Enabled,
 		map[string]any{
@@ -157,6 +229,34 @@ func (c *configureContainerd) ensureGPUDropInConfigs() error {
 	)
 }
 
+// HostConfigTask is a configuration task that can say whether it changed any
+// file, so a reapply restarts only what it altered. The host-native and
+// container node stacks use it.
+type HostConfigTask interface {
+	phases.Task
+	// Changed reports whether Do wrote content that differed from disk.
+	Changed() bool
+}
+
+func (c *changeTracker) Changed() bool { return c.changed }
+
+// ConfigureContainerdTracked returns the task ConfigureContainerd runs (the
+// configuration and the service unit in the node root) with change tracking.
+// The container backend uses it: its node stack has a private root like the
+// nspawn machine, and a reapply restarts containerd only when this changed.
+func ConfigureContainerdTracked(goalState *goalstates.NodeStart) HostConfigTask {
+	return &configureContainerd{goalState: goalState}
+}
+
+// ConfigureContainerdOnHost returns a task that writes the containerd
+// configuration for a host-native node stack and leaves the service unit to the
+// backend. The main configuration goes to configPath, which the backend's unit
+// passes to containerd; the drop-ins and registry hosts stay at the paths the
+// nspawn machine uses.
+func ConfigureContainerdOnHost(goalState *goalstates.NodeStart, configPath string) HostConfigTask {
+	return &configureContainerd{goalState: goalState, skipUnit: true, configPath: configPath}
+}
+
 type startContainerd struct {
 	log       *slog.Logger
 	goalState *goalstates.NodeStart
@@ -165,6 +265,19 @@ type startContainerd struct {
 type importContainerImages struct {
 	log       *slog.Logger
 	goalState *goalstates.NodeStart
+	// hostDir is the host directory the staged archives are read from. Empty
+	// means goalstates.ContainerImageArchiveHostDir.
+	hostDir string
+}
+
+func (i *importContainerImages) archivePath(a stagedContainerImageArchive) string {
+	// The nspawn machine sees the staged directory bind mounted at a fixed
+	// path. A host-native node stack reads the staged files where they are.
+	if i.goalState.HostNative() {
+		return a.hostPath
+	}
+
+	return a.machinePath
 }
 
 // StartContainerd returns a task that enables and starts the containerd systemd service
@@ -179,12 +292,18 @@ func ImportContainerImages(log *slog.Logger, goalState *goalstates.NodeStart) ph
 	return &importContainerImages{log: log, goalState: goalState}
 }
 
+// ImportContainerImagesFrom is ImportContainerImages reading the staged
+// archives from hostDir instead of goalstates.ContainerImageArchiveHostDir. An
+// empty hostDir is the default. It is for host-native node stacks whose
+// operator carries the archive directory, so tests can point it elsewhere.
+func ImportContainerImagesFrom(log *slog.Logger, goalState *goalstates.NodeStart, hostDir string) phases.Task {
+	return &importContainerImages{log: log, goalState: goalState, hostDir: hostDir}
+}
+
 func (s *startContainerd) Name() string { return "start-containerd" }
 
 func (s *startContainerd) Do(ctx context.Context) error {
-	if _, err := executil.MachineRun(ctx, s.log, s.goalState.MachineName,
-		"systemctl", "enable", "--now", goalstates.SystemdUnitContainerd,
-	); err != nil {
+	if _, err := s.goalState.Exec(ctx, s.log, "systemctl", "enable", "--now", goalstates.SystemdUnitContainerd); err != nil {
 		return fmt.Errorf("systemctl enable --now %s in %s: %w",
 			goalstates.SystemdUnitContainerd, s.goalState.MachineName, err)
 	}
@@ -195,24 +314,27 @@ func (s *startContainerd) Do(ctx context.Context) error {
 func (i *importContainerImages) Name() string { return "import-container-images" }
 
 func (i *importContainerImages) Do(ctx context.Context) error {
-	archives, err := stagedContainerImageArchives(goalstates.ContainerImageArchiveHostDir)
+	hostDir := i.hostDir
+	if hostDir == "" {
+		hostDir = goalstates.ContainerImageArchiveHostDir
+	}
+
+	archives, err := stagedContainerImageArchives(hostDir)
 	if err != nil {
 		return err
 	}
 
 	for _, archive := range archives {
 		i.log.Info("importing container image archive",
-			"archive", archive.machinePath,
+			"archive", i.archivePath(archive),
 			"host_archive", archive.hostPath,
 		)
 
-		if _, err := executil.MachineRun(ctx, i.log, i.goalState.MachineName,
-			"ctr", "--namespace", "k8s.io", "images", "import", archive.machinePath,
-		); err != nil {
-			return fmt.Errorf("import container image archive %s in %s: %w", archive.machinePath, i.goalState.MachineName, err)
+		if _, err := i.goalState.Exec(ctx, i.log, "ctr", "--namespace", "k8s.io", "images", "import", i.archivePath(archive)); err != nil {
+			return fmt.Errorf("import container image archive %s in %s: %w", i.archivePath(archive), i.goalState.MachineName, err)
 		}
 
-		i.log.Info("imported container image archive", "archive", archive.machinePath)
+		i.log.Info("imported container image archive", "archive", i.archivePath(archive))
 	}
 
 	return nil

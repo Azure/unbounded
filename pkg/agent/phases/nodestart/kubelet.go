@@ -6,6 +6,7 @@ package nodestart
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -18,19 +19,28 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/yaml"
 
-	"github.com/Azure/unbounded/internal/executil"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
-	"github.com/Azure/unbounded/pkg/agent/internal/utilio"
 	"github.com/Azure/unbounded/pkg/agent/phases"
 )
 
 type configureKubelet struct {
 	goalState *goalstates.NodeStart
+
+	// hostUnit, when set, names the host-native kubelet unit. The service unit
+	// itself is then left to the backend and the drop-ins are written beside
+	// that unit instead of beside the nspawn machine's kubelet.service.
+	hostUnit string
+
+	changeTracker
 }
 
 // ConfigureKubelet returns a task that writes the kubelet configuration into the machine rootfs.
 // It runs before the nspawn machine is started, so all paths are relative to
 // the machine directory on the host filesystem.
+//
+// The agent reaches this work through StartNode, which builds the task directly
+// so it can tell whether the configuration it wrote differed. This entry point
+// remains for callers outside the agent that compose phases themselves.
 func ConfigureKubelet(goalState *goalstates.NodeStart) phases.Task {
 	return &configureKubelet{goalState: goalState}
 }
@@ -50,8 +60,10 @@ func (c *configureKubelet) Do(_ context.Context) error {
 		return fmt.Errorf("ensure kubelet configuration: %w", err)
 	}
 
-	if err := c.ensureKubeletServiceUnit(); err != nil {
-		return fmt.Errorf("ensure kubelet service unit: %w", err)
+	if c.hostUnit == "" {
+		if err := c.ensureKubeletServiceUnit(); err != nil {
+			return fmt.Errorf("ensure kubelet service unit: %w", err)
+		}
 	}
 
 	if err := c.ensureKubeletDropIns(); err != nil {
@@ -66,12 +78,35 @@ func (c *configureKubelet) Do(_ context.Context) error {
 // writing a file. For example, the static-pod manifests directory must be
 // present even when no static pods have been configured yet.
 func (c *configureKubelet) ensureRuntimeFolders() error {
-	dir := filepath.Join(c.goalState.MachineDir, goalstates.KubeletStaticPodManifestsDir)
+	dir := c.goalState.Root().Path(goalstates.KubeletStaticPodManifestsDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
 
 	return nil
+}
+
+// ConfigureKubeletTracked returns the task ConfigureKubelet runs with change
+// tracking, for a node stack in its own root that restarts the kubelet only
+// when this changed.
+func ConfigureKubeletTracked(goalState *goalstates.NodeStart) HostConfigTask {
+	return &configureKubelet{goalState: goalState}
+}
+
+// ConfigureKubeletOnHost returns a task that writes the kubelet configuration,
+// CA, kubeconfig and the environment drop-ins for the host-native unit named
+// unit. The unit file itself belongs to the backend.
+func ConfigureKubeletOnHost(goalState *goalstates.NodeStart, unit string) HostConfigTask {
+	return &configureKubelet{goalState: goalState, hostUnit: unit}
+}
+
+// dropInDir is where the kubelet unit's drop-ins live.
+func (c *configureKubelet) dropInDir() string {
+	if c.hostUnit == "" {
+		return goalstates.KubeletServiceDropInDir
+	}
+
+	return filepath.Join(goalstates.SystemdSystemDir, c.hostUnit+".d")
 }
 
 type startKubelet struct {
@@ -88,9 +123,7 @@ func StartKubelet(log *slog.Logger, goalState *goalstates.NodeStart) phases.Task
 func (s *startKubelet) Name() string { return "start-kubelet" }
 
 func (s *startKubelet) Do(ctx context.Context) error {
-	if _, err := executil.MachineRun(ctx, s.log, s.goalState.MachineName,
-		"systemctl", "enable", "--now", goalstates.SystemdUnitKubelet,
-	); err != nil {
+	if _, err := s.goalState.Exec(ctx, s.log, "systemctl", "enable", "--now", goalstates.SystemdUnitKubelet); err != nil {
 		return fmt.Errorf("systemctl enable --now %s in %s: %w",
 			goalstates.SystemdUnitKubelet, s.goalState.MachineName, err)
 	}
@@ -101,9 +134,9 @@ func (s *startKubelet) Do(ctx context.Context) error {
 // ensureKubeletCACert writes the API server CA certificate into the machine
 // rootfs PKI directory.
 func (c *configureKubelet) ensureKubeletCACert() error {
-	dest := filepath.Join(c.goalState.MachineDir, goalstates.KubeletAPIServerCACertPath)
+	dest := c.goalState.Root().Path(goalstates.KubeletAPIServerCACertPath)
 
-	return utilio.WriteFile(dest, c.goalState.Kubelet.CACertData, 0o644)
+	return c.write(dest, c.goalState.Kubelet.CACertData, 0o644)
 }
 
 // ensureKubeletConfiguration writes a KubeletConfiguration assembled from the
@@ -117,6 +150,7 @@ func (c *configureKubelet) ensureKubeletConfiguration() error {
 	configuration["apiVersion"] = "kubelet.config.k8s.io/v1beta1"
 	configuration["kind"] = "KubeletConfiguration"
 	configuration["clusterDNS"] = []string{spec.ClusterDNS}
+	configuration["rotateCertificates"] = len(spec.KubeconfigData) == 0
 
 	configuration["containerRuntimeEndpoint"] = "unix:///run/containerd/containerd.sock"
 	if spec.ResolvConf != "" {
@@ -135,9 +169,9 @@ func (c *configureKubelet) ensureKubeletConfiguration() error {
 		return fmt.Errorf("marshal KubeletConfiguration: %w", err)
 	}
 
-	dest := filepath.Join(c.goalState.MachineDir, goalstates.KubeletConfigurationPath)
+	dest := c.goalState.Root().Path(goalstates.KubeletConfigurationPath)
 
-	return utilio.WriteFile(dest, data, 0o644)
+	return c.write(dest, data, 0o644)
 }
 
 func defaultKubeletConfiguration() map[string]any {
@@ -206,23 +240,43 @@ func (c *configureKubelet) ensureKubeletServiceUnit() error {
 		return err
 	}
 
-	dest := filepath.Join(c.goalState.MachineDir, goalstates.SystemdSystemDir, goalstates.SystemdUnitKubelet)
+	dest := c.goalState.Root().Path(filepath.Join(goalstates.SystemdSystemDir, goalstates.SystemdUnitKubelet))
 
-	return utilio.WriteFile(dest, buf.Bytes(), 0o644)
+	return c.write(dest, buf.Bytes(), 0o644)
+}
+
+// RenderNodeConfigDropIn renders the 20-node-config.conf drop-in for spec
+// exactly as provisioning writes it. The registry-auth reconciler uses it to
+// turn the image credential provider flags on or off without changing any other
+// kubelet flag. The caller writes the bytes through the node-stack root.
+func RenderNodeConfigDropIn(spec *goalstates.Kubelet, nodeName string) ([]byte, error) {
+	buf := &bytes.Buffer{}
+	if err := assetsTemplate.ExecuteTemplate(buf, "20-node-config.conf", nodeConfigDropInData(spec, nodeName)); err != nil {
+		return nil, fmt.Errorf("render 20-node-config.conf: %w", err)
+	}
+
+	return buf.Bytes(), nil
+}
+
+// nodeConfigDropInData is the 20-node-config.conf template data for spec.
+func nodeConfigDropInData(spec *goalstates.Kubelet, nodeName string) map[string]any {
+	return map[string]any{
+		"NodeName":                nodeName,
+		"NodeIP":                  spec.NodeIP,
+		"ConfigDir":               spec.ConfigDir,
+		"NodeLabels":              formatNodeLabels(spec.NodeLabels),
+		"RegisterWithTaints":      formatRegisterWithTaints(spec.RegisterWithTaints),
+		"ImageCredentialProvider": spec.ImageCredentialProvider,
+	}
 }
 
 // ensureKubeletDropIns renders and writes all kubelet systemd drop-in files
 // into the machine rootfs.
 func (c *configureKubelet) ensureKubeletDropIns() error {
 	spec := c.goalState.Kubelet
-
-	// Format node labels as a comma-separated "key=value" string, sorted for
-	// deterministic output.
-	nodeLabels := formatNodeLabels(spec.NodeLabels)
-
-	// Format taints as a comma-separated "key=value:effect" string, sorted
-	// for deterministic output.
-	registerWithTaints := formatRegisterWithTaints(spec.RegisterWithTaints)
+	if err := c.ensureKubeconfig(); err != nil {
+		return err
+	}
 
 	dropIns := []struct {
 		name string
@@ -233,18 +287,12 @@ func (c *configureKubelet) ensureKubeletDropIns() error {
 			data: map[string]any{
 				"KubeconfigPath":          goalstates.KubeletKubeconfigPath,
 				"BootstrapKubeconfigPath": goalstates.KubeletBootstrapKubeconfigPath,
-				"UseExecCredential":       spec.ExecCredential != nil,
+				"UseDirectKubeconfig":     len(spec.KubeconfigData) > 0 || spec.ExecCredential != nil,
 			},
 		},
 		{
 			name: "20-node-config.conf",
-			data: map[string]any{
-				"NodeName":                c.goalState.NodeName,
-				"NodeIP":                  spec.NodeIP,
-				"NodeLabels":              nodeLabels,
-				"RegisterWithTaints":      registerWithTaints,
-				"ImageCredentialProvider": spec.ImageCredentialProvider,
-			},
+			data: nodeConfigDropInData(&spec, c.goalState.NodeName),
 		},
 		{
 			name: "50-env-file.conf",
@@ -258,14 +306,13 @@ func (c *configureKubelet) ensureKubeletDropIns() error {
 			return fmt.Errorf("render %s: %w", d.name, err)
 		}
 
-		dest := filepath.Join(c.goalState.MachineDir, goalstates.KubeletServiceDropInDir, d.name)
-		if err := utilio.WriteFile(dest, buf.Bytes(), 0o644); err != nil {
+		dest := c.goalState.Root().Path(filepath.Join(c.dropInDir(), d.name))
+		if err := c.write(dest, buf.Bytes(), 0o644); err != nil {
 			return fmt.Errorf("write %s: %w", dest, err)
 		}
 	}
 
-	// Write the kubelet kubeconfig (bootstrap or exec-based).
-	return c.ensureKubeconfig()
+	return nil
 }
 
 // ensureKubeconfig writes the appropriate kubeconfig into the machine rootfs
@@ -273,10 +320,37 @@ func (c *configureKubelet) ensureKubeletDropIns() error {
 func (c *configureKubelet) ensureKubeconfig() error {
 	spec := c.goalState.Kubelet
 	switch {
+	case len(spec.KubeconfigData) > 0:
+		dest := c.goalState.Root().Path(goalstates.KubeletKubeconfigPath)
+		if err := c.write(dest, spec.KubeconfigData, 0o600); err != nil {
+			return err
+		}
+
+		return os.Chmod(dest, 0o600)
 	case spec.ExecCredential != nil:
 		return c.ensureExecKubeconfig()
 	case spec.BootstrapToken != "":
-		return c.ensureBootstrapKubeconfig()
+		if err := c.ensureBootstrapKubeconfig(); err != nil {
+			return err
+		}
+
+		dropInPath := c.goalState.Root().Path(filepath.Join(c.dropInDir(), "10-kubeconfig.conf"))
+
+		previousDropIn, err := os.ReadFile(dropInPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read previous kubelet authentication mode: %w", err)
+		}
+
+		if bytes.Contains(previousDropIn, []byte("KUBELET_KUBECONFIG_ARGS=--kubeconfig=")) {
+			dest := c.goalState.Root().Path(goalstates.KubeletKubeconfigPath)
+			if err := os.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove direct kubelet kubeconfig: %w", err)
+			}
+
+			c.changed = true
+		}
+
+		return nil
 	default:
 		return fmt.Errorf("no kubelet auth method configured")
 	}
@@ -319,9 +393,9 @@ func (c *configureKubelet) ensureBootstrapKubeconfig() error {
 		return fmt.Errorf("serialize bootstrap kubeconfig: %w", err)
 	}
 
-	dest := filepath.Join(c.goalState.MachineDir, goalstates.KubeletBootstrapKubeconfigPath)
+	dest := c.goalState.Root().Path(goalstates.KubeletBootstrapKubeconfigPath)
 
-	return utilio.WriteFile(dest, data, 0o600)
+	return c.write(dest, data, 0o600)
 }
 
 // ensureExecKubeconfig writes a kubeconfig that uses an exec credential
@@ -337,9 +411,9 @@ func (c *configureKubelet) ensureExecKubeconfig() error {
 	}
 	// Exec credential plugins provide renewable tokens, so write directly
 	// to the kubelet kubeconfig path (no TLS bootstrap needed).
-	dest := filepath.Join(c.goalState.MachineDir, goalstates.KubeletKubeconfigPath)
+	dest := c.goalState.Root().Path(goalstates.KubeletKubeconfigPath)
 
-	return utilio.WriteFile(dest, data, 0o600)
+	return c.write(dest, data, 0o600)
 }
 
 // formatNodeLabels formats a map of node labels as a sorted, comma-separated

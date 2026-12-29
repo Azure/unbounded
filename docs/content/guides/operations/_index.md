@@ -25,19 +25,21 @@ remove the host-resident agent binary and its managed resources.
 
 | Operation | Boundary | Responsible Component | Description |
 |-----------|----------|-----------------------|-------------|
-| `HostPowerOff` | Host | `machine-ops-controller` / `metalman` | Power off the VM or physical host. |
-| `HostPowerOn` | Host | `machine-ops-controller` / `metalman` | Power on or start the VM or physical host. |
-| `HostReboot` | Host | `machine-ops-controller` / `metalman` | Reboot or power-cycle the host. |
-| `HostReplace` | Host | `machine-ops-controller` / `metalman` | Delete and recreate the VM or reimage the physical host. |
+| `HostPowerOff` | Host | `azure-machine-ops-controller` / `metalman` | Power off the VM or physical host. |
+| `HostPowerOn` | Host | `azure-machine-ops-controller` / `metalman` | Power on or start the VM or physical host. |
+| `HostHardReboot` | Host | `azure-machine-ops-controller` / `metalman` | Reboot or power-cycle the host out of band. |
+| `HostSoftReboot` | Host | `unbounded-agent` | Reboot the host OS from inside the host (`systemctl reboot`). |
+| `HostReplace` | Host | `azure-machine-ops-controller` / `metalman` | Delete and recreate the VM or reimage the physical host. |
 | `NodeReboot` | Node | `unbounded-agent` | Restart the nspawn container without replacing the rootfs. |
 | `AgentUpgrade` | Agent | `unbounded-agent` | Replace the host agent binary using blue-green staging. |
 | `AgentReset` | Agent | `unbounded-agent` | Remove the agent and all managed resources from the host. |
 
 ## Component Ownership
 
-`machine-ops-controller` owns cloud-provider host operations. It maps
-`HostPowerOff`, `HostPowerOn`, `HostReboot`, and `HostReplace` to provider APIs
-based on `Machine.spec.host.azure` or `Machine.spec.host.external`. Deprecated
+`azure-machine-ops-controller` owns Azure VM host operations. Other providers
+run their own machine-ops controller. It maps `HostPowerOff`, `HostPowerOn`,
+`HostHardReboot`, and `HostReplace` to provider APIs based on
+`Machine.spec.host.azure` or `Machine.spec.host.external`. Deprecated
 top-level provider fields remain readable for existing Machines.
 
 `metalman` owns bare-metal host operations for PXE-managed machines. It uses
@@ -49,11 +51,13 @@ alongside `machinectl`, systemd, and the nspawn rootfs.
 ## Creating an Operation
 
 Operations are created by applying a `MachineOperation` resource. Target a
-single machine with `spec.machineRef` or, for agent-handled operations
-(`NodeReboot`, `AgentUpgrade`, `AgentReset`) and metalman bare-metal host
-operations, a group of machines with `spec.machineSelector`. Bare-metal host
-selectors must be scoped to one metalman site with
-`unbounded-cloud.io/site=<site>`.
+single machine with `spec.machineRef` or a group of machines with
+`spec.machineSelector`. Every operation kind works with a selector except
+`HostAllocate` and `HostRelease`. The selector matches Machine labels;
+machina-controller creates one child operation per
+matched Machine and releases them at the pace in `spec.rollout`. The parent's
+status has counts; each child has its machine's result. Agents and provider
+controllers execute only the child operations.
 
 ```yaml
 apiVersion: unbounded-cloud.io/v1alpha3
@@ -62,7 +66,7 @@ metadata:
   name: reboot-worker-01
 spec:
   machineRef: worker-01
-  operationKind: HostReboot
+  operationKind: HostHardReboot
 ```
 
 ```bash
@@ -74,7 +78,7 @@ imperatively:
 
 ```bash
 kubectl unbounded machine operation create reboot-worker-01 \
-  --kind HostReboot \
+  --kind HostHardReboot \
   --machine worker-01
 ```
 
@@ -82,7 +86,8 @@ Convenience commands are also available for common single-machine operations:
 
 ```bash
 kubectl unbounded machine node-reboot worker-01
-kubectl unbounded machine host-reboot worker-01
+kubectl unbounded machine host-hard-reboot worker-01
+kubectl unbounded machine host-soft-reboot worker-01
 kubectl unbounded machine power-off worker-01
 kubectl unbounded machine power-on worker-01
 kubectl unbounded machine agent-upgrade worker-01 --download-url https://example.com/agent.tar.gz
@@ -114,8 +119,8 @@ kubectl describe mop reboot-worker-01
 Example output:
 
 ```
-NAME                KIND          MACHINE      PHASE       AGE
-reboot-worker-01    HostReboot    worker-01    Complete    2m
+NAME                KIND              MACHINE      PHASE       AGE
+reboot-worker-01    HostHardReboot    worker-01    Complete    2m
 ```
 
 ## Cleanup
@@ -130,11 +135,11 @@ spec:
 
 ## Next Steps
 
-- [Host Operations]({{< relref "guides/operations/host-operations" >}}) -
+- [Host Operations](https://unbounded-cloud.io/guides/operations/host-operations/) -
   power management and host replacement
-- [Node Operations]({{< relref "guides/operations/node-operations" >}}) -
+- [Node Operations](https://unbounded-cloud.io/guides/operations/node-operations/) -
   restarting the nspawn container and node recreation
-- [Agent Operations]({{< relref "guides/operations/agent-operations" >}}) -
+- [Agent Operations](https://unbounded-cloud.io/guides/operations/agent-operations/) -
   upgrading and resetting the agent
-- [Automation Patterns]({{< relref "guides/operations/automation" >}}) -
+- [Automation Patterns](https://unbounded-cloud.io/guides/operations/automation/) -
   scaling, rolling upgrades, and troubleshooting workflows

@@ -10,8 +10,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/multiformats/go-multiaddr"
 
-	"github.com/Azure/unbounded/internal/gantry/chairs"
-	"github.com/Azure/unbounded/internal/gantry/ifaces"
+	"github.com/Azure/unbounded/cmd/gantry/internal/chairs"
+	"github.com/Azure/unbounded/cmd/gantry/internal/ifaces"
 )
 
 func TestInstallChairHolderReplacesStaleAddresses(t *testing.T) {

@@ -36,7 +36,7 @@ func TestNewProviderRegistersMixedOperationStrategies(t *testing.T) {
 			RequiresReplaceUserData(),
 		),
 		WithLongRunningOperation(
-			unboundedv1alpha3.OperationHostReboot,
+			unboundedv1alpha3.OperationHostHardReboot,
 			begin,
 			poll,
 		),
@@ -51,7 +51,7 @@ func TestNewProviderRegistersMixedOperationStrategies(t *testing.T) {
 	require.True(t, immediate.ReplaySafe())
 	require.True(t, immediate.RequiresReplaceUserData())
 
-	longRunning, ok := provider.Operation(unboundedv1alpha3.OperationHostReboot)
+	longRunning, ok := provider.Operation(unboundedv1alpha3.OperationHostHardReboot)
 	require.True(t, ok)
 	require.Equal(t, OperationModeLongRunning, longRunning.Mode())
 	require.False(t, longRunning.ReplaySafe())
@@ -59,6 +59,12 @@ func TestNewProviderRegistersMixedOperationStrategies(t *testing.T) {
 
 	_, ok = provider.Operation(unboundedv1alpha3.OperationNodeReboot)
 	require.False(t, ok)
+
+	// Removed reboot kinds are not resolved to HostHardReboot.
+	for _, removed := range []unboundedv1alpha3.OperationKind{"HostOutOfBandReboot", "HostOOBReboot"} {
+		_, ok = provider.Operation(removed)
+		require.False(t, ok, removed)
+	}
 }
 
 func TestNewProviderRejectsInvalidRegistrations(t *testing.T) {
@@ -134,7 +140,7 @@ func TestNewProviderRejectsInvalidRegistrations(t *testing.T) {
 			return NewProvider(
 				"ExampleCloud",
 				WithLongRunningOperation(
-					unboundedv1alpha3.OperationHostReboot,
+					unboundedv1alpha3.OperationHostHardReboot,
 					func(context.Context, OperationRequest) (BeginResult, error) { return BeginResult{}, nil },
 					func(context.Context, OperationRequest, ProviderOperation) (PollResult, error) {
 						return PollResult{}, nil
