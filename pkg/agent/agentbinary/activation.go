@@ -110,6 +110,10 @@ func ActivateHostDaemon(
 		}
 	}()
 
+	if err := validateActivationDestinations(opts.Layout); err != nil {
+		return ActivationResult{}, err
+	}
+
 	mode := opts.BinaryMode
 	if mode == 0 {
 		mode = daemonBinaryMode
@@ -117,7 +121,7 @@ func ActivateHostDaemon(
 
 	log.Debug("snapshotting host agent activation candidate", "path", opts.CandidatePath)
 
-	candidateSnapshot, removeCandidateSnapshot, err := snapshotActivationCandidate(opts.CandidatePath, mode)
+	candidateSnapshot, removeCandidateSnapshot, err := snapshotActivationCandidate(opts.CandidatePath, filepath.Dir(opts.Layout.BluePath), mode)
 	if err != nil {
 		return ActivationResult{}, err
 	}
@@ -245,7 +249,7 @@ func ActivateHostDaemon(
 	return result, nil
 }
 
-func snapshotActivationCandidate(sourcePath string, mode os.FileMode) (snapshotPath string, cleanup func(), retErr error) {
+func snapshotActivationCandidate(sourcePath, snapshotParent string, mode os.FileMode) (snapshotPath string, cleanup func(), retErr error) {
 	source, err := os.Open(sourcePath)
 	if err != nil {
 		return "", nil, fmt.Errorf("open host agent activation candidate: %w", err)
@@ -273,7 +277,13 @@ func snapshotActivationCandidate(sourcePath string, mode os.FileMode) (snapshotP
 		return "", nil, fmt.Errorf("host agent activation candidate is not a regular executable file")
 	}
 
-	snapshotDir, err = os.MkdirTemp("", "host-agent-activation-*")
+	// Verification executes the private copy, so stage beside the installed
+	// binaries rather than depending on an executable system temp filesystem.
+	if err := os.MkdirAll(snapshotParent, 0o750); err != nil {
+		return "", nil, fmt.Errorf("create host agent activation parent directory: %w", err)
+	}
+
+	snapshotDir, err = os.MkdirTemp(snapshotParent, "host-agent-activation-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("create private host agent activation directory: %w", err)
 	}
