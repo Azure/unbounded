@@ -90,6 +90,27 @@ Do not combine these stages in one Helm upgrade. A new pod can create a
 higher-numbered Lease while old pods are still running, which makes the old
 pods reject their next chair snapshot.
 
+## Measuring when workers start helping peers
+
+For a cold-pull experiment, set `gantry.layerHandoffDigests` to the compressed
+layer digests from the image manifest, not the image digest or uncompressed
+DiffIDs. If you supply a custom `gantry.config`, set `layer_handoff_digests`
+in that config instead. The empty default disables these logs.
+
+The containerd backend emits each event at info level once per selected digest
+per agent process. Both include `digest` and the sender's `peer_id`.
+
+- `layer_advertised`: Gantry successfully published a provider record for a
+  complete local blob. It does not mean every peer has discovered it.
+- `layer_first_served`: Gantry's peer HTTP handler first wrote body bytes from
+  the complete blob, including a range request. It does not mean the recipient
+  finished downloading. HEAD, rejected requests and partial-cache reads do not count.
+
+Enable the setting before the pull. A restart resets the observations, and
+startup reconciliation can advertise already-cached layers. To identify known
+origin seeds, match `please_pull served` on agent and digest in the same pull.
+Neither event measures filesystem unpacking.
+
 ## Metrics
 
 Each agent serves Prometheus metrics on port `9095` (`/metrics`). Set
@@ -108,6 +129,22 @@ metricsService:
         "namespace": "gantry", "metrics": [".*"]}]}}
 
 ## Agent rollout
+
+The standalone chart assigns Gantry pods to `gantry-low` (priority `-1000`) by
+default. To give them a different scheduling priority, choose an unused name and
+set the value. For example:
+
+```yaml
+priorityClass:
+  name: gantry-agent
+  value: 10
+```
+
+Helm creates `gantry-agent` and points the agent, node-config, and optional
+OverlayBD DaemonSets at it. `gantry-low` stays in place as the installation
+ownership marker. Kubernetes does not let you change a PriorityClass value in
+place; use a new name again if you change the value later. Running pods keep
+their priority until replaced. For OverlayBD, replace pods only on drained nodes.
 
 `updateStrategy.rollingUpdate.maxUnavailable` sets the agent DaemonSet's
 rolling-update step as a positive count or percentage. The default `50%`
@@ -299,6 +336,43 @@ then selects `gantry-overlaybd` again once the replacement serves.
 Containerd restarts when effective configuration changes or when a previous
 activation failed. A pending-activation marker survives apply or restore failures;
 retries clear it only after a successful restart and service health check.
+Host-native nodes use the agent-owned `unbounded-containerd.service` and
+`/etc/unbounded/containerd/config.toml` when that configuration is present.
+Other nodes retain the `containerd` service and its standard configuration.
+Set `GANTRY_CONTAINERD_CONFIG` and `GANTRY_CONTAINERD_SERVICE` together to select
+an explicit runtime; the configurator uses that selection for activation,
+health checks, recovery, and restoration. The persistent drop-in stays under
+the selected configuration directory, so native nodes do not write into the
+distribution containerd configuration directory.
+
+On isolated Flex nodes, loading NBD on the physical host does not expose its
+devices to an already-running node container. The configurator publishes the
+minimum device count as decimal text in
+`/var/lib/gantry/snapshotter-config/host-preparation-request` on the node and
+waits for the host agent to expose the devices. This request path stays fixed
+when `HOST_STATE_DIR` changes the configurator's own state directory.
+A compatible AKSFlex host agent
+consumes that request, applies live device access without restarting the node
+container, and persists the preparation for later starts. The request remains
+during snapshotter recovery and is removed on restoration; removing it does
+not authorize revoking devices from running workloads. Older agents require
+explicit host preparation. A timeout reports missing device exposure rather
+than treating streaming as configured.
+The snapshotter's device mount uses host-to-container propagation so NBD binds
+created after the pod starts become visible inside it.
+When an AKSFlex agent executable is present, the configurator delegates module
+loading to the host agent too. This avoids charging host NBD module allocations
+to the configurator container's memory limit. Other installations retain
+configurator-managed module loading.
+For cold canonical-origin range misses against an HTTPS registry, the Gantry
+agent authenticates using explicit per-registry `credentials_path` entries when
+configured, or the managed ACR `aks-identity-binding` policy from
+`GANTRY_NODE_AUTH_PATH` paired with a projected ServiceAccount token at
+`GANTRY_NODE_AUTH_TOKEN_PATH` (configured automatically by the operator when
+both Artifact Streaming and managed ACR authentication are enabled). Tokens are
+kept in memory only, scoped per repository challenge, and stripped on every
+redirect hop. Pre-signed data URLs and plaintext HTTP mirrors never receive
+registry credentials.
 Unchanged configuration still requires an active containerd service before the
 configurator reports readiness. A second writer
 is never overwritten: if either managed file differs from the recorded bytes,

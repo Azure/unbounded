@@ -763,6 +763,50 @@ func TestProvisionMachine_ConfigFile(t *testing.T) {
 	require.Equal(t, "tok123.secret456", agentConfig.Kubelet.Auth.BootstrapToken)
 }
 
+func TestProvisionMachine_NodeName(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		nodeRef  *unboundedv1alpha3.LocalObjectReference
+		wantNode string
+	}{
+		{name: "site-prefixed Machine without reference", wantNode: "site-worker-1"},
+		{name: "explicit reference", nodeRef: &unboundedv1alpha3.LocalObjectReference{Name: "worker-1"}, wantNode: "worker-1"},
+		{name: "empty reference falls back", nodeRef: &unboundedv1alpha3.LocalObjectReference{}, wantNode: "site-worker-1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := newSSHTestServer(t)
+			machine := newTestMachine("site-worker-1", srv.address(), "testuser", &unboundedv1alpha3.KubernetesSpec{
+				NodeRef: tt.nodeRef,
+			})
+			reconciler := &MachineReconciler{}
+
+			err := reconciler.provisionMachine(context.Background(), machine, noAuthClientConfig(), "abc123.secret")
+			require.NoError(t, err)
+
+			var configData []byte
+
+			for _, command := range srv.getExecutedCommands() {
+				if strings.Contains(command.command, "cat >") && strings.Contains(command.command, remoteConfigPath) {
+					configData = command.stdin
+					break
+				}
+			}
+
+			require.NotEmpty(t, configData, "expected an uploaded agent config")
+
+			var agentConfig provision.AgentConfig
+			require.NoError(t, json.Unmarshal(configData, &agentConfig))
+			require.Equal(t, "site-worker-1", agentConfig.MachineName)
+			require.Equal(t, tt.wantNode, agentConfig.NodeName)
+		})
+	}
+}
+
 func TestProvisionMachine_NilClusterInfo(t *testing.T) {
 	t.Parallel()
 

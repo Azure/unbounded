@@ -36,6 +36,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
 )
 
 // Recognized StorageMode values.
@@ -104,6 +106,16 @@ type Config struct {
 	// approved Azure data endpoints. A leading dot denotes a DNS suffix; values
 	// without a leading dot are exact hosts.
 	ArtifactStreamingAllowedHostSuffixes []string `yaml:"artifact_streaming_allowed_host_suffixes"`
+
+	// NodeAuthPath optionally points to node-auth.yaml (managed ACR policy) so
+	// canonical artifact-streaming origin fallbacks can authenticate against
+	// the cluster's managed ACR identity without persisting credentials.
+	NodeAuthPath string `yaml:"node_auth_path"`
+
+	// NodeAuthTokenPath is the projected ServiceAccount token file with the
+	// audience declared in NodeAuthPath. Required when NodeAuthPath selects
+	// aks-identity-binding mode.
+	NodeAuthTokenPath string `yaml:"node_auth_token_path"`
 
 	// TransferListen is the peer-facing HTTP/2 endpoint (the design doc). The bind is
 	// typically 0.0.0.0; cluster-internal isolation comes from
@@ -512,6 +524,9 @@ type Config struct {
 
 	// LogFormat is "json" (production) or "text" (development).
 	LogFormat string `yaml:"log_format"`
+
+	// LayerHandoffDigests selects complete layer blobs to trace from advertisement to peer use.
+	LayerHandoffDigests []string `yaml:"layer_handoff_digests,omitempty"`
 }
 
 // UpstreamRegistry describes one OCI registry the agent mirrors.
@@ -805,6 +820,8 @@ func (c *Config) LoadEnv(env func(string) string) error {
 	setStr("MIRROR_LISTEN", &c.MirrorListen)
 	setBool("MIRROR_BIND_ALLOW_NON_LOOPBACK", &c.MirrorBindAllowNonLoopback)
 	setBool("ARTIFACT_STREAMING_ENABLED", &c.ArtifactStreamingEnabled)
+	setStr("NODE_AUTH_PATH", &c.NodeAuthPath)
+	setStr("NODE_AUTH_TOKEN_PATH", &c.NodeAuthTokenPath)
 	setStr("TRANSFER_LISTEN", &c.TransferListen)
 	setStr("METRICS_LISTEN", &c.MetricsListen)
 	setStr("PPROF_LISTEN", &c.PprofListen)
@@ -918,6 +935,8 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.MirrorListen, "mirror-listen", c.MirrorListen, "address for the containerd-facing mirror endpoint (loopback)")
 	fs.BoolVar(&c.MirrorBindAllowNonLoopback, "mirror-bind-allow-non-loopback", c.MirrorBindAllowNonLoopback, "opt in to a non-loopback mirror bind (e.g. when using hostPort + hostIP=127.0.0.1 in Kubernetes)")
 	fs.BoolVar(&c.ArtifactStreamingEnabled, "artifact-streaming-enabled", c.ArtifactStreamingEnabled, "enable the node-local OverlayBD /blobs/ range endpoint")
+	fs.StringVar(&c.NodeAuthPath, "node-auth-path", c.NodeAuthPath, "optional path to managed ACR node-auth.yaml for canonical streaming origin fallback")
+	fs.StringVar(&c.NodeAuthTokenPath, "node-auth-token-path", c.NodeAuthTokenPath, "optional path to projected ServiceAccount token for managed ACR streaming origin fallback")
 	fs.StringVar(&c.TransferListen, "transfer-listen", c.TransferListen, "address for the peer-facing transfer endpoint")
 	fs.StringVar(&c.MetricsListen, "metrics-listen", c.MetricsListen, "address for the Prometheus metrics endpoint")
 	fs.StringVar(&c.PprofListen, "pprof-listen", c.PprofListen, "optional loopback address for Go runtime profiles (empty disables pprof)")
@@ -1070,6 +1089,16 @@ func (c *Config) RacerEnabled() bool {
 func (c *Config) Validate() error {
 	var errs []error
 
+	for _, raw := range c.LayerHandoffDigests {
+		if _, err := digest.Parse(raw); err != nil {
+			errs = append(errs, fmt.Errorf("layer_handoff_digests: %w", err))
+		}
+	}
+
+	if c.RacerEnabled() && len(c.LayerHandoffDigests) != 0 {
+		errs = append(errs, errors.New("layer_handoff_digests requires the containerd peer transfer backend"))
+	}
+
 	if c.RacerEnabled() {
 		// The cache names a ClusterCache, so it follows Kubernetes object
 		// naming. Checking it here keeps an invalid name from reaching the
@@ -1114,6 +1143,10 @@ func (c *Config) Validate() error {
 				errs = append(errs, fmt.Errorf("artifact_streaming_allowed_host_suffixes contains invalid host %q", allowed))
 			}
 		}
+	}
+
+	if strings.TrimSpace(c.NodeAuthTokenPath) != "" && strings.TrimSpace(c.NodeAuthPath) == "" {
+		errs = append(errs, errors.New("node_auth_token_path requires node_auth_path"))
 	}
 
 	if c.PprofListen != "" {

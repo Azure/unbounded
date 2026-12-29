@@ -6,6 +6,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/Azure/unbounded/cmd/gantry/internal/config"
@@ -80,8 +81,8 @@ func TestCanonicalOriginResolverPreservesConfiguredEndpoint(t *testing.T) {
 	}
 
 	want := "http://127.0.0.1:8578/proxy/v2/team/app/blobs/" + d.String() + "?ns=app.azurecr.io"
-	if resolved.Raw != want || resolved.Digest != d || resolved.Canonical {
-		t.Fatalf("resolved origin = %+v, want raw %q and signed-origin mode", resolved, want)
+	if resolved.Raw != want || resolved.Digest != d || resolved.Canonical || resolved.CanonicalRegistry != "app.azurecr.io" {
+		t.Fatalf("resolved origin = %+v, want raw %q and canonical registry app.azurecr.io", resolved, want)
 	}
 }
 
@@ -101,4 +102,62 @@ func TestCanonicalOriginResolverRejectsUnknownRegistry(t *testing.T) {
 	}); ok {
 		t.Fatal("unknown registry resolved")
 	}
+}
+
+func TestNewStreamingCredentials(t *testing.T) {
+	t.Parallel()
+
+	t.Run("static credentials_path", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+
+		credFile := dir + "/creds"
+		if err := os.WriteFile(credFile, []byte("user:secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		creds, err := newStreamingCredentials(&config.Config{
+			UpstreamRegistries: []config.UpstreamRegistry{{Name: "app.azurecr.io", CredentialsPath: credFile}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		u, p, err := creds.Credentials(t.Context(), "APP.AZURECR.IO")
+		if err != nil || u != "user" || p != "secret" {
+			t.Fatalf("creds = (%q, %q, %v)", u, p, err)
+		}
+	})
+
+	t.Run("external node-auth returns nil provider", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+
+		authFile := dir + "/node-auth.yaml"
+		if err := os.WriteFile(authFile, []byte("mode: external\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		creds, err := newStreamingCredentials(&config.Config{NodeAuthPath: authFile})
+		if err != nil || creds != nil {
+			t.Fatalf("creds=%v err=%v, want nil/nil", creds, err)
+		}
+	})
+
+	t.Run("identity-binding without token path fails", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		authFile := dir + "/node-auth.yaml"
+		// Invalid/minimal identity-binding without token path fails validation.
+		if err := os.WriteFile(authFile, []byte("mode: aks-identity-binding\nregistry: app.azurecr.io\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := newStreamingCredentials(&config.Config{NodeAuthPath: authFile}); err == nil {
+			t.Fatal("expected error for incomplete identity-binding policy")
+		}
+	})
 }

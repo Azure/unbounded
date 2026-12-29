@@ -33,6 +33,10 @@ type OriginURL struct {
 	Raw       string
 	Digest    digest.Digest
 	Canonical bool
+	// CanonicalRegistry names the lowercase registry authority when Raw was
+	// resolved from a canonical OCI blob URL. Empty for pre-signed URLs so
+	// registry credentials are never attached to signed origin capabilities.
+	CanonicalRegistry string
 }
 
 // OriginURLFromRequest reconstructs and validates the URL embedded by

@@ -23,7 +23,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	cmdutil "k8s.io/kubectl/pkg/cmd/util"
 	kubectldrain "k8s.io/kubectl/pkg/drain"
 )
 
@@ -67,74 +66,43 @@ type Pods struct {
 	Refused error
 
 	pods []corev1.Pod
-	opts Options
 }
 
-// helper returns kubectl drain's helper with the rules of
-// `kubectl drain --ignore-daemonsets`, each pod's own grace period, and opts.
-func (d *Drainer) helper(ctx context.Context, opts Options, dryRun bool) *kubectldrain.Helper {
-	h := &kubectldrain.Helper{
+// helper selects pods with the rules of `kubectl drain --ignore-daemonsets` and opts.
+func (d *Drainer) helper(ctx context.Context, opts Options) *kubectldrain.Helper {
+	return &kubectldrain.Helper{
 		Ctx:                 ctx,
 		Client:              d.Client,
 		Force:               opts.Force,
-		GracePeriodSeconds:  -1,
 		IgnoreAllDaemonSets: true,
 		DeleteEmptyDirData:  opts.DeleteEmptyDirData,
 		Out:                 io.Discard,
 		ErrOut:              io.Discard,
 	}
-	if dryRun {
-		h.DryRunStrategy = cmdutil.DryRunServer
-	}
-
-	return h
-}
-
-// podsToMove returns the pods a drain of the node would move, or why the
-// drain rules refuse it.
-func (d *Drainer) podsToMove(h *kubectldrain.Helper, node string) ([]corev1.Pod, error) {
-	list, errs := h.GetPodsForDeletion(node)
-	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
-	}
-
-	return list.Pods(), nil
 }
 
 // Check returns why the node can't be drained now, or nil if it can: the drain
 // rules, then a dry-run eviction of each pod a drain would move, which a
 // PodDisruptionBudget can refuse.
 func (d *Drainer) Check(ctx context.Context, node string, opts Options) error {
-	h := d.helper(ctx, opts, true)
-
-	pods, err := d.podsToMove(h, node)
-	if err != nil {
-		return err
+	list, errs := d.helper(ctx, opts).GetPodsForDeletion(node)
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 
-	for _, pod := range pods {
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-
-		if err := h.EvictPod(pod, policyv1.SchemeGroupVersion); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("evict pod %s/%s: %w", pod.Namespace, pod.Name, err)
-		}
-	}
-
-	return nil
+	return d.evictPods(ctx, list.Pods(), true)
 }
 
 // Pods looks at the node's pods that a drain moves, and the workloads they
 // belong to. Each workload's availability is read once, however many of its
 // pods the node runs.
 func (d *Drainer) Pods(ctx context.Context, node string, opts Options) (*Pods, error) {
-	list, errs := d.helper(ctx, opts, true).GetPodsForDeletion(node)
+	list, errs := d.helper(ctx, opts).GetPodsForDeletion(node)
 	if list == nil {
 		return nil, errors.Join(errs...)
 	}
 
-	pods := &Pods{Refused: errors.Join(errs...), pods: list.Pods(), opts: opts}
+	pods := &Pods{Refused: errors.Join(errs...), pods: list.Pods()}
 
 	type owner struct{ namespace, kind, name string }
 
@@ -174,20 +142,45 @@ func (d *Drainer) Evict(ctx context.Context, pods *Pods) (int, error) {
 		return 0, pods.Refused
 	}
 
-	h := d.helper(ctx, pods.opts, false)
+	if err := d.evictPods(ctx, pods.pods, false); err != nil {
+		return 0, err
+	}
 
-	for _, pod := range pods.pods {
+	return len(pods.pods), nil
+}
+
+func (d *Drainer) evictPods(ctx context.Context, pods []corev1.Pod, dryRun bool) error {
+	for i := range pods {
+		pod := &pods[i]
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
 
-		err := h.EvictPod(pod, policyv1.SchemeGroupVersion)
-		if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsTooManyRequests(err) {
-			return 0, fmt.Errorf("evict pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		// A replacement can reuse the name on another node. Evict only the UID
+		// we listed, leaving the grace period to the pod.
+		opts := &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}}
+		if dryRun {
+			opts.DryRun = []string{metav1.DryRunAll}
 		}
+
+		err := d.Client.PolicyV1().Evictions(pod.Namespace).Evict(ctx, &policyv1.Eviction{
+			ObjectMeta:    metav1.ObjectMeta{Namespace: pod.Namespace, Name: pod.Name},
+			DeleteOptions: opts,
+		})
+		if err == nil || apierrors.IsNotFound(err) {
+			continue
+		}
+
+		// During a drain, the next pass lists again after a UID conflict or
+		// a budget refusal. A dry run must report either to the caller.
+		if !dryRun && (apierrors.IsConflict(err) || apierrors.IsTooManyRequests(err)) {
+			continue
+		}
+
+		return fmt.Errorf("evict pod %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
 
-	return len(pods.pods), nil
+	return nil
 }
 
 // workloadOf returns the workload a pod's controller belongs to: a

@@ -15,6 +15,16 @@ import (
 	"github.com/Azure/unbounded/hack/cmd/render-manifests/render"
 )
 
+func TestInvalidTridentPrefix(t *testing.T) {
+	t.Parallel()
+
+	for _, prefix := range []string{"example.com/key", "Invalid", "a..b", strings.Repeat("a", 254)} {
+		if err := render.Render(".", t.TempDir(), map[string]string{"TridentAnnotationPrefix": prefix}); err == nil || !strings.Contains(err.Error(), "TridentAnnotationPrefix") {
+			t.Errorf("render with prefix %q: expected a prefix validation error, got %v", prefix, err)
+		}
+	}
+}
+
 // TestRenderedRBAC holds the two ClusterRoles and the Role to what each account
 // needs. The admission policies narrow the Node and Machine writes further.
 func TestRenderedRBAC(t *testing.T) {

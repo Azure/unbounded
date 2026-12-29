@@ -74,6 +74,14 @@ const (
 	overlayBDSnapshotterContainerName = "snapshotter"
 	overlayBDConfigImageRepository    = "gantry-node-config"
 	artifactStreamingEnabledEnv       = "GANTRY_ARTIFACT_STREAMING_ENABLED"
+	nodeAuthPathEnv                   = "GANTRY_NODE_AUTH_PATH"
+	nodeAuthTokenPathEnv              = "GANTRY_NODE_AUTH_TOKEN_PATH"
+	nodeAuthConfigPath                = "/etc/gantry/" + registryauth.ConfigKey
+	identityTokenVolumeName           = "acr-identity-token"
+	identityTokenMountPath            = "/var/run/secrets/gantry-acr"
+	identityTokenFileName             = "token"
+	identityTokenFilePath             = identityTokenMountPath + "/" + identityTokenFileName
+	identityTokenExpirationSeconds    = int64(3600)
 
 	// legacyNodeConfigName and legacyNodeConfigDaemonSetName were installed by
 	// older operator versions. The unbounded agent owns this host configuration.
@@ -96,8 +104,9 @@ var operatorManifestFiles = map[string]struct{}{
 }
 
 type artifactStreamingConfig struct {
-	Enabled      bool
-	NodeSelector map[string]string
+	Enabled               bool
+	NodeSelector          map[string]string
+	IdentityTokenAudience string
 }
 
 // Component reconciles the gantry cluster singleton.
@@ -195,9 +204,20 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 		}
 	}
 
-	configHash, configOp, err := planConfig(ctx, env)
+	configHash, configMap, configOp, err := planConfig(ctx, env)
 	if err != nil {
 		return nil, component.Result{}, err
+	}
+
+	if artifactStreaming.Enabled && configMap != nil {
+		authCfg, authErr := registryauth.Derive(configMap.Data["config.yaml"], configMap.Data[registryauth.ConfigKey])
+		if authErr != nil {
+			return nil, component.Result{}, authErr
+		}
+
+		if authCfg.Mode == registryauth.IdentityBindingMode {
+			artifactStreaming.IdentityTokenAudience = authCfg.Audience
+		}
 	}
 
 	dependsOn := legacyRefs
@@ -497,7 +517,7 @@ func applyMutator(agentImage, overlayBDConfigImage, configHash string, artifactS
 			}
 
 			if artifactStreaming.Enabled {
-				if err := applyArtifactStreamingMode(obj); err != nil {
+				if err := applyArtifactStreamingMode(obj, artifactStreaming); err != nil {
 					return fmt.Errorf("enable gantry artifact streaming: %w", err)
 				}
 			}
@@ -542,7 +562,10 @@ func applyMutator(agentImage, overlayBDConfigImage, configHash string, artifactS
 
 // applyArtifactStreamingMode puts the range listener in the same network
 // namespace as the host snapshotter and any node-local upstream registry proxy.
-func applyArtifactStreamingMode(obj *unstructured.Unstructured) error {
+// When managed ACR identity binding is active, it also projects a short-lived
+// ServiceAccount token with the configured audience so cold canonical-origin
+// range fallbacks can authenticate without persisting credentials.
+func applyArtifactStreamingMode(obj *unstructured.Unstructured, cfg artifactStreamingConfig) error {
 	if err := unstructured.SetNestedField(obj.Object, true, "spec", "template", "spec", "hostNetwork"); err != nil {
 		return err
 	}
@@ -551,11 +574,19 @@ func applyArtifactStreamingMode(obj *unstructured.Unstructured) error {
 		return err
 	}
 
-	for _, env := range []struct{ name, value string }{
+	envs := []struct{ name, value string }{
 		{artifactStreamingEnabledEnv, "true"},
 		{"GANTRY_MIRROR_LISTEN", "127.0.0.1:5000"},
 		{"GANTRY_MIRROR_BIND_ALLOW_NON_LOOPBACK", "false"},
-	} {
+	}
+	if cfg.IdentityTokenAudience != "" {
+		envs = append(envs,
+			struct{ name, value string }{nodeAuthPathEnv, nodeAuthConfigPath},
+			struct{ name, value string }{nodeAuthTokenPathEnv, identityTokenFilePath},
+		)
+	}
+
+	for _, env := range envs {
 		if err := setNamedContainerEnv(obj, agentContainerName, env.name, env.value); err != nil {
 			return err
 		}
@@ -589,10 +620,83 @@ func applyArtifactStreamingMode(obj *unstructured.Unstructured) error {
 			container["ports"] = ports
 		}
 
+		if cfg.IdentityTokenAudience != "" {
+			mounts, _, err := unstructured.NestedSlice(container, "volumeMounts")
+			if err != nil {
+				return err
+			}
+
+			desiredMount := map[string]any{
+				"name":      identityTokenVolumeName,
+				"mountPath": identityTokenMountPath,
+				"readOnly":  true,
+			}
+			replaced := false
+
+			for mountIndex, entry := range mounts {
+				mount, ok := entry.(map[string]any)
+				if ok && mount["name"] == identityTokenVolumeName {
+					mounts[mountIndex] = desiredMount
+					replaced = true
+
+					break
+				}
+			}
+
+			if !replaced {
+				mounts = append(mounts, desiredMount)
+			}
+
+			container["volumeMounts"] = mounts
+		}
+
 		containers[index] = container
 	}
 
-	return unstructured.SetNestedSlice(obj.Object, containers, "spec", "template", "spec", "containers")
+	if err := unstructured.SetNestedSlice(obj.Object, containers, "spec", "template", "spec", "containers"); err != nil {
+		return err
+	}
+
+	if cfg.IdentityTokenAudience == "" {
+		return nil
+	}
+
+	volumes, _, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "volumes")
+	if err != nil {
+		return err
+	}
+
+	desiredVolume := map[string]any{
+		"name": identityTokenVolumeName,
+		"projected": map[string]any{
+			"sources": []any{
+				map[string]any{
+					"serviceAccountToken": map[string]any{
+						"audience":          cfg.IdentityTokenAudience,
+						"expirationSeconds": identityTokenExpirationSeconds,
+						"path":              identityTokenFileName,
+					},
+				},
+			},
+		},
+	}
+	replaced := false
+
+	for volIndex, entry := range volumes {
+		vol, ok := entry.(map[string]any)
+		if ok && vol["name"] == identityTokenVolumeName {
+			volumes[volIndex] = desiredVolume
+			replaced = true
+
+			break
+		}
+	}
+
+	if !replaced {
+		volumes = append(volumes, desiredVolume)
+	}
+
+	return unstructured.SetNestedSlice(obj.Object, volumes, "spec", "template", "spec", "volumes")
 }
 
 func setNamedContainerEnv(obj *unstructured.Unstructured, containerName, name, value string) error {
@@ -664,25 +768,25 @@ func stampConfigHash(obj *unstructured.Unstructured, annotation, hash string) er
 //
 // See net.planConfig for why the hash is computed at plan time and what happens
 // if another writer wins the create.
-func planConfig(ctx context.Context, env *component.Env) (string, *component.Operation, error) {
+func planConfig(ctx context.Context, env *component.Env) (string, *corev1.ConfigMap, *component.Operation, error) {
 	key := client.ObjectKey{Namespace: env.Namespace, Name: configName}
 	existing := &corev1.ConfigMap{}
 
 	err := env.Client.Get(ctx, key, existing)
 	if err == nil {
-		return confighash.Sum(existing), nil, nil
+		return confighash.Sum(existing), existing, nil, nil
 	}
 
 	if !apierrors.IsNotFound(err) {
-		return "", nil, fmt.Errorf("get gantry config %s/%s: %w", key.Namespace, key.Name, err)
+		return "", nil, nil, fmt.Errorf("get gantry config %s/%s: %w", key.Namespace, key.Name, err)
 	}
 
 	desired, err := env.DefaultConfigMap(gantrymanifests.Manifests, configName, "gantry")
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 
-	return confighash.Sum(desired), &component.Operation{
+	return confighash.Sum(desired), desired, &component.Operation{
 		Kind:      component.OpCreateIfAbsent,
 		Object:    component.ToUnstructured(desired),
 		Component: Component{}.Name(),

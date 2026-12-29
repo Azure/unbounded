@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
@@ -42,8 +43,7 @@ const (
 	// that restarted into a new version of it is held.
 	ReasonUpdatesHeld = "UpdatesHeld"
 	// ReasonGrantsNotEnded reports that centerpivot hasn't been able to end a
-	// node's Nebraska grant for a while, which keeps any update from
-	// starting from that Nebraska.
+	// node's Nebraska grant for a while, which may block other updates.
 	ReasonGrantsNotEnded = "GrantsNotEnded"
 
 	// grantsStuckAfter is how long centerpivot may try to end a grant before
@@ -66,9 +66,7 @@ func (Component) ConditionType() string { return "CenterPivotReady" }
 // EnabledFor reports whether the Site enables centerpivot, with the Nebraska
 // URL and apps it needs. It is off unless enabled is true.
 func EnabledFor(site *unboundedv1alpha3.Site) bool {
-	spec := site.Spec.Components.CenterPivot
-
-	return spec != nil && unboundedv1alpha3.ComponentEnabled(&spec.SiteComponentSpec) && spec.NebraskaURL != "" && len(spec.Apps) > 0
+	return site.Spec.CenterPivotEnabled()
 }
 
 // Plan applies the singleton while any Site enables it, and removes every
@@ -88,6 +86,8 @@ func (c Component) Plan(ctx context.Context, env *component.Env, sites []unbound
 	}
 
 	if len(sources) == 0 {
+		warnOnDisable(ctx, env.Client, env.Namespace)
+
 		return cleanupPlan(env.Namespace), component.Disabled("no Site enables centerpivot"), nil
 	}
 
@@ -167,11 +167,87 @@ func (c Component) installPlan(env *component.Env, sources []operatorapi.Source)
 	return plan, nil
 }
 
+func machineMetadata(ctx context.Context, reader client.Reader) (*metav1.PartialObjectMetadataList, error) {
+	machines := &metav1.PartialObjectMetadataList{}
+	machines.SetGroupVersionKind(unboundedv1alpha3.GroupVersion.WithKind("MachineList"))
+
+	if err := reader.List(ctx, machines); err != nil {
+		return nil, fmt.Errorf("list Machines: %w", err)
+	}
+
+	return machines, nil
+}
+
+// warnOnDisable checks for stranded Machines only while the cached Deployment
+// is still present, not on every pass in clusters without centerpivot. Log it
+// even if the last Site was deleted and there's no condition to publish.
+func warnOnDisable(ctx context.Context, reader client.Reader, namespace string) {
+	var deployment appsv1.Deployment
+
+	logger := log.FromContext(ctx)
+
+	key := client.ObjectKey{Namespace: namespace, Name: name}
+	if err := reader.Get(ctx, key, &deployment); err != nil {
+		if client.IgnoreNotFound(err) != nil {
+			logger.Info("Disabling centerpivot without checking Machines: couldn't read the Deployment", "error", err)
+		}
+
+		return
+	}
+
+	if !deployment.DeletionTimestamp.IsZero() {
+		return
+	}
+
+	machines, err := machineMetadata(ctx, reader)
+	if err != nil {
+		logger.Info("Disabling centerpivot without checking Machines for unfinished work, grant finalizers or holds", "error", err)
+
+		return
+	}
+
+	var (
+		finalizers, holds, unfinished int
+		first                         string
+	)
+
+	for _, machine := range machines.Items {
+		finalized := slices.Contains(machine.Finalizers, operatorapi.GrantFinalizer)
+
+		working, held := operatorapi.CleanupState(machine.Annotations)
+		if !finalized && !held && !working {
+			continue
+		}
+
+		if working {
+			unfinished++
+		}
+
+		if finalized {
+			finalizers++
+		}
+
+		if held {
+			holds++
+		}
+
+		if first == "" || machine.Name < first {
+			first = machine.Name
+		}
+	}
+
+	if first != "" {
+		logger.Info("Disabling centerpivot with unfinished work, grant finalizers or holds. Machine deletion may hang; "+
+			"Nodes may retain update requests, taints or autoscaler protections. Inspect Machine state and hosts before manual cleanup",
+			"unfinished", unfinished, "grantFinalizers", finalizers, "holds", holds, "firstMachine", first)
+	}
+}
+
 // statusResult reports the nodes held, and the grants centerpivot hasn't been
 // able to end for a while, in Sites that enable centerpivot. A hold that stops
 // an app, because a node restarted into a version that may be bad, makes the
-// condition false, and so does a grant not ended, which keeps any update from
-// starting from its Nebraska; a hold of a node alone is named in the message.
+// condition false, and so does a grant not ended, which may block updates
+// from its Nebraska; a hold of a node alone is named in the message.
 // A grant being ended is looked at again when it would have taken too long.
 func (c Component) statusResult(ctx context.Context, env *component.Env, sites []unboundedv1alpha3.Site) (component.Result, error) {
 	enabled := map[string]bool{}
@@ -182,11 +258,9 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 		}
 	}
 
-	machines := &metav1.PartialObjectMetadataList{}
-	machines.SetGroupVersionKind(unboundedv1alpha3.GroupVersion.WithKind("MachineList"))
-
-	if err := env.Client.List(ctx, machines); err != nil {
-		return component.Result{}, fmt.Errorf("list Machines: %w", err)
+	machines, err := machineMetadata(ctx, env.Client)
+	if err != nil {
+		return component.Result{}, err
 	}
 
 	now := time.Now()
@@ -201,8 +275,7 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 	)
 
 	for _, machine := range machines.Items {
-		h, held := operatorapi.HoldOf(machine.Annotations)
-		grant, ending := operatorapi.GrantToEndOf(machine.Annotations)
+		h, grant := operatorapi.StatusOf(machine.Annotations)
 
 		// The Site whose slot the node took, as the state records it, even
 		// on a Machine without a site label, or else the Machine's label. A
@@ -211,9 +284,9 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 		site := machine.Labels[unboundedv1alpha3.MachineSiteLabelKey]
 
 		switch {
-		case held && h.Site != "":
+		case h != nil && h.Site != "":
 			site = h.Site
-		case ending && grant.Site != "":
+		case grant != nil && grant.Site != "":
 			site = grant.Site
 		}
 
@@ -221,11 +294,11 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 			continue
 		}
 
-		if held {
-			holds = append(holds, hold{Hold: h, machine: machine.Name})
+		if h != nil {
+			holds = append(holds, hold{Hold: *h, machine: machine.Name})
 		}
 
-		if !ending || grant.Since.IsZero() {
+		if grant == nil || grant.Since.IsZero() {
 			continue
 		}
 
@@ -237,7 +310,7 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 			continue
 		}
 
-		stuck = append(stuck, stuckGrant{GrantToEnd: grant, machine: machine.Name})
+		stuck = append(stuck, stuckGrant{GrantToEnd: *grant, machine: machine.Name})
 	}
 
 	result := heldResult(holds)
@@ -341,8 +414,8 @@ func stuckResult(stuck []stuckGrant) component.Result {
 
 	return component.NotReady(ReasonGrantsNotEnded, fmt.Sprintf(
 		"centerpivot hasn't been able to end Machine %s's Nebraska grant on %s since %s (%d not ended): "+
-			"no update starts from that Nebraska until it's ended, or until centerpivot lets it go once it's "+
-			"older than the Site's updateTimeout. Check that %s answers update requests",
+			"this may block updates from that Nebraska. Check that %s answers update requests. If multiple Machines name "+
+			"this Node, correct the duplicate mapping: centerpivot can't report the grant or remove the finalizer, even after updateTimeout",
 		first.machine, server, first.Since.UTC().Format(time.RFC3339), len(stuck), server))
 }
 
@@ -403,11 +476,12 @@ func heldChanged() predicate.Predicate {
 	held := func(obj client.Object) string {
 		var key string
 
-		if h, ok := operatorapi.HoldOf(obj.GetAnnotations()); ok {
+		h, grant := operatorapi.StatusOf(obj.GetAnnotations())
+		if h != nil {
 			key = fmt.Sprintf("held: %s: %t: %t: %t: %s", h.App, h.EndingGrant, h.Recovering, h.Tainted, h.Reason)
 		}
 
-		if grant, ok := operatorapi.GrantToEndOf(obj.GetAnnotations()); ok {
+		if grant != nil {
 			key += "; ending since " + grant.Since.UTC().Format(time.RFC3339)
 		}
 

@@ -234,7 +234,7 @@ func TestNewPlanUsesDefaultManifestFromKubernetesVersion(t *testing.T) {
 			Runc:       "1.5.0",
 			CNI:        "1.5.1",
 			Crictl:     "1.34.0",
-			CoreDNS:    "1.12.3",
+			CoreDNS:    "1.14.7",
 		},
 		ContainerImages: agentartifacts.DefaultContainerImages("v1.34.2"),
 	}, plan.Manifest)

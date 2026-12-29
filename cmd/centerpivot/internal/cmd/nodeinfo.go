@@ -16,6 +16,7 @@ import (
 
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/nodeinfo"
+	"github.com/Azure/unbounded/pkg/agent/aclupdate"
 	"github.com/Azure/unbounded/pkg/agent/goalstates"
 )
 
@@ -52,7 +53,7 @@ func nodeInfoCommand() *cobra.Command {
 		"The host's /etc/machine-id, as the node sees it")
 	cmd.Flags().StringVar(&publisher.OSReleasePath, "os-release-path", names.HostOSReleasePath,
 		"The host's os-release, as the node sees it")
-	cmd.Flags().StringVar(&publisher.VersionKey, "version-key", names.VersionKey,
+	cmd.Flags().StringVar(&publisher.VersionKey, "version-key", aclupdate.VersionKey,
 		"The os-release key trident-acl-agent reads its version from")
 	cmd.Flags().DurationVar(&interval, "interval", time.Minute, "How often to check the host's files")
 

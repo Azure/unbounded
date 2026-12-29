@@ -4,7 +4,9 @@
 package contract
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -132,6 +134,33 @@ func TestParseStatus(t *testing.T) {
 
 	_, err = ParseStatus(`not json`)
 	assert.Error(t, err)
+}
+
+func TestStatusCompatibility(t *testing.T) {
+	t.Parallel()
+
+	for _, version := range []string{"1.0", "1.1", "1.12"} {
+		s, err := ParseStatus(`{"schemaVersion":"` + version + `","code":"Success","futureField":{},"message":"` + strings.Repeat("界", 1000) + `"}`)
+		require.NoError(t, err)
+		assert.True(t, s.Code.Final())
+		assert.LessOrEqual(t, len(s.Message), 2048)
+		assert.True(t, utf8.ValidString(s.Message))
+	}
+
+	for _, version := range []string{"", "1", "01.2", "1.00", "1.2.3", "1.a", "1.-2"} {
+		_, err := ParseStatus(`{"schemaVersion":"` + version + `","code":"Success"}`)
+		require.ErrorContains(t, err, "invalid schemaVersion")
+	}
+
+	for _, value := range []string{`{"schemaVersion":"2.0","code":"Success"}`, `{"schemaVersion":"1.1","code":"NewResult"}`} {
+		_, err := ParseStatus(value)
+		require.ErrorIs(t, err, ErrIncompatible)
+	}
+
+	_, err := ParseStatus(`{"schemaVersion":"1.0"}`)
+	require.ErrorContains(t, err, "missing result code")
+	assert.False(t, Code("").Final())
+	assert.False(t, Code("NewResult").Final())
 }
 
 func TestAnswers(t *testing.T) {

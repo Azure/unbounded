@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"time"
 
@@ -57,8 +56,19 @@ func cloudInitReported(target v1alpha3.MachineOperationTargetStatus) bool {
 	return target.CloudInitReported()
 }
 
+func hasMediaFinalizer(op *v1alpha3.MachineOperation) bool {
+	return slices.Contains(op.Finalizers, mediaFinalizer)
+}
+
+// The kind can change after HostReplace mounts media. On another kind, only
+// our finalizer establishes that we took responsibility for cleanup.
+func canCleanupMedia(op *v1alpha3.MachineOperation) bool {
+	return op.Spec.OperationKind == v1alpha3.OperationHostReplace || (!op.Spec.OperationKind.IsAllocationOperation() && hasMediaFinalizer(op))
+}
+
 func hasOutstandingMedia(op *v1alpha3.MachineOperation) bool {
-	return slices.ContainsFunc(op.Status.Targets, outstandingMedia)
+	target := operationTarget(op)
+	return target != nil && canCleanupMedia(op) && outstandingMedia(*target)
 }
 
 func mediaMachine(target v1alpha3.MachineOperationTargetStatus) *v1alpha3.Machine {
@@ -83,11 +93,11 @@ func mediaMachine(target v1alpha3.MachineOperationTargetStatus) *v1alpha3.Machin
 	return m
 }
 
-func (r *Reconciler) mediaFinalizer(ctx context.Context, name string, add bool) (bool, error) {
+func (r *Reconciler) mediaFinalizer(ctx context.Context, expected *v1alpha3.MachineOperation, add bool) (bool, error) {
 	changed := false
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var op v1alpha3.MachineOperation
-		if err := r.reader().Get(ctx, client.ObjectKey{Name: name}, &op); err != nil {
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(expected), &op); err != nil {
 			if add {
 				return err
 			}
@@ -95,16 +105,24 @@ func (r *Reconciler) mediaFinalizer(ctx context.Context, name string, add bool) 
 			return client.IgnoreNotFound(err)
 		}
 
+		if op.UID != expected.UID {
+			return fmt.Errorf("MachineOperation %s was replaced", expected.Name)
+		}
+
 		if add {
+			if op.Spec.OperationKind != v1alpha3.OperationHostReplace {
+				return fmt.Errorf("boot media requires HostReplace")
+			}
+
 			if !op.DeletionTimestamp.IsZero() || op.Status.IsTerminal() {
 				return fmt.Errorf("operation is being deleted or is terminal")
 			}
 
-			if !slices.Contains(op.Finalizers, mediaFinalizer) {
+			if !hasMediaFinalizer(&op) {
 				op.Finalizers = append(op.Finalizers, mediaFinalizer)
 			}
 		} else {
-			if !slices.Contains(op.Finalizers, mediaFinalizer) || hasOutstandingMedia(&op) {
+			if !hasMediaFinalizer(&op) || hasOutstandingMedia(&op) {
 				return nil
 			}
 
@@ -121,7 +139,7 @@ func (r *Reconciler) mediaFinalizer(ctx context.Context, name string, add bool) 
 			return err
 		}
 
-		if add && !slices.Contains(op.Finalizers, mediaFinalizer) {
+		if add && !hasMediaFinalizer(&op) {
 			return fmt.Errorf("operation media finalizer was not persisted")
 		}
 
@@ -135,20 +153,18 @@ func (r *Reconciler) mediaFinalizer(ctx context.Context, name string, add bool) 
 
 func (r *Reconciler) canReleaseMediaFinalizer(ctx context.Context, op *v1alpha3.MachineOperation) (bool, error) {
 	active := !op.Status.IsTerminal() && op.DeletionTimestamp.IsZero()
-	owned, hasMedia := false, false
 
 	for _, target := range op.Status.Targets {
-		if target.BootMedia != nil {
-			hasMedia = true
-			owned = owned || target.BootMedia.Site == r.Site
-		} else if active && !isTerminalTarget(target) {
-			// A target may be between adding the finalizer and saving ownership.
+		// Keep the finalizer for unresolved media, even when the target is
+		// unrelated and we cannot clean it up. An active target may still be
+		// between acquiring the finalizer and saving ownership.
+		if outstandingMedia(target) || (active && target.BootMedia == nil && !isTerminalTarget(target)) {
 			return false, nil
 		}
 	}
 
-	if hasMedia {
-		return owned, nil
+	if target := operationTarget(op); target != nil && target.BootMedia != nil {
+		return target.BootMedia.Site == r.Site, nil
 	}
 
 	if active {
@@ -158,8 +174,10 @@ func (r *Reconciler) canReleaseMediaFinalizer(ctx context.Context, op *v1alpha3.
 	// Before BootMedia is saved, targets have no site. Use fresh Machine
 	// labels. Missing Machines do not prove ownership.
 	names := []string{op.Spec.MachineRef}
-	for _, target := range op.Status.Targets {
-		names = append(names, target.MachineRef)
+	if op.Spec.MachineRef == "" {
+		for _, target := range op.Status.Targets {
+			names = append(names, target.MachineRef)
+		}
 	}
 
 	for _, name := range names {
@@ -184,55 +202,39 @@ func (r *Reconciler) canReleaseMediaFinalizer(ctx context.Context, op *v1alpha3.
 	return false, nil
 }
 
+// An agent-handled kind has no host execution left for metalman to advance
+// or fail. Keep polling for cleanup without waiting for the agent to finish.
+func mediaCleanupOnly(op *v1alpha3.MachineOperation) bool {
+	return op.Status.IsTerminal() || !op.DeletionTimestamp.IsZero() || !isHostOperation(op.Spec.OperationKind)
+}
+
 // Cleanup runs before conflict waits and terminal TTL handling.
-func (r *Reconciler) reconcileMediaCleanup(ctx context.Context, op *v1alpha3.MachineOperation) (bool, map[string]struct{}, error) {
-	failed := map[string]struct{}{}
+func (r *Reconciler) reconcileMediaCleanup(ctx context.Context, op *v1alpha3.MachineOperation) (bool, error) {
+	if !canCleanupMedia(op) {
+		return false, nil
+	}
 
-	var (
-		cleanupErr error
-		changed    bool
-	)
-
-	for i, target := range op.Status.Targets {
-		if !outstandingMedia(target) || target.BootMedia.Site != r.Site {
-			continue
+	target := operationTarget(op)
+	if target == nil || !outstandingMedia(*target) {
+		if hasMediaFinalizer(op) {
+			return r.mediaFinalizer(ctx, op, false)
 		}
 
-		// Keep failed or unsaved cleanup out of the advancement snapshot.
-		target = *target.DeepCopy()
+		return false, nil
+	}
 
-		updated, err := r.cleanupMediaTarget(ctx, op, &target)
-		if err == nil && updated {
-			err = r.saveMediaCleanup(ctx, op.Name, target)
-		}
-
+	if target.BootMedia.Site == r.Site {
+		updated, err := r.cleanupMediaTarget(ctx, op, target)
 		if err != nil {
-			slog.ErrorContext(ctx, "virtual media cleanup failed", "machineOperation", op.Name, "machine", target.MachineRef, "error", err)
-			failed[target.MachineRef] = struct{}{}
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("cleanup virtual media for Machine %s: %w", target.MachineRef, err))
-
-			continue
+			return true, fmt.Errorf("cleanup virtual media for Machine %s: %w", op.Spec.MachineRef, err)
 		}
 
 		if updated {
-			op.Status.Targets[i] = target
-			changed = true
+			return true, r.saveMediaCleanup(ctx, op, *target)
 		}
 	}
 
-	if !changed && slices.Contains(op.Finalizers, mediaFinalizer) && !hasOutstandingMedia(op) {
-		removed, err := r.mediaFinalizer(ctx, op.Name, false)
-		if removed || err != nil {
-			return true, failed, errors.Join(cleanupErr, err)
-		}
-	}
-
-	if (changed || hasOutstandingMedia(op)) && (op.Status.IsTerminal() || !op.DeletionTimestamp.IsZero()) {
-		return true, failed, cleanupErr
-	}
-
-	// Preserve the cleanup-only reconcile for single-target operations.
-	return len(op.Status.Targets) == 1 && (changed || cleanupErr != nil), failed, cleanupErr
+	return mediaCleanupOnly(op), nil
 }
 
 func (r *Reconciler) cleanupMediaTarget(ctx context.Context, op *v1alpha3.MachineOperation, target *v1alpha3.MachineOperationTargetStatus) (bool, error) {
@@ -247,7 +249,7 @@ func (r *Reconciler) cleanupMediaTarget(ctx context.Context, op *v1alpha3.Machin
 		return true, nil
 	}
 
-	if op.DeletionTimestamp.IsZero() && !op.Status.IsTerminal() && !isTerminalTarget(*target) && !b.ImageWritten && !b.Cleaned {
+	if !mediaCleanupOnly(op) && !isTerminalTarget(*target) && !b.ImageWritten && !b.Cleaned {
 		return false, nil
 	}
 
@@ -292,17 +294,15 @@ func (r *Reconciler) cleanupMediaTarget(ctx context.Context, op *v1alpha3.Machin
 	return true, nil
 }
 
-func (r *Reconciler) saveMediaCleanup(ctx context.Context, opName string, target v1alpha3.MachineOperationTargetStatus) error {
-	return r.updateOperationStatus(ctx, opName, func(latest *v1alpha3.MachineOperation) {
-		for i := range latest.Status.Targets {
-			current := &latest.Status.Targets[i]
-			if current.MachineRef == target.MachineRef && current.BootMedia != nil && current.BootMedia.ID == target.BootMedia.ID {
-				current.BootMedia.Cleaned = target.BootMedia.Cleaned
-				current.BootMedia.CleanedAt = target.BootMedia.CleanedAt
-				current.BootMedia.StagedDeleted = target.BootMedia.StagedDeleted
-				current.BootMedia.Released = target.BootMedia.Released
-				current.BootMedia.Abandoned = current.BootMedia.Abandoned || target.BootMedia.Abandoned
-			}
+func (r *Reconciler) saveMediaCleanup(ctx context.Context, op *v1alpha3.MachineOperation, target v1alpha3.MachineOperationTargetStatus) error {
+	return r.updateOperationStatus(ctx, op, func(latest *v1alpha3.MachineOperation) {
+		current := operationTarget(latest)
+		if current != nil && current.MachineRef == target.MachineRef && current.BootMedia != nil && current.BootMedia.ID == target.BootMedia.ID {
+			current.BootMedia.Cleaned = target.BootMedia.Cleaned
+			current.BootMedia.CleanedAt = target.BootMedia.CleanedAt
+			current.BootMedia.StagedDeleted = target.BootMedia.StagedDeleted
+			current.BootMedia.Released = target.BootMedia.Released
+			current.BootMedia.Abandoned = current.BootMedia.Abandoned || target.BootMedia.Abandoned
 		}
 	})
 }
@@ -317,7 +317,7 @@ func (r *Reconciler) mediaRetentionExpired(op *v1alpha3.MachineOperation, target
 		return false
 	}
 
-	if !op.Status.IsTerminal() && op.DeletionTimestamp.IsZero() && !isTerminalTarget(target) {
+	if !mediaCleanupOnly(op) && !isTerminalTarget(target) {
 		return false
 	}
 
@@ -392,7 +392,7 @@ func (r *Reconciler) advanceVirtualMedia(ctx context.Context, op *v1alpha3.Machi
 		}
 
 		var current v1alpha3.Machine
-		if err := r.reader().Get(ctx, client.ObjectKey{Name: target.MachineRef}, &current); err != nil {
+		if err := r.reader().Get(ctx, client.ObjectKey{Name: op.Spec.MachineRef}, &current); err != nil {
 			if apierrors.IsNotFound(err) {
 				return failTarget(target, reasonMachineNotFound, "Machine deleted during virtual media operation", now)
 			}
@@ -450,7 +450,7 @@ func (r *Reconciler) advanceVirtualMedia(ctx context.Context, op *v1alpha3.Machi
 		return failTarget(target, reasonUnsupportedTarget, "BMC does not support virtual media", now)
 	}
 
-	if _, err := r.mediaFinalizer(ctx, op.Name, true); err != nil {
+	if _, err := r.mediaFinalizer(ctx, op, true); err != nil {
 		return targetChange{target: target, err: err}
 	}
 

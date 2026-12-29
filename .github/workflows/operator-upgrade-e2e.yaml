@@ -33,7 +33,7 @@ env:
 
 jobs:
   operator-upgrade-e2e:
-    name: operator upgrade e2e (kind)
+    name: operator upgrade e2e (custom namespace)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -61,7 +61,14 @@ jobs:
           done
           docker info >/dev/null
 
+      - name: Test upgrade harness
+        run: python3 -m unittest discover -s hack/operator-upgrade-e2e -v
+
       - name: Run operator upgrade e2e
-        run: python3 hack/operator-upgrade-e2e/e2e.py all --workers 5 --old-version "${OLD_VERSION}"
+        run: python3 hack/operator-upgrade-e2e/e2e.py all --workers 5 --old-version "${OLD_VERSION}" --target-namespace "${TARGET_NAMESPACE}"
         env:
           OLD_VERSION: ${{ github.event.inputs.old-version || 'v0.1.19' }}
+          # A custom destination exercises migration and catches hardcoded default
+          # namespace references without a second expensive E2E run. Harness unit
+          # tests retain coverage of the default namespace and install arguments.
+          TARGET_NAMESPACE: unbounded-upgrade-custom

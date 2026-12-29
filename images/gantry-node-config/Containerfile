@@ -3,6 +3,8 @@
 
 FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.27.4-trixie AS builder
 
+ENV GOTOOLCHAIN=auto
+
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

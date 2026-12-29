@@ -20,7 +20,58 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
+
+func TestGantryPodPriority(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		value int
+		args  []string
+	}{
+		{name: "gantry-low", value: -1000},
+		{name: "gantry-agent", value: 0, args: []string{"--set", "priorityClass.name=gantry-agent,priorityClass.value=0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--set", "gantry.artifactStreaming.enabled=true,overlaybdConfig.enabled=true,overlaybdConfig.nodeSelector.test=true-node"}, tc.args...)
+			objects := renderedObjects(t, renderChart(t, false, args...))
+
+			class := objects["PriorityClass//"+tc.name]
+			if class["value"] != tc.value || class["globalDefault"] != false {
+				t.Fatalf("PriorityClass %q: value=%v, globalDefault=%v", tc.name, class["value"], class["globalDefault"])
+			}
+
+			marker := objects["PriorityClass//gantry-low"]
+
+			manager, _, err := unstructured.NestedString(marker, "metadata", "annotations", "gantry.unbounded-cloud.io/manager")
+			if err != nil || manager != "helm" || marker["value"] != -1000 {
+				t.Fatalf("gantry-low ownership marker: manager=%q, value=%v, err=%v", manager, marker["value"], err)
+			}
+
+			for _, name := range []string{"gantry", "gantry-containerd-config", "gantry-overlaybd-config"} {
+				ds := objects["DaemonSet/unbounded-system/"+name]
+
+				got, _, err := unstructured.NestedString(ds, "spec", "template", "spec", "priorityClassName")
+				if err != nil || got != tc.name {
+					t.Errorf("DaemonSet %s: priorityClassName=%q, want %q, err=%v", name, got, tc.name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRejectsChangingGantryLowPriority(t *testing.T) {
+	t.Parallel()
+
+	chart := filepath.Join(filepath.Dir(sourceFile(t)), "chart")
+
+	output, err := exec.Command(helmBinary(t), "template", "gantry", chart, "--set", "priorityClass.value=10").CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "set priorityClass.name to a new name") {
+		t.Fatalf("expected a new-name error, got %v: %s", err, output)
+	}
+}
 
 func TestDaemonSetMountsContainerdRuntimeDirectory(t *testing.T) {
 	t.Parallel()
@@ -236,10 +287,15 @@ func TestOverlayBDConfiguratorEnabled(t *testing.T) {
 	}
 
 	foundBidirectional := false
+	foundDevicePropagation := false
 
 	for _, volumeMount := range containers[0].VolumeMounts {
 		if volumeMount.Name == "snapshotter-state" && volumeMount.MountPropagation == "Bidirectional" {
 			foundBidirectional = true
+		}
+
+		if volumeMount.Name == "host-dev" && volumeMount.MountPath == "/dev" && volumeMount.MountPropagation == "HostToContainer" {
+			foundDevicePropagation = true
 		}
 
 		if volumeMount.Name == "containerd-runtime" {
@@ -249,6 +305,10 @@ func TestOverlayBDConfiguratorEnabled(t *testing.T) {
 
 	if !foundBidirectional {
 		t.Fatal("snapshotter state mount is not bidirectionally propagated")
+	}
+
+	if !foundDevicePropagation {
+		t.Fatal("snapshotter must receive devices bound after its pod starts")
 	}
 
 	for _, volume := range daemonSet.Spec.Template.Spec.Volumes {

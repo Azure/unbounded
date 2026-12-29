@@ -17,7 +17,7 @@ import (
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/drain"
 )
 
-// TestHoldOfAgreesWithTheController checks HoldOf against the state the
+// TestHoldOfAgreesWithTheController checks holds against the state the
 // controller writes and how it reads it back, so the operator reports exactly
 // the nodes the scheduler treats as held.
 func TestHoldOfAgreesWithTheController(t *testing.T) {
@@ -78,11 +78,12 @@ func TestHoldOfAgreesWithTheController(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			hold, held := HoldOf(tt.annotations)
+			hold, _ := StatusOf(tt.annotations)
+			held := hold != nil
 			assert.Equal(t, tt.wantHeld, held)
 
 			if held {
-				assert.Equal(t, tt.want, hold)
+				assert.Equal(t, tt.want, *hold)
 			}
 
 			machine := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Annotations: tt.annotations}}
@@ -121,14 +122,63 @@ func TestGrantToEndOfAgreesWithTheController(t *testing.T) {
 			value, err := tt.state.Marshal()
 			require.NoError(t, err)
 
-			got, ok := GrantToEndOf(map[string]string{StateAnnotation: value})
-			assert.Equal(t, tt.ok, ok)
-			assert.Equal(t, tt.want, got)
+			_, got := StatusOf(map[string]string{StateAnnotation: value})
+			assert.Equal(t, tt.ok, got != nil)
+
+			if got != nil {
+				assert.Equal(t, tt.want, *got)
+			}
 		})
 	}
 
-	_, ok := GrantToEndOf(map[string]string{StateAnnotation: "not json"})
-	assert.False(t, ok)
+	_, grant := StatusOf(map[string]string{StateAnnotation: "not json"})
+	assert.Nil(t, grant)
+}
+
+func TestStatusOfReportsHoldsAndGrantsIndependently(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		state string
+		hold  *Hold
+		grant *GrantToEnd
+	}{
+		{
+			name:  "unreadable timestamp does not hide an app hold",
+			state: `{"phase":"Held","heldApp":"acl","site":"edge","endGrant":{},"endingSince":"bad"}`,
+			hold:  &Hold{App: "acl", Site: "edge", EndingGrant: true},
+		},
+		{
+			name: "unreadable hold does not hide a grant",
+			state: `{"phase":"Held","reason":false,"site":"edge",` +
+				`"endGrant":{"server":"https://nebraska.example.com/v1/update"},"endingSince":"2026-11-18T10:00:00Z"}`,
+			hold: &Hold{Reason: "its state can't be read"},
+			grant: &GrantToEnd{
+				Site:   "edge",
+				Server: "https://nebraska.example.com/v1/update",
+				Since:  time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC),
+			},
+		},
+		{
+			name:  "unreadable site affects both reports",
+			state: `{"phase":"Held","heldApp":"acl","site":false,"endGrant":{}}`,
+			hold:  &Hold{Reason: "its state can't be read"},
+		},
+		{
+			name:  "null grant",
+			state: `{"phase":"Held","endGrant":null}`,
+			hold:  &Hold{},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			hold, grant := StatusOf(map[string]string{StateAnnotation: tt.state})
+			assert.Equal(t, tt.hold, hold)
+			assert.Equal(t, tt.grant, grant)
+		})
+	}
 }
 
 func TestSetAllowedSources(t *testing.T) {

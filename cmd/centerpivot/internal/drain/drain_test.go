@@ -14,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -29,7 +30,7 @@ func owned(kind, name string) []metav1.OwnerReference {
 
 func pod(name string, owners []metav1.OwnerReference, emptyDir bool) *corev1.Pod {
 	p := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "apps", OwnerReferences: owners},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "apps", UID: types.UID(name + "-uid"), OwnerReferences: owners},
 		Spec:       corev1.PodSpec{NodeName: node},
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 	}
@@ -69,8 +70,9 @@ func cluster(extra ...runtime.Object) *fake.Clientset {
 // evictionLog records evictions, and refuses those of the pods in blocked as
 // a PodDisruptionBudget would. A real eviction deletes the pod.
 type evictionLog struct {
-	blocked map[string]bool
-	evicted []string
+	blocked  map[string]bool
+	requests []*policyv1.Eviction
+	evicted  []string
 }
 
 func evictions(client *fake.Clientset, blocked ...string) *evictionLog {
@@ -90,6 +92,19 @@ func evictions(client *fake.Clientset, blocked ...string) *evictionLog {
 			return false, nil, nil
 		}
 
+		log.requests = append(log.requests, eviction)
+
+		resource := action.GetResource()
+
+		current, err := client.Tracker().Get(resource, action.GetNamespace(), eviction.Name)
+		if err != nil {
+			return true, nil, err
+		}
+
+		if pre := eviction.DeleteOptions.Preconditions; pre != nil && pre.UID != nil && *pre.UID != current.(*corev1.Pod).UID {
+			return true, nil, apierrors.NewConflict(resource.GroupResource(), eviction.Name, nil)
+		}
+
 		if log.blocked[eviction.Name] {
 			return true, nil, apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
 		}
@@ -100,7 +115,7 @@ func evictions(client *fake.Clientset, blocked ...string) *evictionLog {
 
 		log.evicted = append(log.evicted, eviction.Name)
 
-		return true, nil, client.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), eviction.Namespace, eviction.Name)
+		return true, nil, client.Tracker().Delete(resource, action.GetNamespace(), eviction.Name)
 	})
 
 	return log
@@ -143,6 +158,37 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+func TestCheckReportsConflictWhenPodIsReplaced(t *testing.T) {
+	t.Parallel()
+
+	original := pod("db-0", owned("StatefulSet", "db"), false)
+	replacement := original.DeepCopy()
+	replacement.UID = "replacement"
+	replacement.Spec.NodeName = "acl-2"
+	client := fake.NewClientset(original)
+	log := evictions(client)
+
+	// Replace the listed pod just before the eviction reactor checks its UID.
+	client.PrependReactor("create", "pods/eviction", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if len(log.requests) == 0 {
+			require.NoError(t, client.Tracker().Delete(action.GetResource(), original.Namespace, original.Name))
+			require.NoError(t, client.Tracker().Create(action.GetResource(), replacement, replacement.Namespace))
+		}
+
+		return false, nil, nil
+	})
+
+	err := (&Drainer{Client: client}).Check(t.Context(), node, Options{})
+	require.True(t, apierrors.IsConflict(err), "expected a UID conflict, got %v", err)
+	require.Len(t, log.requests, 1, "never retry by name")
+	assert.Equal(t, []string{metav1.DryRunAll}, log.requests[0].DeleteOptions.DryRun)
+	assert.Empty(t, log.evicted)
+
+	current, err := client.CoreV1().Pods(original.Namespace).Get(t.Context(), original.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, replacement.UID, current.UID)
+}
+
 func TestEvictUntilTheNodeIsEmpty(t *testing.T) {
 	t.Parallel()
 
@@ -170,6 +216,97 @@ func TestEvictUntilTheNodeIsEmpty(t *testing.T) {
 	assert.Equal(t, 1, evict())
 	assert.Equal(t, 0, evict())
 	assert.Equal(t, []string{"web-1-a", "db-0"}, log.evicted)
+}
+
+func TestEvictionOptions(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name   string
+		dryRun []string
+	}{
+		{name: "check", dryRun: []string{metav1.DryRunAll}},
+		{name: "drain"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			running := pod("db-0", owned("StatefulSet", "db"), false)
+			terminating := pod("db-1", owned("StatefulSet", "db"), false)
+			terminating.DeletionTimestamp = ptr.To(metav1.Now())
+			client := fake.NewClientset(running, terminating)
+			log := evictions(client)
+			drainer := &Drainer{Client: client}
+
+			if tt.dryRun != nil {
+				require.NoError(t, drainer.Check(t.Context(), node, Options{}))
+				assert.Empty(t, log.evicted)
+			} else {
+				pods, err := drainer.Pods(t.Context(), node, Options{})
+				require.NoError(t, err)
+
+				left, err := drainer.Evict(t.Context(), pods)
+				require.NoError(t, err)
+				assert.Equal(t, 2, left, "terminating pods count until gone")
+				assert.Equal(t, []string{running.Name}, log.evicted)
+			}
+
+			require.Len(t, log.requests, 1, "terminating pods need no eviction")
+			request := log.requests[0]
+			assert.Equal(t, running.Name, request.Name)
+			assert.Equal(t, running.Namespace, request.Namespace)
+			assert.Equal(t, &metav1.Preconditions{UID: &running.UID}, request.DeleteOptions.Preconditions)
+			assert.Equal(t, tt.dryRun, request.DeleteOptions.DryRun)
+			assert.Nil(t, request.DeleteOptions.GracePeriodSeconds, "use the pod's own grace period")
+		})
+	}
+}
+
+func TestEvictAfterPodDisappears(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name     string
+		replaced bool
+	}{
+		{name: "deleted"},
+		{name: "replaced on another node", replaced: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			original := pod("db-0", owned("StatefulSet", "db"), false)
+			client := fake.NewClientset(original)
+			log := evictions(client)
+			drainer := &Drainer{Client: client}
+
+			pods, err := drainer.Pods(t.Context(), node, Options{})
+			require.NoError(t, err)
+
+			api := client.CoreV1().Pods(original.Namespace)
+			require.NoError(t, api.Delete(t.Context(), original.Name, metav1.DeleteOptions{}))
+
+			if tt.replaced {
+				replacement := original.DeepCopy()
+				replacement.UID = "replacement"
+				replacement.Spec.NodeName = "acl-2"
+				_, err = api.Create(t.Context(), replacement, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			left, err := drainer.Evict(t.Context(), pods)
+			require.NoError(t, err)
+			assert.Equal(t, 1, left, "the next pass must list again before declaring the node empty")
+			assert.Len(t, log.requests, 1, "never retry by name")
+			assert.Empty(t, log.evicted)
+
+			if tt.replaced {
+				current, err := api.Get(t.Context(), original.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, types.UID("replacement"), current.UID)
+			}
+		})
+	}
 }
 
 // TestEvictMovesOnlyThePodsLookedAt checks that a pod that lands on the node

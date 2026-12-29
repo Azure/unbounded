@@ -6,6 +6,7 @@ package netlink
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -336,8 +337,12 @@ func (m *NotrackManager) reconcileFamily(ipt forwardIPTables, family string, ctS
 		}
 	}
 
-	// CT --notrack for each supernet.
-	for _, cidr := range supernets {
+	// CT --notrack for each supernet not fully covered by a protected pod or
+	// return CIDR. Partial coverage is handled by the earlier RETURN rules.
+	protectedCIDRs := append(append([]string(nil), podCIDRs...), returnCIDRs...)
+
+	notrackCIDRs := excludeCoveredCIDRs(supernets, protectedCIDRs)
+	for _, cidr := range notrackCIDRs {
 		rule := []string{
 			"-d", cidr,
 			"-m", "comment", "--comment", notrackComment, "-j", "CT", "--notrack",
@@ -348,7 +353,7 @@ func (m *NotrackManager) reconcileFamily(ipt forwardIPTables, family string, ctS
 	}
 
 	klog.V(2).Infof("NotrackManager: rebuilt %s chain (%d podCIDR RETURNs, %d returnCIDR RETURNs, %d supernet NOTRACKs)",
-		family, len(podCIDRs), len(returnCIDRs), len(supernets))
+		family, len(podCIDRs), len(returnCIDRs), len(notrackCIDRs))
 
 	return nil
 }
@@ -449,6 +454,45 @@ func splitByFamily(cidrs []string) (v4, v6 []string) {
 	}
 
 	return v4, v6
+}
+
+// excludeCoveredCIDRs removes candidates fully covered by a protected prefix.
+// Partial coverage is retained because the earlier RETURN rule handles the
+// protected subset before the broad NOTRACK rule is evaluated.
+func excludeCoveredCIDRs(candidates, protected []string) []string {
+	protectedPrefixes := make([]netip.Prefix, 0, len(protected))
+	for _, cidr := range protected {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err == nil {
+			protectedPrefixes = append(protectedPrefixes, prefix.Masked())
+		}
+	}
+
+	var result []string
+
+	for _, cidr := range candidates {
+		candidate, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			continue
+		}
+
+		candidate = candidate.Masked()
+		covered := false
+
+		for _, prefix := range protectedPrefixes {
+			if prefix.Addr().BitLen() == candidate.Addr().BitLen() &&
+				prefix.Bits() <= candidate.Bits() && prefix.Contains(candidate.Addr()) {
+				covered = true
+				break
+			}
+		}
+
+		if !covered {
+			result = append(result, candidate.String())
+		}
+	}
+
+	return dedupeAndSort(result)
 }
 
 // dedupeAndSort returns a sorted, deduplicated copy of the input slice.

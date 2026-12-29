@@ -455,18 +455,22 @@ func marshalDropIn(config []byte, address, snapshotterName, snapshotterRoot stri
 		return nil, fmt.Errorf("containerd config: parse version: %w", err)
 	}
 
-	// Containerd 2.x also migrates legacy configs, so include its pull settings
-	// even when the snapshotter is selected through the legacy CRI plugin.
+	// Containerd 2.x migrates legacy version = 2 configs into version = 3/4.
+	// Always set snapshotter on io.containerd.cri.v1.images: because this table
+	// is already present for use_local_image_pull, containerd 2.3's v2->v4
+	// migration does not copy snapshotter from io.containerd.grpc.v1.cri and
+	// would silently fall back to overlayfs. Keep the legacy table when the
+	// source config is version < 3 without cri.v1.images so older runtimes still
+	// select the snapshotter.
 	images := map[string]any{
+		"snapshotter":                  snapshotterName,
 		"disable_snapshot_annotations": false,
 		"use_local_image_pull":         true,
 	}
 	plugins := map[string]any{"io.containerd.cri.v1.images": images}
 
 	_, hasCRIImagesPlugin := source.Plugins["io.containerd.cri.v1.images"]
-	if hasCRIImagesPlugin || source.Version >= 3 {
-		images["snapshotter"] = snapshotterName
-	} else {
+	if !hasCRIImagesPlugin && source.Version < 3 {
 		plugins["io.containerd.grpc.v1.cri"] = map[string]any{
 			"containerd": map[string]any{
 				"snapshotter":                  snapshotterName,

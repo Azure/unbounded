@@ -192,6 +192,7 @@ type fakeDrainer struct {
 	workloads    []drain.Workload
 	workloadsErr error
 	recovered    bool
+	recoveredErr error
 	// evictions counts the calls to Evict.
 	evictions int
 }
@@ -213,5 +214,5 @@ func (f *fakeDrainer) Evict(context.Context, *drain.Pods) (int, error) {
 }
 
 func (f *fakeDrainer) Recovered(context.Context, []drain.Workload) (bool, error) {
-	return f.recovered, nil
+	return f.recovered, f.recoveredErr
 }

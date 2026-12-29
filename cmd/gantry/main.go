@@ -237,6 +237,18 @@ func runAgent(args []string) error {
 		transfer.WithMaxConcurrentServes(c.TransferMaxConcurrentServes),
 	}
 
+	var onProvided func(context.Context, digest.Digest)
+
+	if len(c.LayerHandoffDigests) != 0 {
+		handoffs := newLayerHandoffLogs(c.LayerHandoffDigests, logger.With("peer_id", disco.PeerID().String()))
+		if rangeCache != nil {
+			handoffs.hasFullBlob = cdstore.Openable
+		}
+
+		onProvided = handoffs.provided
+		transferOpts = append(transferOpts, transfer.WithFirstWriteObserver(handoffs.firstWrite))
+	}
+
 	if rangeCache != nil {
 		transferOpts = append(transferOpts,
 			transfer.WithMaxConcurrentRangeServes(c.TransferMaxConcurrentRangeServes),
@@ -340,6 +352,7 @@ func runAgent(args []string) error {
 
 	adv := advertise.New(advInv, disco,
 		advertise.WithLogger(logger),
+		advertise.WithProvideObserver(onProvided),
 		advertise.WithReconcileInterval(c.AdvertiseReconcileInterval),
 		advertise.WithMetrics(advertise.MetricsHooks{
 			OnReconcileStart: func() { p9.advReconcileTotal.Inc() },
@@ -824,10 +837,22 @@ func runAgent(args []string) error {
 			}
 		}
 
-		streamingOrigin := streamingapi.NewOriginClient(urlPolicy, streamingapi.WithOriginTransferMetrics(
-			func(bytes int64) { inst.transfers.bytes.WithLabelValues("origin", "layer").Add(float64(bytes)) },
-			func(delta int) { inst.transfers.active.WithLabelValues("origin", "layer").Add(float64(delta)) },
-		))
+		streamingCreds, err := newStreamingCredentials(c)
+		if err != nil {
+			return fmt.Errorf("artifact streaming credentials: %w", err)
+		}
+
+		streamingOriginOpts := []streamingapi.OriginOption{
+			streamingapi.WithOriginTransferMetrics(
+				func(bytes int64) { inst.transfers.bytes.WithLabelValues("origin", "layer").Add(float64(bytes)) },
+				func(delta int) { inst.transfers.active.WithLabelValues("origin", "layer").Add(float64(delta)) },
+			),
+		}
+		if streamingCreds != nil {
+			streamingOriginOpts = append(streamingOriginOpts, streamingapi.WithOriginCredentials(streamingCreds))
+		}
+
+		streamingOrigin := streamingapi.NewOriginClient(urlPolicy, streamingOriginOpts...)
 
 		artifactStreamingSrv, err = streamingapi.NewServer(cdstore, disco, peerClient, streamingOrigin, streamingOpts)
 		if err != nil {

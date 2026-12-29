@@ -90,7 +90,15 @@ boot only: a harness with another seed never replaces a base a VM runs on.
 
 ```bash
 hack/acl-abupdate/centerpivot_e2e.py test                 # up, every scenario, then down
+hack/acl-abupdate/centerpivot_e2e.py test --external-trident  # rolling with a host-selected prefix
 ```
+
+`--external-trident` installs directly from rendered manifests. Before the
+workers join, the hosts select `updates.example.com` in a systemd drop-in.
+The controller and admission policy use the same prefix. The rolling test
+checks that neither side uses the default protocol keys, the hosts keep the
+drop-in across reboot, and only the statuses remain when the update finishes.
+Enrollment, worker credentials, Machine state and node-info work as usual.
 
 Or a step at a time:
 
@@ -102,7 +110,9 @@ hack/acl-abupdate/centerpivot_e2e.py down                 # everything but the r
 ```
 
 `up` is done once; `run` can then run scenarios again and again, each from the
-same joined VMs. `test --keep` leaves the environment up afterward.
+same joined VMs. `test --keep` leaves the environment up afterward. If `down`
+can't stop a VM, it fails and keeps the environment record for a retry. It
+reports failures cleaning up Nebraska, kind, or the network as warnings.
 
 ### What runs
 
@@ -183,8 +193,10 @@ environment's record keeps which, for `run`.
 6. It joins both VMs as Unbounded's ACL path does:
    `kubectl-unbounded machine manual-bootstrap --variant ignition` renders the
    agent's config, binary, and bootstrap unit, with the label
-   `centerpivot.unbounded-cloud.io/managed=true`. They go over SSH, since the
-   VMs are provisioned already, and the bootstrap unit joins the node.
+   `centerpivot.unbounded-cloud.io/managed=true`. The harness sets
+   `Gantry.Disabled` to `true` in the agent config to match the Site. The files
+   go over SSH, since the VMs are provisioned already, and the bootstrap unit
+   joins the node.
 7. It gives the nodes' labels a MachineConfiguration, `centerpivot-e2e`, as the
    design asks: its first version has the labels the nodes joined with, so
    assigning it repaves nothing, and it's marked deployed, so later versions are
@@ -209,8 +221,13 @@ environment's record keeps which, for `run`.
    `joined`, paused, and returns their Nodes and Machines to how they were then:
    centerpivot's annotations, its taint, its labels, and the Machine's `state`.
    Then it resumes the VMs, and restarts `trident-acl-agent`, whose watch went
-   stale while the snapshot waited. A Node a rebuild left gone is registered
-   again by restarting its kubelet.
+   stale while the snapshot waited. Before deleting a Node for a rebuild, the
+   harness records its UID. Only that pending rebuild allows a replacement: it
+   must carry the rebuild label, or, if the Node is still missing when the
+   snapshot is restored, register with the joined labels and no rebuild label.
+   In the latter case, reset restarts the kubelet if needed. It saves the new
+   UID and clears the pending rebuild before continuing. If the delete failed
+   and the original Node remains, reset clears the intent and keeps its UID.
 2. It makes a Nebraska app of the scenario's own, which offers the update COSI
    at its `IMAGE_VERSION`, on track `e2e`. The group's update timeout is 120
    minutes, longer than the Site's `updateTimeout`, and safe mode is off
@@ -231,9 +248,27 @@ environment's record keeps which, for `run`.
    | `recoveryDeadline` | 5m |
    | `settleTime` | 30s |
 
-4. It samples each node's phase every 5 seconds, from its Machine's `state`,
-   until the scenario's end, then checks the timeline, the nodes, the VMs, and
-   Nebraska's instances.
+4. It samples each node's phase every 5 seconds, from its Machine's `state`.
+   A gap longer than 15 seconds from one successful sample's first read to the
+   next sample's completion or the end of monitoring fails the scenario.
+   An updated node must be
+   Ready, Idle, and reporting the target version. Each node checked against
+   Nebraska must have its own nonempty instance ID.
+
+`rolling`, `blocked-drain`, and `finalize-hold` check that the Deployment stays
+present with at least one available replica. They check the one-node limit for
+updates and for unavailability separately. A missing, unready, or cordoned
+node, a Machine being deleted or running an unfinished operation, a node still
+recovering moved workloads, and a held node with its taint each use a slot.
+Each node counts once. During a drain, the Machine can enter `Draining` just
+before the Node gets its taint. Both autoscaler protections and their ownership
+markers must stay through drain, holds, and recovery, even if the Machine is
+Idle with workloads still recovering. They must be gone after the update.
+
+`rebuild` gives the Site's app a name unique to the enabled rollout. While the
+second Node is absent, the same controller must report the canary under that
+name and a due node blocked by unavailability. This excludes a blocked metric
+left over from the paused Site.
 
 Nebraska starts empty at each `run`.
 
@@ -249,6 +284,7 @@ app. With `--direct`, nothing writes it, so they don't.
 | Scenario | What happens | What it checks |
 |---|---|---|
 | `rolling` | Both nodes update, with a Deployment of two pods on them and a PodDisruptionBudget that keeps one available. The first node has a held MachineOperation, as a selector rollout makes, and the second an unfinished one, until it's deleted. | While the unfinished operation makes the second node unavailable, it uses the Site's one slot: no node updates, and `centerpivot_updates_blocked` says why. Once it's deleted, no more than one node updates at once; the Deployment stays available; each node stages, drains, finalizes, restarts, and recovers, boots the new version, and ends with no taint and no grant; Nebraska has the update `Complete`, after the agent reported its download and install; each node is one Nebraska instance, the ID its `agent-info` shows; centerpivot's `centerpivot_phase_seconds` counts each phase of both updates. The held operation doesn't keep the first node from updating, and never runs. |
+| `status-repair` | With the agent stopped, write malformed JSON to the stage status, wait for the controller to reject it, then restart the agent. | The node keeps serving while the status is invalid. The agent repairs it and completes the original update with a single stage and finalize pair. |
 | `silent-agent` | The canary node's `trident-acl-agent` is stopped. | The canary is held because its agent didn't answer, alone, without its app; its grant is ended, and Nebraska has its update as failed; the other node waited for the canary, then updates. |
 | `blocked-drain` | Once the node stages, its PodDisruptionBudget lets no pod go. The other node is paused. | The drain misses its deadline, which fails the attempt, removes the taint, and ends the grant, which Nebraska has as failed; once the budget lets a pod go again, the next attempt updates the node; the paused node gets no slot. |
 | `finalize-hold` | Once the canary stages, its PodDisruptionBudget holds the drain up while its `trident-acl-agent` is stopped, then lets it go, so the finalize goes unanswered. Once the workloads the canary's drain moved recover, the hold is cleared, as a person would. | The canary is held, alone, keeping its taint, without a request, and its grant is ended; held with its taint, it uses the Site's one slot, so the other node gets none, and `centerpivot_updates_blocked` says the Site's nodes are unavailable; once the hold is cleared, both nodes update; the Deployment stays available. |

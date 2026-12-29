@@ -68,12 +68,12 @@ func (p *MediaProvider) liveFirstBootOwner(ctx context.Context, ip string) (*med
 				return nil, true, fmt.Errorf("ambiguous media first-boot lease")
 			}
 
-			if b.MachineUID == "" || validateMediaLease(b.Netboot) != nil {
+			if op.Spec.MachineRef == "" || op.Spec.MachineRef != target.MachineRef || op.IsHeld() || b.MachineUID == "" || validateMediaLease(b.Netboot) != nil {
 				return nil, true, fmt.Errorf("invalid frozen media identity or lease")
 			}
 
 			var machine v1alpha3.Machine
-			if err := p.Client.Get(ctx, client.ObjectKey{Name: target.MachineRef}, &machine); err != nil {
+			if err := p.Client.Get(ctx, client.ObjectKey{Name: op.Spec.MachineRef}, &machine); err != nil {
 				return nil, true, err
 			}
 
@@ -333,18 +333,9 @@ func nonMediaSuccessor(machine *v1alpha3.Machine, ops []v1alpha3.MachineOperatio
 	}
 
 	for i := range ops {
-		op := &ops[i]
-		// A selector operation and a held operation are not live installs:
-		// see installRequested.
-		if op.Spec.IsSelectorOperation() || op.IsHeld() {
-			continue
+		if operationRequestsInstall(&ops[i], machine.Name) {
+			return true
 		}
-
-		if op.Spec.OperationKind != v1alpha3.OperationHostReplace || op.Status.IsTerminal() || !op.DeletionTimestamp.IsZero() || !operationRequestsInstall(op, machine.Name) {
-			continue
-		}
-
-		return true
 	}
 
 	return false

@@ -645,7 +645,7 @@ func mediaFixture(t *testing.T, arch string) (*MediaProvider, *v1alpha3.Machine,
 		Image: "test/disk@sha256:" + strings.Repeat("b", 64), NetbootImage: ref, Architecture: arch, BootProtocol: "VirtualMedia",
 		DHCPLeases: []v1alpha3.DHCPLease{{MAC: "02:11:22:33:44:55", IPv4: "192.0.2.20", SubnetMask: "255.255.255.0", Gateway: "192.0.2.1"}},
 	}}}}
-	op := &v1alpha3.MachineOperation{ObjectMeta: metav1.ObjectMeta{Name: "replace", UID: "op-uid"}, Spec: v1alpha3.MachineOperationSpec{OperationKind: v1alpha3.OperationHostReplace}, Status: v1alpha3.MachineOperationStatus{
+	op := &v1alpha3.MachineOperation{ObjectMeta: metav1.ObjectMeta{Name: "replace", UID: "op-uid"}, Spec: v1alpha3.MachineOperationSpec{OperationKind: v1alpha3.OperationHostReplace, MachineRef: m.Name}, Status: v1alpha3.MachineOperationStatus{
 		Targets: []v1alpha3.MachineOperationTargetStatus{{MachineRef: m.Name, BootMedia: &v1alpha3.MachineOperationBootMediaStatus{
 			ID: strings.Repeat("c", 32), Site: "site-a", MachineUID: m.UID, Netboot: m.Spec.Netboot().DeepCopy(), Phase: "Preparing",
 		}}},

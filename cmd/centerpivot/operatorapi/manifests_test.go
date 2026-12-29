@@ -12,8 +12,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	"sigs.k8s.io/yaml"
 
-	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 	centerpivotmanifests "github.com/Azure/unbounded/deploy/centerpivot"
+	"github.com/Azure/unbounded/pkg/agent/aclupdate"
 )
 
 // TestNodeInfoReadsTheAgentsVersionKey checks that the node-info DaemonSet
@@ -30,5 +30,5 @@ func TestNodeInfoReadsTheAgentsVersionKey(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal(data, daemonSet))
 	require.Len(t, daemonSet.Spec.Template.Spec.Containers, 1)
 
-	assert.Contains(t, daemonSet.Spec.Template.Spec.Containers[0].Args, "--version-key="+names.VersionKey)
+	assert.Contains(t, daemonSet.Spec.Template.Spec.Containers[0].Args, "--version-key="+aclupdate.VersionKey)
 }

@@ -37,8 +37,10 @@ Other components and tests import these packages:
 
 - To add a component, implement `component.ClusterComponent` or `component.SiteComponent` under
   `internal/components/`, then add it to `DefaultRegistry`. Add its images to `componentImages` in
-  `internal/operator`'s image coverage test, which then checks that the deploy workflows build them and the release
-  BOM lists them. The nightly workflow's `component-images` job and its deploy job's rollout wait need entries too.
+  `internal/operator`'s image coverage test. Its rendered-image cross-check must enable the component and seed any
+  cluster prerequisites so its plan renders workloads, including conditional images and init containers. Images
+  pinned to third-party references are excluded. The verified inventory feeds the deploy workflow and release BOM
+  checks. The nightly workflow's `component-images` job and its deploy job's rollout wait need entries too.
 - Write access to the overrides ConfigMap is equivalent to cluster-admin; see the `override` package comment.
 - The chart's startup probe must outlast `crds.BootstrapTimeout`, because the health server binds only after the CRD
   bootstrap. `deploy/unbounded-operator`'s render test checks it.

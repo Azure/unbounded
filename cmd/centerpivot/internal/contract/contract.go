@@ -13,9 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/Azure/unbounded/internal/helpers/statusmsg"
 )
 
 // SchemaVersion is the only schema version the agent accepts.
@@ -55,7 +58,7 @@ const (
 // Code is the outcome a status reports.
 type Code string
 
-// The contract's status codes. Every code but InProgress is final.
+// The contract's recognized status codes.
 const (
 	CodeInProgress         Code = "InProgress"
 	CodeSuccess            Code = "Success"
@@ -69,7 +72,12 @@ const (
 
 // Final reports whether the code ends its operation.
 func (c Code) Final() bool {
-	return c != CodeInProgress
+	switch c {
+	case CodeSuccess, CodeAlreadyAtTarget, CodeNotStaged, CodeOperationFailed, CodeTargetBootFailed, CodeAgentInternalError, CodeInvalidRequest:
+		return true
+	default:
+		return false
+	}
 }
 
 // Source names where a stage or finalize request gets its image from: the
@@ -196,15 +204,45 @@ type ErrorLocation struct {
 	Line uint32 `json:"line"`
 }
 
-// ParseStatus parses a status annotation's value.
+var statusVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+
+// ErrIncompatible means the agent reported a different major schema or a
+// new outcome. Neither is proof the operation finished.
+var ErrIncompatible = errors.New("incompatible Trident response")
+
+// ErrUnknownCode identifies a new code on a compatible status envelope.
+var ErrUnknownCode = fmt.Errorf("%w: unknown result code", ErrIncompatible)
+
+// ParseStatus accepts additive changes within the first major version. For
+// well-formed JSON the caller can still correlate rejected responses by ID.
 func ParseStatus(value string) (Status, error) {
 	var status Status
 	if err := json.Unmarshal([]byte(value), &status); err != nil {
-		return Status{}, fmt.Errorf("decode update status: %w", err)
+		// A field of the wrong type can leave a partial result. Read only
+		// the IDs to distinguish stale evidence from a broken current reply.
+		var ids struct {
+			NodeUpdateID string `json:"nodeUpdateId"`
+			OperationID  string `json:"operationId"`
+		}
+		if json.Unmarshal([]byte(value), &ids) != nil {
+			return Status{}, errors.New("unreadable update status")
+		}
+
+		return Status{NodeUpdateID: ids.NodeUpdateID, OperationID: ids.OperationID}, errors.New("invalid update status fields")
 	}
 
-	if status.SchemaVersion != SchemaVersion {
-		return Status{}, fmt.Errorf("unsupported update status schemaVersion %q", status.SchemaVersion)
+	status.Message = statusmsg.Truncate(status.Message, 2048)
+
+	version := statusVersion.FindStringSubmatch(status.SchemaVersion)
+	switch {
+	case version == nil:
+		return status, errors.New("invalid schemaVersion")
+	case version[1] != "1":
+		return status, fmt.Errorf("%w: schemaVersion %.32q", ErrIncompatible, status.SchemaVersion)
+	case status.Code == "":
+		return status, errors.New("missing result code")
+	case !status.Code.Final() && status.Code != CodeInProgress:
+		return status, fmt.Errorf("%w %.64q", ErrUnknownCode, status.Code)
 	}
 
 	return status, nil

@@ -31,9 +31,9 @@ func TestOCIReconcilerMapOperationToImage(t *testing.T) {
 		PullSecretRef: secretRef("frozen", "disk"), NetbootPullSecretRef: secretRef("frozen", "netboot"),
 	}
 	op := &v1alpha3.MachineOperation{
-		Spec: v1alpha3.MachineOperationSpec{OperationKind: v1alpha3.OperationHostReplace},
+		Spec: v1alpha3.MachineOperationSpec{OperationKind: v1alpha3.OperationHostReplace, MachineRef: "node"},
 		Status: v1alpha3.MachineOperationStatus{Targets: []v1alpha3.MachineOperationTargetStatus{{
-			BootMedia: &v1alpha3.MachineOperationBootMediaStatus{Netboot: spec, Site: "rack-a"},
+			MachineRef: "node", BootMedia: &v1alpha3.MachineOperationBootMediaStatus{Netboot: spec, Site: "rack-a"},
 		}}},
 	}
 	r := &OCIReconciler{Site: "rack-a", DefaultNetbootRef: "example.com/default:v2"}
@@ -44,6 +44,7 @@ func TestOCIReconcilerMapOperationToImage(t *testing.T) {
 		want int
 	}{
 		{name: "active", want: 2},
+		{name: "other machine", edit: func(op *v1alpha3.MachineOperation) { op.Spec.MachineRef = "other" }},
 		{name: "terminal but retained", edit: func(op *v1alpha3.MachineOperation) { op.Status.Phase = v1alpha3.OperationPhaseFailed }, want: 2},
 		{name: "deleting but retained", edit: func(op *v1alpha3.MachineOperation) { now := metav1.Now(); op.DeletionTimestamp = &now }, want: 2},
 		{name: "cleaned but retained", edit: func(op *v1alpha3.MachineOperation) { op.Status.Targets[0].BootMedia.Cleaned = true }, want: 2},
@@ -192,7 +193,7 @@ func TestOCIReconcilerRestoresFrozenMediaAfterRestart(t *testing.T) {
 			}
 			op := &v1alpha3.MachineOperation{
 				ObjectMeta: metav1.ObjectMeta{Name: "install"},
-				Spec:       v1alpha3.MachineOperationSpec{OperationKind: v1alpha3.OperationHostReplace},
+				Spec:       v1alpha3.MachineOperationSpec{OperationKind: v1alpha3.OperationHostReplace, MachineRef: machine.Name},
 				Status: v1alpha3.MachineOperationStatus{Targets: []v1alpha3.MachineOperationTargetStatus{{
 					MachineRef: machine.Name, BootMedia: &v1alpha3.MachineOperationBootMediaStatus{Netboot: spec.DeepCopy(), Site: "rack-a", MachineUID: machine.UID},
 				}}},
@@ -232,7 +233,7 @@ func TestOCIReconcilerRestoresFrozenMediaAfterRestart(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(cloudInitDir, "vendor-data.tmpl"), []byte("frozen cloud-init {{ .Machine.Name }}"), 0o600))
 
 			r := &OCIReconciler{Client: c, Cache: cache, Site: "rack-a"}
-			for _, req := range r.mapMachineToImage(ctx, machine) {
+			for _, req := range filterAgentImageRequests(r.mapMachineToImage(ctx, machine)) {
 				result, err := r.Reconcile(ctx, req)
 				require.NoError(t, err)
 				require.Equal(t, imageResyncInterval, result.RequeueAfter)
@@ -251,7 +252,7 @@ func TestOCIReconcilerRestoresFrozenMediaAfterRestart(t *testing.T) {
 			require.NoError(t, c.List(ctx, &machines))
 
 			for i := range machines.Items {
-				for _, req := range r.mapMachineToImage(ctx, &machines.Items[i]) {
+				for _, req := range filterAgentImageRequests(r.mapMachineToImage(ctx, &machines.Items[i])) {
 					result, err := r.Reconcile(ctx, req)
 					require.NoError(t, err)
 					require.Equal(t, imageResyncInterval, result.RequeueAfter)

@@ -7,10 +7,8 @@
 // it.
 package names
 
-import "time"
-
-// Prefix is the prefix of every label, taint, and annotation centerpivot uses,
-// including trident-acl-agent's annotation contract.
+// Prefix identifies centerpivot's metadata and is the default for the
+// separate trident-acl-agent annotation contract.
 const Prefix = "centerpivot.unbounded-cloud.io"
 
 // Node labels, set through a MachineConfiguration's nodeLabels so they survive
@@ -57,24 +55,6 @@ const (
 	// ScaleDownDisabledAnnotation marks a ClusterAutoscalerScaleDownDisabled
 	// the service set, so it removes only its own.
 	ScaleDownDisabledAnnotation = Prefix + "/scale-down-disabled"
-)
-
-// VersionKey is the os-release key that holds an ACL image's version, such as
-// IMAGE_VERSION="3.20261128.1": the build's date and its number that day, so
-// two builds of a day differ, where VERSION_ID may not. trident-acl-agent
-// reports it to Nebraska, and node-info publishes it, so the two must read the
-// same key. Images that don't set it have no version, and their nodes aren't
-// updated.
-const VersionKey = "IMAGE_VERSION"
-
-// The timeouts the host agent sets for trident-acl-agent's Trident calls, its
-// own defaults, so the service's deadlines build on the agent's real ones.
-const (
-	// AgentStageTimeout bounds the agent's stage, which downloads the image.
-	AgentStageTimeout = 20 * time.Minute
-	// AgentFinalizeTimeout bounds the agent's finalize, and its commit after
-	// the restart.
-	AgentFinalizeTimeout = 10 * time.Minute
 )
 
 // HostOSReleasePath is where systemd-nspawn binds the host's os-release in

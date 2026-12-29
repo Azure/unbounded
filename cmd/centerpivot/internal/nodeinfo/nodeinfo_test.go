@@ -16,7 +16,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
+	"github.com/Azure/unbounded/pkg/agent/aclupdate"
 )
 
 const annotation = "centerpivot.unbounded-cloud.io/agent-info"
@@ -39,7 +39,7 @@ func hostFiles(t *testing.T, client *fake.Clientset, imageVersion string) *Publi
 
 	return &Publisher{
 		Client: client, NodeName: "acl-1", MachineIDPath: machineIDPath, OSReleasePath: osReleasePath,
-		VersionKey: names.VersionKey, Annotation: annotation, Log: logr.Discard(),
+		VersionKey: aclupdate.VersionKey, Annotation: annotation, Log: logr.Discard(),
 	}
 }
 

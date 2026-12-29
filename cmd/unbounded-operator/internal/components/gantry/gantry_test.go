@@ -657,7 +657,7 @@ func TestResourcesExist(t *testing.T) {
 func ensureConfig(t *testing.T, env *component.Env) (string, error) {
 	t.Helper()
 
-	hash, op, err := planConfig(t.Context(), env)
+	hash, _, op, err := planConfig(t.Context(), env)
 	if err != nil {
 		return "", err
 	}

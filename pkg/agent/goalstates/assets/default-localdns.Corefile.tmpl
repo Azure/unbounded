@@ -15,7 +15,7 @@ health-check.localdns.local:53 {
     cache 30 {
         success 9984
         denial 9984
-        serve_stale 3600s verify
+        serve_stale 3600s verify{{ staleVerifyOptions }}
         servfail 0
     }
     loop
@@ -34,7 +34,7 @@ health-check.localdns.local:53 {
     cache 30 {
         success 9984
         denial 9984
-        serve_stale 3600s verify
+        serve_stale 3600s verify{{ staleVerifyOptions }}
         servfail 0
     }
     loop
