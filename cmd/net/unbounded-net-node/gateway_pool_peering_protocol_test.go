@@ -649,3 +649,45 @@ func TestGatewayPoolPeeringProtocolFailureRetries(t *testing.T) {
 		t.Fatalf("failed peering update was not retried: calls=%d count=%d", f.configureCalls, f.state.reconcileCount)
 	}
 }
+
+func TestUnchangedGatewayPeersSkipReconfiguration(t *testing.T) {
+	f := newPoolPeeringProtocolFixture(t, true)
+	f.putPeering(t, "peering", "local-z", nil, true)
+
+	// Peers from two pools: their order must not depend on map iteration.
+	second := unboundednetv1alpha1.GatewayNodeInfo{
+		Name: "remote-2", SiteName: "local", WireGuardPublicKey: "pub-remote-2", GatewayWireguardPort: 51821,
+		InternalIPs: []string{"10.0.0.4"}, PodCIDRs: []string{"10.244.4.0/24"},
+	}
+	for store, object := range map[cache.Store]any{
+		f.pools.GetStore(): &unboundednetv1alpha1.GatewayPool{
+			ObjectMeta: metav1.ObjectMeta{Name: "remote-pool-2"},
+			Spec:       unboundednetv1alpha1.GatewayPoolSpec{Type: "Internal"},
+			Status:     unboundednetv1alpha1.GatewayPoolStatus{Nodes: []unboundednetv1alpha1.GatewayNodeInfo{second}},
+		},
+		f.nodes.GetStore(): &unboundednetv1alpha1.GatewayPoolNode{ObjectMeta: metav1.ObjectMeta{Name: second.Name}},
+		f.peerings.GetStore(): &unboundednetv1alpha1.GatewayPoolPeering{
+			ObjectMeta: metav1.ObjectMeta{Name: "peering-2"},
+			Spec:       unboundednetv1alpha1.GatewayPoolPeeringSpec{GatewayPools: []string{"local-z", "remote-pool-2"}},
+		},
+	} {
+		if err := store.Add(toUnstructured(t, object)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const reconciles = 100
+	for range reconciles {
+		if err := f.update(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if len(f.gateways) != 2 {
+		t.Fatalf("gateway peers = %+v, want one from each remote pool", f.gateways)
+	}
+
+	if f.configureCalls != 1 {
+		t.Fatalf("an unchanged topology was configured %d times in %d reconciles, want 1", f.configureCalls, reconciles)
+	}
+}
