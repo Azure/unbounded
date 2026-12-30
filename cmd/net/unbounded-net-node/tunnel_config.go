@@ -77,7 +77,7 @@ func buildSupernetRoutes(cfg *config, state *wireGuardState, meshPeers []meshPee
 }
 
 // unbounded0 dummy device with TC egress for tunnel encapsulation.
-func ensureTunnelMap(cfg *config, state *wireGuardState) (*ebpfpkg.TunnelMap, error) {
+func ensureTunnelMap(cfg *config, state *wireGuardState) (nodeTunnelMap, error) {
 	if state.tunnelMap == nil {
 		tm, err := ebpfpkg.NewTunnelMap(ebpfpkg.TunnelMapOptions{
 			MaxEntries: uint32(cfg.TunnelDataplaneMapSize),
@@ -86,7 +86,9 @@ func ensureTunnelMap(cfg *config, state *wireGuardState) (*ebpfpkg.TunnelMap, er
 			return nil, fmt.Errorf("failed to load eBPF tunnel program: %w", err)
 		}
 
+		state.bpfHealthMu.Lock()
 		state.tunnelMap = tm
+		state.bpfHealthMu.Unlock()
 	}
 
 	tm := state.tunnelMap
@@ -885,13 +887,32 @@ func reconcilePendingBPFEntries(state *wireGuardState) error {
 	}
 
 	entries := takePendingBPFEntries(state)
-	if err := tm.Reconcile(entries); err != nil {
+	if err := state.reconcileTunnelMap(tm, entries); err != nil {
 		return fmt.Errorf("reconcile primary BPF map: %w", err)
 	}
 
 	klog.V(2).Infof("eBPF: reconciled BPF map with %d total entries", len(entries))
 
 	return nil
+}
+
+func (state *wireGuardState) reconcileTunnelMap(tm nodeTunnelMap, entries map[string]ebpfpkg.TunnelEndpoint) error {
+	state.bpfHealthMu.Lock()
+	defer state.bpfHealthMu.Unlock()
+
+	if state.healthCheckManager != nil {
+		withdrawn := state.healthCheckManager.WithdrawnPeers()
+
+		for _, ep := range entries {
+			for i, nh := range ep.Nexthops {
+				if withdrawn[nh.PeerName] {
+					ep.Nexthops[i].Healthy = false
+				}
+			}
+		}
+	}
+
+	return tm.Reconcile(entries)
 }
 
 func takePendingBPFEntries(state *wireGuardState) map[string]ebpfpkg.TunnelEndpoint {

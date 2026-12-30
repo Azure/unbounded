@@ -44,6 +44,7 @@ type session struct {
 	settings           HealthCheckSettings
 	probeRevision      uint64
 	state              SessionState
+	hasTransitioned    bool
 	stateSince         time.Time
 	lastReceived       time.Time
 	detectGraceUntil   time.Time
@@ -477,8 +478,9 @@ func (s *session) setStateIf(newState SessionState, ready func() bool) bool {
 	}
 
 	s.state = newState
-
+	s.hasTransitioned = true
 	s.stateSince = time.Now()
+
 	if newState == StateDown {
 		s.consecutiveReplies = 0
 	}
