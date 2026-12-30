@@ -88,6 +88,41 @@ func TestEmergencyStop(t *testing.T) {
 	}
 }
 
+func TestShutdownReleasesOnlySettledLocalHolds(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.runTo(PhaseStaging)
+	h.wait(DefaultStatusDeadline)
+	require.Equal(t, PhaseHeld, h.reconcile().Phase)
+	h.setControl(false, nil)
+	h.restart()
+	require.Nil(t, h.reconcile().EndGrant)
+	state := h.reconcile()
+	assert.Equal(t, PhaseHeld, state.Phase)
+	assert.True(t, state.diagnostic())
+	assert.Contains(t, h.node().Annotations, names.DoNotDisruptAnnotation, "shutdown may still be blocked by another Machine")
+	control := testControl(t, false, nil)
+	require.NoError(t, h.client.Get(t.Context(), client.ObjectKeyFromObject(control), control))
+	control.Data[rollout.ControlKey] = `{"enabled":false,"releaseDiagnostics":true}`
+	require.NoError(t, h.client.Update(t.Context(), control))
+	scheduler := Scheduler{Client: h.client, Policies: h.r.Policies, Clock: h.clock}
+	require.NoError(t, scheduler.Schedule(t.Context()))
+	h.reconcile()
+	assert.NotContains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+	assert.NotContains(t, h.node().Annotations, names.ScaleDownDisabledAnnotation)
+	h.setControl(true, nil)
+	require.NoError(t, scheduler.Schedule(t.Context()))
+	h.restart()
+	require.Equal(t, PhaseHeld, h.reconcile().Phase)
+	assert.Contains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+
+	state.HeldApp = "os"
+	require.NoError(t, writeState(t.Context(), h.client, nil, machineOf(t, h.client, "acl-1"), state))
+	h.setControl(false, nil)
+	h.reconcile()
+	assert.Contains(t, h.node().Annotations, names.DoNotDisruptAnnotation)
+}
+
 func TestGracefulStopAcrossRestart(t *testing.T) {
 	t.Parallel()
 

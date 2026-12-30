@@ -381,6 +381,9 @@ other nodes are still blocked. Check `centerpivot_updates_blocked` too.
 | `False`, `UpdatesHeld` | A node didn't come back healthy after finalize or its workloads didn't recover, so no node of its app starts an update. |
 | `False`, `GrantsNotEnded` | centerpivot hasn't been able to report a stopped update to Nebraska for 10 minutes, so no update starts from that Nebraska. |
 | `True`, `Disabled` | No Site enables centerpivot. |
+| `False`, `ShuttingDown` | Cleanup or ordered removal is in progress. Inspect the named blocker. |
+| `False`, `InvalidPolicies` | Inspect the policy ConfigMap for missing or invalid settings. |
+| `False`, `InstallationConflict` | An independent installer owns centerpivot. |
 
 centerpivot runs once for the cluster, so every Site shows the same condition.
 
@@ -561,7 +564,11 @@ kubectl patch site edge --type merge -p '{"spec":{"components":{"centerPivot":{"
 
 Other enabling Sites keep the singleton running for every enrolled Machine.
 When the last switch is off, the installation stops accepting new work.
-The administrator's ConfigMap remains independent of this switch.
+Inspect `CenterPivotReady` or, if you deleted the last Site, the operator
+log. Resolve pending grants, uncertain reboots, application holds and
+unreadable Machine state. The operator waits for cleanup, removes the
+workloads and permissions in order and preserves protected Machine history
+and the administrator's ConfigMap for the next installation.
 
 ## Troubleshooting
 

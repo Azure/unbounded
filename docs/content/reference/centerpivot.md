@@ -722,7 +722,8 @@ alongside `policies`. This applies to every worker, including work from a
 removed policy. It prevents new stage requests, drains, eviction rounds and
 finalize authorizations. The controller ends interrupted grants and lets
 moved workloads recover. A recorded finalize may already have reached the
-host; observation and recovery continue. Clearing the switch does not clear
+host; even a recorded finalize whose Node patch failed can still be sent.
+Observation and recovery continue. Clearing the switch does not clear
 holds. An unreadable document blocks new disruption within the existing
 deadlines. A valid document with `policies: []` instead allows staged work
 to finish. Changes take effect when the controller reads them and cannot
@@ -1031,7 +1032,10 @@ It reports holds and grants across all Machines, regardless of Site labels.
 
 | Status | Reason | Meaning |
 |---|---|---|
-| `True` | `Disabled` | No Site enables centerpivot, so it isn't installed. |
+| `True` | `Disabled` | No Site requests an operator-managed installation and cleanup is complete. |
+| `False` | `ShuttingDown` | New checks have stopped. The message identifies cleanup blockers or the current removal step. |
+| `False` | `InvalidPolicies` | The administrator's ConfigMap is missing or invalid. |
+| `False` | `InstallationConflict` | A separate installer owns the configuration. |
 | `True` | `Reconciled` | centerpivot is installed, and no hold stops an app. The message names a node held on its own, if there is one, with how many are held, and how to clear the hold. |
 | `False` | `UpdatesHeld` | A hold stops an app. The message names the app ID, the Machine, how many nodes are held, the reason, and what to do. |
 | `False` | `GrantsNotEnded` | centerpivot hasn't been able to end a node's grant for 10 minutes. The message names the Machine, the Nebraska's host, since when, and how many grants. `UpdatesHeld` takes precedence. |
@@ -1083,6 +1087,13 @@ Each phase change is also logged by the active replica, with the target
 version and the reason.
 
 ## Permissions and admission policies
+
+Creating a Machine with a policy label or updating that label enrolls a
+worker. Grant those permissions to identities you trust to select a rollout
+policy. The Unbounded host daemon normally copies only the networking Site
+label into Machine metadata during registration. Its permission to create a
+Machine also permits specifying a policy label at creation. Updating status
+alone does not grant permission to relabel an existing Machine.
 
 centerpivot's two service accounts have only the permissions they need, and
 ValidatingAdmissionPolicies narrow what they may write further than RBAC can.
@@ -1208,9 +1219,33 @@ taken unless Nebraska's answer shows none is open (see
 
 The Site switch controls installation only. If any Site requests centerpivot,
 all enrolled Machines participate independently of their infrastructure Site.
-Turning off the last switch stops new work and keeps the controller installed
-to resolve outstanding requests, grants and workload recovery. Keep the
-administrator's ConfigMap and CA references available.
+Turning off the last switch stops new work. Keep the administrator's
+ConfigMap and CA references available. After allowing in-flight checks to
+settle, the operator checks Machine and Node cleanup against the API server.
+Active updates, grants, finalizers, unreadable state, uncertain reboots,
+retained slots, application holds, displaced workloads, updating taints,
+owned requests and autoscaler protections prevent removal. A settled local
+diagnostic can remain on its Machine after its owned protections are gone.
+
+The operator removes the workloads and access bindings first, waits for
+their pods to exit, then removes the remaining workload permissions and
+admission policies. It deletes its installation ConfigMap last. The
+administrator's configuration, Machine history, state-protection admission
+policy and its binding stay for re-enablement. Enabling any Site restores
+the installation. With no Site left for status, check the operator log.
+An orphaned Node can retain a request or a protection. Restore its matching
+Machine for cleanup, or verify the host's update and reboot outcome before
+manually resolving the leftover. A terminating pod on an unreachable Node
+also blocks removal: restore connectivity or confirm the host has stopped
+before completing pod deletion. Shutdown has no forced-removal timeout.
+
+For independent installations, set `enabled` to `false` in the installer's
+`control.json`, retaining the source list. Leave the controller running.
+When the only remaining blockers are autoscaler markers on settled local
+holds, set `releaseDiagnostics: true` in the disabled control and wait for
+the markers to disappear. Remove the resources in the order above, not
+by deleting the whole manifest directory. Permanent retirement of saved
+state is separate from reversible disablement.
 
 ## Requirements
 
