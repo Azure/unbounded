@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
+	"github.com/Azure/unbounded/cmd/centerpivot/internal/rollout"
 )
 
 // StateAnnotation is the Machine annotation that holds a node's state.
@@ -148,11 +149,23 @@ func (g grantFields) grantToEnd() *GrantToEnd {
 	return &GrantToEnd{Server: grant.Server, Since: since, Site: g.Site}
 }
 
-// Source is a Nebraska update URL and one of the app IDs served from it, which
-// a Site that enables centerpivot lets its update requests name.
-type Source struct {
-	NebraskaURL string
-	AppID       string
+// Source is the exact server and application pair allowed on a Node.
+type Source = rollout.Source
+
+const (
+	PolicyConfigMap = rollout.PolicyConfigMap
+	PolicyKey       = rollout.PolicyKey
+)
+
+// PolicySources returns sources for valid entries and any errors. A structural
+// error returns nil rather than a partial list of permissions.
+func PolicySources(data []byte) ([]Source, error) {
+	doc, err := rollout.Decode(data)
+	if err != nil {
+		return nil, err
+	}
+
+	return doc.Sources()
 }
 
 // SetAllowedSources sets the node policy's allowedSources variable, so that
@@ -166,6 +179,22 @@ func SetAllowedSources(policy *unstructured.Unstructured, sources []Source) erro
 		return fmt.Errorf("allowed sources go in ValidatingAdmissionPolicy %s, not %s %s", NodePolicyName, policy.GetKind(), policy.GetName())
 	}
 
+	expression, err := AllowedSourcesExpression(sources)
+	if err != nil {
+		return err
+	}
+
+	variables := []any{map[string]any{"name": "allowedSources", "expression": expression}}
+	if err := unstructured.SetNestedSlice(policy.Object, variables, "spec", "variables"); err != nil {
+		return fmt.Errorf("set the allowed Nebraska sources: %w", err)
+	}
+
+	return nil
+}
+
+// AllowedSourcesExpression constructs the same CEL source restriction for
+// operator-managed and independently rendered installations.
+func AllowedSourcesExpression(sources []Source) (string, error) {
 	sorted := slices.Clone(sources)
 	slices.SortFunc(sorted, func(a, b Source) int {
 		return cmp.Or(strings.Compare(a.NebraskaURL, b.NebraskaURL), strings.Compare(a.AppID, b.AppID))
@@ -176,21 +205,16 @@ func SetAllowedSources(policy *unstructured.Unstructured, sources []Source) erro
 	for _, source := range slices.Compact(sorted) {
 		server, err := json.Marshal(source.NebraskaURL)
 		if err != nil {
-			return fmt.Errorf("encode Nebraska URL: %w", err)
+			return "", fmt.Errorf("encode Nebraska URL: %w", err)
 		}
 
 		appID, err := json.Marshal(source.AppID)
 		if err != nil {
-			return fmt.Errorf("encode app ID: %w", err)
+			return "", fmt.Errorf("encode app ID: %w", err)
 		}
 
 		pairs = append(pairs, "["+strconv.Quote(`"server":`+string(server))+", "+strconv.Quote(`"appId":`+string(appID))+"]")
 	}
 
-	variables := []any{map[string]any{"name": "allowedSources", "expression": "[" + strings.Join(pairs, ", ") + "]"}}
-	if err := unstructured.SetNestedSlice(policy.Object, variables, "spec", "variables"); err != nil {
-		return fmt.Errorf("set the allowed Nebraska sources: %w", err)
-	}
-
-	return nil
+	return "[" + strings.Join(pairs, ", ") + "]", nil
 }
