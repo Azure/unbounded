@@ -30,6 +30,50 @@ type Writes struct {
 	// written holds, for each Machine, the resourceVersions its writes
 	// replaced, and when.
 	written map[string][]written
+	// A hold may already be durable before it appears in the app index.
+	holds map[string]pendingHold
+}
+
+type pendingHold struct {
+	machine string
+	at      time.Time
+}
+
+func (w *Writes) held(app, machine string) {
+	if w == nil || app == "" {
+		return
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.holds == nil {
+		w.holds = map[string]pendingHold{}
+	}
+
+	now := w.now()
+	for key, hold := range w.holds {
+		if now.Sub(hold.at) >= staleFor {
+			delete(w.holds, key)
+		}
+	}
+
+	w.holds[app] = pendingHold{machine: machine, at: now}
+}
+
+func (w *Writes) recentHold(app string) string {
+	if w == nil {
+		return ""
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if hold, ok := w.holds[app]; ok && w.now().Sub(hold.at) < staleFor {
+		return hold.machine
+	}
+
+	return ""
 }
 
 // written is a Machine's resourceVersion before a write, and when it was

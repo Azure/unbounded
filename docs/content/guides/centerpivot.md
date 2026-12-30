@@ -406,13 +406,15 @@ curl -s localhost:8080/metrics | grep '^centerpivot_'
 | `centerpivot_nodes{policy,app,version}` | Managed nodes by the version they run: the rollout's progress. |
 | `centerpivot_updating_nodes{policy,phase}` | Nodes updating now, by phase. |
 | `centerpivot_held_nodes` | Held nodes. |
-| `centerpivot_updates_blocked{policy,reason}` | `1` while a policy's due nodes can't start, and why: `held`, `unavailable`, `ending_grants`, `missing_identity`, `invalid_state`, or `invalid_settings`. |
+| `centerpivot_updates_blocked{policy,reason}` | `1` while a policy's due nodes can't start, and why: `held`, `unavailable`, `ending_grants`, `missing_identity`, `invalid_state`, `rate_limit`, `probing` or `invalid_settings`. |
 | `centerpivot_phase_seconds{policy,app,phase,next}` | How long each phase took. |
 
 When `centerpivot_updates_blocked` is `1`, check its reason:
 
 - `unavailable`: Check for an updating taint even on an Idle node. The node
   still uses a slot until the taint is gone.
+- `probing`: Check the agent configuration and annotation prefix. Repeated unanswered or incompatible stages limit admissions for that application.
+- `rate_limit`: The policy has used its rolling minute budget. Tune `maxStartsPerMinute` if needed.
 - `missing_identity`: Verify node-info selection, machine ID and image version.
 - `invalid_state`: Inspect the affected Machine's saved state before resuming.
 - `ending_grants`: A duplicate Machine's grant stops blocking other nodes
