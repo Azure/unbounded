@@ -300,7 +300,7 @@ API from a browser or curl on localhost.`,
 			// Start the HTTP proxy server.
 			server := &http.Server{
 				Addr:    listenAddr,
-				Handler: proxy,
+				Handler: originCheckedProxy(proxy, listenAddr),
 			}
 
 			// Graceful shutdown on signal.
@@ -333,6 +333,17 @@ API from a browser or curl on localhost.`,
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", !defaultOpenBrowser, "Do not open the status page in a browser")
 
 	return cmd
+}
+
+func originCheckedProxy(next http.Handler, allowedHost string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != allowedHost || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+allowedHost) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 // nopWriter discards all writes (used to silence port-forward output).
