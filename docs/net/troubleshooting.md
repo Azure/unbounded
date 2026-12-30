@@ -76,7 +76,12 @@ port conflict, or flap backoff).
 
 ### Node status endpoint
 
-Each node agent exposes status on port 9998:
+Each node agent exposes status over authenticated TLS on port 10998 by default
+(`--health-port` plus 1000). The controller validates the node serving
+certificate against the controller serving CA and presents its Kubernetes
+service account token. The agent checks that token with TokenReview.
+Plain HTTP status on port 9998 is restricted to loopback for local tools
+such as `unroute`; probes and Prometheus metrics remain accessible remotely:
 
 - `GET /status/json` -- full node status (peers, routes, health checks, BPF entries)
 - `GET /status/summary` -- observed overview facts without diagnostic arrays

@@ -306,8 +306,8 @@ curl http://<node-agent-pod-ip>:9998/readyz
 #### Node Status Endpoint
 
 ```bash
-# Node status JSON (full tunnel, route, and health state)
-curl http://<node-agent-pod-ip>:9998/status/json
+# Local node status JSON (full tunnel, route, and health state)
+curl http://127.0.0.1:9998/status/json
 ```
 
 #### Controller Status Endpoints
@@ -689,9 +689,30 @@ ip route show dev wg51821
 
 ### Health Endpoints and Status Reporting
 
-#### Node Agent Endpoints (Port 9998)
+#### Node Agent Endpoints
 
-The node agent status server listens on port 9998 (configurable via `--health-port`):
+The node agent serves unauthenticated probes and metrics over HTTP on port 9998
+(configurable via `--health-port`). Its status paths are accessible there only
+from loopback for local tools. The controller uses authenticated HTTPS on
+`--health-port` plus 1000 (10998 by default): it verifies the controller-CA-signed
+node certificate and the agent verifies the controller service account token
+with Kubernetes TokenReview. The agent obtains a short-lived serving certificate
+using its node-bound token; the CA private key stays with the controller.
+When the controller CA rotates, it temporarily trusts the previous public CA
+for node status pulls while projected ConfigMaps update. Nodes request a new
+serving certificate as soon as the mounted CA changes; trust in the previous
+CA expires after two hours.
+
+For mixed-version rollouts, update all controllers first so they can issue node
+serving certificates, then update the node DaemonSet promptly. Pull fallback
+temporarily fails across versions: new controllers require HTTPS on the node's
+status port, which old nodes do not serve; old controllers try remote plain
+HTTP, which new nodes reject. Status push remains available during this gap,
+but cached summaries can become stale, and detail requests without a capable
+WebSocket may need to wait for an authenticated push. There is no plaintext
+compatibility fallback. Pull resumes for each node only after both sides are
+upgraded and that node obtains its serving certificate. Until upgraded, old
+nodes still expose their legacy HTTP status endpoint.
 
 | Path | Method | Description |
 |------|--------|-------------|
@@ -699,15 +720,15 @@ The node agent status server listens on port 9998 (configurable via `--health-po
 | `/readyz` | GET | Readiness probe |
 | `/status/json` | GET | Full node status (tunnels, routes, health, BPF entries) |
 | `/status/summary` | GET | Overview metadata and observed counts, without diagnostic arrays |
-| `/status` | GET | Human-readable status page |
+| `/status` | GET | Full node status JSON |
 | `/metrics` | GET | Prometheus metrics |
 
 ```bash
 # Liveness check
 curl http://<node-agent-pod-ip>:9998/healthz
 
-# Full status JSON (includes BpfEntries)
-curl http://<node-agent-pod-ip>:9998/status/json
+# Full status JSON on the node host (includes BpfEntries)
+curl http://127.0.0.1:9998/status/json
 
 # Prometheus metrics
 curl http://<node-agent-pod-ip>:9998/metrics

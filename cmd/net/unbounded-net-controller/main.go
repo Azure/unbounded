@@ -495,6 +495,7 @@ func run(cfg *config.Config, forceNotLeader bool) error {
 	healthState := &healthState{
 		clientset:                     clientset,
 		nodeAgentHealthPort:           cfg.NodeAgentHealthPort,
+		nodeServingCA:                 certMgr,
 		healthPort:                    cfg.HealthPort,
 		azureTenantID:                 cfg.AzureTenantID,
 		leaderElectionNS:              cfg.LeaderElection.ResourceNamespace,

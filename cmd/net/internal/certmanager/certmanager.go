@@ -8,6 +8,7 @@
 package certmanager
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -37,6 +38,7 @@ const (
 	defaultCAConfigMap   = "unbounded-net-serving-ca"
 	rotationThreshold    = 30 * 24 * time.Hour  // rotate server cert when within 30 days of expiry
 	caRotationThreshold  = 365 * 24 * time.Hour // rotate CA when within 1 year of expiry
+	nodeCAOverlap        = 2 * time.Hour
 	monitorInterval      = 5 * time.Minute
 	caValidityDuration   = 10 * 365 * 24 * time.Hour // 10 years
 	certValidityDuration = 365 * 24 * time.Hour      // 1 year
@@ -60,18 +62,24 @@ type Options struct {
 // the Secret for token issuance; the key is generated once and preserved
 // across certificate rotations.
 type CertManager struct {
-	clientset   kubernetes.Interface
-	namespace   string
-	serviceName string
-	secretName  string
-	caConfigMap string
-	certValue   atomic.Value // holds *tls.Certificate
-	caBundle    atomic.Value // holds []byte (PEM-encoded CA cert)
-	hmacKey     atomic.Value // holds []byte (HMAC signing key)
+	clientset      kubernetes.Interface
+	namespace      string
+	serviceName    string
+	secretName     string
+	caConfigMap    string
+	certValue      atomic.Value // holds *tls.Certificate
+	caBundle       atomic.Value // holds []byte (PEM-encoded CA cert)
+	previousNodeCA atomic.Pointer[previousNodeCA]
+	hmacKey        atomic.Value // holds []byte (HMAC signing key)
 
 	serviceIPsMu           sync.Mutex
 	lastObservedServiceIPs []string
 	serviceIPsObserved     bool
+}
+
+type previousNodeCA struct {
+	certPEM []byte
+	until   time.Time
 }
 
 // NewCertManager creates a new CertManager with the given options, applying
@@ -157,6 +165,7 @@ func (cm *CertManager) EnsureCertificate(ctx context.Context) error {
 
 	cm.certValue.Store(&tlsCert)
 	cm.caBundle.Store(append([]byte(nil), caCertPEM...))
+	cm.previousNodeCA.Store(previousCAFromSecret(secret, caCertPEM))
 
 	// Load HMAC signing key from the Secret.
 	hmacKeyData := secret.Data["hmac.key"]
@@ -202,6 +211,123 @@ func (cm *CertManager) CABundle() []byte {
 	}
 
 	return nil
+}
+
+// NodeCABundle temporarily accepts the previous serving CA while node agents
+// receive the updated projected ConfigMap and replace their serving certificates.
+func (cm *CertManager) NodeCABundle() []byte {
+	current := cm.CABundle()
+	if len(current) == 0 {
+		return nil
+	}
+
+	bundle := append([]byte(nil), current...)
+	if previous := cm.previousNodeCA.Load(); previous != nil && time.Now().Before(previous.until) {
+		bundle = append(bundle, previous.certPEM...)
+	}
+
+	return bundle
+}
+
+func previousCAFromSecret(secret *corev1.Secret, current []byte) *previousNodeCA {
+	if secret == nil || bytes.Equal(secret.Data["previous-node-ca.crt"], current) {
+		return nil
+	}
+
+	until, err := time.Parse(time.RFC3339Nano, string(secret.Data["previous-node-ca-until"]))
+	if err != nil || !time.Now().Before(until) {
+		return nil
+	}
+
+	certPEM := secret.Data["previous-node-ca.crt"]
+
+	cert, err := parseCertPEM(certPEM)
+	if err != nil || !cert.IsCA || !time.Now().Before(cert.NotAfter) {
+		return nil
+	}
+
+	return &previousNodeCA{certPEM: append([]byte(nil), certPEM...), until: until}
+}
+
+// SignNodeCSR issues a short-lived serving certificate for the requested node.
+// The caller must authenticate and authorize the node before calling this method.
+// SANs come exclusively from the Kubernetes Node, never from the CSR.
+func (cm *CertManager) SignNodeCSR(ctx context.Context, nodeName string, csrPEM []byte) ([]byte, error) {
+	block, rest := pem.Decode(csrPEM)
+	if block == nil || block.Type != "CERTIFICATE REQUEST" || len(rest) != 0 {
+		return nil, fmt.Errorf("invalid certificate request")
+	}
+
+	request, err := x509.ParseCertificateRequest(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse certificate request: %w", err)
+	}
+
+	if err := request.CheckSignature(); err != nil {
+		return nil, fmt.Errorf("verify certificate request: %w", err)
+	}
+
+	node, err := cm.clientset.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get node: %w", err)
+	}
+
+	var ips []net.IP
+
+	for _, address := range node.Status.Addresses {
+		if address.Type == corev1.NodeInternalIP {
+			if ip := net.ParseIP(address.Address); ip != nil {
+				ips = append(ips, ip)
+			}
+		}
+	}
+
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("node has no valid internal IP")
+	}
+
+	secret, err := cm.clientset.CoreV1().Secrets(cm.namespace).Get(ctx, cm.secretName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get serving CA: %w", err)
+	}
+	// Do not sign with a stale CA while another replica rotates the Secret.
+	if !bytes.Equal(secret.Data["ca.crt"], cm.CABundle()) {
+		return nil, fmt.Errorf("serving CA changed; retry after rotation")
+	}
+
+	caCert, err := parseCertPEM(secret.Data["ca.crt"])
+	if err != nil {
+		return nil, err
+	}
+
+	caKey, err := parseRSAKeyPEM(secret.Data["ca.key"])
+	if err != nil {
+		return nil, err
+	}
+
+	serial, err := randomSerialNumber()
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	cert := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "unbounded-net-node:" + nodeName},
+		IPAddresses:           ips,
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, cert, caCert, request.PublicKey, caKey)
+	if err != nil {
+		return nil, fmt.Errorf("sign node certificate: %w", err)
+	}
+
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
 }
 
 // HMACKey returns the HMAC signing key stored in the serving Secret. The
@@ -364,6 +490,22 @@ func (cm *CertManager) rotateCertificate(ctx context.Context) error {
 
 		klog.Infof("Created secret %s/%s with new serving certificate", cm.namespace, cm.secretName)
 	} else {
+		if !bytes.Equal(existing.Data["ca.crt"], caCertPEM) {
+			oldCert, parseErr := parseCertPEM(existing.Data["ca.crt"])
+			if parseErr == nil && oldCert.IsCA && time.Now().Before(oldCert.NotAfter) {
+				until := time.Now().Add(nodeCAOverlap)
+				if oldCert.NotAfter.Before(until) {
+					until = oldCert.NotAfter
+				}
+
+				secret.Data["previous-node-ca.crt"] = existing.Data["ca.crt"]
+				secret.Data["previous-node-ca-until"] = []byte(until.Format(time.RFC3339Nano))
+			}
+		} else if previous := previousCAFromSecret(existing, caCertPEM); previous != nil {
+			secret.Data["previous-node-ca.crt"] = previous.certPEM
+			secret.Data["previous-node-ca-until"] = []byte(previous.until.Format(time.RFC3339Nano))
+		}
+
 		existing.Data = secret.Data
 
 		_, err = cm.clientset.CoreV1().Secrets(cm.namespace).Update(ctx, existing, metav1.UpdateOptions{})
@@ -380,6 +522,7 @@ func (cm *CertManager) rotateCertificate(ctx context.Context) error {
 	}
 
 	cm.certValue.Store(&tlsCert)
+	cm.previousNodeCA.Store(previousCAFromSecret(secret, caCertPEM))
 	cm.caBundle.Store(append([]byte(nil), caCertPEM...))
 	cm.hmacKey.Store(append([]byte(nil), hmacKeyData...))
 

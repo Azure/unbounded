@@ -5,6 +5,8 @@ package certmanager
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -20,6 +22,70 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 )
+
+func TestSignNodeCSRUsesOnlyNodeInternalIPs(t *testing.T) {
+	ctx := t.Context()
+	client := fake.NewClientset(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
+			{Type: corev1.NodeInternalIP, Address: "10.0.0.1"},
+			{Type: corev1.NodeExternalIP, Address: "192.0.2.1"},
+		}},
+	})
+
+	manager := NewCertManager(Options{Clientset: client, Namespace: "unbounded-system", ServiceName: "unbounded-net-controller"})
+	if err := manager.EnsureCertificate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		DNSNames: []string{"attacker.example"}, IPAddresses: []net.IP{net.ParseIP("192.0.2.1")},
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	csr := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+
+	signed, err := manager.SignNodeCSR(ctx, "node-a", csr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	block, _ := pem.Decode(signed)
+
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(manager.CABundle())
+
+	if _, err := cert.Verify(x509.VerifyOptions{
+		Roots: pool, DNSName: "10.0.0.1", KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if cert.Subject.CommonName != "unbounded-net-node:node-a" || len(cert.IPAddresses) != 1 ||
+		len(cert.DNSNames) != 0 || cert.IPAddresses[0].String() != "10.0.0.1" {
+		t.Fatalf("untrusted CSR SANs or identity copied into certificate: %+v", cert)
+	}
+
+	if _, err := manager.SignNodeCSR(ctx, "missing", csr); err == nil {
+		t.Fatal("unknown node received certificate")
+	}
+
+	if _, err := manager.SignNodeCSR(ctx, "node-a", []byte("bad csr")); err == nil {
+		t.Fatal("malformed CSR accepted")
+	}
+}
 
 // generateTestCA creates a self-signed CA certificate and key for testing,
 // returning PEM-encoded cert and key bytes along with the parsed objects.

@@ -87,6 +87,9 @@ spec:
             - name: health
               containerPort: 9998
               protocol: TCP
+            - name: status-tls
+              containerPort: 10998
+              protocol: TCP
             - name: healthcheck
               containerPort: 9997
               protocol: UDP

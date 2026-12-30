@@ -241,7 +241,11 @@ func TestDetailAPIHTTPPull(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			pullSucceeds := mode == "success" || mode == "oversized"
 
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer controller-token" {
+					t.Error("detail pull missing controller token")
+				}
+
 				if r.URL.Path != "/status/json" || r.Method != http.MethodGet {
 					t.Error("incorrect node detail pull endpoint")
 				}
@@ -265,7 +269,7 @@ func TestDetailAPIHTTPPull(t *testing.T) {
 			}))
 			defer server.Close()
 
-			_, portText, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+			_, portText, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "https://"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -275,7 +279,11 @@ func TestDetailAPIHTTPPull(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			health, _, manager := testDetailLifecycle(t, port)
+			health, _, manager := testDetailLifecycle(t, port-1000)
+
+			health.nodeStatusCredentials = func(string) (nodeStatusAuth, error) {
+				return testNodeStatusAuth(server), nil
+			}
 			if health.pullEnabled.Load() {
 				t.Fatal("test must exercise disabled background pulls")
 			}

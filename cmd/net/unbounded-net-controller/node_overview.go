@@ -15,7 +15,7 @@ import (
 // fetchNodeOverview never falls back to the legacy detailed endpoint. Explicit
 // observed fields are required so a full-shaped response cannot look healthy
 // merely because it omitted summary counts.
-func fetchNodeOverview(ctx context.Context, nodeName, nodeIP string, port int) (*statusv1alpha1.NodeStatusOverview, error) {
+func fetchNodeOverview(ctx context.Context, nodeName, nodeIP string, port int, auth nodeStatusAuth) (*statusv1alpha1.NodeStatusOverview, error) {
 	var response struct {
 		statusv1alpha1.NodeStatusOverview
 		PeerCount     *int  `json:"peerCount"`
@@ -23,7 +23,7 @@ func fetchNodeOverview(ctx context.Context, nodeName, nodeIP string, port int) (
 		RouteCount    *int  `json:"routeCount"`
 		RouteMismatch *bool `json:"routeMismatch"`
 	}
-	if err := fetchNodeJSON(ctx, nodeIP, port, "/status/summary", &response); err != nil {
+	if err := fetchNodeJSON(ctx, nodeIP, port, "/status/summary", &response, auth); err != nil {
 		return nil, err
 	}
 
