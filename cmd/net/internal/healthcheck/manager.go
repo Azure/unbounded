@@ -306,5 +306,10 @@ func (m *Manager) handleReply(pkt *pb.HealthCheckPacket, from net.Addr) {
 		return
 	}
 
+	address, ok := from.(*net.UDPAddr)
+	if !ok || address.Port != s.port {
+		return
+	}
+
 	s.receiveReply(pkt)
 }
