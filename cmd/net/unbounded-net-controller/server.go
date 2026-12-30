@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -441,6 +442,8 @@ func registerStatusHandlers(mux *http.ServeMux, health *healthState, requireDash
 }
 
 func registerPushHandlers(mux *http.ServeMux, health *healthState, webhookServer *webhookpkg.Server, wsSemaphore chan struct{}, tokenIssuer *authn.TokenIssuer) {
+	const maxStatusPushBytes = 1 << 20
+
 	statusPushHandler := func(source string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
@@ -453,7 +456,7 @@ func registerPushHandlers(mux *http.ServeMux, health *healthState, webhookServer
 				return
 			}
 
-			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			r.Body = http.MaxBytesReader(w, r.Body, maxStatusPushBytes)
 
 			var bodyReader io.Reader = r.Body
 			if r.Header.Get("Content-Encoding") == "gzip" {
@@ -468,9 +471,21 @@ func registerPushHandlers(mux *http.ServeMux, health *healthState, webhookServer
 				bodyReader = gz
 			}
 
-			bodyBytes, err := io.ReadAll(bodyReader)
+			bodyBytes, err := io.ReadAll(io.LimitReader(bodyReader, maxStatusPushBytes+1))
 			if err != nil {
+				var maxBytesErr *http.MaxBytesError
+				if errors.As(err, &maxBytesErr) {
+					http.Error(w, "status push body too large", http.StatusRequestEntityTooLarge)
+					return
+				}
+
 				http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+
+				return
+			}
+
+			if len(bodyBytes) > maxStatusPushBytes {
+				http.Error(w, "status push body too large", http.StatusRequestEntityTooLarge)
 				return
 			}
 
