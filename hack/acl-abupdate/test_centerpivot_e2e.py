@@ -562,7 +562,7 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(enabled["maxUnavailable"], 1)
         self.assertEqual(enabled["apps"][0]["name"], "acl-fresh")
         self.env.wait_for_source.assert_not_called()
-        self.env.install_policy.assert_called_with(enabled,operations=True)
+        self.env.install_policy.assert_called_with(enabled, operations=True)
 
     def test_rebuild_observes_the_missing_node_while_admission_is_pending(self) -> None:
         self.env.record["install"] = e2e.INSTALL_OPERATOR
@@ -1055,6 +1055,7 @@ class StateDirTest(unittest.TestCase):
         """run_held, with fake scenarios: the first passes, and the second does what second does."""
         environment.record["update"] = {"filename": "update.cosi", "path": "/cache/update.cosi"}
         environment.operator = True
+        environment.activate = environment.policy
         context = unittest.mock.MagicMock(results=[self.result])
         context.failed.return_value = False
         scenarios = {"first": ("passes", lambda _: None), "second": ("does something else", second)}
@@ -1169,6 +1170,7 @@ class ResetTest(unittest.TestCase):
         env.cluster.node.side_effect = lambda name: {"metadata": {"name": name, "uid": record["nodes"][name]["uid"]}}
         env.kubectl = unittest.mock.MagicMock(return_value=subprocess.CompletedProcess([], 0, "", ""))
         env.policy = unittest.mock.MagicMock()
+        env.install_policy = unittest.mock.MagicMock()
         env.assign_configuration = unittest.mock.MagicMock()
         env.ensure_node = unittest.mock.MagicMock()
         for patcher in (unittest.mock.patch.object(e2e.VM, "abupdate"),):
@@ -1195,7 +1197,7 @@ class ResetTest(unittest.TestCase):
     def test_a_reset_pauses_a_direct_install(self) -> None:
         ctx, env = self.context(e2e.INSTALL_DIRECT)
         ctx.reset()
-        env.policy.assert_called_once_with(env.paused_policy())
+        env.install_policy.assert_called_once_with(env.paused_policy(), operations=True)
 
     def test_joined_labels(self) -> None:
         self.assertEqual(e2e.joined_labels({}), {e2e.MANAGED_LABEL: "true", e2e.CANARY_LABEL: None,
