@@ -4,7 +4,6 @@
 package controller
 
 import (
-	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/rollout"
 )
 
@@ -23,32 +22,3 @@ const (
 	DefaultRecoveryDeadline = rollout.DefaultRecoveryDeadline
 	DefaultSettleTime       = rollout.DefaultSettleTime
 )
-
-// SettingsFor returns the active rollout settings, if enabled.
-func SettingsFor(site *unboundedv1alpha3.Site) (Settings, bool) {
-	if !site.Spec.CenterPivotEnabled() {
-		return Settings{}, false
-	}
-
-	spec := site.Spec.Components.CenterPivot
-
-	policy := rollout.Spec{
-		NebraskaURL:              spec.NebraskaURL,
-		CAConfigMap:              spec.CAConfigMap,
-		MaxUnavailable:           spec.MaxUnavailable,
-		CheckInterval:            spec.CheckInterval,
-		UpdateTimeout:            spec.UpdateTimeout,
-		StatusDeadline:           spec.StatusDeadline,
-		DrainDeadline:            spec.DrainDeadline,
-		RestartDeadline:          spec.RestartDeadline,
-		RecoveryDeadline:         spec.RecoveryDeadline,
-		SettleTime:               spec.SettleTime,
-		DeleteEmptyDirData:       spec.DeleteEmptyDirData,
-		MovePodsWithNoController: spec.MovePodsWithNoController,
-	}
-	for _, app := range spec.Apps {
-		policy.Apps = append(policy.Apps, App(app))
-	}
-
-	return policy.Settings(), true
-}

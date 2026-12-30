@@ -4,25 +4,20 @@
 package centerpivot
 
 import (
-	"bytes"
-	"context"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
-	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/operatorapi"
@@ -38,11 +33,7 @@ func site(name string, enabled bool) unboundedv1alpha3.Site {
 	return unboundedv1alpha3.Site{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: unboundedv1alpha3.SiteSpec{Components: unboundedv1alpha3.SiteComponents{
-			CenterPivot: &unboundedv1alpha3.CenterPivotComponentSpec{
-				SiteComponentSpec: unboundedv1alpha3.SiteComponentSpec{Enabled: ptr.To(enabled)},
-				NebraskaURL:       server,
-				Apps:              []unboundedv1alpha3.CenterPivotApp{{Name: "acl", AppID: appID}},
-			},
+			CenterPivot: &unboundedv1alpha3.SiteComponentSpec{Enabled: ptr.To(enabled)},
 		}},
 	}
 }
@@ -52,6 +43,18 @@ func testEnv(t *testing.T, objects ...client.Object) *component.Env {
 
 	scheme := runtime.NewScheme()
 	require.NoError(t, unboundedv1alpha3.AddToScheme(scheme))
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+
+	objects = append(objects, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: operatorapi.PolicyConfigMap, Namespace: component.DefaultNamespace}, Data: map[string]string{operatorapi.PolicyKey: `policies:
+- name: workers
+  nebraskaURL: https://nebraska.example.com/v1/update
+  apps:
+  - name: acl
+    appID: 11111111-2222-3333-4444-555555555555
+  - name: acl-nvidia
+    appID: 22222222-2222-3333-4444-555555555555
+`}})
 
 	return &component.Env{
 		Client:    fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build(),
@@ -104,164 +107,35 @@ func TestPlanInstallsTheServiceAndNodeInfo(t *testing.T) {
 	}
 }
 
-func TestPlanRemovesEverythingWhenNoSiteEnablesIt(t *testing.T) {
+func TestNoEnabledSite(t *testing.T) {
 	t.Parallel()
-
-	plan, result, err := (Component{}).Plan(t.Context(), testEnv(t), []unboundedv1alpha3.Site{site("edge", false), {}})
+	env := testEnv(t)
+	c := Component{}
+	plan, result, err := c.Plan(t.Context(), env, nil)
 	require.NoError(t, err)
 	assert.Equal(t, component.ReasonDisabled, result.Reason)
+	assert.Empty(t, plan.Operations)
 
-	installed, _, err := (Component{}).Plan(t.Context(), testEnv(t), []unboundedv1alpha3.Site{site("edge", true)})
+	installed := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: env.Namespace, Name: name, Labels: map[string]string{ownerLabel: operatorOwner}}, Data: map[string]string{operatorapi.ControlKey: `{"enabled":true}`}}
+	require.NoError(t, env.Client.Create(t.Context(), installed))
+	plan, result, err = c.Plan(t.Context(), env, nil)
 	require.NoError(t, err)
+	assert.Equal(t, "ShuttingDown", result.Reason)
 
-	var applied, deleted []string
-	for _, op := range installed.Operations {
-		applied = append(applied, op.Ref().String())
-	}
+	var found bool
 
 	for _, op := range plan.Operations {
-		assert.Equal(t, component.OpDelete, op.Kind)
-
-		deleted = append(deleted, op.Ref().String())
-	}
-
-	slices.Sort(applied)
-	slices.Sort(deleted)
-	assert.Equal(t, applied, deleted, "cleanup deletes exactly what install applies")
-}
-
-func TestPlanWarnsOnDisable(t *testing.T) {
-	t.Parallel()
-
-	scheme := runtime.NewScheme()
-	require.NoError(t, unboundedv1alpha3.AddToScheme(scheme))
-	require.NoError(t, appsv1.AddToScheme(scheme))
-
-	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: component.DefaultNamespace}}
-	deleting := deployment.DeepCopy()
-	deleting.DeletionTimestamp = ptr.To(metav1.Now())
-	deleting.Finalizers = []string{"example.com/cleanup"}
-	grant := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
-		Name: "acl-2", Finalizers: []string{operatorapi.GrantFinalizer},
-		Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Staging","grant":{"server":"https://example.com/secret"}}`},
-	}}
-	held := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
-		Name: "acl-1", Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Held","reason":"secret"}`},
-	}}
-	idle := &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
-		Name: "acl-0", Finalizers: []string{"example.com/grant"},
-		Annotations: map[string]string{operatorapi.StateAnnotation: `{"phase":"Idle"}`},
-	}}
-	withoutFinalizer := func(name, state string) client.Object {
-		return &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
-			Name: name, Annotations: map[string]string{operatorapi.StateAnnotation: state},
-		}}
-	}
-
-	for _, tt := range []struct {
-		name    string
-		objects []client.Object
-		noSites bool
-		getErr  error
-		listErr error
-		lists   int
-		want    []string
-	}{
-		{name: "already off", objects: []client.Object{grant, held}},
-		{name: "already removing", objects: []client.Object{deleting, grant}},
-		{name: "nothing stranded", objects: []client.Object{deployment, idle}, lists: 1},
-		{
-			name: "last Site disabled", objects: []client.Object{deployment, grant, idle, held}, lists: 1,
-			want: []string{
-				`"grantFinalizers":1`, `"holds":1`, `"firstMachine":"acl-1"`,
-				"update requests, taints or autoscaler protections", "before manual cleanup",
-			},
-		},
-		{
-			name: "last Site deleted with a finalizer alone", noSites: true, lists: 1,
-			objects: []client.Object{deployment, &unboundedv1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{
-				Name: "acl-2", Finalizers: []string{"centerpivot.unbounded-cloud.io/grant"},
-			}}},
-			want: []string{`"grantFinalizers":1`, `"holds":0`, `"firstMachine":"acl-2"`},
-		},
-		{
-			name: "unfinished work without grants", lists: 1,
-			objects: []client.Object{
-				deployment, idle,
-				withoutFinalizer("acl-3", `{"phase":"Checking"}`),
-				withoutFinalizer("acl-4", `{"phase":"Recovering"}`),
-				withoutFinalizer("acl-5", `{"phase":"Idle","workloads":[{"name":"web"}]}`),
-			},
-			want: []string{`"unfinished":3`, `"grantFinalizers":0`, `"holds":0`, `"firstMachine":"acl-3"`},
-		},
-		{
-			name: "pending report without finalizer", lists: 1,
-			objects: []client.Object{deployment, withoutFinalizer("acl-6", `{"phase":"Idle","endGrant":{"server":"https://example.com/secret"}}`)},
-			want:    []string{`"unfinished":1`, `"grantFinalizers":0`},
-		},
-		{
-			name: "unreadable state", lists: 1,
-			objects: []client.Object{deployment, withoutFinalizer("acl-6", `{`), withoutFinalizer("acl-7", `{}`)},
-			want:    []string{`"holds":2`},
-		},
-		{
-			name: "hold alone", objects: []client.Object{deployment, held}, lists: 1,
-			want: []string{`"grantFinalizers":0`, `"holds":1`},
-		},
-		{
-			name: "deployment cache read failed", getErr: assert.AnError,
-			want: []string{"couldn't read the Deployment"},
-		},
-		{
-			name: "machine cache read failed", objects: []client.Object{deployment}, lists: 1, listErr: assert.AnError,
-			want: []string{"without checking"},
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			var logs bytes.Buffer
-
-			ctx := log.IntoContext(t.Context(), zap.New(zap.WriteTo(&logs)))
-			lists := 0
-			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.objects...).WithInterceptorFuncs(interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if tt.getErr != nil {
-						return tt.getErr
-					}
-
-					return c.Get(ctx, key, obj, opts...)
-				},
-				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					lists++
-
-					require.IsType(t, &metav1.PartialObjectMetadataList{}, list)
-
-					if tt.listErr != nil {
-						return tt.listErr
-					}
-
-					return c.List(ctx, list, opts...)
-				},
-			}).Build()
-
-			var sites []unboundedv1alpha3.Site
-			if !tt.noSites {
-				sites = append(sites, site("edge", false))
-			}
-
-			env := &component.Env{Client: cl, Namespace: component.DefaultNamespace}
-			plan, result, err := (Component{}).Plan(ctx, env, sites)
+		if op.Object.GetKind() == "ConfigMap" {
+			found = true
+			raw, _, err := unstructured.NestedString(op.Object.Object, "data", operatorapi.ControlKey)
 			require.NoError(t, err)
-			assert.Equal(t, cleanupPlan(env.Namespace), plan)
-			assert.Equal(t, component.Disabled("no Site enables centerpivot"), result)
-			assert.Equal(t, tt.lists, lists)
-			assert.NotContains(t, logs.String(), "secret")
-			assert.Equal(t, len(tt.want) > 0, logs.Len() > 0, logs.String())
-
-			for _, want := range tt.want {
-				assert.Contains(t, logs.String(), want)
-			}
-		})
+			ctl, err := operatorapi.ReadControl(raw)
+			require.NoError(t, err)
+			assert.False(t, ctl.Enabled)
+		}
 	}
+
+	assert.True(t, found)
 }
 
 func TestPlanReportsHolds(t *testing.T) {
@@ -294,7 +168,7 @@ func TestPlanReportsHolds(t *testing.T) {
 			state:     `{"phase":"Held","keepTaint":true,"reason":"the agent didn't answer the finalize request"}`,
 			site:      "edge",
 			wantReady: true,
-			want:      []string{"Machine acl-1 isn't updated", "keeps its taint, and its Site's update slot, until the hold is cleared"},
+			want:      []string{"Machine acl-1 isn't updated", "keeps its taint, and its policy's update slot, until the hold is cleared"},
 		},
 		{
 			name:      "a hold whose grant is still being ended",
@@ -326,17 +200,15 @@ func TestPlanReportsHolds(t *testing.T) {
 			want:      []string{"component reconciled"},
 		},
 		{
-			name:      "a hold in a Site without centerpivot",
-			state:     `{"phase":"Held","heldApp":"acl-app","reason":"the node didn't boot"}`,
-			site:      "core",
-			wantReady: true,
-			want:      []string{"component reconciled"},
+			name:  "a hold in a Site without centerpivot",
+			state: `{"phase":"Held","heldApp":"acl-app","reason":"the node didn't boot"}`,
+			site:  "core", want: []string{"no update of app acl-app starts"},
 		},
 		{
 			// Machines bootstrapped by earlier versions of kubectl-unbounded
 			// have no site label; the state names the Site.
 			name:  "a hold on a Machine without a site label",
-			state: `{"phase":"Held","site":"edge","heldApp":"acl-app","reason":"the node didn't boot"}`,
+			state: `{"phase":"Held","policy":"workers","heldApp":"acl-app","reason":"the node didn't boot"}`,
 			want:  []string{"no update of app acl-app starts", "acl-1"},
 		},
 		{
@@ -445,19 +317,11 @@ func TestPlanReportsGrantsNotEnded(t *testing.T) {
 	}
 }
 
-// TestPlanAllowsTheEnabledSitesSources checks that the node policy lets update
-// requests name the Nebraska URL and apps of each Site that enables
-// centerpivot, and of no other Site.
-func TestPlanAllowsTheEnabledSitesSources(t *testing.T) {
+func TestPlanAllowsOnlyPolicySources(t *testing.T) {
 	t.Parallel()
 
 	edge := site("edge", true)
-	edge.Spec.Components.CenterPivot.Apps = append(edge.Spec.Components.CenterPivot.Apps,
-		unboundedv1alpha3.CenterPivotApp{Name: "acl-nvidia", AppID: "22222222-2222-3333-4444-555555555555"})
-
 	core := site("core", false)
-	core.Spec.Components.CenterPivot.NebraskaURL = "https://core.example.com/v1/update"
-
 	plan, _, err := (Component{}).Plan(t.Context(), testEnv(t), []unboundedv1alpha3.Site{edge, core})
 	require.NoError(t, err)
 

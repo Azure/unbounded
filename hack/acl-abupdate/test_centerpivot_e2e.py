@@ -100,11 +100,10 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(e2e.allowed_sources(server, []), "[]")
 
     def test_site(self) -> None:
-        site = e2e.site_manifest(e2e.cluster.ClusterSpec(user="tester"),
-                                 e2e.center_pivot("https://n/v1/update", "app-1", e2e.SETTINGS))
+        site = e2e.site_manifest(e2e.cluster.ClusterSpec(user="tester"), {"enabled": True})
         self.assertEqual(site["spec"]["nodeCidrs"], ["192.168.114.0/24"])
-        center_pivot = site["spec"]["components"]["centerPivot"]
-        self.assertTrue(center_pivot["enabled"])
+        self.assertEqual(site["spec"]["components"]["centerPivot"], {"enabled": True})
+        center_pivot = e2e.center_pivot("https://n/v1/update", "app-1", e2e.SETTINGS)
         self.assertEqual(center_pivot["apps"], [{"name": "acl", "appID": "app-1", "defaultTrack": "e2e"}])
         self.assertEqual(center_pivot["caConfigMap"], e2e.CA_CONFIGMAP)
         self.assertEqual(center_pivot["drainDeadline"], "4m")
@@ -112,10 +111,10 @@ class SiteTest(unittest.TestCase):
         self.assertEqual(site["spec"]["components"]["gantry"], {"enabled": False})
         self.assertEqual(site["spec"]["components"]["tokenRefresher"], {"enabled": False})
 
-    def test_paused_site(self) -> None:
+    def test_paused_policy(self) -> None:
         env = e2e.E2E(e2e.cluster.ClusterSpec(user="tester"), {"install": e2e.INSTALL_OPERATOR})
-        paused = env.paused_site()
-        self.assertTrue(paused["enabled"], "the operator keeps centerpivot installed")
+        paused = env.paused_policy()
+        self.assertNotIn("enabled", paused)
         self.assertEqual(paused["maxUnavailable"], 0, "no node gets a slot")
         self.assertEqual(paused["apps"][0]["appID"], e2e.PAUSED_APP_ID)
         self.assertEqual(paused["nebraskaURL"], f"https://192.168.114.1:{e2e.FRONT_PORT}/v1/update")
@@ -369,12 +368,12 @@ class SampleTest(unittest.TestCase):
         text = "\n".join([
             "# HELP centerpivot_phase_seconds How long nodes spent in each phase of an update.",
             "# TYPE centerpivot_phase_seconds histogram",
-            'centerpivot_phase_seconds_bucket{app="acl",next="Draining",phase="Staging",site="e2e",le="5"} 0',
-            'centerpivot_phase_seconds_sum{app="acl",next="Draining",phase="Staging",site="e2e"} 61.5',
-            'centerpivot_phase_seconds_count{app="acl",next="Draining",phase="Staging",site="e2e"} 2',
-            'centerpivot_phase_seconds_count{app="",next="Draining",phase="Staging",site="e2e"} 1',
-            'centerpivot_phase_seconds_count{app="acl",next="Idle",phase="Draining",site="e2e"} 1',
-            'centerpivot_phase_seconds_count{app="acl",next="Draining",phase="Staging",site="other"} 5',
+            'centerpivot_phase_seconds_bucket{app="acl",next="Draining",phase="Staging",policy="e2e",le="5"} 0',
+            'centerpivot_phase_seconds_sum{app="acl",next="Draining",phase="Staging",policy="e2e"} 61.5',
+            'centerpivot_phase_seconds_count{app="acl",next="Draining",phase="Staging",policy="e2e"} 2',
+            'centerpivot_phase_seconds_count{app="",next="Draining",phase="Staging",policy="e2e"} 1',
+            'centerpivot_phase_seconds_count{app="acl",next="Idle",phase="Draining",policy="e2e"} 1',
+            'centerpivot_phase_seconds_count{app="acl",next="Draining",phase="Staging",policy="other"} 5',
         ])
         self.assertEqual(e2e.phase_counts(text, "e2e"), {("Staging", "Draining"): 3, ("Draining", "Idle"): 1})
         self.assertEqual(e2e.phase_counts("", "e2e"), {})
@@ -383,9 +382,9 @@ class SampleTest(unittest.TestCase):
         # As the leader served them during rolling, with a reason that has since cleared.
         text = "\n".join([
             "# TYPE centerpivot_updates_blocked gauge",
-            'centerpivot_updates_blocked{reason="unavailable",site="e2e"} 1',
-            'centerpivot_updates_blocked{reason="held",site="e2e"} 0',
-            'centerpivot_updates_blocked{reason="invalid_settings",site="other"} 1',
+            'centerpivot_updates_blocked{reason="unavailable",policy="e2e"} 1',
+            'centerpivot_updates_blocked{reason="held",policy="e2e"} 0',
+            'centerpivot_updates_blocked{reason="invalid_settings",policy="other"} 1',
         ])
         self.assertEqual(e2e.blocked_reasons(text, "e2e"), {"unavailable"})
         self.assertEqual(e2e.blocked_reasons("", "e2e"), set())
@@ -528,10 +527,10 @@ class ObservationTest(unittest.TestCase):
         self.ctx.update.update(filename="update", size=1, sha384=SHA384)
         self.env.nebraska.create_app = unittest.mock.Mock(return_value=unittest.mock.Mock(id="fresh"))
         self.env.allow_sources = unittest.mock.Mock()
-        self.env.site = unittest.mock.Mock()
+        self.env.policy = unittest.mock.Mock()
         self.env.wait_for_source = unittest.mock.Mock()
-        fresh = 'centerpivot_nodes{app="acl-fresh",site="e2e",version="3.0.1"} 1\n'
-        blocked = 'centerpivot_updates_blocked{site="e2e",reason="unavailable"} 1\n'
+        fresh = 'centerpivot_nodes{app="acl-fresh",policy="e2e",version="3.0.1"} 1\n'
+        blocked = 'centerpivot_updates_blocked{policy="e2e",reason="unavailable"} 1\n'
         canary = node(self.a)
         canary["metadata"]["labels"] = {e2e.MANAGED_LABEL: "true", e2e.CANARY_LABEL: "true"}
         absent = e2e.sample_of([self.a, self.b], {"items": [canary]}, {"items": [machine(None)]}, None)
@@ -559,7 +558,7 @@ class ObservationTest(unittest.TestCase):
                 self.ctx.monitor.all.return_value = samples
                 self.ctx.enable(observe_rebuild=True, **e2e.REBUILD_SETTINGS)
                 self.assertEqual(self.ctx.results[-1]["ok"], ok)
-        enabled = self.env.site.call_args.args[0]
+        enabled = self.env.policy.call_args.args[0]
         self.assertEqual(enabled["maxUnavailable"], 1)
         self.assertEqual(enabled["apps"][0]["name"], "acl-fresh")
         self.env.wait_for_source.assert_not_called()
@@ -584,8 +583,8 @@ class ObservationTest(unittest.TestCase):
         def scrape() -> list[str]:
             self.assertTrue(waiting.wait(5))
             self.assertFalse(registered.is_set())
-            return ['centerpivot_nodes{app="acl-fresh",site="e2e",version="3.0.1"} 1\n'
-                    'centerpivot_updates_blocked{site="e2e",reason="unavailable"} 1\n']
+            return ['centerpivot_nodes{app="acl-fresh",policy="e2e",version="3.0.1"} 1\n'
+                    'centerpivot_updates_blocked{policy="e2e",reason="unavailable"} 1\n']
 
         def latest() -> dict:
             sample = next(timeline)
@@ -596,7 +595,7 @@ class ObservationTest(unittest.TestCase):
         self.ctx.monitor = unittest.mock.Mock()
         self.ctx.monitor.latest.side_effect = latest
         self.ctx.monitor.all.return_value = samples
-        self.env.site = unittest.mock.Mock()
+        self.env.policy = unittest.mock.Mock()
         self.env.wait_for_source = unittest.mock.Mock(side_effect=admission)
         self.env.metrics = unittest.mock.Mock(side_effect=scrape)
         self.env.cluster.node = unittest.mock.Mock(return_value=None)
@@ -1088,7 +1087,7 @@ class StateDirTest(unittest.TestCase):
                         self.run_held(environment, second)
                     environment.stop_new_updates.assert_called_once_with()
                     # An update under way keeps its app, which the node admission policy allows.
-                    environment.site.assert_not_called()
+                    environment.policy.assert_not_called()
                     calls = [call[0] for call in environment.mock_calls]
                     self.assertLess(calls.index("stop_new_updates"), len(calls) - 1 - calls[::-1].index("collect"),
                                     "new updates stop before the diagnostics")
@@ -1104,7 +1103,7 @@ class StateDirTest(unittest.TestCase):
         self.assertEqual(self.written(), [])
         # While the run pauses centerpivot at its end.
         environment = self.environment()
-        environment.site.side_effect = KeyboardInterrupt
+        environment.policy.side_effect = KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt):
             self.run_held(environment, lambda _: None)
         environment.stop_new_updates.assert_called_once_with()
@@ -1113,14 +1112,24 @@ class StateDirTest(unittest.TestCase):
     def test_a_run_that_ends_pauses_centerpivot(self) -> None:
         environment = self.environment()
         self.assertEqual(self.run_held(environment, lambda _: None), 0)
-        environment.site.assert_called_once_with(environment.paused_site.return_value)
+        environment.policy.assert_called_once_with(environment.paused_policy.return_value)
         environment.stop_new_updates.assert_not_called()
         self.assertEqual(self.written(), [self.result, self.result])
         # Its checks passed, but centerpivot is still on.
         environment = self.environment()
-        environment.site.side_effect = StepError("the API server is gone")
+        environment.policy.side_effect = StepError("the API server is gone")
         self.assertEqual(self.run_held(environment, lambda _: None), 1)
         self.assertEqual(self.written(), [self.result, self.result])
+
+    def test_pause_policy_preserves_source_and_deadlines(self) -> None:
+        env = e2e.E2E(e2e.cluster.ClusterSpec(), {})
+        policy = {"name": "workers", "maxUnavailable": 2, "apps": [{"appID": "test.os"}], "statusDeadline": "5m"}
+        cm = {"data": {"policies.yaml": json.dumps({"policies": [policy]})}}
+        with unittest.mock.patch.object(env, "kubectl_json", return_value=cm), unittest.mock.patch.object(env, "kubectl") as patch:
+            env.stop_new_updates()
+        patch.assert_called_once()
+        data = json.loads(patch.call_args.args[-1])["data"]
+        self.assertEqual(json.loads(data["policies.yaml"]), {"policies": [{**policy, "maxUnavailable": 0}]})
 
     def test_sigterm_unwinds(self) -> None:
         previous = signal.getsignal(signal.SIGTERM)
@@ -1159,7 +1168,7 @@ class ResetTest(unittest.TestCase):
         env.cluster = unittest.mock.MagicMock()
         env.cluster.node.side_effect = lambda name: {"metadata": {"name": name, "uid": record["nodes"][name]["uid"]}}
         env.kubectl = unittest.mock.MagicMock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-        env.site = unittest.mock.MagicMock()
+        env.policy = unittest.mock.MagicMock()
         env.assign_configuration = unittest.mock.MagicMock()
         env.ensure_node = unittest.mock.MagicMock()
         for patcher in (unittest.mock.patch.object(e2e.VM, "abupdate"),):
@@ -1181,12 +1190,12 @@ class ResetTest(unittest.TestCase):
         self.assertEqual(annotations, {"karpenter.sh/do-not-disrupt": None, f"{e2e.PREFIX}/do-not-disrupt": None,
                                        "cluster-autoscaler.kubernetes.io/scale-down-disabled": None,
                                        f"{e2e.PREFIX}/scale-down-disabled": None})
-        env.site.assert_called_once_with(env.paused_site())
+        env.policy.assert_called_once_with(env.paused_policy())
 
-    def test_a_reset_turns_a_direct_install_off(self) -> None:
+    def test_a_reset_pauses_a_direct_install(self) -> None:
         ctx, env = self.context(e2e.INSTALL_DIRECT)
         ctx.reset()
-        env.site.assert_called_once_with({"enabled": False})
+        env.policy.assert_called_once_with(env.paused_policy())
 
     def test_joined_labels(self) -> None:
         self.assertEqual(e2e.joined_labels({}), {e2e.MANAGED_LABEL: "true", e2e.CANARY_LABEL: None,

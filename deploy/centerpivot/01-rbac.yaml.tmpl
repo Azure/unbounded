@@ -23,10 +23,8 @@ rules:
   - apiGroups: ["unbounded-cloud.io"]
     resources: ["machines"]
     verbs: ["get", "list", "watch", "patch"]
-  # MachineConfigurationVersions give the labels a Machine's Node registers
-  # with, while the Node doesn't exist.
   - apiGroups: ["unbounded-cloud.io"]
-    resources: ["sites", "machineoperations", "machineconfigurationversions"]
+    resources: ["machineoperations"]
     verbs: ["get", "list", "watch"]
   # The drain, with kubectl drain's rules.
   - apiGroups: [""]
@@ -57,7 +55,7 @@ roleRef:
   kind: ClusterRole
   name: centerpivot
 ---
-# Leader election, which also records an Event on its Lease, and the Sites' CA
+# Leader election, which also records an Event on its Lease, and the policy and CA
 # ConfigMaps.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

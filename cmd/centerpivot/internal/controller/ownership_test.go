@@ -9,9 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/contract"
 	"github.com/Azure/unbounded/cmd/centerpivot/internal/names"
 )
@@ -26,7 +24,7 @@ func TestCustomKeyConflictBlocksScheduling(t *testing.T) {
 	require.NoError(t, h.client.Create(t.Context(), testMachine(t, "acl-2", nil)))
 	require.NoError(t, h.client.Create(t.Context(), testNode(t, "acl-2", "edge", running)))
 	h.updateNode(func(n *corev1.Node) { n.Annotations[h.r.Keys.Request] = "unreadable" })
-	scheduler := Scheduler{Client: h.client, Clock: h.clock, RequestKey: h.r.Keys.Request}
+	scheduler := Scheduler{Policies: h.r.Policies, Client: h.client, Clock: h.clock, RequestKey: h.r.Keys.Request}
 	require.NoError(t, scheduler.Schedule(t.Context()))
 	assert.Empty(t, checking(t, h.client, "acl-1", "acl-2"))
 	assert.Equal(t, PhaseIdle, h.reconcile().Phase)
@@ -91,13 +89,12 @@ func TestCustomKeyReplacementSurvivesConflict(t *testing.T) {
 	h := newHarness(t)
 	h.r.Keys = contract.KeysFor("updates.example.com")
 
-	var site unboundedv1alpha3.Site
-	require.NoError(t, h.client.Get(t.Context(), client.ObjectKey{Name: "edge"}, &site))
-	app := &site.Spec.Components.CenterPivot.Apps[0]
+	spec := testPolicy("edge", nil)
+	app := &spec.Apps[0]
 	app.AppID = "com.example.os.updates"
 	app.DefaultTrack = "pin-202610.30.0+gpu"
 
-	require.NoError(t, h.client.Update(t.Context(), &site))
+	h.setPolicy(spec)
 	h.runTo(PhaseStaging)
 	old := h.request()
 	h.agentAnswers(h.r.Keys.Status, contract.CodeInvalidRequest)

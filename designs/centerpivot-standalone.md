@@ -1,9 +1,8 @@
 # Centerpivot on independently provisioned workers
 
-**Proposal.** Keep Machines as inventory and durable update records. Allow a
+Keep Machines as inventory and durable update records. Allow a
 cluster to supply rollout policies without installing Sites or running a
-provisioning controller. Today the controller still reads Sites and lists
-MachineOperations, including when installed from manifests directly.
+provisioning controller. The controller reads Machines directly and optionally coordinates with MachineOperations.
 
 ## One record per host
 
@@ -34,7 +33,7 @@ applications, tracks, availability budget and deadlines. Use the same defaults
 and validation in both modes. Keep the protocol prefix an installation setting
 shared by the controller, admission rules and independently configured hosts.
 
-In direct mode an explicit Machine policy label enrolls a host and selects its
+An explicit Machine policy label enrolls a host and selects its
 budget. The Node's networking labels do not determine the update policy. The
 node-info DaemonSet needs a separate Node selector to reach the hosts that
 publish identity and version. Require one Machine per Node. Count unavailable
@@ -47,9 +46,7 @@ MachineConfigurations and MachineOperations, including their permissions.
 If maintenance coordination is enabled and the API fails, stop new starts
 rather than assuming no maintenance is under way.
 
-For operator installations, migrate existing Site settings to equivalent
-policies before reducing the Site to an enable switch. Preserve separate
-budgets. The operator installs the shared controller and reports status;
+Sites request installation only. The operator installs the shared controller and reports status;
 it must not overwrite or delete the administrator's policies. Render source
 restrictions from the same validated policy revision. Keep the original
 sources and CA available for obligations that survive policy changes.
@@ -72,7 +69,7 @@ before another orchestrator takes over. Do not transfer in-flight operations.
 
 ## Validation before rollout
 
-Exercise both installation paths, including migration, rollback, policy edits,
+Exercise both installation paths, including policy edits,
 lost patch replies and leader replacement. Test the two-worker outage above,
 deletion during an outstanding grant, a real worker rebuild, reuse of a Node
 name by a different host, and late boot reports. Test disabling during a large

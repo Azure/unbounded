@@ -72,9 +72,9 @@ func (r *Reconciler) reportFailure(ctx context.Context, p *pass, grant *Grant) e
 	return nil
 }
 
-// ca returns the certificates that sign Nebraska's, from the Site's CA
-// ConfigMap, or none, for the system's. A ConfigMap the Site names must hold
-// them: leaving it out is how a Site asks for the system's.
+// ca returns the certificates that sign Nebraska's, from the policy's CA
+// ConfigMap, or none, for the system's. A ConfigMap the policy names must hold
+// them: leaving it out is how a policy asks for the system's.
 func (r *Reconciler) ca(ctx context.Context, settings Settings) (string, error) {
 	if settings.CAConfigMap == "" {
 		return "", nil

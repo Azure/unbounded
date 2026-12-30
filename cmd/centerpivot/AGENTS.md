@@ -51,8 +51,7 @@ centerpivot's alone:
 1. `deploy/centerpivot`: the manifests and admission policies the operator
    component applies.
 2. `images/centerpivot`: the image.
-3. `api/machina/v1alpha3/site_types.go`: the Site's `centerPivot` field
-   (`CenterPivotComponentSpec`), and the CRD generated from it.
+3. The Site's `centerPivot.enabled` installation switch and the generated CRD.
 4. `cmd/unbounded-operator/internal/components/centerpivot`: the operator
    component.
 5. In the host agent: the machine-ID bind (`pkg/agent/goalstates`), and the

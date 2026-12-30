@@ -20,12 +20,12 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	unboundedv1alpha3 "github.com/Azure/unbounded/api/machina/v1alpha3"
@@ -63,48 +63,101 @@ func New() component.ClusterComponent { return Component{} }
 func (Component) Name() string          { return name }
 func (Component) ConditionType() string { return "CenterPivotReady" }
 
-// EnabledFor reports whether the Site enables centerpivot, with the Nebraska
-// URL and apps it needs. It is off unless enabled is true.
+// EnabledFor reports whether a Site requests the shared installation.
 func EnabledFor(site *unboundedv1alpha3.Site) bool {
 	return site.Spec.CenterPivotEnabled()
 }
 
-// Plan applies the singleton while any Site enables it, and removes every
-// resource it owns otherwise.
+// Plan installs a singleton. Sites have no role in policy membership.
 func (c Component) Plan(ctx context.Context, env *component.Env, sites []unboundedv1alpha3.Site) (*component.Plan, component.Result, error) {
-	var sources []operatorapi.Source
+	enabled := false
 
 	for i := range sites {
-		if !EnabledFor(&sites[i]) {
-			continue
-		}
-
-		spec := sites[i].Spec.Components.CenterPivot
-		for _, app := range spec.Apps {
-			sources = append(sources, operatorapi.Source{NebraskaURL: spec.NebraskaURL, AppID: app.AppID})
+		if EnabledFor(&sites[i]) && sites[i].DeletionTimestamp.IsZero() {
+			enabled = true
+			break
 		}
 	}
 
-	if len(sources) == 0 {
-		warnOnDisable(ctx, env.Client, env.Namespace)
+	var installed corev1.ConfigMap
 
-		return cleanupPlan(env.Namespace), component.Disabled("no Site enables centerpivot"), nil
+	err := env.LiveReader().Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: name}, &installed)
+	if client.IgnoreNotFound(err) != nil {
+		return nil, component.Result{}, err
 	}
 
-	plan, err := c.installPlan(env, sources)
+	if err == nil && installed.Labels[ownerLabel] != operatorOwner {
+		if enabled {
+			return nil, component.NotReady("InstallationConflict", "an independent centerpivot installation already exists"), nil
+		}
+
+		return component.NewPlan(), component.Disabled("independent installation"), nil
+	}
+
+	if !enabled && apierrors.IsNotFound(err) {
+		return component.NewPlan(), component.Disabled("no Site enables centerpivot"), nil
+	}
+
+	var admin corev1.ConfigMap
+
+	policyErr := env.LiveReader().Get(ctx, client.ObjectKey{Namespace: env.Namespace, Name: operatorapi.PolicyConfigMap}, &admin)
+
+	var sources []operatorapi.Source
+	if policyErr == nil {
+		// Invalid entries are reported, but other policies still receive permissions.
+		sources, policyErr = operatorapi.PolicySources([]byte(admin.Data[operatorapi.PolicyKey]))
+	}
+
+	if !enabled {
+		sources = nil
+	}
+
+	control := operatorapi.Control{Enabled: enabled, Allowed: sources}
+
+	if installed.Data != nil {
+		previous, err := operatorapi.ReadControl(installed.Data[operatorapi.ControlKey])
+		if err != nil {
+			return nil, component.Result{}, err
+		}
+
+		for _, old := range previous.Allowed {
+			if !slices.Contains(sources, old) {
+				active, err := machineMetadata(ctx, env.LiveReader())
+				if err != nil {
+					return nil, component.Result{}, err
+				}
+
+				control.Allowed = operatorapi.RetainSources(sources, previous.Allowed, active.Items)
+
+				break
+			}
+		}
+	}
+
+	plan, err := c.installPlan(env, control)
 	if err != nil {
 		return nil, component.Result{}, err
 	}
 
-	result, err := c.statusResult(ctx, env, sites)
-	if err != nil {
-		return nil, component.Result{}, err
+	if !enabled {
+		return plan, component.NotReadyAfter("ShuttingDown", "new updates are disabled; retaining the controller for cleanup", 30*time.Second), nil
 	}
 
-	return plan, result, nil
+	if policyErr != nil {
+		return plan, component.NotReadyAfter("InvalidPolicies", policyErr.Error(), 30*time.Second), nil
+	}
+
+	result, err := c.statusResult(ctx, env)
+
+	return plan, result, err
 }
 
-func (c Component) installPlan(env *component.Env, sources []operatorapi.Source) (*component.Plan, error) {
+const (
+	ownerLabel    = "app.kubernetes.io/managed-by"
+	operatorOwner = "unbounded-operator"
+)
+
+func (c Component) installPlan(env *component.Env, control operatorapi.Control) (*component.Plan, error) {
 	var configHash string
 
 	image := env.Config.Image(name)
@@ -112,15 +165,25 @@ func (c Component) installPlan(env *component.Env, sources []operatorapi.Source)
 	objects, err := env.DecodeManifestFS(centerpivotmanifests.Manifests, func(obj *unstructured.Unstructured) error {
 		switch {
 		case obj.GetKind() == "ConfigMap" && obj.GetName() == name:
-			data, _, err := unstructured.NestedMap(obj.Object, "data")
+			config, _, err := unstructured.NestedString(obj.Object, "data", "config.yaml")
 			if err != nil {
-				return fmt.Errorf("read centerpivot config: %w", err)
+				return err
 			}
 
-			encoded, err := json.Marshal(data)
+			encoded := []byte(config)
+
+			raw, err := json.Marshal(control)
 			if err != nil {
-				return fmt.Errorf("encode centerpivot config: %w", err)
+				return err
 			}
+
+			if err := unstructured.SetNestedField(obj.Object, string(raw), "data", operatorapi.ControlKey); err != nil {
+				return err
+			}
+
+			labels := obj.GetLabels()
+			labels[ownerLabel] = operatorOwner
+			obj.SetLabels(labels)
 
 			sum := sha256.Sum256(encoded)
 			configHash = hex.EncodeToString(sum[:])
@@ -142,7 +205,7 @@ func (c Component) installPlan(env *component.Env, sources []operatorapi.Source)
 				return fmt.Errorf("set centerpivot-node-info image: %w", err)
 			}
 		case obj.GetKind() == "ValidatingAdmissionPolicy" && obj.GetName() == operatorapi.NodePolicyName:
-			if err := operatorapi.SetAllowedSources(obj, sources); err != nil {
+			if err := operatorapi.SetAllowedSources(obj, control.Allowed); err != nil {
 				return err
 			}
 		}
@@ -155,10 +218,31 @@ func (c Component) installPlan(env *component.Env, sources []operatorapi.Source)
 
 	plan := component.NewPlan()
 
+	var admission []component.ObjectRef
+
+	for _, obj := range objects {
+		if strings.HasPrefix(obj.GetKind(), "ValidatingAdmissionPolicy") {
+			admission = append(admission, component.RefOf(obj))
+		}
+	}
+
+	if len(admission) != 8 {
+		return nil, fmt.Errorf("expected four centerpivot policies and bindings, got %d objects", len(admission))
+	}
+
 	for _, obj := range objects {
 		op := component.Operation{Kind: component.OpApply, Object: obj, Component: c.Name()}
 		if obj.GetKind() == "Deployment" || obj.GetKind() == "DaemonSet" {
 			op.Overridable = true
+		}
+
+		if obj.GetKind() == "ClusterRoleBinding" {
+			op.DependsOn = admission
+			op.RevokeOnDependencyFailure = true
+		}
+
+		if obj.GetKind() == "ConfigMap" && control.Enabled {
+			op.DependsOn = admission
 		}
 
 		plan.Add(op)
@@ -178,86 +262,8 @@ func machineMetadata(ctx context.Context, reader client.Reader) (*metav1.Partial
 	return machines, nil
 }
 
-// warnOnDisable checks for stranded Machines only while the cached Deployment
-// is still present, not on every pass in clusters without centerpivot. Log it
-// even if the last Site was deleted and there's no condition to publish.
-func warnOnDisable(ctx context.Context, reader client.Reader, namespace string) {
-	var deployment appsv1.Deployment
-
-	logger := log.FromContext(ctx)
-
-	key := client.ObjectKey{Namespace: namespace, Name: name}
-	if err := reader.Get(ctx, key, &deployment); err != nil {
-		if client.IgnoreNotFound(err) != nil {
-			logger.Info("Disabling centerpivot without checking Machines: couldn't read the Deployment", "error", err)
-		}
-
-		return
-	}
-
-	if !deployment.DeletionTimestamp.IsZero() {
-		return
-	}
-
-	machines, err := machineMetadata(ctx, reader)
-	if err != nil {
-		logger.Info("Disabling centerpivot without checking Machines for unfinished work, grant finalizers or holds", "error", err)
-
-		return
-	}
-
-	var (
-		finalizers, holds, unfinished int
-		first                         string
-	)
-
-	for _, machine := range machines.Items {
-		finalized := slices.Contains(machine.Finalizers, operatorapi.GrantFinalizer)
-
-		working, held := operatorapi.CleanupState(machine.Annotations)
-		if !finalized && !held && !working {
-			continue
-		}
-
-		if working {
-			unfinished++
-		}
-
-		if finalized {
-			finalizers++
-		}
-
-		if held {
-			holds++
-		}
-
-		if first == "" || machine.Name < first {
-			first = machine.Name
-		}
-	}
-
-	if first != "" {
-		logger.Info("Disabling centerpivot with unfinished work, grant finalizers or holds. Machine deletion may hang; "+
-			"Nodes may retain update requests, taints or autoscaler protections. Inspect Machine state and hosts before manual cleanup",
-			"unfinished", unfinished, "grantFinalizers", finalizers, "holds", holds, "firstMachine", first)
-	}
-}
-
-// statusResult reports the nodes held, and the grants centerpivot hasn't been
-// able to end for a while, in Sites that enable centerpivot. A hold that stops
-// an app, because a node restarted into a version that may be bad, makes the
-// condition false, and so does a grant not ended, which may block updates
-// from its Nebraska; a hold of a node alone is named in the message.
-// A grant being ended is looked at again when it would have taken too long.
-func (c Component) statusResult(ctx context.Context, env *component.Env, sites []unboundedv1alpha3.Site) (component.Result, error) {
-	enabled := map[string]bool{}
-
-	for i := range sites {
-		if EnabledFor(&sites[i]) {
-			enabled[sites[i].Name] = true
-		}
-	}
-
+// Report holds and grant failures independently of infrastructure labels.
+func (c Component) statusResult(ctx context.Context, env *component.Env) (component.Result, error) {
 	machines, err := machineMetadata(ctx, env.Client)
 	if err != nil {
 		return component.Result{}, err
@@ -276,23 +282,6 @@ func (c Component) statusResult(ctx context.Context, env *component.Env, sites [
 
 	for _, machine := range machines.Items {
 		h, grant := operatorapi.StatusOf(machine.Annotations)
-
-		// The Site whose slot the node took, as the state records it, even
-		// on a Machine without a site label, or else the Machine's label. A
-		// hold whose Site can't be told, as one whose state can't be read
-		// on an unlabeled Machine, is reported anyway.
-		site := machine.Labels[unboundedv1alpha3.MachineSiteLabelKey]
-
-		switch {
-		case h != nil && h.Site != "":
-			site = h.Site
-		case grant != nil && grant.Site != "":
-			site = grant.Site
-		}
-
-		if site != "" && !enabled[site] {
-			continue
-		}
 
 		if h != nil {
 			holds = append(holds, hold{Hold: *h, machine: machine.Name})
@@ -365,7 +354,7 @@ func heldResult(holds []hold) component.Result {
 	}
 
 	if first.Tainted {
-		clearHold = "It may start from the new version at its next restart, so it keeps its taint, and its Site's " +
+		clearHold = "It may start from the new version at its next restart, so it keeps its taint, and its policy's " +
 			"update slot, until the hold is cleared. " + clearHold
 	}
 
@@ -419,43 +408,6 @@ func stuckResult(stuck []stuckGrant) component.Result {
 		first.machine, server, first.Since.UTC().Format(time.RFC3339), len(stuck), server))
 }
 
-func cleanupPlan(namespace string) *component.Plan {
-	plan := component.NewPlan()
-
-	for _, obj := range []struct {
-		kind, api, name, namespace string
-	}{
-		{kind: "Deployment", api: "apps/v1", name: name, namespace: namespace},
-		{kind: "DaemonSet", api: "apps/v1", name: nodeInfoName, namespace: namespace},
-		{kind: "ConfigMap", api: "v1", name: name, namespace: namespace},
-		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: operatorapi.NodePolicyName},
-		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: operatorapi.NodePolicyName},
-		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-restriction"},
-		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-restriction"},
-		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-state-protection"},
-		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: "centerpivot-machine-state-protection"},
-		{kind: "ValidatingAdmissionPolicyBinding", api: "admissionregistration.k8s.io/v1", name: "centerpivot-node-info-restriction"},
-		{kind: "ValidatingAdmissionPolicy", api: "admissionregistration.k8s.io/v1", name: "centerpivot-node-info-restriction"},
-		{kind: "RoleBinding", api: "rbac.authorization.k8s.io/v1", name: name, namespace: namespace},
-		{kind: "Role", api: "rbac.authorization.k8s.io/v1", name: name, namespace: namespace},
-		{kind: "ClusterRoleBinding", api: "rbac.authorization.k8s.io/v1", name: name},
-		{kind: "ClusterRole", api: "rbac.authorization.k8s.io/v1", name: name},
-		{kind: "ClusterRoleBinding", api: "rbac.authorization.k8s.io/v1", name: nodeInfoName},
-		{kind: "ClusterRole", api: "rbac.authorization.k8s.io/v1", name: nodeInfoName},
-		{kind: "ServiceAccount", api: "v1", name: name, namespace: namespace},
-		{kind: "ServiceAccount", api: "v1", name: nodeInfoName, namespace: namespace},
-	} {
-		u := &unstructured.Unstructured{}
-		u.SetAPIVersion(obj.api)
-		u.SetKind(obj.kind)
-		u.SetName(obj.name)
-		u.SetNamespace(obj.namespace)
-		plan.Add(component.Operation{Kind: component.OpDelete, Object: u, Component: name})
-	}
-
-	return plan
-}
-
 // SetupWatches reconciles drift and deletion of the managed workloads and
 // config, a node becoming held or no longer held, and a grant to end appearing
 // or going.
@@ -465,7 +417,7 @@ func (Component) SetupWatches(b *builder.Builder, env *component.Env) {
 	b.Watches(&appsv1.DaemonSet{}, env.RequestSingleton(),
 		builder.WithPredicates(env.ManagedWorkloadPredicate(env.InNamespaceNamed(nodeInfoName))))
 	b.Watches(&corev1.ConfigMap{}, env.RequestSingleton(),
-		builder.WithPredicates(env.ManagedConfigPredicate(env.InNamespaceNamed(name))))
+		builder.WithPredicates(env.ManagedConfigPredicate(env.InNamespaceNamed(name, operatorapi.PolicyConfigMap))))
 	b.Watches(&unboundedv1alpha3.Machine{}, env.RequestSingleton(),
 		builder.WithPredicates(heldChanged()), builder.OnlyMetadata)
 }

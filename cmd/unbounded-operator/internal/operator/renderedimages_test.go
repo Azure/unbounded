@@ -223,11 +223,7 @@ func renderedComponentImages(t *testing.T) map[string][]string {
 			site.Spec.Components.Metalman = &machinav1.MetalmanComponentSpec{
 				SiteComponentSpec: machinav1.SiteComponentSpec{Enabled: ptr.To(true)},
 			}
-			site.Spec.Components.CenterPivot = &machinav1.CenterPivotComponentSpec{
-				SiteComponentSpec: machinav1.SiteComponentSpec{Enabled: ptr.To(true)},
-				NebraskaURL:       "https://nebraska.example.com/v1/update",
-				Apps:              []machinav1.CenterPivotApp{{Name: "acl", AppID: "11111111-2222-3333-4444-555555555555"}},
-			}
+			site.Spec.Components.CenterPivot = &machinav1.SiteComponentSpec{Enabled: ptr.To(true)}
 			site.Spec.Components.Gantry = &machinav1.GantryComponentSpec{
 				ArtifactStreaming: &machinav1.GantryArtifactStreamingSpec{
 					Enabled:      streaming,
