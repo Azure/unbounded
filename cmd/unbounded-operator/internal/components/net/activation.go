@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	// servingCAName is the ConfigMap the controller publishes its self-signed
+	// servingCAName is the ConfigMap the operator publishes its self-signed
 	// serving CA into, and servingCAKey is the PEM inside it.
 	servingCAName = "unbounded-net-serving-ca"
 	servingCAKey  = "ca.crt"
@@ -104,7 +104,7 @@ func isBackendRegistration(obj *unstructured.Unstructured) bool {
 // point at.
 type backendState struct {
 	// caBundle is the serving CA the apiserver needs to verify the controller's
-	// certificate. It is nil until the controller has published one, and on
+	// certificate. It is nil until the operator has published one, and on
 	// every readErr path, which discards it even where the ConfigMap read had
 	// already succeeded. Nothing reads it in that case: registrationVerdict
 	// returns on readErr before it is needed.
@@ -172,7 +172,7 @@ func readBackendState(ctx context.Context, env *component.Env) backendState {
 
 	switch err := reader.Get(ctx, caKey, &configMap); {
 	case apierrors.IsNotFound(err):
-		return backendState{reason: "the controller has not published its serving CA yet"}
+		return backendState{reason: "the operator has not published its serving CA yet"}
 	case err != nil:
 		return backendState{readErr: fmt.Errorf("get net serving CA %s/%s: %w", caKey.Namespace, caKey.Name, err)}
 	}
@@ -439,13 +439,9 @@ func endpointTargetsReadyPod(
 
 // stampCABundle writes the serving CA into a registration.
 //
-// The operator has to do this because it now decides when the registration is
-// created. The controller injects the CA once, at startup, and never retries;
-// before this gate existed the registration was always created first, so that
-// single attempt found it. A registration created after the controller has
-// already started would keep an empty caBundle forever, which fails TLS
-// verification: the webhooks would silently stop enforcing and the aggregated
-// API would stay unavailable.
+// The operator creates registrations only when the backend is ready. They must
+// carry its current trust bundle, including any unexpired overlap CA, from the
+// moment they are created: an empty bundle fails webhook and APIService TLS.
 //
 // The value is base64 in the serialized form, because CABundle is []byte in
 // the typed API.

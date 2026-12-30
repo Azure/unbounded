@@ -120,6 +120,7 @@ spec:
             - --config-file=/etc/unbounded-net/config.yaml
             - --leader-elect-resource-namespace={{ default "unbounded-system" .Namespace }}
             - --force-not-leader={{ .ForceNotLeader }}
+            - --operator-owned-ca=true
           ports:
             - name: https
               containerPort: 9999

@@ -15,6 +15,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -39,6 +40,7 @@ func newNetTestScheme(t *testing.T) *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{
 		appsv1.AddToScheme,
+		rbacv1.AddToScheme,
 		corev1.AddToScheme,
 		discoveryv1.AddToScheme,
 		admissionregistrationv1.AddToScheme,
@@ -64,7 +66,14 @@ func testEnv(t *testing.T, objects ...client.Object) *component.Env {
 
 // testCA is the serving CA fixture. Its exact bytes matter only in that
 // stamping must reproduce them base64-encoded.
-var testCA = []byte("-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----")
+var testCA = func() []byte {
+	_, _, cert, _, err := issueServingCA()
+	if err != nil {
+		panic(err)
+	}
+
+	return cert
+}()
 
 // servingBackend is the state of a controller that is rolled out and answering.
 func servingBackend() backendState {
@@ -348,6 +357,17 @@ func TestReconcileDoesNotCreateFromNothingWithNoSites(t *testing.T) {
 func retainedEnv(t *testing.T, objects ...client.Object) (*component.Env, map[string]string) {
 	t.Helper()
 
+	for _, object := range objects {
+		if deployment, ok := object.(*appsv1.Deployment); ok && deployment.Name == controllerName {
+			objects = append(objects, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Namespace: component.DefaultNamespace, Name: servingSecretName},
+				Data:       map[string][]byte{"ca.crt": testCA},
+			})
+
+			break
+		}
+	}
+
 	scheme := newNetTestScheme(t)
 
 	appliedHashes := map[string]string{}
@@ -393,6 +413,25 @@ func retainedEnv(t *testing.T, objects ...client.Object) (*component.Env, map[st
 // test can assert on what was withheld as well as on what was written.
 func gateEnv(t *testing.T, objects ...client.Object) (*component.Env, map[string]*unstructured.Unstructured) {
 	t.Helper()
+
+	for _, object := range objects {
+		if deployment, ok := object.(*appsv1.Deployment); ok && deployment.Name == controllerName {
+			objects = append(objects, &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Namespace: component.DefaultNamespace, Name: servingSecretName},
+				Data:       map[string][]byte{"ca.crt": testCA},
+			})
+
+			break
+		}
+	}
+
+	// The apply interceptor records rather than persists the Service. Seed it
+	// so certificate bootstrap can read the allocated ClusterIP as it does
+	// after the real Service apply completes.
+	objects = append(objects, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: component.DefaultNamespace, Name: controllerName},
+		Spec:       corev1.ServiceSpec{ClusterIP: "10.0.0.1"},
+	})
 
 	applied := map[string]*unstructured.Unstructured{}
 	scheme := newNetTestScheme(t)
@@ -1454,6 +1493,7 @@ func TestPlanGolden(t *testing.T) {
 	}
 
 	want := `CreateIfAbsent ConfigMap/unbounded-system/unbounded-net-config
+Run Secret/unbounded-system/unbounded-net-serving-cert [after Service/unbounded-system/unbounded-net-controller]
 Apply ServiceAccount/unbounded-system/unbounded-net-controller
 Apply ServiceAccount/unbounded-system/unbounded-net-kube-proxy
 Apply ClusterRole/unbounded-net-controller
@@ -1463,11 +1503,11 @@ Apply Role/unbounded-system/unbounded-net-controller [after ValidatingAdmissionP
 Apply RoleBinding/unbounded-system/unbounded-net-controller
 Apply Role/kube-system/unbounded-net-controller
 Apply RoleBinding/kube-system/unbounded-net-controller
-Apply Deployment/unbounded-system/unbounded-net-controller [overridable] [after ConfigMap/unbounded-system/unbounded-net-config]
+Apply Deployment/unbounded-system/unbounded-net-controller [overridable] [after Secret/unbounded-system/unbounded-net-serving-cert ConfigMap/unbounded-system/unbounded-net-config]
 Apply Service/unbounded-system/unbounded-net-controller
-Apply ValidatingWebhookConfiguration/unbounded-net-validating-webhook
-Apply APIService/v1alpha1.status.net.unbounded-cloud.io
-Apply MutatingWebhookConfiguration/unbounded-net-mutating-webhook
+Run ValidatingWebhookConfiguration/unbounded-net-validating-webhook [after Secret/unbounded-system/unbounded-net-serving-cert]
+Run APIService/v1alpha1.status.net.unbounded-cloud.io [after Secret/unbounded-system/unbounded-net-serving-cert]
+Run MutatingWebhookConfiguration/unbounded-net-mutating-webhook [after Secret/unbounded-system/unbounded-net-serving-cert]
 Apply ValidatingAdmissionPolicy/unbounded-net-create-restriction
 Apply ValidatingAdmissionPolicyBinding/unbounded-net-create-restriction
 Apply ValidatingAdmissionPolicy/unbounded-net-node-field-restriction
@@ -1486,7 +1526,7 @@ Apply ClusterRole/unbounded-net-node
 Apply ClusterRoleBinding/unbounded-net-node
 Apply Role/unbounded-system/unbounded-net-node [after ValidatingAdmissionPolicy/unbounded-net-effective-assignment-ownership ValidatingAdmissionPolicyBinding/unbounded-net-effective-assignment-ownership]
 Apply RoleBinding/unbounded-system/unbounded-net-node
-Apply DaemonSet/unbounded-system/unbounded-net-node [overridable] [after ConfigMap/unbounded-system/unbounded-net-config]
+Apply DaemonSet/unbounded-system/unbounded-net-node [overridable] [after Secret/unbounded-system/unbounded-net-serving-cert ConfigMap/unbounded-system/unbounded-net-config]
 `
 
 	if got := plan.Summary(); got != want {
@@ -1515,6 +1555,7 @@ func TestPlanGoldenWithholdsRegistrationsWhileTheBackendIsDown(t *testing.T) {
 	}
 
 	want := `CreateIfAbsent ConfigMap/unbounded-system/unbounded-net-config
+Run Secret/unbounded-system/unbounded-net-serving-cert [after Service/unbounded-system/unbounded-net-controller]
 Apply ServiceAccount/unbounded-system/unbounded-net-controller
 Apply ServiceAccount/unbounded-system/unbounded-net-kube-proxy
 Apply ClusterRole/unbounded-net-controller
@@ -1524,7 +1565,7 @@ Apply Role/unbounded-system/unbounded-net-controller [after ValidatingAdmissionP
 Apply RoleBinding/unbounded-system/unbounded-net-controller
 Apply Role/kube-system/unbounded-net-controller
 Apply RoleBinding/kube-system/unbounded-net-controller
-Apply Deployment/unbounded-system/unbounded-net-controller [overridable] [after ConfigMap/unbounded-system/unbounded-net-config]
+Apply Deployment/unbounded-system/unbounded-net-controller [overridable] [after Secret/unbounded-system/unbounded-net-serving-cert ConfigMap/unbounded-system/unbounded-net-config]
 Apply Service/unbounded-system/unbounded-net-controller
 Apply ValidatingAdmissionPolicy/unbounded-net-create-restriction
 Apply ValidatingAdmissionPolicyBinding/unbounded-net-create-restriction
@@ -1544,7 +1585,7 @@ Apply ClusterRole/unbounded-net-node
 Apply ClusterRoleBinding/unbounded-net-node
 Apply Role/unbounded-system/unbounded-net-node [after ValidatingAdmissionPolicy/unbounded-net-effective-assignment-ownership ValidatingAdmissionPolicyBinding/unbounded-net-effective-assignment-ownership]
 Apply RoleBinding/unbounded-system/unbounded-net-node
-Apply DaemonSet/unbounded-system/unbounded-net-node [overridable] [after ConfigMap/unbounded-system/unbounded-net-config]
+Apply DaemonSet/unbounded-system/unbounded-net-node [overridable] [after Secret/unbounded-system/unbounded-net-serving-cert ConfigMap/unbounded-system/unbounded-net-config]
 `
 
 	if got := plan.Summary(); got != want {
@@ -1652,11 +1693,12 @@ Apply ClusterRoleBinding/unbounded-net-node
 Apply RoleBinding/unbounded-system/unbounded-net-node
 CreateIfAbsent ConfigMap/unbounded-system/unbounded-net-config
 Apply Service/unbounded-system/unbounded-net-controller
+Run Secret/unbounded-system/unbounded-net-serving-cert
 Apply Deployment/unbounded-system/unbounded-net-controller
 Apply DaemonSet/unbounded-system/unbounded-net-node
-Apply ValidatingWebhookConfiguration/unbounded-net-validating-webhook
-Apply APIService/v1alpha1.status.net.unbounded-cloud.io
-Apply MutatingWebhookConfiguration/unbounded-net-mutating-webhook
+Run ValidatingWebhookConfiguration/unbounded-net-validating-webhook
+Run APIService/v1alpha1.status.net.unbounded-cloud.io
+Run MutatingWebhookConfiguration/unbounded-net-mutating-webhook
 Apply ValidatingAdmissionPolicy/unbounded-net-create-restriction
 Apply ValidatingAdmissionPolicyBinding/unbounded-net-create-restriction
 Apply ValidatingAdmissionPolicy/unbounded-net-node-field-restriction
