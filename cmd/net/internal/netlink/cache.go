@@ -14,6 +14,41 @@ import (
 	"k8s.io/klog/v2"
 )
 
+// resubscribeDelay is the wait before each attempt to replace ended netlink
+// subscriptions. It keeps a burst of events from causing a busy loop.
+const resubscribeDelay = time.Second
+
+// subscription holds the netlink event channels and the done channel that
+// closes their sockets.
+type subscription struct {
+	links  chan netlink.LinkUpdate
+	addrs  chan netlink.AddrUpdate
+	routes chan netlink.RouteUpdate
+	done   chan struct{}
+}
+
+// close ends the subscription. The library closes each channel when its reader
+// exits, so drain them to unblock readers that are waiting to send.
+func (s *subscription) close() {
+	close(s.done)
+	drain(s.links)
+	drain(s.addrs)
+	drain(s.routes)
+}
+
+// drain discards the remaining values of ch in the background. A nil ch was
+// never subscribed and is ignored.
+func drain[T any](ch <-chan T) {
+	if ch == nil {
+		return
+	}
+
+	go func() {
+		for range ch {
+		}
+	}()
+}
+
 // NetlinkCache maintains an in-memory cache of network links, addresses,
 // and routes, updated via netlink subscribe events with periodic full
 // resync as a safety net. Analogous to a Kubernetes informer.
@@ -27,6 +62,10 @@ type NetlinkCache struct {
 
 	resyncInterval time.Duration
 
+	// Replaced by tests.
+	subscribeFunc func() (*subscription, error)
+	resyncFunc    func() error
+
 	// Route batch support: when routeBatchDepth > 0, route events are
 	// suppressed and a single RouteList runs when the batch completes.
 	batchMu         sync.Mutex
@@ -36,12 +75,16 @@ type NetlinkCache struct {
 
 // NewNetlinkCache creates a new cache with the given resync interval.
 func NewNetlinkCache(resyncInterval time.Duration) *NetlinkCache {
-	return &NetlinkCache{
+	c := &NetlinkCache{
 		linksByName:    make(map[string]netlink.Link),
 		linksByIndex:   make(map[int]netlink.Link),
 		addrsByLink:    make(map[int][]netlink.Addr),
 		resyncInterval: resyncInterval,
+		subscribeFunc:  subscribe,
 	}
+	c.resyncFunc = c.resync
+
+	return c
 }
 
 // Start subscribes to netlink events, performs an initial full sync, and
@@ -50,61 +93,141 @@ func NewNetlinkCache(resyncInterval time.Duration) *NetlinkCache {
 // List and Subscribe.
 func (c *NetlinkCache) Start(ctx context.Context) error {
 	// 1. Subscribe to events BEFORE listing to avoid race condition
-	linkCh := make(chan netlink.LinkUpdate, 64)
-	addrCh := make(chan netlink.AddrUpdate, 64)
-	routeCh := make(chan netlink.RouteUpdate, 64)
-	done := make(chan struct{})
-
-	if err := netlink.LinkSubscribe(linkCh, done); err != nil {
-		return fmt.Errorf("failed to subscribe to link events: %w", err)
-	}
-
-	if err := netlink.AddrSubscribe(addrCh, done); err != nil {
-		close(done)
-		return fmt.Errorf("failed to subscribe to addr events: %w", err)
-	}
-
-	if err := netlink.RouteSubscribe(routeCh, done); err != nil {
-		close(done)
-		return fmt.Errorf("failed to subscribe to route events: %w", err)
+	sub, err := c.subscribeFunc()
+	if err != nil {
+		return err
 	}
 
 	// 2. Initial full sync
-	if err := c.resync(); err != nil {
-		close(done)
+	if err := c.resyncFunc(); err != nil {
+		sub.close()
 		return fmt.Errorf("initial netlink sync failed: %w", err)
 	}
 
 	klog.Infof("Netlink cache initialized: %d links, %d routes", len(c.linksByName), len(c.routes))
 
 	// 3. Start event processing and periodic resync
-	go c.run(ctx, linkCh, addrCh, routeCh, done)
+	go c.run(ctx, sub)
 
 	return nil
 }
 
-// run processes subscribe events and triggers periodic full resyncs.
-func (c *NetlinkCache) run(ctx context.Context, linkCh chan netlink.LinkUpdate, addrCh chan netlink.AddrUpdate, routeCh chan netlink.RouteUpdate, done chan struct{}) {
-	defer close(done)
+// subscribe opens the link, address, and route event subscriptions.
+func subscribe() (*subscription, error) {
+	done := make(chan struct{})
+	sub := &subscription{done: done}
+
+	// The library reports why it ends a subscription only through this
+	// callback. Errors caused by closing done are expected and not logged.
+	onError := func(err error) {
+		select {
+		case <-done:
+		default:
+			klog.Warningf("Netlink cache subscription error: %v", err)
+		}
+	}
+
+	linkCh := make(chan netlink.LinkUpdate, 64)
+	if err := netlink.LinkSubscribeWithOptions(linkCh, done, netlink.LinkSubscribeOptions{ErrorCallback: onError}); err != nil {
+		sub.close()
+		return nil, fmt.Errorf("failed to subscribe to link events: %w", err)
+	}
+
+	sub.links = linkCh
+
+	addrCh := make(chan netlink.AddrUpdate, 64)
+	if err := netlink.AddrSubscribeWithOptions(addrCh, done, netlink.AddrSubscribeOptions{ErrorCallback: onError}); err != nil {
+		sub.close()
+		return nil, fmt.Errorf("failed to subscribe to addr events: %w", err)
+	}
+
+	sub.addrs = addrCh
+
+	routeCh := make(chan netlink.RouteUpdate, 64)
+	if err := netlink.RouteSubscribeWithOptions(routeCh, done, netlink.RouteSubscribeOptions{ErrorCallback: onError}); err != nil {
+		sub.close()
+		return nil, fmt.Errorf("failed to subscribe to route events: %w", err)
+	}
+
+	sub.routes = routeCh
+
+	return sub, nil
+}
+
+// run processes subscribe events and triggers periodic full resyncs. The
+// library closes an event channel when its subscription fails, for example
+// when the socket buffer overflows, so run then replaces the subscriptions.
+func (c *NetlinkCache) run(ctx context.Context, sub *subscription) {
+	defer func() {
+		if sub != nil {
+			sub.close()
+		}
+	}()
 
 	resyncTicker := time.NewTicker(c.resyncInterval)
 	defer resyncTicker.Stop()
 
 	for {
+		lost := false
+
 		select {
 		case <-ctx.Done():
 			return
-		case update := <-linkCh:
-			c.handleLinkUpdate(update)
-		case update := <-addrCh:
-			c.handleAddrUpdate(update)
-		case update := <-routeCh:
-			c.handleRouteUpdate(update)
+		case update, open := <-sub.links:
+			if lost = !open; !lost {
+				c.handleLinkUpdate(update)
+			}
+		case update, open := <-sub.addrs:
+			if lost = !open; !lost {
+				c.handleAddrUpdate(update)
+			}
+		case update, open := <-sub.routes:
+			if lost = !open; !lost {
+				c.handleRouteUpdate(update)
+			}
 		case <-resyncTicker.C:
-			if err := c.resync(); err != nil {
+			if err := c.resyncFunc(); err != nil {
 				klog.Warningf("Netlink cache resync failed: %v", err)
 			}
 		}
+
+		if lost {
+			sub.close()
+
+			if sub = c.resubscribe(ctx); sub == nil {
+				return
+			}
+		}
+	}
+}
+
+// resubscribe opens new subscriptions and then does a full resync to recover
+// the lost events. It retries until both succeed, and returns nil if ctx is
+// canceled first.
+func (c *NetlinkCache) resubscribe(ctx context.Context) *subscription {
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(resubscribeDelay):
+		}
+
+		sub, err := c.subscribeFunc()
+		if err != nil {
+			klog.Warningf("Netlink cache resubscribe failed: %v", err)
+			continue
+		}
+
+		if err := c.resyncFunc(); err != nil {
+			klog.Warningf("Netlink cache resync after resubscribe failed: %v", err)
+			sub.close()
+
+			continue
+		}
+
+		klog.Info("Netlink cache resubscribed and resynced")
+
+		return sub
 	}
 }
 
