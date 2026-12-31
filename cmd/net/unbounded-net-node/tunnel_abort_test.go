@@ -44,6 +44,7 @@ type tunnelPassFixture struct {
 	slices      cache.SharedIndexInformer
 	primary     passTunnelMap
 	sharedCalls int
+	sharedIndex uint32
 	ruleLists   int
 	fail        error
 	partial     bool
@@ -59,7 +60,8 @@ func newTunnelPassFixture(t *testing.T, gateway bool) *tunnelPassFixture {
 			NodeName: "self", GeneveInterfaceName: "test-geneve", MTU: 576,
 			WireGuardPort: 51820, WireGuardInterfacePrefix: "test-wg", TunnelIPFamily: "IPv4",
 		},
-		slices: newInformerWithObjects(),
+		slices:      newInformerWithObjects(),
+		sharedIndex: 8,
 	}
 	// Never run MTU or link cleanup against a live dataplane. The shared
 	// peers use None so no tunnel device needs rp_filter changes.
@@ -103,7 +105,20 @@ func newTunnelPassFixture(t *testing.T, gateway bool) *tunnelPassFixture {
 	assignmentRuleAdd = func(*netlink.Rule) error { return nil }
 	assignmentRuleDel = func(*netlink.Rule) error { return nil }
 	wireGuardBPFInterfaceByName = func(name string) (*net.Interface, error) {
+		// The mesh interface is removed along with its last peer.
+		if len(f.mesh) == 0 {
+			return nil, errors.New("no WireGuard mesh interface")
+		}
+
 		return &net.Interface{Name: name, Index: 7}, nil
+	}
+	f.configureState = func(state *wireGuardState) {
+		// WireGuard prepares return routes before either BPF map is reconciled.
+		if f.fail != nil {
+			if prefixes := assignmentReturnPrefixes(state.pendingAssignmentBPFEntries, f.mesh); len(prefixes) != 0 {
+				t.Errorf("incomplete assignment prefixes reached WireGuard route setup: %v", prefixes)
+			}
+		}
 	}
 	configureTunnelPeersFunc = func(_ context.Context, _ *config, mesh []meshPeerInfo, _ []gatewayPeerInfo,
 		_ string, _, _ map[string]bool, _, _, _, _, _ map[string]string, _, _, _, _, _ map[string]int,
@@ -134,7 +149,7 @@ func newTunnelPassFixture(t *testing.T, gateway bool) *tunnelPassFixture {
 
 		for _, peer := range mesh {
 			addMeshPeerBPFEntries(state.pendingBPFEntries, state.pendingDirectBPFEntries, state.pendingAssignmentBPFEntries,
-				peer, net.ParseIP(peer.InternalIPs[0]), 0, 8, ebpfpkg.TunnelProtoNone)
+				peer, net.ParseIP(peer.InternalIPs[0]), 0, f.sharedIndex, ebpfpkg.TunnelProtoNone)
 		}
 
 		return nil, nil, nil
@@ -201,6 +216,7 @@ func TestAbortedSharedTunnelPassPreservesBPFState(t *testing.T) {
 		{name: "partial plus WireGuard", wg: true, partial: true},
 		{name: "partial assignment", partial: true, assignment: true},
 		{name: "gateway", gateway: true, wg: true, partial: true},
+		{name: "gateway partial assignment", gateway: true, wg: true, partial: true, assignment: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newTunnelPassFixture(t, tc.gateway)
@@ -242,8 +258,8 @@ func TestAbortedSharedTunnelPassPreservesBPFState(t *testing.T) {
 
 			if tc.partial {
 				f.fail = nil
-				if err := f.update(); err != nil || !reflect.DeepEqual(f.primary.entries, want) || f.sharedCalls != 3 {
-					t.Errorf("fresh pass after partial setup: err=%v calls=%d entries=%v", err, f.sharedCalls, f.primary.entries)
+				if err := f.update(); err != nil || !reflect.DeepEqual(f.primary.entries, want) || f.sharedCalls != 3 || f.primary.writes != 2 {
+					t.Errorf("fresh pass after partial setup: err=%v calls=%d writes=%d entries=%v", err, f.sharedCalls, f.primary.writes, f.primary.entries)
 				}
 			}
 		})
@@ -254,7 +270,6 @@ func TestAbortedSharedTunnelPassRetriesOnNextPass(t *testing.T) {
 	f := newTunnelPassFixture(t, false)
 	// Use one slice so informer iteration order cannot trigger a spurious topology change.
 	f.program(t, false)
-	want := f.primary.entries
 	f.fail = errors.New("transient shared tunnel failure")
 	f.partial = true
 	f.state.dataplaneDirty = true
@@ -263,12 +278,21 @@ func TestAbortedSharedTunnelPassRetriesOnNextPass(t *testing.T) {
 		t.Errorf("failed pass: err=%v dirty=%t count=%d writes=%d", err, f.state.dataplaneDirty, f.state.reconcileCount, f.primary.writes)
 	}
 
+	// The interface was recreated. Replaying the last good map would point
+	// to the wrong device even though the informer contents did not change.
 	f.fail = nil
+
+	f.sharedIndex = 9
 	if err := f.update(); err != nil {
 		t.Fatal(err)
 	}
 
-	if f.sharedCalls != 3 || f.primary.writes != 2 || !reflect.DeepEqual(f.primary.entries, want) || f.state.dataplaneDirty || f.state.reconcileCount != 2 {
+	want := ebpfpkg.TunnelEndpoint{Nexthops: []ebpfpkg.TunnelNexthop{{
+		RemoteIP: net.ParseIP("10.0.0.4"), IfIndex: 9, Healthy: true, Protocol: ebpfpkg.TunnelProtoNone, PeerName: "local",
+	}}}
+
+	wantEntries := map[string]ebpfpkg.TunnelEndpoint{"10.0.0.4/32": want, "10.244.4.0/24": want}
+	if f.sharedCalls != 3 || f.primary.writes != 2 || !reflect.DeepEqual(f.primary.entries, wantEntries) || f.state.dataplaneDirty || f.state.reconcileCount != 2 {
 		t.Fatalf("retry: shared calls=%d writes=%d entries=%v dirty=%t count=%d", f.sharedCalls, f.primary.writes, f.primary.entries, f.state.dataplaneDirty, f.state.reconcileCount)
 	}
 
@@ -313,6 +337,11 @@ func TestWireGuardOnlyModeReconcileUnchanged(t *testing.T) {
 	}
 
 	checkWireGuardPeer(t, &f.primary)
+
+	if f.primary.writes != 1 || len(f.primary.entries) != 2 || len(f.primary.entries["10.0.0.5/32"].Nexthops) != 1 || f.state.dataplaneDirty || f.state.reconcileCount != 1 {
+		t.Fatalf("WireGuard-only update: writes=%d entries=%v dirty=%t count=%d", f.primary.writes, f.primary.entries, f.state.dataplaneDirty, f.state.reconcileCount)
+	}
+
 	f.removeAllPeers(t)
 
 	if f.sharedCalls != 0 {
