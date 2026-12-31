@@ -22,6 +22,31 @@ import (
 	"testing"
 )
 
+func TestStageArchiveMemberUsesDestinationDirectory(t *testing.T) {
+	t.Parallel()
+
+	target := filepath.Join(t.TempDir(), "missing", "agent-green")
+
+	staged, err := stageArchiveMember(target, strings.NewReader("candidate"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Remove(staged); err != nil {
+			t.Error(err)
+		}
+	})
+
+	if filepath.Dir(staged) != filepath.Dir(target) {
+		t.Fatalf("archive member staged at %s, not beside %s", staged, target)
+	}
+
+	if got := string(mustReadFile(t, staged)); got != "candidate" {
+		t.Fatalf("staged candidate = %q", got)
+	}
+}
+
 func TestInstallAndSwitchFromTarGzWithOptions(t *testing.T) {
 	t.Parallel()
 

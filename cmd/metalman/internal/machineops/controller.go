@@ -9,10 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -163,7 +161,7 @@ func shouldReconcile(op *v1alpha3.MachineOperation) bool {
 		return false
 	}
 
-	if isHostOperation(op.Spec.OperationKind) {
+	if isHostOperation(op.Spec.OperationKind) || hasMediaFinalizer(op) {
 		return true
 	}
 
@@ -199,17 +197,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, nil
 	}
 
-	handled, failedCleanup, cleanupErr := r.reconcileMediaCleanup(ctx, &op)
-	if handled {
-		return ctrl.Result{RequeueAfter: r.pollInterval()}, cleanupErr
+	if handled, err := r.reconcileMediaCleanup(ctx, &op); handled || err != nil {
+		return ctrl.Result{RequeueAfter: r.pollInterval()}, err
 	}
 
-	result, err := r.reconcileOperation(ctx, &op, failedCleanup)
-
-	return result, errors.Join(cleanupErr, err)
+	return r.reconcileOperation(ctx, &op)
 }
 
-func (r *Reconciler) reconcileOperation(ctx context.Context, op *v1alpha3.MachineOperation, failedCleanup map[string]struct{}) (ctrl.Result, error) {
+func (r *Reconciler) reconcileOperation(ctx context.Context, op *v1alpha3.MachineOperation) (ctrl.Result, error) {
 	logger := slog.With("machineOperation", op.Name)
 
 	if !op.DeletionTimestamp.IsZero() {
@@ -236,7 +231,7 @@ func (r *Reconciler) reconcileOperation(ctx context.Context, op *v1alpha3.Machin
 	} else if older != "" {
 		message := fmt.Sprintf("waiting for older host operation %s", older)
 
-		return ctrl.Result{RequeueAfter: r.pollInterval()}, r.updateOperationStatus(ctx, op.Name, func(latest *v1alpha3.MachineOperation) {
+		return ctrl.Result{RequeueAfter: r.pollInterval()}, r.updateOperationStatus(ctx, op, func(latest *v1alpha3.MachineOperation) {
 			latest.Status.Phase = v1alpha3.OperationPhasePending
 			latest.Status.Message = message
 		})
@@ -252,8 +247,14 @@ func (r *Reconciler) reconcileOperation(ctx context.Context, op *v1alpha3.Machin
 			return ctrl.Result{}, nil
 		}
 
+		uid := op.UID
 		if err := r.reader().Get(ctx, client.ObjectKey{Name: op.Name}, op); err != nil {
 			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+
+		if op.UID != uid || op.Status.IsTerminal() || !op.DeletionTimestamp.IsZero() {
+			logger.DebugContext(ctx, "operation is no longer active after snapshot")
+			return ctrl.Result{}, nil
 		}
 	}
 
@@ -262,26 +263,27 @@ func (r *Reconciler) reconcileOperation(ctx context.Context, op *v1alpha3.Machin
 		return ctrl.Result{}, nil
 	}
 
-	restoreHostReplaceTriggerConditions := op.Spec.OperationKind == v1alpha3.OperationHostReplace && hostReplaceTriggerConditionsMissing(op)
-
-	changes, requeueAfter := r.advanceTargets(ctx, op, failedCleanup)
-	if len(changes) > 0 || restoreHostReplaceTriggerConditions {
-		if err := r.applyTargetChanges(ctx, op.Name, changes, restoreHostReplaceTriggerConditions); err != nil {
-			return ctrl.Result{}, err
-		}
+	target := operationTarget(op)
+	if target == nil {
+		return ctrl.Result{}, r.finishOperation(ctx, op, v1alpha3.OperationPhaseFailed, reasonUnsupportedTarget, "missing status for the requested Machine")
 	}
 
-	if requeueAfter > 0 {
-		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	change := r.advanceTarget(ctx, op, *target)
+	if err := r.applyTargetChange(ctx, op, change); err != nil {
+		return ctrl.Result{}, err
 	}
 
-	return ctrl.Result{}, nil
+	if change.aggregateOnly {
+		return ctrl.Result{}, nil
+	}
+
+	return ctrl.Result{RequeueAfter: r.pollInterval()}, nil
 }
 
 func (r *Reconciler) snapshotTargets(ctx context.Context, op *v1alpha3.MachineOperation) (bool, error) {
 	targets, err := r.resolveTargets(ctx, op)
 	if err != nil {
-		return true, r.finishOperation(ctx, op.Name, v1alpha3.OperationPhaseFailed, reasonForError(err), err.Error())
+		return true, r.finishOperation(ctx, op, v1alpha3.OperationPhaseFailed, reasonForError(err), err.Error())
 	}
 
 	if len(targets) == 0 {
@@ -300,7 +302,7 @@ func (r *Reconciler) snapshotTargets(ctx context.Context, op *v1alpha3.MachineOp
 		})
 	}
 
-	return true, r.updateOperationStatus(ctx, op.Name, func(latest *v1alpha3.MachineOperation) {
+	return true, r.updateOperationStatus(ctx, op, func(latest *v1alpha3.MachineOperation) {
 		latest.Status.Phase = v1alpha3.OperationPhaseInProgress
 		latest.Status.Message = fmt.Sprintf("snapshotted %d target(s)", len(targetStatuses))
 		latest.Status.StartedAt = &now
@@ -356,8 +358,8 @@ func (r *Reconciler) resolveTargets(ctx context.Context, op *v1alpha3.MachineOpe
 // Every instance fails such an operation, because the result is the same
 // whichever instance writes it.
 func (r *Reconciler) ownsOperation(ctx context.Context, op *v1alpha3.MachineOperation) (bool, error) {
-	if sites := mediaSites(op); len(sites) > 0 {
-		return slices.Contains(sites, r.Site), nil
+	if target := operationTarget(op); target != nil && target.BootMedia != nil {
+		return target.BootMedia.Site == r.Site, nil
 	}
 
 	if op.Spec.MachineRef != "" {
@@ -376,82 +378,29 @@ func (r *Reconciler) ownsOperation(ctx context.Context, op *v1alpha3.MachineOper
 	return true, nil
 }
 
-// mediaSites returns the distinct sites that installed boot media for op.
-func mediaSites(op *v1alpha3.MachineOperation) []string {
-	var sites []string
+func operationTarget(op *v1alpha3.MachineOperation) *v1alpha3.MachineOperationTargetStatus {
+	if op.Spec.MachineRef == "" {
+		return nil
+	}
 
-	for _, target := range op.Status.Targets {
-		if target.BootMedia != nil && !slices.Contains(sites, target.BootMedia.Site) {
-			sites = append(sites, target.BootMedia.Site)
+	for i := range op.Status.Targets {
+		if op.Status.Targets[i].MachineRef == op.Spec.MachineRef {
+			return &op.Status.Targets[i]
 		}
 	}
 
-	return sites
-}
-
-func (r *Reconciler) advanceTargets(ctx context.Context, op *v1alpha3.MachineOperation, failedCleanup map[string]struct{}) ([]targetChange, time.Duration) {
-	maxConcurrent := r.maxConcurrentMachines()
-	active := 0
-	selected := make([]v1alpha3.MachineOperationTargetStatus, 0, maxConcurrent)
-
-	for _, target := range op.Status.Targets {
-		if target.Phase == v1alpha3.OperationPhaseInProgress {
-			active++
-
-			if _, failed := failedCleanup[target.MachineRef]; failed {
-				continue
-			}
-
-			selected = append(selected, target)
-		}
-	}
-
-	if active < maxConcurrent {
-		for _, target := range op.Status.Targets {
-			if target.Phase != "" && target.Phase != v1alpha3.OperationPhasePending {
-				continue
-			}
-
-			if active >= maxConcurrent {
-				break
-			}
-
-			if _, failed := failedCleanup[target.MachineRef]; failed {
-				continue
-			}
-
-			target.Phase = v1alpha3.OperationPhaseInProgress
-			selected = append(selected, target)
-			active++
-		}
-	}
-
-	if len(selected) == 0 {
-		return []targetChange{{aggregateOnly: true}}, 0
-	}
-
-	changes := make([]targetChange, len(selected))
-
-	var wg sync.WaitGroup
-	for i, target := range selected {
-		wg.Add(1)
-
-		go func(i int, target v1alpha3.MachineOperationTargetStatus) {
-			defer wg.Done()
-
-			changes[i] = r.advanceTarget(ctx, op, target)
-		}(i, target)
-	}
-
-	wg.Wait()
-
-	requeue := r.pollInterval()
-
-	return changes, requeue
+	return nil
 }
 
 func (r *Reconciler) advanceTarget(ctx context.Context, op *v1alpha3.MachineOperation, target v1alpha3.MachineOperationTargetStatus) targetChange {
-	if target.BootMedia != nil && target.BootMedia.Site != r.Site {
+	if target.MachineRef != op.Spec.MachineRef || (target.BootMedia != nil && target.BootMedia.Site != r.Site) {
+		return targetChange{aggregateOnly: true}
+	}
+
+	switch target.Phase {
+	case "", v1alpha3.OperationPhasePending, v1alpha3.OperationPhaseInProgress:
+		target.Phase = v1alpha3.OperationPhaseInProgress
+	default:
 		return targetChange{aggregateOnly: true}
 	}
 
@@ -461,11 +410,15 @@ func (r *Reconciler) advanceTarget(ctx context.Context, op *v1alpha3.MachineOper
 	}
 
 	if target.BootMedia != nil {
+		if op.Spec.OperationKind != v1alpha3.OperationHostReplace {
+			return failTarget(target, reasonUnsupportedTarget, "boot media requires HostReplace", now)
+		}
+
 		return r.advanceVirtualMedia(ctx, op, mediaMachine(target), target, now)
 	}
 
 	var machine v1alpha3.Machine
-	if err := r.Get(ctx, client.ObjectKey{Name: target.MachineRef}, &machine); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Name: op.Spec.MachineRef}, &machine); err != nil {
 		if apierrors.IsNotFound(err) {
 			return failTarget(target, reasonMachineNotFound, fmt.Sprintf("Machine %s not found", target.MachineRef), now)
 		}
@@ -1010,63 +963,49 @@ func rebootHandoffExpired(handoff metav1.Time, timeout time.Duration, now metav1
 	return !handoff.IsZero() && now.Sub(handoff.Time) >= timeout
 }
 
-func (r *Reconciler) applyTargetChanges(ctx context.Context, opName string, changes []targetChange, restoreHostReplaceTriggerConditions bool) error {
-	for _, change := range changes {
-		if change.err != nil {
-			return change.err
-		}
+func (r *Reconciler) applyTargetChange(ctx context.Context, op *v1alpha3.MachineOperation, change targetChange) error {
+	if change.err != nil {
+		return change.err
 	}
 
-	return r.updateOperationStatus(ctx, opName, func(latest *v1alpha3.MachineOperation) {
-		byName := map[string]v1alpha3.MachineOperationTargetStatus{}
-
-		for _, change := range changes {
-			if change.aggregateOnly || change.target.MachineRef == "" {
-				continue
-			}
-
-			byName[change.target.MachineRef] = change.target
+	return r.updateOperationStatus(ctx, op, func(latest *v1alpha3.MachineOperation) {
+		target := operationTarget(latest)
+		if target == nil {
+			return
 		}
 
-		for i, target := range latest.Status.Targets {
-			if updated, ok := byName[target.MachineRef]; ok {
-				mergeMediaCallbacks(&updated, target)
-				latest.Status.Targets[i] = updated
-			}
+		if !change.aggregateOnly && change.target.MachineRef == latest.Spec.MachineRef {
+			updated := change.target
+			mergeMediaCallbacks(&updated, *target)
+			*target = updated
 		}
 
-		if restoreHostReplaceTriggerConditions {
+		if latest.Spec.OperationKind == v1alpha3.OperationHostReplace {
 			setHostReplaceTriggerConditions(latest)
 		}
 
-		r.aggregateStatus(latest)
+		r.aggregateStatus(latest, target)
 	})
 }
 
-func (r *Reconciler) aggregateStatus(op *v1alpha3.MachineOperation) {
-	if len(op.Status.Targets) == 0 {
-		return
-	}
-
+func (r *Reconciler) aggregateStatus(op *v1alpha3.MachineOperation, target *v1alpha3.MachineOperationTargetStatus) {
 	var complete, failed, inProgress, pending int
 
-	for _, target := range op.Status.Targets {
-		switch target.Phase {
-		case v1alpha3.OperationPhaseComplete:
-			complete++
-		case v1alpha3.OperationPhaseFailed:
-			failed++
-		case v1alpha3.OperationPhaseInProgress:
-			inProgress++
-		default:
-			pending++
-		}
+	switch target.Phase {
+	case v1alpha3.OperationPhaseComplete:
+		complete++
+	case v1alpha3.OperationPhaseFailed:
+		failed++
+	case v1alpha3.OperationPhaseInProgress:
+		inProgress++
+	default:
+		pending++
 	}
 
 	message := fmt.Sprintf("targets complete=%d failed=%d inProgress=%d pending=%d", complete, failed, inProgress, pending)
 	op.Status.Message = message
 
-	if complete+failed == len(op.Status.Targets) {
+	if isTerminalTarget(*target) {
 		now := r.now()
 
 		op.Status.CompletedAt = &now
@@ -1078,7 +1017,10 @@ func (r *Reconciler) aggregateStatus(op *v1alpha3.MachineOperation) {
 		}
 
 		op.Status.Phase = v1alpha3.OperationPhaseComplete
-		setObservedMachineGeneration(op)
+		if target.ObservedGeneration > 0 {
+			op.Status.ObservedMachineGeneration = target.ObservedGeneration
+		}
+
 		setCompletedCondition(op, metav1.ConditionTrue, reasonSucceeded, message)
 
 		return
@@ -1086,17 +1028,6 @@ func (r *Reconciler) aggregateStatus(op *v1alpha3.MachineOperation) {
 
 	op.Status.Phase = v1alpha3.OperationPhaseInProgress
 	setCompletedCondition(op, metav1.ConditionFalse, "InProgress", message)
-}
-
-// setObservedMachineGeneration records the generation of the Machine that a
-// completed machineRef operation acted on.
-func setObservedMachineGeneration(op *v1alpha3.MachineOperation) {
-	for _, target := range op.Status.Targets {
-		if target.MachineRef == op.Spec.MachineRef && target.ObservedGeneration > 0 {
-			op.Status.ObservedMachineGeneration = target.ObservedGeneration
-			return
-		}
-	}
 }
 
 func (r *Reconciler) olderConflictingOperation(ctx context.Context, op *v1alpha3.MachineOperation) (string, error) {
@@ -1117,7 +1048,8 @@ func (r *Reconciler) olderConflictingOperation(ctx context.Context, op *v1alpha3
 	candidates := make([]v1alpha3.MachineOperation, 0, len(list.Items))
 
 	for _, candidate := range list.Items {
-		if candidate.Name == op.Name || (candidate.Status.IsTerminal() && !hasOutstandingMedia(&candidate)) || !isHostOperation(candidate.Spec.OperationKind) {
+		activeHost := isHostOperation(candidate.Spec.OperationKind) && !candidate.Status.IsTerminal()
+		if candidate.Name == op.Name || (!activeHost && !hasOutstandingMedia(&candidate)) {
 			continue
 		}
 
@@ -1159,22 +1091,16 @@ func (r *Reconciler) operationConflictKeys(ctx context.Context, op *v1alpha3.Mac
 		return keys, nil
 	}
 
-	if len(op.Status.Targets) > 0 {
-		for _, target := range op.Status.Targets {
-			if isTerminalTarget(target) && !outstandingMedia(target) {
-				continue
-			}
-
-			if outstandingMedia(target) {
-				addMachineConflictKeys(keys, mediaMachine(target))
-			}
-
-			if err := r.addTargetConflictKeys(ctx, keys, target.MachineRef); err != nil {
-				return nil, err
-			}
+	if target := operationTarget(op); target != nil {
+		if isTerminalTarget(*target) && !outstandingMedia(*target) {
+			return keys, nil
 		}
 
-		return keys, nil
+		if outstandingMedia(*target) {
+			addMachineConflictKeys(keys, mediaMachine(*target))
+		}
+
+		return keys, r.addTargetConflictKeys(ctx, keys, op.Spec.MachineRef)
 	}
 
 	targets, err := r.resolveTargets(ctx, op)
@@ -1285,18 +1211,29 @@ func (r *Reconciler) reconcileTerminal(ctx context.Context, op *v1alpha3.Machine
 		return ctrl.Result{RequeueAfter: deadline.Sub(now)}, nil
 	}
 
-	if err := r.Delete(ctx, op); err != nil {
+	if err := r.Delete(ctx, op, client.Preconditions{UID: &op.UID, ResourceVersion: &op.ResourceVersion}); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
 	return ctrl.Result{}, nil
 }
 
-func (r *Reconciler) updateOperationStatus(ctx context.Context, name string, mutate func(*v1alpha3.MachineOperation)) error {
+func (r *Reconciler) updateOperationStatus(ctx context.Context, op *v1alpha3.MachineOperation, mutate func(*v1alpha3.MachineOperation)) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var latest v1alpha3.MachineOperation
-		if err := r.reader().Get(ctx, client.ObjectKey{Name: name}, &latest); err != nil {
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(op), &latest); err != nil {
 			return err
+		}
+
+		if latest.UID != op.UID {
+			return nil
+		}
+
+		// Fanout can fail an unclaimed child between our read and first
+		// write. Never reopen it on retry. Cleanup that started from a
+		// terminal operation can still record its progress.
+		if latest.Status.IsTerminal() && !op.Status.IsTerminal() {
+			return nil
 		}
 
 		mutate(&latest)
@@ -1305,10 +1242,10 @@ func (r *Reconciler) updateOperationStatus(ctx context.Context, name string, mut
 	})
 }
 
-func (r *Reconciler) finishOperation(ctx context.Context, name string, phase v1alpha3.OperationPhase, reason, message string) error {
+func (r *Reconciler) finishOperation(ctx context.Context, op *v1alpha3.MachineOperation, phase v1alpha3.OperationPhase, reason, message string) error {
 	now := r.now()
 
-	return r.updateOperationStatus(ctx, name, func(latest *v1alpha3.MachineOperation) {
+	return r.updateOperationStatus(ctx, op, func(latest *v1alpha3.MachineOperation) {
 		if latest.Status.StartedAt == nil {
 			latest.Status.StartedAt = &now
 		}
@@ -1334,12 +1271,6 @@ func setCompletedCondition(op *v1alpha3.MachineOperation, status metav1.Conditio
 		Message:            message,
 		ObservedGeneration: op.Generation,
 	})
-}
-
-func hostReplaceTriggerConditionsMissing(op *v1alpha3.MachineOperation) bool {
-	return apimeta.FindStatusCondition(op.Status.Conditions, v1alpha3.MachineOperationConditionBootLoaderDownloaded) == nil ||
-		apimeta.FindStatusCondition(op.Status.Conditions, v1alpha3.MachineOperationConditionBootImageWritten) == nil ||
-		apimeta.FindStatusCondition(op.Status.Conditions, v1alpha3.MachineOperationConditionCloudInitDone) == nil
 }
 
 func setHostReplaceTriggerConditions(op *v1alpha3.MachineOperation) {
@@ -1458,14 +1389,6 @@ func (r *Reconciler) now() metav1.Time {
 	}
 
 	return metav1.Now()
-}
-
-func (r *Reconciler) maxConcurrentMachines() int {
-	if r.MaxConcurrentMachines <= 0 {
-		return 1
-	}
-
-	return r.MaxConcurrentMachines
 }
 
 func (r *Reconciler) maxAttempts() int32 {

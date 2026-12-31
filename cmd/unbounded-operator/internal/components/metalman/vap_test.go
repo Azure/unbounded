@@ -510,12 +510,20 @@ func TestDaemonPolicyMachineOperationBootMedia(t *testing.T) {
 			}),
 		},
 		{
+			name: "existing target on another machine",
+			oldObj: soft([]any{
+				map[string]any{"machineRef": "node-b", "phase": "Pending"},
+			}),
+			newObj: soft([]any{
+				map[string]any{"machineRef": "node-b", "phase": "Complete"},
+			}),
+		},
+		{
 			name:   "added target to selector operation",
 			oldObj: operation("HostSoftReboot", "", []any{}),
 			newObj: operation("HostSoftReboot", "", []any{
 				map[string]any{"machineRef": "node-b", "phase": "Pending"},
 			}),
-			want: true,
 		},
 		{
 			name:   "added target with boot media",

@@ -1392,6 +1392,34 @@ func TestInstallRequestedStopsAfterBootImageWritten(t *testing.T) {
 	require.False(t, installRequested)
 }
 
+func TestInstallRequestedStopsOnDeletion(t *testing.T) {
+	for _, deleting := range []string{"operation", "machine"} {
+		t.Run(deleting, func(t *testing.T) {
+			machine := &v1alpha3.Machine{ObjectMeta: metav1.ObjectMeta{Name: "node-install", Finalizers: []string{"example.com/cleanup"}}}
+			op := &v1alpha3.MachineOperation{
+				ObjectMeta: metav1.ObjectMeta{Name: "replace", Finalizers: []string{"example.com/cleanup"}},
+				Spec:       v1alpha3.MachineOperationSpec{OperationKind: v1alpha3.OperationHostReplace, MachineRef: machine.Name},
+			}
+			fc := fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(machine, op).Build()
+			resolver := FileResolver{Reader: fc}
+			requested, err := resolver.installRequested(t.Context(), machine)
+			require.NoError(t, err)
+			require.True(t, requested)
+
+			if deleting == "operation" {
+				require.NoError(t, fc.Delete(t.Context(), op))
+			} else {
+				require.NoError(t, fc.Delete(t.Context(), machine))
+			}
+
+			require.NoError(t, fc.Get(t.Context(), client.ObjectKeyFromObject(machine), machine))
+			requested, err = resolver.installRequested(t.Context(), machine)
+			require.NoError(t, err)
+			require.False(t, requested)
+		})
+	}
+}
+
 func TestInstallRequestedBeforeBootImageWritten(t *testing.T) {
 	node := &v1alpha3.Machine{
 		ObjectMeta: metav1.ObjectMeta{Name: "node-install", Namespace: "default"},

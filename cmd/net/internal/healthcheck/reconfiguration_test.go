@@ -39,6 +39,64 @@ func TestDefaultHealthCheckIntervals(t *testing.T) {
 	}
 }
 
+func TestWithdrawnPeersFollowSessionLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, err := NewManager("local", 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		m.ctx, m.conn = t.Context(), &discardProbeConn{}
+		defer m.Stop()
+
+		const peer = "gateway/transit/pool"
+
+		settings := DefaultSettings()
+		add := func(ip string) {
+			t.Helper()
+
+			if err := m.AddPeer(peer, net.ParseIP(ip), settings); err != nil {
+				t.Fatal(err)
+			}
+
+			synctest.Wait()
+		}
+		check := func(want bool) {
+			t.Helper()
+
+			if got := m.WithdrawnPeers()[peer]; got != want {
+				t.Fatalf("withdrawn = %t, want %t, status = %+v", got, want, m.sessions[peer].status())
+			}
+		}
+		bringUpAndExpire := func() {
+			t.Helper()
+
+			s := m.sessions[peer]
+			for range s.status().RequiredReplies {
+				s.receiveReply(&pb.HealthCheckPacket{TimestampNs: time.Now().UnixNano()})
+			}
+
+			check(false)
+			time.Sleep(2 * s.detectTimeout())
+			synctest.Wait()
+			check(true)
+		}
+
+		add("192.0.2.1")
+		check(false)
+		bringUpAndExpire()
+
+		settings.TransmitInterval = time.Second
+
+		add("192.0.2.1")
+		check(true)
+		bringUpAndExpire()
+
+		add("192.0.2.2")
+		check(false)
+	})
+}
+
 func TestManagerLiveSettingsPreserveHealthySession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, err := NewManager("local", 0, nil)

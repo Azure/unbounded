@@ -137,24 +137,22 @@ spec:
     - expression: >-
         request.resource.resource != 'machineoperations' ||
         request.subResource != 'status' ||
-        object.spec.operationKind == 'HostSoftReboot' ||
-        ((object.spec.operationKind == 'NodeReboot' ||
-        object.spec.operationKind == 'AgentUpgrade' ||
-        object.spec.operationKind == 'AgentReset') &&
+        (has(oldObject.spec.machineRef) && oldObject.spec.machineRef != '' &&
+        (!has(oldObject.spec.suspend) || !oldObject.spec.suspend) &&
+        (oldObject.spec.operationKind == 'HostSoftReboot' ||
+        (oldObject.spec.operationKind in ['NodeReboot', 'AgentUpgrade', 'AgentReset'] &&
         (has(object.status) && has(object.status.targets) ? object.status.targets : []) ==
-        (has(oldObject.status) && has(oldObject.status.targets) ? oldObject.status.targets : []))
+        (has(oldObject.status) && has(oldObject.status.targets) ? oldObject.status.targets : []))))
       message: "unbounded-agent-daemons may only update in-host MachineOperation status"
       reason: Forbidden
     - expression: >-
         request.resource.resource != 'machineoperations' ||
         request.subResource != 'status' ||
-        object.spec.operationKind != 'HostSoftReboot' ||
+        oldObject.spec.operationKind != 'HostSoftReboot' ||
         ((has(object.status) && has(object.status.targets) ? object.status.targets : []).all(t,
-        (has(oldObject.status) && has(oldObject.status.targets) ? oldObject.status.targets : []).exists(o,
-        o.machineRef == t.machineRef) ||
-        (!has(t.bootMedia) &&
-        (!has(object.spec.machineRef) || object.spec.machineRef == '' ||
-        object.spec.machineRef == t.machineRef))) &&
+        has(oldObject.spec.machineRef) && oldObject.spec.machineRef == t.machineRef &&
+        (!has(t.bootMedia) || (has(oldObject.status) && has(oldObject.status.targets) &&
+        oldObject.status.targets.exists(o, o.machineRef == t.machineRef)))) &&
         (has(oldObject.status) && has(oldObject.status.targets) ? oldObject.status.targets : []).all(o,
         (has(object.status) && has(object.status.targets) ? object.status.targets : []).exists(t,
         t.machineRef == o.machineRef &&
