@@ -161,3 +161,30 @@ func TestNewStreamingCredentials(t *testing.T) {
 		}
 	})
 }
+
+func TestNewStreamingCredentialsAzureWorkloadIdentity(t *testing.T) {
+	c := &config.Config{UpstreamRegistries: []config.UpstreamRegistry{
+		{Name: "app.azurecr.io", AzureWorkloadIdentity: true},
+	}}
+
+	t.Setenv("AZURE_CLIENT_ID", "")
+
+	if _, err := newStreamingCredentials(c); err == nil {
+		t.Fatal("expected error without the injected environment")
+	}
+
+	t.Setenv("AZURE_CLIENT_ID", "11111111-1111-1111-1111-111111111111")
+	t.Setenv("AZURE_TENANT_ID", "22222222-2222-2222-2222-222222222222")
+	t.Setenv("AZURE_FEDERATED_TOKEN_FILE", "/nonexistent/token")
+	t.Setenv("AZURE_AUTHORITY_HOST", "")
+
+	creds, err := newStreamingCredentials(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The missing token file proves the registry reached the federated provider.
+	if _, _, err := creds.Credentials(t.Context(), "app.azurecr.io"); err == nil {
+		t.Fatal("expected token file error")
+	}
+}

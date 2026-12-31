@@ -467,6 +467,41 @@ pull and Gantry peer distribution separately. Removing the selected upstream
 while retaining managed policy reports a configuration error; rerun attachment
 to restore it.
 
+#### Azure Workload Identity for Artifact Streaming
+
+Artifact Streaming reads layer ranges after the image pull has finished, so it
+cannot use the requester's credential. To let those reads reach a private ACR
+without a stored secret, Gantry can authenticate with
+[Azure Workload Identity](https://azure.github.io/azure-workload-identity/).
+It applies only to Artifact Streaming reads; image pulls still use requester
+credentials.
+
+The cluster needs an OIDC issuer and the Azure Workload Identity webhook. Create
+a user-assigned managed identity, grant it `AcrPull` on the registry (or the
+equivalent repository reader role if the registry uses repository permissions),
+and add a federated credential for it:
+
+| Field | Value |
+| ----- | ----- |
+| Issuer | the cluster OIDC issuer URL |
+| Subject | `system:serviceaccount:<release namespace>:gantry` |
+| Audience | `api://AzureADTokenExchange` |
+
+Then set the chart values:
+
+```yaml
+azureWorkloadIdentity:
+  clientID: <managed identity client ID>
+gantry:
+  upstreamRegistries:
+    - name: example.azurecr.io
+      endpoint: https://example.azurecr.io
+      azureWorkloadIdentity: true
+```
+
+Every Gantry agent shares this identity, so any process that can reach the
+node-local streaming endpoint can read what the identity can read.
+
 #### Shared-Identity Authentication
 
 Shared identity is a compatibility mode for environments where kubelet or CRI

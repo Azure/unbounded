@@ -59,7 +59,20 @@ func newCanonicalOriginResolver(registries []config.UpstreamRegistry) func(strea
 func newStreamingCredentials(c *config.Config) (streamingapi.CredentialProvider, error) {
 	static := make(map[string]streamingapi.StaticCredential)
 
+	var fallbacks []streamingapi.CredentialProvider
+
 	for _, ur := range c.UpstreamRegistries {
+		if ur.AzureWorkloadIdentity {
+			provider, err := streamingapi.NewWorkloadIdentityCredentials(ur.Name,
+				os.Getenv("AZURE_CLIENT_ID"), os.Getenv("AZURE_TENANT_ID"),
+				os.Getenv("AZURE_FEDERATED_TOKEN_FILE"), os.Getenv("AZURE_AUTHORITY_HOST"))
+			if err != nil {
+				return nil, fmt.Errorf("upstream registry %q: %w", ur.Name, err)
+			}
+
+			fallbacks = append(fallbacks, provider)
+		}
+
 		if ur.CredentialsPath == "" {
 			continue
 		}
@@ -83,8 +96,6 @@ func newStreamingCredentials(c *config.Config) (streamingapi.CredentialProvider,
 			static[strings.ToLower(ur.NSAlias)] = cred
 		}
 	}
-
-	var fallback streamingapi.CredentialProvider
 
 	nodeAuthPath := strings.TrimSpace(c.NodeAuthPath)
 	if nodeAuthPath != "" {
@@ -111,16 +122,16 @@ func newStreamingCredentials(c *config.Config) (streamingapi.CredentialProvider,
 					return nil, err
 				}
 
-				fallback = provider
+				fallbacks = append(fallbacks, provider)
 			}
 		}
 	}
 
-	if len(static) == 0 && fallback == nil {
+	if len(static) == 0 && len(fallbacks) == 0 {
 		return nil, nil
 	}
 
-	return streamingapi.NewCompositeCredentialProvider(static, fallback), nil
+	return streamingapi.NewCompositeCredentialProvider(static, fallbacks...), nil
 }
 
 // routeNodeLocalHandlers dispatches /blobs/ before the mirror's ServeMux can

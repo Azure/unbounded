@@ -163,6 +163,40 @@ func TestValidateArtifactStreaming(t *testing.T) {
 	}
 }
 
+func TestValidateAzureWorkloadIdentity(t *testing.T) {
+	valid := UpstreamRegistry{Name: "app.azurecr.io", Endpoint: "https://app.azurecr.io", AzureWorkloadIdentity: true}
+
+	tests := []struct {
+		name   string
+		mutate func(*UpstreamRegistry)
+		want   string
+	}{
+		{name: "valid", mutate: func(*UpstreamRegistry) {}},
+		{name: "not ACR", mutate: func(u *UpstreamRegistry) { u.Name, u.Endpoint = "example.com", "https://example.com" }, want: "ACR login server"},
+		{name: "other endpoint", mutate: func(u *UpstreamRegistry) { u.Endpoint = "https://mirror.example.com" }, want: "endpoint must be"},
+		{name: "plaintext", mutate: func(u *UpstreamRegistry) { u.Endpoint = "http://app.azurecr.io" }, want: "endpoint must be"},
+		{name: "with credentials_path", mutate: func(u *UpstreamRegistry) { u.CredentialsPath = "/creds" }, want: "credentials_path"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := NewDefault()
+			registry := valid
+			test.mutate(&registry)
+			c.UpstreamRegistries = []UpstreamRegistry{registry}
+
+			err := c.Validate()
+			if test.want == "" && err != nil {
+				t.Fatalf("Validate error = %v", err)
+			}
+
+			if test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
+				t.Fatalf("Validate error = %v, want %s", err, test.want)
+			}
+		})
+	}
+}
+
 func TestValidateDHTProviderTiming(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

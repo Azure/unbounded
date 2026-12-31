@@ -37,6 +37,8 @@ const (
 	maxRefreshTTL       = 50 * time.Minute
 	refreshExpirySkew   = 5 * time.Minute
 	authHTTPTimeout     = 30 * time.Second
+
+	defaultAuthorityHost = "https://login.microsoftonline.com/"
 )
 
 // CredentialProvider supplies Basic credentials for HTTPS OCI registry
@@ -54,21 +56,29 @@ type StaticCredential struct {
 }
 
 // CompositeCredentialProvider resolves credentials from explicit per-registry
-// credentials first, falling back to an optional identity-binding provider.
+// credentials first, then from the first fallback that has some.
 type CompositeCredentialProvider struct {
-	static   map[string]StaticCredential
-	fallback CredentialProvider
+	static    map[string]StaticCredential
+	fallbacks []CredentialProvider
 }
 
 // NewCompositeCredentialProvider builds a CredentialProvider that prefers
-// static credentials_path entries over fallback.
-func NewCompositeCredentialProvider(static map[string]StaticCredential, fallback CredentialProvider) *CompositeCredentialProvider {
+// static credentials_path entries over fallbacks. Nil fallbacks are ignored.
+func NewCompositeCredentialProvider(static map[string]StaticCredential, fallbacks ...CredentialProvider) *CompositeCredentialProvider {
 	copied := make(map[string]StaticCredential, len(static))
 	for host, cred := range static {
 		copied[strings.ToLower(strings.TrimSpace(host))] = cred
 	}
 
-	return &CompositeCredentialProvider{static: copied, fallback: fallback}
+	p := &CompositeCredentialProvider{static: copied}
+
+	for _, fallback := range fallbacks {
+		if fallback != nil {
+			p.fallbacks = append(p.fallbacks, fallback)
+		}
+	}
+
+	return p
 }
 
 func (p *CompositeCredentialProvider) Credentials(ctx context.Context, registry string) (string, string, error) {
@@ -81,15 +91,18 @@ func (p *CompositeCredentialProvider) Credentials(ctx context.Context, registry 
 		return cred.Username, cred.Password, nil
 	}
 
-	if p.fallback != nil {
-		return p.fallback.Credentials(ctx, key)
+	for _, fallback := range p.fallbacks {
+		username, password, err := fallback.Credentials(ctx, key)
+		if err != nil || username != "" || password != "" {
+			return username, password, err
+		}
 	}
 
 	return "", "", nil
 }
 
 func (p *CompositeCredentialProvider) Invalidate(registry, failedPassword string) {
-	if p == nil || p.fallback == nil {
+	if p == nil {
 		return
 	}
 
@@ -98,18 +111,23 @@ func (p *CompositeCredentialProvider) Invalidate(registry, failedPassword string
 		return
 	}
 
-	p.fallback.Invalidate(key, failedPassword)
+	for _, fallback := range p.fallbacks {
+		fallback.Invalidate(key, failedPassword)
+	}
 }
 
-// IdentityBindingCredentials exchanges a Kubernetes projected ServiceAccount
-// token through the AKS identity-binding token proxy for an in-memory ACR
-// refresh token. Tokens are never written to disk.
-type IdentityBindingCredentials struct {
-	cfg           registryauth.Config
+// FederatedCredentials exchanges a Kubernetes projected ServiceAccount token
+// for an in-memory ACR refresh token, through either Microsoft Entra ID (Azure
+// Workload Identity) or the AKS identity-binding token proxy. Tokens are never
+// written to disk.
+type FederatedCredentials struct {
+	registry      string
+	clientID      string
+	tenantID      string
 	tokenPath     string
-	proxyEndpoint string
+	tokenEndpoint string
 	exchangeURL   string
-	proxyClient   *http.Client
+	tokenClient   *http.Client
 	acrClient     *http.Client
 	now           func() time.Time
 
@@ -127,7 +145,7 @@ type inflightRefresh struct {
 
 // NewIdentityBindingCredentials validates cfg and creates an in-memory ACR
 // credential provider backed by the projected ServiceAccount token at tokenPath.
-func NewIdentityBindingCredentials(cfg registryauth.Config, tokenPath string) (*IdentityBindingCredentials, error) {
+func NewIdentityBindingCredentials(cfg registryauth.Config, tokenPath string) (*FederatedCredentials, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("streaming identity-binding auth: %w", err)
 	}
@@ -170,7 +188,58 @@ func NewIdentityBindingCredentials(cfg registryauth.Config, tokenPath string) (*
 		},
 	}
 
-	acrTransport := &http.Transport{
+	return &FederatedCredentials{
+		registry:      cfg.Registry,
+		clientID:      cfg.ClientID,
+		tenantID:      cfg.TenantID,
+		tokenPath:     tokenPath,
+		tokenEndpoint: "https://" + cfg.SNIName,
+		exchangeURL:   "https://" + strings.ToLower(cfg.Registry) + "/oauth2/exchange",
+		tokenClient:   newAuthClient(proxyTransport),
+		acrClient:     newAuthClient(newPublicAuthTransport()),
+		now:           time.Now,
+	}, nil
+}
+
+// NewWorkloadIdentityCredentials creates a credential provider for one ACR from
+// the values the Azure Workload Identity webhook injects into a pod. An empty
+// authorityHost selects the Azure public cloud.
+func NewWorkloadIdentityCredentials(registry, clientID, tenantID, tokenPath, authorityHost string) (*FederatedCredentials, error) {
+	if !registryauth.IsACR(registry) {
+		return nil, errors.New("streaming workload-identity auth: registry must be an ACR login server")
+	}
+
+	if clientID == "" || tenantID == "" || tokenPath == "" {
+		return nil, errors.New("streaming workload-identity auth: AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE " +
+			"must be set; check that the pod has the azure.workload.identity/use label")
+	}
+
+	if authorityHost == "" {
+		authorityHost = defaultAuthorityHost
+	}
+
+	authority, err := url.Parse(authorityHost)
+	if err != nil || authority.Scheme != "https" || authority.Host == "" {
+		return nil, errors.New("streaming workload-identity auth: AZURE_AUTHORITY_HOST must be an https URL")
+	}
+
+	client := newAuthClient(newPublicAuthTransport())
+
+	return &FederatedCredentials{
+		registry:      registry,
+		clientID:      clientID,
+		tenantID:      tenantID,
+		tokenPath:     tokenPath,
+		tokenEndpoint: authority.JoinPath(tenantID, "oauth2", "v2.0", "token").String(),
+		exchangeURL:   "https://" + registry + "/oauth2/exchange",
+		tokenClient:   client,
+		acrClient:     client,
+		now:           time.Now,
+	}, nil
+}
+
+func newPublicAuthTransport() *http.Transport {
+	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: defaultOriginDialTimeout, KeepAlive: 30 * time.Second}).DialContext,
 		ForceAttemptHTTP2:     true,
@@ -180,27 +249,23 @@ func NewIdentityBindingCredentials(cfg registryauth.Config, tokenPath string) (*
 		ResponseHeaderTimeout: originResponseHeaderTimeout,
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 	}
+}
 
-	noRedirect := func(*http.Request, []*http.Request) error {
-		return errors.New("streaming auth: redirects are not allowed")
+func newAuthClient(transport http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport: transport,
+		Timeout:   authHTTPTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("streaming auth: redirects are not allowed")
+		},
 	}
-
-	return &IdentityBindingCredentials{
-		cfg:           cfg,
-		tokenPath:     tokenPath,
-		proxyEndpoint: "https://" + cfg.SNIName,
-		exchangeURL:   "https://" + strings.ToLower(cfg.Registry) + "/oauth2/exchange",
-		proxyClient:   &http.Client{Transport: proxyTransport, Timeout: authHTTPTimeout, CheckRedirect: noRedirect},
-		acrClient:     &http.Client{Transport: acrTransport, Timeout: authHTTPTimeout, CheckRedirect: noRedirect},
-		now:           time.Now,
-	}, nil
 }
 
-func (c *IdentityBindingCredentials) matches(registry string) bool {
-	return strings.EqualFold(strings.TrimSpace(registry), c.cfg.Registry)
+func (c *FederatedCredentials) matches(registry string) bool {
+	return strings.EqualFold(strings.TrimSpace(registry), c.registry)
 }
 
-func (c *IdentityBindingCredentials) Credentials(ctx context.Context, registry string) (string, string, error) {
+func (c *FederatedCredentials) Credentials(ctx context.Context, registry string) (string, string, error) {
 	if c == nil || !c.matches(registry) {
 		return "", "", nil
 	}
@@ -253,7 +318,7 @@ func (c *IdentityBindingCredentials) Credentials(ctx context.Context, registry s
 	return acrRefreshUsername, tok, nil
 }
 
-func (c *IdentityBindingCredentials) Invalidate(registry, failedPassword string) {
+func (c *FederatedCredentials) Invalidate(registry, failedPassword string) {
 	if c == nil || !c.matches(registry) {
 		return
 	}
@@ -266,18 +331,18 @@ func (c *IdentityBindingCredentials) Invalidate(registry, failedPassword string)
 	c.mu.Unlock()
 }
 
-func (c *IdentityBindingCredentials) mintRefreshToken(ctx context.Context) (string, time.Duration, error) {
+func (c *FederatedCredentials) mintRefreshToken(ctx context.Context) (string, time.Duration, error) {
 	rawToken, err := os.ReadFile(c.tokenPath)
 	if err != nil {
-		return "", 0, fmt.Errorf("read projected identity-binding token: %w", err)
+		return "", 0, fmt.Errorf("read projected ServiceAccount token: %w", err)
 	}
 
 	assertion := strings.TrimSpace(string(rawToken))
 	if assertion == "" || len(assertion) > maxTokenResponseLen {
-		return "", 0, errors.New("projected identity-binding token is empty or oversized")
+		return "", 0, errors.New("projected ServiceAccount token is empty or oversized")
 	}
 
-	aadToken, aadTTL, err := c.exchangeProxyToken(ctx, assertion)
+	aadToken, aadTTL, err := c.exchangeAADToken(ctx, assertion)
 	if err != nil {
 		return "", 0, err
 	}
@@ -297,28 +362,28 @@ func (c *IdentityBindingCredentials) mintRefreshToken(ctx context.Context) (stri
 	return refreshToken, ttl, nil
 }
 
-func (c *IdentityBindingCredentials) exchangeProxyToken(ctx context.Context, assertion string) (string, time.Duration, error) {
+func (c *FederatedCredentials) exchangeAADToken(ctx context.Context, assertion string) (string, time.Duration, error) {
 	form := url.Values{}
 	form.Set("grant_type", "client_credentials")
 	form.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
 	form.Set("scope", acrTokenScope)
 	form.Set("client_assertion", assertion)
-	form.Set("client_id", c.cfg.ClientID)
+	form.Set("client_id", c.clientID)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.proxyEndpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.tokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", 0, errors.New("build identity-binding proxy request failed")
+		return "", 0, errors.New("build federated token request failed")
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := c.proxyClient.Do(req)
+	resp, err := c.tokenClient.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", 0, ctxErr
 		}
 
-		return "", 0, errors.New("identity-binding proxy token exchange failed")
+		return "", 0, errors.New("federated token exchange failed")
 	}
 	defer func() { _ = resp.Body.Close() }() //nolint:errcheck // best-effort close
 
@@ -331,11 +396,11 @@ func (c *IdentityBindingCredentials) exchangeProxyToken(ctx context.Context, ass
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxTokenResponseLen)).Decode(&payload); err != nil {
-		return "", 0, errors.New("decode identity-binding proxy token response failed")
+		return "", 0, errors.New("decode federated token response failed")
 	}
 
 	if payload.AccessToken == "" {
-		return "", 0, errors.New("identity-binding proxy returned an empty access token")
+		return "", 0, errors.New("federated token exchange returned an empty access token")
 	}
 
 	var ttl time.Duration
@@ -346,11 +411,11 @@ func (c *IdentityBindingCredentials) exchangeProxyToken(ctx context.Context, ass
 	return payload.AccessToken, ttl, nil
 }
 
-func (c *IdentityBindingCredentials) exchangeACRRefreshToken(ctx context.Context, aadToken string) (string, error) {
+func (c *FederatedCredentials) exchangeACRRefreshToken(ctx context.Context, aadToken string) (string, error) {
 	form := url.Values{}
 	form.Set("grant_type", "access_token")
-	form.Set("service", strings.ToLower(c.cfg.Registry))
-	form.Set("tenant", c.cfg.TenantID)
+	form.Set("service", strings.ToLower(c.registry))
+	form.Set("tenant", c.tenantID)
 	form.Set("access_token", aadToken)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.exchangeURL, strings.NewReader(form.Encode()))
