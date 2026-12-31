@@ -189,6 +189,18 @@ impl<O: Opaque> Codec<O> {
     /// The returned length excludes read-ahead body bytes. Body caps are enforced
     /// by I/O after request method and response status semantics are known.
     pub fn decode_head(&self, bytes: &[u8]) -> Result<Option<(MessageHead, usize)>> {
+        self.decode_head_for_request(bytes, false)
+    }
+
+    /// Decode a complete head, accepting `Transfer-Encoding` on a response to
+    /// a HEAD request. A response to HEAD has no body whatever its headers
+    /// say, and Azure Blob Storage answers a missing-blob HEAD with
+    /// `Transfer-Encoding: chunked` and no body.
+    pub fn decode_head_for_request(
+        &self,
+        bytes: &[u8],
+        request_is_head: bool,
+    ) -> Result<Option<(MessageHead, usize)>> {
         let bounded = &bytes[..bytes.len().min(self.header_limit)];
         let Some(end) = head_end(bounded) else {
             if bytes.len() >= self.header_limit {
@@ -261,7 +273,7 @@ impl<O: Opaque> Codec<O> {
             });
         }
         let head = MessageHead { start, headers };
-        self.validate(&head)?;
+        self.validate(&head, request_is_head)?;
         Ok(Some((head, end)))
     }
 
@@ -300,7 +312,7 @@ impl<O: Opaque> Codec<O> {
         if length > self.header_limit {
             return Err(Error::HeadTooLarge);
         }
-        self.validate(head)?;
+        self.validate(head, false)?;
         Ok(length)
     }
 
@@ -351,7 +363,7 @@ impl<O: Opaque> Codec<O> {
     }
 
     /// Check owned syntax, opaque edges, and supported framing in that order.
-    fn validate(&self, head: &MessageHead) -> Result<()> {
+    fn validate(&self, head: &MessageHead, request_is_head: bool) -> Result<()> {
         match &head.start {
             StartLine::Request { method, target } => {
                 if method.is_empty()
@@ -381,8 +393,17 @@ impl<O: Opaque> Codec<O> {
                 validate_opaque_edges(&h.value)?;
             }
         }
-        if self.coding {
-            head.unique("content-length")?.map(decimal).transpose()?;
+        let response_to_head = request_is_head && matches!(head.start, StartLine::Response { .. });
+        if self.coding || response_to_head {
+            let content_length = head.unique("content-length")?.map(decimal).transpose()?;
+            if response_to_head && let Some(value) = head.unique("transfer-encoding")? {
+                if !self.coding && !trim_ows(value).eq_ignore_ascii_case(b"chunked") {
+                    return Err(Error::Malformed);
+                }
+                if content_length.is_some() {
+                    return Err(Error::Malformed);
+                }
+            }
         } else {
             head.content_length()?;
         }
@@ -425,6 +446,13 @@ impl MessageHead {
         {
             return Err(Error::Malformed);
         }
+        self.declared_content_length()
+    }
+
+    /// Parse `Content-Length` without rejecting `Transfer-Encoding`. Callers
+    /// must already have decided that transfer coding is permitted here (a
+    /// response to HEAD) or must check for it separately.
+    pub fn declared_content_length(&self) -> Result<Option<u64>> {
         self.unique("content-length")?.map(decimal).transpose()
     }
 
@@ -805,6 +833,57 @@ mod tests {
         assert_eq!(codec.decode_head(bad).err(), Some(Error::Malformed));
         let twice = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n";
         assert_eq!(codec.decode_head(twice).err(), Some(Error::Malformed));
+    }
+
+    /// A response to HEAD may carry Transfer-Encoding; other messages may not.
+    #[test]
+    fn transfer_coding_is_accepted_only_for_a_response_to_head() {
+        let wire = b"HTTP/1.1 404 X\r\nTransfer-Encoding: chunked\r\nx-ms-error-code: BlobNotFound\r\n\r\n";
+        let codec = Codec::<()>::new(1024);
+        assert_eq!(codec.decode_head(wire).err(), Some(Error::Malformed));
+        let (head, used) = codec.decode_head_for_request(wire, true).unwrap().unwrap();
+        assert_eq!(used, wire.len());
+        assert!(matches!(head.start, StartLine::Response { status: 404 }));
+        assert_eq!(
+            codec.decode_head_for_request(wire, false).err(),
+            Some(Error::Malformed)
+        );
+        let request = b"HEAD /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            codec.decode_head_for_request(request, true).err(),
+            Some(Error::Malformed)
+        );
+        for value in [&b" chunked"[..], b"\tchunked\t"] {
+            let mut padded = b"HTTP/1.1 404 X\r\nTransfer-Encoding:".to_vec();
+            padded.extend_from_slice(value);
+            padded.extend_from_slice(b"\r\n\r\n");
+            assert!(
+                codec
+                    .decode_head_for_request(&padded, true)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        for value in [&b"gzip"[..], b"chunked, chunked", b"gzip, chunked"] {
+            let mut bad = b"HTTP/1.1 404 X\r\nTransfer-Encoding:".to_vec();
+            bad.extend_from_slice(value);
+            bad.extend_from_slice(b"\r\n\r\n");
+            assert_eq!(
+                codec.decode_head_for_request(&bad, true).err(),
+                Some(Error::Malformed)
+            );
+        }
+        let duplicate =
+            b"HTTP/1.1 404 X\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(
+            codec.decode_head_for_request(duplicate, true).err(),
+            Some(Error::Malformed)
+        );
+        let both = b"HTTP/1.1 404 X\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(
+            codec.decode_head_for_request(both, true).err(),
+            Some(Error::Malformed)
+        );
     }
 
     /// Construction copies bytes, while encoding still rejects invalid field syntax.

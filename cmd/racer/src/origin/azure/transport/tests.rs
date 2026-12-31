@@ -252,6 +252,32 @@ impl<K: AzureTokenSource> Fixture<K> {
     }
 }
 
+/// Azure answers a HEAD for a missing blob with 404, `Transfer-Encoding:
+/// chunked`, and no body (recorded against real Blob Storage). The response
+/// must classify as NotFound, not BadGateway.
+#[test]
+fn head_404_with_chunked_transfer_encoding_is_not_found() {
+    let env = racer_io::Env::host();
+    let Some(reactor) = reactor(&env) else { return };
+    let (address, accepted, server) = serve(None, 1, |head, _| {
+        assert!(head.starts_with("HEAD /account/models/missing "), "{head}");
+        b"HTTP/1.1 404 The specified blob does not exist.\r\nTransfer-Encoding: chunked\r\nx-ms-error-code: BlobNotFound\r\nx-ms-version: 2026-12-06\r\n\r\n".to_vec()
+    });
+    let url = format!("http://127.0.0.1:{}/account/models", address.port());
+    let f = fixture(
+        reactor,
+        &url,
+        AzureCredential::Anonymous,
+        MapResolver::new(vec![]),
+        TrustRoots::unavailable("/nonexistent/racer-bundle.pem".into()),
+        AnonymousOnly,
+    );
+    assert_eq!(f.metadata("missing").err(), Some(Error::NotFound));
+    drop(f);
+    server.join().unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn plain_http_reads_pages_and_classifies_errors_on_one_connection() {
     let env = racer_io::Env::host();
