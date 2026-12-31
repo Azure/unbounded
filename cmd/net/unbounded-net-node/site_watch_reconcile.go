@@ -1052,7 +1052,10 @@ func siteHasUnmanagedCNI(site *unboundedv1alpha3.Site) bool {
 	return site != nil && site.Spec.ManageCniPlugin != nil && !*site.Spec.ManageCniPlugin
 }
 
-var configureWireGuardFunc = configureWireGuard
+var (
+	configureWireGuardFunc   = configureWireGuard
+	configureTunnelPeersFunc = configureTunnelPeers
+)
 
 func emptyDynamicInformer() cache.SharedIndexInformer {
 	return cache.NewSharedIndexInformer(
@@ -2319,15 +2322,26 @@ func updateWireGuardFromSlices(ctx context.Context, dynamicClient dynamic.Interf
 
 		// Configure all shared-tunnel peers (GENEVE/VXLAN/IPIP/None) on
 		// their respective flow-based interfaces (geneve0/vxlan0/ipip0).
-		tunnelRoutes, tunnelHCPeers, sharedTunnelErr = configureTunnelPeers(ctx, cfg, tunnelMeshPeers, tunnelGatewayPeers,
+		tunnelRoutes, tunnelHCPeers, sharedTunnelErr = configureTunnelPeersFunc(ctx, cfg, tunnelMeshPeers, tunnelGatewayPeers,
 			mySiteName, peeredSites, networkPeeredSites,
 			siteHealthCheckProfileNames, peeringSiteHealthCheckProfileNames,
 			assignmentSiteHealthCheckProfileNames, assignmentPoolHealthCheckProfileNames,
 			poolHealthCheckProfileNames,
 			siteTunnelMTUs, peeringSiteTunnelMTUs, assignmentSiteTunnelMTUs,
 			assignmentPoolTunnelMTUs, poolTunnelMTUs, state, healthCheckProfiles)
-		if sharedTunnelErr != nil {
-			klog.Warningf("Tunnel configuration failed (WireGuard will still be configured): %v", sharedTunnelErr)
+		if sharedTunnelErr != nil && !errors.Is(sharedTunnelErr, errRegisterHealthChecks) {
+			// The shared-tunnel desired set was not fully computed. Publishing
+			// it, or anything derived from it, would replace the programmed
+			// BPF trie and assignment return dataplane with an empty or
+			// partial set. Keep them as they are and fail the pass so the
+			// next one retries with a fresh computation.
+			state.mu.Lock()
+			state.pendingBPFEntries = nil
+			state.pendingDirectBPFEntries = nil
+			state.pendingAssignmentBPFEntries = nil
+			state.mu.Unlock()
+
+			return fmt.Errorf("tunnel reconciliation is incomplete: %w", sharedTunnelErr)
 		}
 
 		unboundedMTU := resolveCNIConfigMTU(cfg.MTU, localScopeMTU, peers, gatewayPeers,
@@ -2363,16 +2377,10 @@ func updateWireGuardFromSlices(ctx context.Context, dynamicClient dynamic.Interf
 		return err
 	}
 
-	if sharedTunnelErr != nil && (isGatewayNode || fabricMTUIncreased || errors.Is(sharedTunnelErr, errRegisterHealthChecks)) {
-		if errors.Is(sharedTunnelErr, errRegisterHealthChecks) {
-			return sharedTunnelErr
-		}
-
-		if isGatewayNode {
-			return fmt.Errorf("cannot publish gateway status while tunnel reconciliation is incomplete: %w", sharedTunnelErr)
-		}
-
-		return fmt.Errorf("cannot raise fabric MTU while tunnel reconciliation is incomplete: %w", sharedTunnelErr)
+	// Health-check registration runs after the desired set is computed, so it
+	// is the only shared-tunnel error that reaches this point.
+	if sharedTunnelErr != nil {
+		return sharedTunnelErr
 	}
 
 	// Relax the edge only after every tunnel has accepted the larger MTU.
