@@ -8,8 +8,8 @@ name: release upgrade
 # so it can soak before being published to end users.
 #
 # In short: release.yaml builds and signs a tag into a DRAFT release, this
-# workflow fires on that run completing, deploys it, smokes it, and publishes
-# the draft.
+# workflow verifies it, qualifies direct upgrades, runs the applicable soak
+# and smoke checks, and publishes the draft.
 #
 # Why workflow_run and not `release: [released]`?
 #   The previous trigger fired on draft -> published, which raced the asset
@@ -43,7 +43,6 @@ name: release upgrade
 #   - Change target cluster  -> change `environment:` on the relevant jobs AND
 #                               the concurrency group
 #   - Add Teams/Slack notify -> see commented-out notify job at the bottom
-#   - Exclude prereleases    -> tighten the resolve job's tag regex
 # ---------------------------------------------------------------------------
 
 on:
@@ -54,7 +53,7 @@ on:
     workflows: ["unbounded release"]
     types: [completed]
 
-  # Manual trigger for re-deploys, backfills, and the first-ever bootstrap.
+  # Qualify a draft or redeploy an already published tag without publishing again.
   workflow_dispatch:
     inputs:
       tag:
@@ -69,7 +68,7 @@ on:
         required: false
         type: string
       force_publish:
-        description: "BREAK GLASS: publish even if deploy or smoke failed. Requires a reason. Artifact signatures are still verified."
+        description: "BREAK GLASS: bypass deploy or smoke with a reason. Verification and compatibility are still required."
         type: boolean
         default: false
       reason:
@@ -78,9 +77,8 @@ on:
         type: string
 
 # workflow_run-triggered workflows default to read-only. Most jobs only need
-# read access for checkout. Two jobs override this with `contents: write`:
-# `deploy` downloads assets from the DRAFT release (drafts are only visible
-# to tokens with push access), and `publish` flips the draft to published.
+# read access for checkout. The draft verifier, deploy and publication jobs
+# need push access to see draft assets. Trials never get this permission.
 # Made explicit so future additions don't accidentally inherit broader scopes.
 permissions:
   contents: read
@@ -127,6 +125,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.classify.outputs.sha }}
       from_main: ${{ steps.classify.outputs.from_main }}
       latest: ${{ steps.classify.outputs.latest }}
     steps:
@@ -206,6 +205,8 @@ jobs:
           # Resolved against this checkout, which is the DEFAULT BRANCH: that is
           # what makes reachability answer the provenance question.
           go run ./hack/cmd/relctl classify "$TAG" --output github >> "$GITHUB_OUTPUT"
+          sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Report a release-branch release
         if: steps.classify.outputs.from_main != 'true'
@@ -215,15 +216,82 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "::notice::${TAG} was cut from a release branch; skipping deploy, Orca and smoke. It will publish without a soak."
+          echo "::notice::${TAG} was cut from a release branch; skipping deploy, Orca and smoke, not compatibility."
           {
             echo "### ${TAG} was cut from a release branch"
             echo ""
             echo "\`unbounded-stable\` soaks \`main\` only, so deploy, Orca and smoke were skipped."
-            echo "The release is published anyway; maintenance branches will get their own soak clusters."
+            echo "Publication still requires upgrade compatibility."
             echo ""
             echo "- Marked Latest: \`${LATEST}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The trusted verifier needs push access to read the draft. It never runs release binaries.
+  verify:
+    needs: resolve
+    if: github.repository == 'Azure/unbounded' && needs.resolve.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.freeze.outputs.digest }}
+      mode: ${{ steps.classify.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Distinguish published manual redeploys from drafts
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          mode=$(python3 hack/operator-upgrade-e2e/compatibility.py mode "$TAG" "$SHA" "$GITHUB_EVENT_NAME")
+          if [[ "$mode" == draft && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Draft publication requires the workflow from refs/heads/main. Dispatch with --ref main and keep the same release tag input."
+            exit 1
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: steps.classify.outputs.mode == 'draft'
+      - run: python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+        if: steps.classify.outputs.mode == 'draft'
+      - name: Freeze draft and published baselines
+        if: steps.classify.outputs.mode == 'draft'
+        id: freeze
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          python3 hack/operator-upgrade-e2e/compatibility.py stage "$RUNNER_TEMP/verified" "$TAG" --draft-sha "$SHA"
+          digest=$(sha256sum "$RUNNER_TEMP/verified/plan.json")
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.classify.outputs.mode == 'draft'
+        with:
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  compatibility:
+    needs: [resolve, verify]
+    if: >
+      needs.resolve.result == 'success' && needs.verify.result == 'success' &&
+      needs.verify.outputs.mode == 'draft' && needs.verify.outputs.digest != '' &&
+      needs.resolve.outputs.tag != ''
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/operator-release-pair.yaml
+    with:
+      target: ${{ needs.resolve.outputs.tag }}
+      digest: ${{ needs.verify.outputs.digest }}
 
   # ---------------------------------------------------------------------------
   # Deploy the release to the target cluster.
@@ -237,10 +305,24 @@ jobs:
   # are only visible to tokens with push access.
   # ---------------------------------------------------------------------------
   deploy:
-    needs: resolve
+    needs: [resolve, verify, compatibility]
     # unbounded-stable soaks main only. A release cut from a release branch
     # skips deploy, Orca and smoke entirely; see resolve's classify step.
-    if: github.repository == 'Azure/unbounded' && needs.resolve.outputs.from_main == 'true'
+    if: >
+      !cancelled() &&
+      github.repository == 'Azure/unbounded' &&
+      needs.resolve.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.resolve.outputs.from_main == 'true' &&
+      (
+        (needs.verify.outputs.mode == 'draft' &&
+         needs.compatibility.result == 'success' &&
+         needs.compatibility.outputs.digest != '' &&
+         needs.compatibility.outputs.evidence == format('compatibility-{0}-{1}', github.run_id, github.run_attempt)) ||
+        (github.event_name == 'workflow_dispatch' &&
+         needs.verify.outputs.mode == 'redeploy' &&
+         needs.compatibility.result == 'skipped')
+      )
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -369,8 +451,31 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: _deploy-tools
-          sparse-checkout: hack/release
+          sparse-checkout: |
+            hack/release
+            hack/operator-upgrade-e2e
           sparse-checkout-cone-mode: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.verify.outputs.mode == 'draft'
+        with:
+          name: ${{ needs.compatibility.outputs.evidence }}
+          path: ${{ runner.temp }}/qualified
+      - name: Bind deploy inputs to the qualified draft or published rollback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.verify.outputs.mode }}
+          DIGEST: ${{ needs.compatibility.outputs.digest }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$SHA" ]]
+          if [[ "$MODE" == redeploy ]]; then
+            mode=$(python3 _deploy-tools/hack/operator-upgrade-e2e/compatibility.py mode "$TAG" "$SHA" "$GITHUB_EVENT_NAME")
+            [[ "$mode" == redeploy ]]
+          else
+            python3 _deploy-tools/hack/operator-upgrade-e2e/compatibility.py revalidate \
+              "$RUNNER_TEMP/qualified/compatibility.json" "$DIGEST" "$TAG" "$SHA" --dist dist
+          fi
 
       - name: Verify release signatures and BOM
         # Shared with the forced-publish job so the two paths that can publish a
@@ -854,12 +959,11 @@ jobs:
   # Publish the GitHub Release once the soak succeeds: a clean deploy (core +
   # Orca) plus green smoke. If any of them fails the release stays a draft.
   #
-  # Prereleases publish too, keeping their `--prerelease` flag, so they are
-  # visible but never "Latest". `--draft=false` is idempotent, so re-deploying
-  # an already-published tag is a no-op.
+  # Both finals and rc.N drafts qualify. Recheck sources, tag commits and
+  # asset digests before publishing. Published redeploys never publish again.
   # ---------------------------------------------------------------------------
   publish:
-    needs: [resolve, deploy, deploy-orca, smoke-discover, smoke-tests]
+    needs: [resolve, verify, compatibility, deploy, deploy-orca, smoke-discover, smoke-tests]
     # EVERY gate has to have succeeded, smoke-discover included. Accepting a
     # skipped smoke matrix used to publish a release that ran no smoke tests at
     # all, either because the directory had gone missing on the default branch
@@ -900,6 +1004,11 @@ jobs:
       !cancelled() &&
       github.repository == 'Azure/unbounded' &&
       needs.resolve.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.verify.outputs.mode == 'draft' &&
+      needs.compatibility.result == 'success' &&
+      needs.compatibility.outputs.digest != '' &&
+      needs.compatibility.outputs.evidence == format('compatibility-{0}-{1}', github.run_id, github.run_attempt) &&
       inputs.force_publish != true &&
       inputs.force_publish != 'true' &&
       (
@@ -937,12 +1046,13 @@ jobs:
           ref: ${{ needs.resolve.outputs.tag }}
 
       - name: Fetch verification tooling from the workflow's own commit
-        if: ${{ needs.deploy.result != 'success' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           path: _verify-tools
-          sparse-checkout: hack/release
+          sparse-checkout: |
+            hack/release
+            hack/operator-upgrade-e2e
           sparse-checkout-cone-mode: true
 
       - name: Install cosign
@@ -968,9 +1078,18 @@ jobs:
           _verify-tools/hack/release/verify-release-artifacts.sh \
             "$TAG" "$(git rev-parse HEAD)" dist
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.compatibility.outputs.evidence }}
+          path: ${{ runner.temp }}/qualified
       - name: Publish release
+        env:
+          DIGEST: ${{ needs.compatibility.outputs.digest }}
+          SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -euo pipefail
+          python3 _verify-tools/hack/operator-upgrade-e2e/compatibility.py revalidate \
+            "$RUNNER_TEMP/qualified/compatibility.json" "$DIGEST" "$TAG" "$SHA"
 
           # --latest is passed explicitly on every publish. GitHub defaults
           # make_latest to true for a newly published release, so a patch from
@@ -1004,7 +1123,7 @@ jobs:
   # configures it; it simply has no protection rules until they do.
   # ---------------------------------------------------------------------------
   publish-forced:
-    needs: [resolve, deploy, deploy-orca, smoke-discover, smoke-tests]
+    needs: [resolve, verify, compatibility, deploy, deploy-orca, smoke-discover, smoke-tests]
     # Accepts the boolean and the string form for the reason given on the
     # publish job above: the REST API submits dispatch inputs as strings.
     #
@@ -1014,6 +1133,12 @@ jobs:
     if: >
       !cancelled() &&
       github.repository == 'Azure/unbounded' &&
+      needs.resolve.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.verify.outputs.mode == 'draft' &&
+      needs.compatibility.result == 'success' &&
+      needs.compatibility.outputs.digest != '' &&
+      needs.compatibility.outputs.evidence == format('compatibility-{0}-{1}', github.run_id, github.run_attempt) &&
       (inputs.force_publish == true || inputs.force_publish == 'true')
     environment: unbounded-reviewers
     permissions:
@@ -1056,7 +1181,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: _deploy-tools
-          sparse-checkout: hack/release
+          sparse-checkout: |
+            hack/release
+            hack/operator-upgrade-e2e
           sparse-checkout-cone-mode: true
 
       - name: Install cosign
@@ -1102,7 +1229,14 @@ jobs:
           set -euo pipefail
           _deploy-tools/hack/release/verify-release-artifacts.sh "$TAG" "$(git rev-parse HEAD)" dist
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.compatibility.outputs.evidence }}
+          path: ${{ runner.temp }}/qualified
       - name: Publish release and record the bypass
+        env:
+          DIGEST: ${{ needs.compatibility.outputs.digest }}
+          SHA: ${{ needs.resolve.outputs.sha }}
         # The notice is composed BEFORE anything is published, and applied in
         # the same call that clears the draft flag. Publishing first and
         # recording second left a window where a failed second call produced a
@@ -1133,6 +1267,8 @@ jobs:
           # make_latest to true on a newly published release, so forcing out a
           # patch from an older series would repoint releases/latest/download
           # at it.
+          python3 _deploy-tools/hack/operator-upgrade-e2e/compatibility.py revalidate \
+            "$RUNNER_TEMP/qualified/compatibility.json" "$DIGEST" "$TAG" "$SHA"
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
             --notes-file "$updated" --draft=false --latest="$LATEST"
 
@@ -1146,6 +1282,50 @@ jobs:
             echo "- deploy: \`${DEPLOY_RESULT}\`, deploy-orca: \`${ORCA_RESULT}\`, smoke-discover: \`${DISCOVER_RESULT}\`, smoke-tests: \`${SMOKE_RESULT}\`"
             echo "- Artifact signatures and BOM: verified"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Retry this job alone with the successful gate's original artifact and digest.
+  compatibility-docs:
+    needs: [resolve, verify, compatibility, publish, publish-forced]
+    if: >
+      !cancelled() &&
+      github.repository == 'Azure/unbounded' &&
+      github.ref == 'refs/heads/main' &&
+      needs.resolve.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.verify.outputs.mode == 'draft' &&
+      needs.compatibility.result == 'success' &&
+      needs.compatibility.outputs.digest != '' &&
+      needs.compatibility.outputs.evidence != '' &&
+      (needs.publish.result == 'success' || needs.publish-forced.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: compatibility-docs-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ needs.compatibility.outputs.evidence }}
+          path: ${{ runner.temp }}/qualified
+      - name: Propose verified compatibility record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          FROM_MAIN: ${{ needs.resolve.outputs.from_main }}
+          FORCED: ${{ needs.publish-forced.result == 'success' }}
+          DIGEST: ${{ needs.compatibility.outputs.digest }}
+        run: |
+          python3 hack/operator-upgrade-e2e/compatibility_docs.py "$RUNNER_TEMP/qualified/compatibility.json" --propose
+      - if: failure()
+        run: echo "::error::Release already published. Fix docs access or generation and rerun only compatibility-docs."
 
   # Build docs from the release tag after publishing the latest release.
   docs:
