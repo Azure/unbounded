@@ -1,0 +1,409 @@
+name: Release compatibility
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+    outputs:
+      evidence:
+        value: ${{ jobs.aggregate.outputs.evidence }}
+      digest:
+        value: ${{ jobs.aggregate.outputs.digest }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.freeze.outputs.digest }}
+      matrix: ${{ steps.freeze.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: inputs.target == ''
+      - name: Verify published Azure/unbounded releases
+        if: inputs.target == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+          python3 hack/operator-upgrade-e2e/compatibility.py stage "$RUNNER_TEMP/verified" v0.32.0
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: inputs.target == ''
+        with:
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: inputs.target != ''
+        with:
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+      - name: Bind matrix to the verified plan
+        id: freeze
+        env:
+          TARGET: ${{ inputs.target }}
+          EXPECTED: ${{ inputs.digest }}
+        run: |
+          plan="$RUNNER_TEMP/verified/plan.json"
+          digest=$(sha256sum "$plan")
+          if [[ -n "$TARGET" ]]; then
+            [[ "${digest%% *}" == "$EXPECTED" ]]
+            jq -e '.target == env.TARGET' "$plan"
+          fi
+          matrix=$(jq -ce 'select(.include | length > 0) | {include}' "$plan")
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  upgrade:
+    name: upgrade ${{ matrix.source }} ${{ matrix.target }} ${{ matrix.platform }} ${{ matrix.kubernetes }}
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.verify.outputs.matrix) }}
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      PAIR_SOURCE: ${{ matrix.source }}
+      PAIR_TARGET: ${{ matrix.target }}
+      PAIR_KUBERNETES: ${{ matrix.kubernetes }}
+      PLAN_DIGEST: ${{ needs.verify.outputs.digest }}
+      KIND_CLUSTER_NAME: operator-pair
+      VM_NAME: operator-pair-vm
+      VM_SUBNET: "192.168.100"
+      VM_IP: "192.168.100.10"
+      HOST_BASE_OS: ubuntu2404
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+
+      - name: Identify trial job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIAL: ${{ toJSON(matrix) }}
+        run: |
+          set -euo pipefail
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          gh api "$jobs" --paginate --jq '.jobs[] | {name,html_url,conclusion} | @json' > "$RUNNER_TEMP/jobs.jsonl"
+          url=$(python3 hack/operator-upgrade-e2e/compatibility.py trial-url "$TRIAL" < "$RUNNER_TEMP/jobs.jsonl")
+          echo "PAIR_JOB_URL=$url" >> "$GITHUB_ENV"
+
+      - name: Prepare dedicated kubeconfig and verified CLIs
+        id: inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+          umask 077
+          {
+            echo "KUBECONFIG=$RUNNER_TEMP/operator-pair.kubeconfig"
+            echo "E2E_KUBECONFIG=$RUNNER_TEMP/operator-pair.kubeconfig"
+            echo "VM_DIR=$RUNNER_TEMP/operator-pair-vm"
+          } >> "$GITHUB_ENV"
+          root="$RUNNER_TEMP/verified"
+          python3 hack/operator-upgrade-e2e/compatibility.py unpack "$root" "$PLAN_DIGEST" "$PAIR_SOURCE" "$PAIR_TARGET"
+          image=$(jq -er '.include[] | select(.source == env.PAIR_SOURCE and .target == env.PAIR_TARGET and .kubernetes == env.PAIR_KUBERNETES and .platform == "linux-amd64") | .node_image' "$root/plan.json")
+          echo "node_image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Configure a non-gateway kind worker for the second operator replica
+        run: |
+          cat > "$RUNNER_TEMP/pair-kind.yaml" <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+            - role: worker
+          EOF
+
+      - name: Create kind and Ubuntu worker VM
+        id: setup
+        uses: ./.github/actions/agent-e2e-kind-control-plane
+        with:
+          cluster-name: ${{ env.KIND_CLUSTER_NAME }}
+          vm-subnet: ${{ env.VM_SUBNET }}
+          kind-version: v0.33.0
+          kind-config: ${{ runner.temp }}/pair-kind.yaml
+          node-image: ${{ steps.inputs.outputs.node_image }}
+
+      - name: Attach non-gateway kind worker to the VM bridge
+        run: |
+          worker="${KIND_CLUSTER_NAME}-worker"
+          pid=$(docker inspect "$worker" --format '{{.State.Pid}}')
+          sudo ip link add veth-pair-w type veth peer name eth-pair-w
+          sudo ip link set veth-pair-w master virbr-e2e
+          sudo ip link set veth-pair-w up
+          sudo ip link set eth-pair-w netns "$pid"
+          sudo nsenter -t "$pid" -n ip addr add "${VM_SUBNET}.3/24" dev eth-pair-w
+          sudo nsenter -t "$pid" -n ip link set eth-pair-w up
+          PYTHONPATH=hack/agent/e2e-kind python3 - <<'PY'
+          import e2e
+          e2e.pin_kubeconfig("configure-kind-node-ip")
+          e2e.configure_kind_node_ip(f"{e2e.KIND_CLUSTER_NAME}-worker", f"{e2e.VM_SUBNET}.3")
+          PY
+          kubectl wait --for=condition=Ready nodes --all --timeout=180s
+
+      - name: Verify live QEMU KVM acceleration
+        run: |
+          pid=$(cat "$VM_DIR/$VM_NAME.pid")
+          test -n "$(find "/proc/$pid/fd" -lname 'anon_inode:*kvm-vm*' -print -quit)"
+
+      - name: Launch dedicated gateway on the existing bridge
+        env:
+          VM_NAME: operator-pair-gateway
+          VM_IP: "192.168.100.11"
+          VM_DIR: ${{ runner.temp }}/operator-pair-gateway
+          VM_MEMORY: "3072"
+          TAP_NAME: tap-pair-gw
+        run: |
+          free -m
+          df -h "$RUNNER_TEMP"
+          test "$(awk '/MemAvailable:/ {print int($2/1024)}' /proc/meminfo)" -ge 4608
+          test "$(df -Pm "$RUNNER_TEMP" | awk 'NR==2 {print $4}')" -ge 5120
+          python3 hack/agent/e2e-kind/e2e.py launch-vm
+          pid=$(cat "$VM_DIR/$VM_NAME.pid")
+          test -n "$(find "/proc/$pid/fd" -lname 'anon_inode:*kvm-vm*' -print -quit)"
+
+      - name: Install source and initialize Sites
+        run: python3 hack/operator-upgrade-e2e/release_pair.py install
+
+      - name: Join Ubuntu worker with source agent
+        timeout-minutes: 35
+        run: python3 hack/operator-upgrade-e2e/pair_worker.py
+
+      - name: Join gateway after the worker receives its Pod CIDR
+        env:
+          VM_NAME: operator-pair-gateway
+          VM_IP: "192.168.100.11"
+          VM_DIR: ${{ runner.temp }}/operator-pair-gateway
+        run: python3 hack/operator-upgrade-e2e/pair_worker.py
+
+      - name: Qualify source
+        id: source
+        run: python3 hack/operator-upgrade-e2e/release_pair.py source
+
+      - name: Qualify managed upgrade with both source agents
+        id: managed
+        run: python3 hack/operator-upgrade-e2e/release_pair.py managed
+
+      - name: Qualify worker agent upgrade
+        id: worker
+        run: python3 hack/operator-upgrade-e2e/release_pair.py worker
+
+      - name: Qualify gateway agent upgrade
+        id: complete
+        run: python3 hack/operator-upgrade-e2e/release_pair.py complete
+
+      - name: Diagnose failed qualification scheduling and routes
+        if: failure() && steps.source.outcome != 'skipped'
+        timeout-minutes: 2
+        env:
+          PHASE: ${{ steps.source.outcome == 'failure' && 'source' || steps.managed.outcome == 'failure' && 'managed' || steps.worker.outcome == 'failure' && 'worker' || 'complete' }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          from ipaddress import ip_address, ip_network
+          sys.path[:0] = ["hack/agent/e2e-kind", "hack/operator-upgrade-e2e"]
+          import release_pair as pair
+          import e2e
+
+          phase = os.environ["PHASE"]
+          worker_pool = os.environ["PAIR_WORKER_CIDR"]
+          try:
+              for peer in pair.network_status(pair.GW_IP).get("peers") or []:
+                  node = (peer.get("name") or "").split("/")[0]
+                  if node in (pair.CONTROL, pair.KIND_WORKER):
+                      print("Gateway to", node, "protocol:", (peer.get("tunnel") or {}).get("protocol"),
+                            "health:", (peer.get("healthCheck") or {}).get("status"))
+          except RuntimeError:
+              print("Gateway downlink status unavailable")
+          gateway_ssh = ["ssh", *e2e.SSH_OPTS[:-1], f"{os.environ['RUNNER_TEMP']}/{pair.GW_NODE}/ssh/id_ed25519",
+                         f"{e2e.VM_SSH_USER}@{pair.GW_IP}"]
+          try:
+              print("Gateway IPv4 neighbor thresholds:", pair.run(
+                  *gateway_ssh, "sysctl", "-n",
+                  *[f"net.ipv4.neigh.default.gc_thresh{i}" for i in range(1, 4)], timeout=10).split())
+          except RuntimeError:
+              print("Gateway IPv4 neighbor thresholds unavailable")
+          try:
+              gateway = pair.get("pods", "-n", pair.SYSTEM, "-l", "app.kubernetes.io/name=unbounded-net-node",
+                                 "--field-selector", "spec.nodeName=" + pair.GW_NODE)["items"]
+              for pod in gateway:
+                  logs = pair.kubectl("logs", "-n", pair.SYSTEM, pod["metadata"]["name"],
+                                      "--all-containers", "--tail=500", timeout=15)
+                  failures = [line for line in logs.splitlines() if "reconcile mesh neighbor capacity" in line]
+                  print("Gateway neighbor capacity errors:", len(failures),
+                        "missing IPv4 threshold:", any("/ipv4/neigh/default/gc_thresh" in line
+                                                       and "no such file" in line for line in failures))
+          except RuntimeError:
+              print("Gateway log diagnostics unavailable")
+          operators = pair.get("pods", "-n", pair.SYSTEM, "-l", "app.kubernetes.io/name=unbounded-operator")
+          for pod in operators["items"]:
+              print(pod["metadata"]["name"], pod["spec"].get("nodeName", "unassigned"),
+                    pod["status"]["phase"])
+              for condition in pod["status"].get("conditions", []):
+                  if condition["type"] == "PodScheduled" and condition["status"] == "False":
+                      print(condition.get("reason"), condition.get("message", "")[:500])
+              for container in pod["status"].get("containerStatuses", []):
+                  if "waiting" in container["state"]:
+                      print(container["name"], container["state"]["waiting"].get("reason"))
+
+          # Rollout checks can fail before the phase creates any probe Pods.
+          pods = {p["metadata"]["name"]: p for p in pair.get("pods", "-n", "default")["items"]}
+          def pod_ip(role, pool):
+              pod = pods.get(f"{role}-{phase}", {})
+              address = pod.get("status", {}).get("podIP")
+              if not address:
+                  return None
+              ip = ip_address(address)
+              pair.require(ip in ip_network(pool), f"unexpected {role} address")
+              return str(ip)
+
+          pair.report_gateway(os.environ["VM_NAME"])
+          try:
+              pair.check_vm_network(os.environ["VM_NAME"])
+              print("VM managed routes and gateway peer present")
+          except RuntimeError as exc:
+              print(str(exc))
+
+          try:
+              pool = pair.get("gatewaypools.net.unbounded-cloud.io/gw-main")
+              status = pool.get("status") or {}
+              members = status.get("nodes") or []
+              print("Internal gateway:", pool["spec"].get("type") == "Internal",
+                    "members:", len(members),
+                    "VM site connected:", "default" in (status.get("connectedSites") or []),
+                    "gateway IP present:", any(pair.GW_IP in (n.get("internalIPs") or []) for n in members))
+              for site in ("cluster", "default"):
+                  assignment = pair.get("sitegatewaypoolassignments.net.unbounded-cloud.io/" + site)
+                  print(site, "assigned to gw-main:", "gw-main" in assignment["spec"]["gatewayPools"])
+          except RuntimeError:
+              print("Gateway pool or Site assignment unavailable")
+
+          try:
+              slices = pair.get("sitenodeslices.net.unbounded-cloud.io")["items"]
+              workers = [node for item in slices if item.get("siteName") == "default"
+                         for node in item.get("nodes") or [] if node.get("name") == os.environ["VM_NAME"]]
+              print("VM slice entries:", len(workers))
+              for node in workers:
+                  print("VM IP present:", pair.VM_IP in (node.get("internalIPs") or []),
+                        "VM CIDR present:", worker_pool in (node.get("podCIDRs") or []),
+                        "peer identity present:", bool(node.get("wireGuardPublicKey")))
+          except RuntimeError:
+              print("SiteNodeSlices unavailable")
+
+          server = pod_ip("server", pair.CONTROL_POOL)
+          client = pod_ip("client", worker_pool)
+          for label, prefix, pod, host in [
+              ("control", ["docker", "exec", pair.CONTROL], client, pair.VM_IP),
+              ("gateway", gateway_ssh, server, pair.VM_IP),
+              ("worker", ["ssh", *e2e.SSH_OPTS, e2e.SSH_TARGET], server, pair.GW_IP),
+          ]:
+              pool = os.environ["PAIR_GATEWAY_CIDR"] if label == "worker" else worker_pool
+              for command in (["ip", "-4", "route", "get", str(ip_network(pool)[1])],
+                              ["sysctl", "net.ipv4.conf.all.rp_filter", "net.ipv4.conf.wg51821.rp_filter"],
+                              ["ip", "-s", "link", "show", "dev", "wg51821"],
+                              ["ip", "-4", "route", "get", pod],
+                              ["ip", "-4", "route", "get", host],
+                              ["sysctl", "-n", "net.ipv4.ip_forward"]):
+                  if None in command:
+                      continue
+                  try:
+                      print(label, *command, "=>", pair.run(*prefix, *command, timeout=10))
+                  except RuntimeError:
+                      print(label, *command, "unavailable")
+          PY
+
+      - name: Stop gateway before removing the shared bridge
+        if: always() && steps.setup.outcome != 'skipped'
+        env:
+          VM_NAME: operator-pair-gateway
+          VM_DIR: ${{ runner.temp }}/operator-pair-gateway
+        run: |
+          PYTHONPATH=hack/agent/e2e-kind python3 -c 'import e2e; e2e._stop_qemu()'
+          sudo ip link del tap-pair-gw 2>/dev/null || true
+
+      - name: Tear down VM, bridge and kind
+        if: always() && steps.setup.outcome != 'skipped'
+        timeout-minutes: 5
+        run: |
+          trap 'rm -f "$RUNNER_TEMP/operator-pair.kubeconfig"' EXIT
+          python3 hack/agent/e2e-kind/e2e.py cleanup
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: operator-pair-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/operator-pair.json
+          if-no-files-found: error
+          retention-days: 7
+
+  aggregate:
+    needs: [verify, upgrade]
+    if: "!cancelled() && needs.verify.result == 'success' && needs.upgrade.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
+      evidence: ${{ steps.check.outputs.evidence }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-releases-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: operator-pair-result-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/results
+      - name: Check every trial against successful jobs in this attempt
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN_DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          gh api "$jobs" --paginate --jq '.jobs[] | {name,html_url,conclusion} | @json' > "$RUNNER_TEMP/jobs.jsonl"
+          unset GH_TOKEN
+          python3 hack/operator-upgrade-e2e/compatibility.py aggregate \
+            "$RUNNER_TEMP/verified" "$PLAN_DIGEST" "$RUNNER_TEMP/results" < "$RUNNER_TEMP/jobs.jsonl"
+          digest=$(sha256sum compatibility.json)
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "evidence=compatibility-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          jq -r '.results[] | "\(.source) -> \(.target) on \(.kubernetes): \(.job_url)"' compatibility.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Preview compatibility page (rehearsal only)
+        if: inputs.target == ''
+        run: |
+          python3 hack/operator-upgrade-e2e/compatibility_docs.py compatibility.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.check.outputs.evidence }}
+          path: compatibility.json
+          if-no-files-found: error
+          retention-days: 90

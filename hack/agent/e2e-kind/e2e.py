@@ -3257,8 +3257,8 @@ def ensure_kind_bridge() -> None:
 CONTROL_PLANE_BRIDGE_IP = f"{VM_SUBNET}.2"
 
 
-def configure_kind_node_ip() -> None:
-    """Advertise the Kind control-plane Node's VM-bridge IP.
+def configure_kind_node_ip(container: str = KIND_CONTAINER, node_ip: str = CONTROL_PLANE_BRIDGE_IP) -> None:
+    """Advertise a Kind Node's VM-bridge IP (control plane by default).
 
     By default the Kind control-plane Node advertises its Docker-network
     address (for example 172.18.0.2). Kindnet running on a QEMU worker node -
@@ -3283,8 +3283,7 @@ def configure_kind_node_ip() -> None:
     only the Node's advertised InternalIP - used as a routing next hop, not for
     TLS - is changed here.
     """
-    node_ip = CONTROL_PLANE_BRIDGE_IP
-    log(f"Configuring {KIND_CONTAINER} kubelet to advertise node IP {node_ip}")
+    log(f"Configuring {container} kubelet to advertise node IP {node_ip}")
 
     # Rewrite KUBELET_KUBEADM_ARGS in place: drop any existing --node-ip and
     # append ours, then restart kubelet so the Node re-registers the new IP.
@@ -3304,22 +3303,22 @@ def configure_kind_node_ip() -> None:
           >/var/lib/kubelet/kubeadm-flags.env
         systemctl restart kubelet
     """)
-    run([CONTAINER_ENGINE, "exec", KIND_CONTAINER, "sh", "-c", script])
+    run([CONTAINER_ENGINE, "exec", container, "sh", "-c", script])
 
-    log(f"Waiting for Node '{KIND_CONTAINER}' to advertise InternalIP {node_ip}...")
+    log(f"Waiting for Node '{container}' to advertise InternalIP {node_ip}...")
     for elapsed in range(0, 120, 3):
         result = subprocess.run(
-            [KUBECTL, "get", "node", KIND_CONTAINER, "-o",
+            [KUBECTL, "get", "node", container, "-o",
              "jsonpath={.status.addresses[?(@.type=='InternalIP')].address}"],
             capture_output=True, text=True,
         )
         if result.returncode == 0 and result.stdout.split() == [node_ip]:
-            log(f"Node '{KIND_CONTAINER}' advertises InternalIP {node_ip} after {elapsed}s")
+            log(f"Node '{container}' advertises InternalIP {node_ip} after {elapsed}s")
             return
         time.sleep(3)
 
-    kubectl(["get", "node", KIND_CONTAINER, "-o", "wide"])
-    die(f"Timed out waiting for Node '{KIND_CONTAINER}' to advertise InternalIP {node_ip}")
+    kubectl(["get", "node", container, "-o", "wide"])
+    die(f"Timed out waiting for Node '{container}' to advertise InternalIP {node_ip}")
 
 
 # ---------------------------------------------------------------------------
