@@ -787,6 +787,8 @@ func collectSupernets(state *wireGuardState, meshPeers []meshPeerInfo, gatewayPe
 	return supernets
 }
 
+var wireGuardBPFInterfaceByName = net.InterfaceByName
+
 // addWireGuardPeersToBPFMap adds WireGuard peer CIDRs to the pending BPF
 // entries so that traffic routed via unbounded0 is redirected to the WireGuard
 // interface. WG peers use redirect-only (no set_tunnel_key) -- the WireGuard
@@ -799,7 +801,7 @@ func addWireGuardPeersToBPFMap(cfg *config, state *wireGuardState, wgMeshPeers [
 	// Determine WG interface index. The mesh WG interface is wg<port>.
 	wgIfName := wireGuardInterfaceName(cfg, cfg.WireGuardPort)
 
-	wgIface, err := net.InterfaceByName(wgIfName)
+	wgIface, err := wireGuardBPFInterfaceByName(wgIfName)
 	if err != nil {
 		klog.V(2).Infof("eBPF: WG interface %s not found, skipping BPF map entries", wgIfName)
 		return

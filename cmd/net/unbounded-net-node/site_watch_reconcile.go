@@ -1052,7 +1052,10 @@ func siteHasUnmanagedCNI(site *unboundedv1alpha3.Site) bool {
 	return site != nil && site.Spec.ManageCniPlugin != nil && !*site.Spec.ManageCniPlugin
 }
 
-var configureWireGuardFunc = configureWireGuard
+var (
+	configureWireGuardFunc   = configureWireGuard
+	configureTunnelPeersFunc = configureTunnelPeers
+)
 
 func emptyDynamicInformer() cache.SharedIndexInformer {
 	return cache.NewSharedIndexInformer(
@@ -2319,7 +2322,7 @@ func updateWireGuardFromSlices(ctx context.Context, dynamicClient dynamic.Interf
 
 		// Configure all shared-tunnel peers (GENEVE/VXLAN/IPIP/None) on
 		// their respective flow-based interfaces (geneve0/vxlan0/ipip0).
-		tunnelRoutes, tunnelHCPeers, sharedTunnelErr = configureTunnelPeers(ctx, cfg, tunnelMeshPeers, tunnelGatewayPeers,
+		tunnelRoutes, tunnelHCPeers, sharedTunnelErr = configureTunnelPeersFunc(ctx, cfg, tunnelMeshPeers, tunnelGatewayPeers,
 			mySiteName, peeredSites, networkPeeredSites,
 			siteHealthCheckProfileNames, peeringSiteHealthCheckProfileNames,
 			assignmentSiteHealthCheckProfileNames, assignmentPoolHealthCheckProfileNames,
