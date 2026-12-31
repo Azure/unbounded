@@ -1228,6 +1228,51 @@ func renderStandaloneTemplates(t *testing.T) string {
 	return renderChart(t, false)
 }
 
+func TestAzureWorkloadIdentityWiring(t *testing.T) {
+	t.Parallel()
+
+	render := func(extraArgs ...string) string {
+		directory := renderChart(t, false, extraArgs...)
+
+		var all []byte
+
+		for _, name := range []string{"configmap.yaml", "daemonset.yaml", "serviceaccount.yaml"} {
+			raw, err := os.ReadFile(filepath.Join(directory, name))
+			if err != nil {
+				t.Fatalf("read rendered %s: %v", name, err)
+			}
+
+			all = append(all, raw...)
+		}
+
+		return string(all)
+	}
+
+	wants := []string{
+		"azure_workload_identity: true",
+		`azure.workload.identity/use: "true"`,
+		`azure.workload.identity/client-id: "test-client"`,
+	}
+
+	enabled := render(
+		"--set", "gantry.upstreamRegistries[0].name=app.azurecr.io",
+		"--set", "gantry.upstreamRegistries[0].endpoint=https://app.azurecr.io",
+		"--set", "gantry.upstreamRegistries[0].azureWorkloadIdentity=true",
+		"--set", "azureWorkloadIdentity.clientID=test-client",
+	)
+	disabled := render()
+
+	for _, want := range wants {
+		if !strings.Contains(enabled, want) {
+			t.Errorf("enabled render does not contain %q", want)
+		}
+
+		if strings.Contains(disabled, want) {
+			t.Errorf("default render contains %q", want)
+		}
+	}
+}
+
 func renderChart(t *testing.T, operatorProfile bool, extraArgs ...string) string {
 	t.Helper()
 

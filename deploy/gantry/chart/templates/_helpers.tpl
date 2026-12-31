@@ -45,6 +45,13 @@
 {{- if not (hasPrefix "/" .Values.overlaybdConfig.snapshotterRoot) -}}
 {{- fail "overlaybdConfig.snapshotterRoot must be an absolute path" -}}
 {{- end -}}
+{{- if not .Values.gantry.config -}}
+{{- range .Values.gantry.upstreamRegistries -}}
+{{- if and .azureWorkloadIdentity (not $.Values.azureWorkloadIdentity.clientID) -}}
+{{- fail "upstreamRegistries[].azureWorkloadIdentity requires azureWorkloadIdentity.clientID" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end }}
 
 {{- define "gantry.managerLabel" -}}

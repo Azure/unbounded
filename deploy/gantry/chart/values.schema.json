@@ -323,6 +323,15 @@
         }
       }
     },
+    "azureWorkloadIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "clientID": {
+          "type": "string"
+        }
+      }
+    },
     "resources": {
       "type": "object",
       "additionalProperties": false,
@@ -435,6 +444,9 @@
               },
               "credentialsPath": {
                 "type": "string"
+              },
+              "azureWorkloadIdentity": {
+                "type": "boolean"
               },
               "namespaceAlias": {
                 "type": "string"

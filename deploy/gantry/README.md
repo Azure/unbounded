@@ -366,7 +366,8 @@ to the configurator container's memory limit. Other installations retain
 configurator-managed module loading.
 For cold canonical-origin range misses against an HTTPS registry, the Gantry
 agent authenticates using explicit per-registry `credentials_path` entries when
-configured, or the managed ACR `aks-identity-binding` policy from
+configured, Azure Workload Identity for entries that set
+`azure_workload_identity`, or the managed ACR `aks-identity-binding` policy from
 `GANTRY_NODE_AUTH_PATH` paired with a projected ServiceAccount token at
 `GANTRY_NODE_AUTH_TOKEN_PATH` (configured automatically by the operator when
 both Artifact Streaming and managed ACR authentication are enabled). Tokens are

@@ -226,8 +226,8 @@ func TestIdentityBindingColdOriginRangeAuthAndRedirectStripping(t *testing.T) {
 	}
 
 	// Route test proxy & ACR endpoints to our TLS test servers.
-	creds.proxyEndpoint = proxyServer.URL
-	creds.proxyClient = proxyServer.Client()
+	creds.tokenEndpoint = proxyServer.URL
+	creds.tokenClient = proxyServer.Client()
 	creds.exchangeURL = acrServer.URL + "/oauth2/exchange"
 	creds.acrClient = acrServer.Client()
 
@@ -539,6 +539,62 @@ func TestIdentityBindingCredentialsIgnoresOtherRegistries(t *testing.T) {
 	user, pass, err := creds.Credentials(context.Background(), "other.azurecr.io")
 	if err != nil || user != "" || pass != "" {
 		t.Fatalf("other registry got (%q, %q, %v), want empty/nil", user, pass, err)
+	}
+}
+
+func TestWorkloadIdentityCredentialsExchange(t *testing.T) {
+	t.Parallel()
+
+	const (
+		clientID = "11111111-1111-1111-1111-111111111111"
+		tenantID = "22222222-2222-2222-2222-222222222222"
+	)
+
+	aadServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+tenantID+"/oauth2/v2.0/token" ||
+			r.PostFormValue("client_id") != clientID ||
+			r.PostFormValue("client_assertion") != "sa-jwt" ||
+			r.PostFormValue("scope") != acrTokenScope {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+
+		_, _ = io.WriteString(w, `{"access_token":"aad-token","expires_in":3600}`)
+	}))
+	t.Cleanup(aadServer.Close)
+
+	acrServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.PostFormValue("access_token") != "aad-token" || r.PostFormValue("service") != "private.azurecr.io" {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+
+		_, _ = io.WriteString(w, `{"refresh_token":"acr-refresh"}`)
+	}))
+	t.Cleanup(acrServer.Close)
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("sa-jwt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	creds, err := NewWorkloadIdentityCredentials("private.azurecr.io", clientID, tenantID, tokenFile, aadServer.URL+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	creds.tokenClient = aadServer.Client()
+	creds.acrClient = acrServer.Client()
+	creds.exchangeURL = acrServer.URL + "/oauth2/exchange"
+
+	// A nil and a non-matching fallback must not hide the provider behind them.
+	other := &testCredentialProvider{creds: func(context.Context, string) (string, string, error) { return "", "", nil }}
+
+	user, pass, err := NewCompositeCredentialProvider(nil, nil, other, creds).Credentials(context.Background(), "private.azurecr.io")
+	if err != nil || user != acrRefreshUsername || pass != "acr-refresh" {
+		t.Fatalf("Credentials = (%q, %q, %v)", user, pass, err)
 	}
 }
 

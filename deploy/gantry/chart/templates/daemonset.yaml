@@ -20,6 +20,9 @@ spec:
       labels:
         {{- include "gantry.labels" . | nindent 8 }}
         app.kubernetes.io/component: agent
+        {{- if .Values.azureWorkloadIdentity.clientID }}
+        azure.workload.identity/use: "true"
+        {{- end }}
       {{- if eq .Values.manager "helm" }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}

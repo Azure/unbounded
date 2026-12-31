@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/Azure/unbounded/cmd/gantry/internal/digest"
+	"github.com/Azure/unbounded/internal/registryauth"
 )
 
 // Recognized StorageMode values.
@@ -547,6 +548,10 @@ type UpstreamRegistry struct {
 	// without delegated auth; leaving it empty enables containerd challenge
 	// negotiation for private HTTPS registries.
 	CredentialsPath string `yaml:"credentials_path"`
+
+	// AzureWorkloadIdentity makes Artifact Streaming authenticate to this ACR
+	// with the pod's Azure Workload Identity.
+	AzureWorkloadIdentity bool `yaml:"azure_workload_identity"`
 
 	// NSAlias lets containerd's ?ns= use a different name than Name.
 	// Empty means ?ns= must equal Name.
@@ -1258,6 +1263,21 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("upstream_registries[%d].endpoint: invalid URL", i))
 		} else if u.Hostname() == "" {
 			errs = append(errs, fmt.Errorf("upstream_registries[%d].endpoint: hostname is required", i))
+		}
+
+		if ur.AzureWorkloadIdentity {
+			if !registryauth.IsACR(ur.Name) {
+				errs = append(errs, fmt.Errorf("upstream_registries[%d].azure_workload_identity: name must be an ACR login server", i))
+			}
+
+			// The token goes wherever the endpoint points, so it must be the registry itself.
+			if strings.TrimSuffix(ur.Endpoint, "/") != "https://"+ur.Name {
+				errs = append(errs, fmt.Errorf("upstream_registries[%d].azure_workload_identity: endpoint must be https://<name>", i))
+			}
+
+			if ur.CredentialsPath != "" {
+				errs = append(errs, fmt.Errorf("upstream_registries[%d].azure_workload_identity: cannot be combined with credentials_path", i))
+			}
 		}
 	}
 

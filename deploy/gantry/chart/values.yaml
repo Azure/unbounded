@@ -70,6 +70,12 @@ overlaybdConfig:
 registryCredentials:
   secretName: gantry-registry-credentials
 
+# Client ID of the managed identity used by upstream registries that set
+# azureWorkloadIdentity. The cluster needs the Azure Workload Identity webhook,
+# and the identity needs a federated credential for the gantry ServiceAccount.
+azureWorkloadIdentity:
+  clientID: ""
+
 resources:
   agent:
     requests:
@@ -127,4 +133,5 @@ gantry:
     - name: registry.example.com
       endpoint: https://registry.example.com
       credentialsPath: ""
+      azureWorkloadIdentity: false
       namespaceAlias: ""
